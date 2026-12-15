@@ -141,6 +141,8 @@ strings! {
     Language => "Language", "Taal";
     LangSystem => "System", "Systeem";
     Saved => "Saved.", "Opgeslagen.";
+    Save => "Save", "Opslaan";
+    PendingApply => "Not applied yet: press Enter, leave the field or click Save.", "Nog niet toegepast: druk op Enter, verlaat het veld of klik op Opslaan.";
     NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
     DataSection => "Data", "Gegevens";
     ResetStats => "Reset statistics", "Statistieken wissen";

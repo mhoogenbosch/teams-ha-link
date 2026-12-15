@@ -14,7 +14,7 @@ use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T, presence_text, problem_text};
 use teams_ha_link::core::netgate::normalize_mac;
 use teams_ha_link::core::settings::{
-    Field, LanguagePref, Protocol, Settings, Theme, Transport, to_hex,
+    Field, LanguagePref, Protocol, Settings, Theme, Transport, to_hex, valid_host,
 };
 use teams_ha_link::core::signals::Tri;
 use teams_ha_link::core::{APP_VERSION, arch_name};
@@ -50,11 +50,16 @@ enum Confirm {
 
 enum SaveState {
     Idle,
+    /// Connection fields were edited but are not applied yet (#28).
+    Pending,
     Saved,
     Invalid,
     Error(String),
 }
 
+/// Auto-save delay for fields that do not affect the connection (theme, language, device
+/// id, ...). Connection fields (host, port, path, user, password, CA file) are applied only
+/// on Enter, when the field loses focus, or with Save, never halfway through typing (#28).
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 
 /// Room for a long password up front, so typing never makes the `String` reallocate and
@@ -75,6 +80,8 @@ pub struct GuiApp {
     password: Zeroizing<String>,
     password_dirty: bool,
     edited_at: Option<Instant>,
+    /// A connection text field has edits that are not applied yet.
+    conn_pending: bool,
     save_state: SaveState,
     tab: Tab,
     windows_dutch: bool,
@@ -160,6 +167,7 @@ impl GuiApp {
             password: empty_password(),
             password_dirty: false,
             edited_at: None,
+            conn_pending: false,
             save_state: SaveState::Idle,
             tab: Tab::Status,
             windows_dutch: init.windows_dutch,
@@ -241,6 +249,7 @@ impl GuiApp {
     /// Auto-save: validates the draft and, when valid, stores and applies it.
     fn try_save(&mut self) {
         self.edited_at = None;
+        self.conn_pending = false;
         let mut draft = self.draft.clone();
         draft.normalize();
         if !draft.blocking_errors().is_empty() {
@@ -265,6 +274,7 @@ impl GuiApp {
         }
         self.draft = draft.clone();
         self.settings = draft;
+        self.save_state = SaveState::Idle;
         self.write_settings();
         if !matches!(self.save_state, SaveState::Error(_)) {
             self.save_state = SaveState::Saved;
@@ -272,6 +282,23 @@ impl GuiApp {
         let _ = self
             .cmd
             .send(EngineCmd::ApplySettings(Box::new(self.settings.clone())));
+    }
+
+    /// Bookkeeping for a connection text field: edits only mark it pending; Enter or focus
+    /// loss (or the end of a drag, for the port) commits. Returns true to commit now.
+    fn conn_field(&mut self, r: &egui::Response) -> bool {
+        if r.changed() {
+            self.conn_pending = true;
+            self.save_state = SaveState::Pending;
+        }
+        self.conn_pending && (r.lost_focus() || r.drag_stopped())
+    }
+
+    /// Applies pending connection edits (window hidden, tab switched, Save clicked).
+    fn commit_pending(&mut self) {
+        if self.conn_pending {
+            self.try_save();
+        }
     }
 
     fn edited(&mut self, ctx: &egui::Context) {
@@ -504,6 +531,8 @@ impl GuiApp {
     fn settings_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let ctx = ui.ctx().clone();
         let mut changed = false;
+        // Connection settings to apply right away (Enter, focus loss, a discrete choice).
+        let mut commit = false;
 
         ui.heading(T::BrokerSection.get(lang));
         egui::Grid::new("broker")
@@ -512,14 +541,14 @@ impl GuiApp {
             .show(ui, |ui| {
                 let l = ui.label(T::Host.get(lang));
                 ui.vertical(|ui| {
-                    changed |= ui
+                    let r = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.draft.broker_host)
                                 .hint_text("homeassistant.local")
                                 .desired_width(260.0),
                         )
-                        .labelled_by(l.id)
-                        .changed();
+                        .labelled_by(l.id);
+                    commit |= self.conn_field(&r);
                     if !self.draft.broker_host.is_empty() {
                         self.field_errors(ui, Field::Host, lang);
                     }
@@ -532,7 +561,7 @@ impl GuiApp {
                     .selected_text(self.draft.transport.label())
                     .show_ui(ui, |ui| {
                         for t in Transport::ALL {
-                            changed |= ui
+                            commit |= ui
                                 .selectable_value(&mut self.draft.transport, t, t.label())
                                 .changed();
                         }
@@ -547,10 +576,10 @@ impl GuiApp {
 
                 let l = ui.label(T::Port.get(lang));
                 ui.vertical(|ui| {
-                    changed |= ui
+                    let r = ui
                         .add(egui::DragValue::new(&mut self.draft.broker_port).range(1..=65535))
-                        .labelled_by(l.id)
-                        .changed();
+                        .labelled_by(l.id);
+                    commit |= self.conn_field(&r);
                     self.field_errors(ui, Field::Port, lang);
                 });
                 ui.end_row();
@@ -558,13 +587,13 @@ impl GuiApp {
                 if self.draft.transport.is_websocket() {
                     let l = ui.label(T::WsPath.get(lang));
                     ui.vertical(|ui| {
-                        changed |= ui
+                        let r = ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.draft.ws_path)
                                     .desired_width(160.0),
                             )
-                            .labelled_by(l.id)
-                            .changed();
+                            .labelled_by(l.id);
+                        commit |= self.conn_field(&r);
                         self.field_errors(ui, Field::WsPath, lang);
                     });
                     ui.end_row();
@@ -577,10 +606,10 @@ impl GuiApp {
                         Protocol::V5 => "5",
                     })
                     .show_ui(ui, |ui| {
-                        changed |= ui
+                        commit |= ui
                             .selectable_value(&mut self.draft.protocol, Protocol::V5, "5")
                             .changed();
-                        changed |= ui
+                        commit |= ui
                             .selectable_value(&mut self.draft.protocol, Protocol::V311, "3.1.1")
                             .changed();
                     })
@@ -590,13 +619,13 @@ impl GuiApp {
 
                 let l = ui.label(T::Username.get(lang));
                 ui.vertical(|ui| {
-                    changed |= ui
+                    let r = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.draft.username)
                                 .desired_width(200.0),
                         )
-                        .labelled_by(l.id)
-                        .changed();
+                        .labelled_by(l.id);
+                    commit |= self.conn_field(&r);
                     self.field_errors(ui, Field::Username, lang);
                 });
                 ui.end_row();
@@ -605,15 +634,15 @@ impl GuiApp {
                 ui.vertical(|ui| {
                     let pw: &mut String = &mut self.password;
                     let pw_id = ui.make_persistent_id("mqtt-password");
-                    let pw_changed = ui
+                    let pw_resp = ui
                         .add(
                             egui::TextEdit::singleline(pw)
                                 .id(pw_id)
                                 .password(true)
                                 .desired_width(200.0),
                         )
-                        .labelled_by(l.id)
-                        .changed();
+                        .labelled_by(l.id);
+                    let pw_changed = pw_resp.changed();
                     // egui keeps an undo history with copies of the text; never for a password.
                     if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), pw_id) {
                         state.clear_undoer();
@@ -621,14 +650,14 @@ impl GuiApp {
                     }
                     if pw_changed {
                         self.password_dirty = true;
-                        changed = true;
                     }
+                    commit |= self.conn_field(&pw_resp);
                     if !self.settings.password_protected.is_empty() && !self.password_dirty {
                         ui.label(RichText::new(T::PasswordStored.get(lang)).small());
                         if ui.button(T::PasswordClear.get(lang)).clicked() {
                             self.password = empty_password();
                             self.password_dirty = true;
-                            changed = true;
+                            commit = true;
                         }
                     }
                 });
@@ -637,7 +666,7 @@ impl GuiApp {
                 if self.draft.transport.uses_tls() {
                     ui.label("");
                     ui.vertical(|ui| {
-                        changed |= ui
+                        commit |= ui
                             .checkbox(
                                 &mut self.draft.allow_self_signed,
                                 T::AllowSelfSigned.get(lang),
@@ -651,20 +680,21 @@ impl GuiApp {
 
                     let l = ui.label(T::CaFile.get(lang));
                     ui.vertical(|ui| {
-                        changed |= ui
+                        let r = ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.draft.ca_file)
                                     .hint_text(r"C:\Users\me\ca.pem")
                                     .desired_width(300.0),
                             )
-                            .labelled_by(l.id)
-                            .changed();
+                            .labelled_by(l.id);
+                        commit |= self.conn_field(&r);
                         self.field_errors(ui, Field::CaFile, lang);
                     });
                     ui.end_row();
                 }
             });
-        if !self.draft.broker_host.is_empty() {
+        // Only for a host that is complete and valid: no warnings about a half-typed value.
+        if valid_host(self.draft.broker_host.trim()) {
             for w in connection_warnings(&self.draft) {
                 let text = match w {
                     Warning::PlaintextPublic => T::PlaintextWarning,
@@ -830,8 +860,14 @@ impl GuiApp {
         });
 
         ui.add_space(10.0);
+        if ui.button(T::Save.get(lang)).clicked() {
+            commit = true;
+        }
         match &self.save_state {
             SaveState::Idle => {}
+            SaveState::Pending => {
+                ui.label(RichText::new(T::PendingApply.get(lang)).color(ORANGE));
+            }
             SaveState::Saved => {
                 ui.label(RichText::new(T::Saved.get(lang)).color(GREEN));
             }
@@ -839,7 +875,9 @@ impl GuiApp {
             SaveState::Error(e) => error_line(ui, e),
         }
 
-        if changed {
+        if commit {
+            self.try_save();
+        } else if changed {
             self.edited(&ctx);
         }
     }
@@ -1025,10 +1063,13 @@ impl eframe::App for GuiApp {
             // Closing the window hides it to the tray; Quit is in the tray menu.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.commit_pending();
         }
-        if self
-            .edited_at
-            .is_some_and(|t| t.elapsed() >= AUTOSAVE_DELAY)
+        // Auto-save waits while a connection field is still being edited (#28).
+        if !self.conn_pending
+            && self
+                .edited_at
+                .is_some_and(|t| t.elapsed() >= AUTOSAVE_DELAY)
         {
             self.try_save();
         }
@@ -1046,6 +1087,7 @@ impl eframe::App for GuiApp {
         let u = self.shared.snapshot();
         let lang = self.lang();
         let ctx = ui.ctx().clone();
+        let before = self.tab;
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Status, T::TabStatus.get(lang));
@@ -1053,6 +1095,9 @@ impl eframe::App for GuiApp {
                 ui.selectable_value(&mut self.tab, Tab::About, T::TabAbout.get(lang));
             });
         });
+        if before == Tab::Settings && self.tab != Tab::Settings {
+            self.commit_pending();
+        }
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
                 Tab::Status => Self::status_tab(ui, &u, lang),

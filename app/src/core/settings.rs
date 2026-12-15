@@ -185,6 +185,17 @@ pub fn valid_host(h: &str) -> bool {
     if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
         return inner.parse::<std::net::Ipv6Addr>().is_ok();
     }
+    // A name whose last label is all digits (or a 0x hex number) is not a host name
+    // (RFC 3696 §2): Windows would read "192.168" or "1.2.3" as a shortened IPv4 address,
+    // so a half-typed address would quietly point somewhere else (#28).
+    let last = h.rsplit('.').next().unwrap_or_default();
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|d| d.chars().all(|c| c.is_ascii_hexdigit()));
+    if hex || (!last.is_empty() && last.chars().all(|c| c.is_ascii_digit())) {
+        return false;
+    }
     h.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63
@@ -454,6 +465,24 @@ mod tests {
         assert!(!valid_host("host name"));
         assert!(!valid_host("-bad.example"));
         assert!(!valid_host(&"a".repeat(300)));
+        // #28: partial or shortened IPv4 addresses are not host names.
+        for partial in [
+            "1",
+            "192",
+            "192.",
+            "192.168",
+            "192.168.20",
+            "1.2.3",
+            "0x7f000001",
+            "10.0x1",
+        ] {
+            assert!(!valid_host(partial), "{partial}");
+        }
+        assert!(valid_host("192.168.20.72"));
+        assert!(valid_host("1.2.3.4"));
+        assert!(valid_host("mqtt1"));
+        assert!(valid_host("ha-01.example.com"));
+        assert!(valid_host("123abc.example"));
     }
 
     #[test]
