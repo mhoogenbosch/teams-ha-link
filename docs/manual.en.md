@@ -351,10 +351,19 @@ the Start menu must exist; the app creates it again at every start.
 Windows refused one of the functions, often because of a company policy. The rest keeps
 working. The app never asks for administrator rights to fix this.
 
-**"Another device may use the same device id".**
-The broker keeps closing the connection right after the app connects. Usually two PCs
-use the same device id (for example after copying settings to a new laptop). Give each PC
-its own **Device id** in Settings. Until then the app reconnects only every few minutes.
+**"The broker closes the connection right after connecting".**
+The connection drops again within seconds every time the app connects. Until this is
+solved, the app reconnects only every few minutes. There are two usual causes:
+
+- **Two PCs use the same device id**, for example after copying settings to a new laptop.
+  The broker then keeps kicking one of them off. Give each PC its own **Device id** in
+  Settings.
+- **An oversized retained message** sits on one of the app's topics (its command topics
+  under `teamshalink/<device id>/` or `homeassistant/status`). The app refuses packets
+  over 256 KiB and has to disconnect, and the broker sends the same message again after
+  every reconnect. Delete the retained message, for example in Home Assistant with
+  **mqtt.publish** to that topic with an empty payload and *retain* switched on, or with a
+  tool such as MQTT Explorer.
 
 **The entities in Home Assistant are "unavailable".**
 That is normal while the app is not running, the PC sleeps, or you

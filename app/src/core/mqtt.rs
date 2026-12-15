@@ -3,7 +3,8 @@
 //! The connection task reconnects with exponential back-off (1 s → 60 s, jitter) and reports
 //! [`MqttEvent`]s to the engine. The back-off only starts over after a connection stayed up
 //! for [`STABLE_AFTER`](super::backoff::STABLE_AFTER); repeated drops right after connecting
-//! are reported as a suspected client-id clash and slow reconnects down hard.
+//! are reported (possible client-id clash or oversized retained message) and slow
+//! reconnects down hard.
 //!
 //! rumqttc drops the whole connection when a packet exceeds its maximum size, and the broker
 //! would send the same retained message again after every reconnect. So the packet limit is
@@ -100,7 +101,7 @@ pub enum MqttEvent {
         retain: bool,
     },
     /// Several drops right after connecting: another client probably uses the same client id.
-    ClientIdClash,
+    RapidDisconnects,
     /// The task ended after a clean disconnect.
     Closed,
 }
@@ -274,8 +275,8 @@ async fn run_v4(mut el: rumqttc::EventLoop, generation: u64, tx: MqttTx) {
                     break;
                 }
                 let retry = policy.on_error(Instant::now(), random_u64());
-                if retry.clash {
-                    let _ = emit(&tx, generation, MqttEvent::ClientIdClash).await;
+                if retry.rapid_drops {
+                    let _ = emit(&tx, generation, MqttEvent::RapidDisconnects).await;
                 }
                 let _ = emit(&tx, generation, MqttEvent::Disconnected(e.to_string())).await;
                 tokio::time::sleep(retry.delay).await;
@@ -333,8 +334,8 @@ async fn run_v5(mut el: rumqttc::v5::EventLoop, generation: u64, tx: MqttTx) {
                     break;
                 }
                 let retry = policy.on_error(Instant::now(), random_u64());
-                if retry.clash {
-                    let _ = emit(&tx, generation, MqttEvent::ClientIdClash).await;
+                if retry.rapid_drops {
+                    let _ = emit(&tx, generation, MqttEvent::RapidDisconnects).await;
                 }
                 let _ = emit(&tx, generation, MqttEvent::Disconnected(e.to_string())).await;
                 tokio::time::sleep(retry.delay).await;

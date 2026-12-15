@@ -470,7 +470,7 @@ impl GuiApp {
             let text = match w {
                 Warning::SelfSigned => T::SelfSignedWarning.get(lang).to_owned(),
                 Warning::PlaintextPublic => T::PlaintextWarning.get(lang).to_owned(),
-                Warning::ClientIdClash => T::ClientIdClashWarning.get(lang).to_owned(),
+                Warning::RapidDisconnects => T::RapidDisconnectsWarning.get(lang).to_owned(),
                 Warning::PlaintextCredentials => {
                     T::PlaintextCredentialsWarning.get(lang).to_owned()
                 }
@@ -671,7 +671,7 @@ impl GuiApp {
                     Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
                     Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning,
                     // Shown next to its checkbox / on the Status tab.
-                    Warning::SelfSigned | Warning::TlsSetup(_) | Warning::ClientIdClash => {
+                    Warning::SelfSigned | Warning::TlsSetup(_) | Warning::RapidDisconnects => {
                         continue;
                     }
                 };

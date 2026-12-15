@@ -187,7 +187,7 @@ pub enum Warning {
     PlaintextAnyNetwork,
     TlsSetup(String),
     /// The broker keeps dropping us right after connecting.
-    ClientIdClash,
+    RapidDisconnects,
 }
 
 /// State the GUI and tray read.
@@ -531,8 +531,8 @@ impl<P: Platform> Engine<P> {
         });
     }
 
-    /// Clears the client-id clash warning once a connection has stayed up long enough.
-    fn clear_clash_warning_when_stable(&mut self, now: Instant) {
+    /// Clears the rapid-disconnects warning once a connection has stayed up long enough.
+    fn clear_rapid_drops_warning_when_stable(&mut self, now: Instant) {
         let stable = self
             .conn
             .as_ref()
@@ -543,16 +543,16 @@ impl<P: Platform> Engine<P> {
                 .shared
                 .snapshot()
                 .warnings
-                .contains(&Warning::ClientIdClash)
+                .contains(&Warning::RapidDisconnects)
         {
             self.shared
-                .update(|u| u.warnings.retain(|w| *w != Warning::ClientIdClash));
+                .update(|u| u.warnings.retain(|w| *w != Warning::RapidDisconnects));
         }
     }
 
     async fn on_tick(&mut self, mqtt_rx: &mut MqttRx) {
         let now = Instant::now();
-        self.clear_clash_warning_when_stable(now);
+        self.clear_rapid_drops_warning_when_stable(now);
         if self.republish.poll(now) {
             tracing::info!("running the scheduled republish");
             self.publish_everything();
@@ -785,7 +785,7 @@ impl<P: Platform> Engine<P> {
                 Warning::PlaintextAnyNetwork => tracing::warn!(
                     "connecting without TLS and without a home-network list: data is also sent unencrypted on other networks"
                 ),
-                Warning::TlsSetup(_) | Warning::ClientIdClash => {}
+                Warning::TlsSetup(_) | Warning::RapidDisconnects => {}
             }
             warnings.push(w);
         }
@@ -916,13 +916,13 @@ impl<P: Platform> Engine<P> {
                 self.shared
                     .update(|u| u.mqtt = MqttStatus::Disconnected(reason));
             }
-            MqttEvent::ClientIdClash => {
+            MqttEvent::RapidDisconnects => {
                 tracing::warn!(
-                    "the broker keeps closing the connection right after connecting; another device may use the same device id. Reconnecting slowly"
+                    "the broker closes the connection right after connecting (possible causes: another device with the same device id, or an oversized retained message on a subscribed topic). Reconnecting slowly"
                 );
                 self.shared.update(|u| {
-                    if !u.warnings.contains(&Warning::ClientIdClash) {
-                        u.warnings.push(Warning::ClientIdClash);
+                    if !u.warnings.contains(&Warning::RapidDisconnects) {
+                        u.warnings.push(Warning::RapidDisconnects);
                     }
                 });
             }

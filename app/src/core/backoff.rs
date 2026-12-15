@@ -51,18 +51,19 @@ impl Backoff {
 pub const STABLE_AFTER: Duration = Duration::from_secs(45);
 /// A drop this soon after a CONNACK counts as a "quick drop".
 pub const QUICK_DROP: Duration = Duration::from_secs(10);
-/// This many quick drops in a row most likely means another client uses our client id
-/// (the broker kicks the older session each time the other one connects).
-pub const CLASH_DROPS: u32 = 3;
-/// Minimum wait between attempts while a client-id clash is suspected.
-pub const CLASH_DELAY: Duration = Duration::from_secs(300);
+/// This many quick drops in a row means something makes the broker or the client close the
+/// session right after connecting: typically another client with our client id (the broker
+/// kicks the older session) or an oversized retained message on a subscribed topic.
+pub const RAPID_DROPS: u32 = 3;
+/// Minimum wait between attempts while connections keep dropping right after connecting.
+pub const RAPID_DROPS_DELAY: Duration = Duration::from_secs(300);
 
 /// What to do after a connection error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Retry {
     pub delay: Duration,
-    /// Repeated drops right after connecting: probably a client-id clash.
-    pub clash: bool,
+    /// Repeated drops right after connecting (cause unknown; see [`RAPID_DROPS`]).
+    pub rapid_drops: bool,
 }
 
 /// Reconnect state machine. Pure, so it is tested without a broker.
@@ -91,15 +92,15 @@ impl ReconnectPolicy {
             }
         }
         let mut delay = self.backoff.next_with(rnd);
-        let clash = self.quick_drops >= CLASH_DROPS;
-        if clash {
-            delay = delay.max(CLASH_DELAY + Duration::from_millis(rnd % 30_000));
+        let rapid_drops = self.quick_drops >= RAPID_DROPS;
+        if rapid_drops {
+            delay = delay.max(RAPID_DROPS_DELAY + Duration::from_millis(rnd % 30_000));
         }
-        Retry { delay, clash }
+        Retry { delay, rapid_drops }
     }
 
-    pub fn clash_suspected(&self) -> bool {
-        self.quick_drops >= CLASH_DROPS
+    pub fn rapid_drops_suspected(&self) -> bool {
+        self.quick_drops >= RAPID_DROPS
     }
 }
 
@@ -127,7 +128,7 @@ mod tests {
             "back-off must keep growing: {:?}",
             r.delay
         );
-        assert!(!r.clash);
+        assert!(!r.rapid_drops);
     }
 
     #[test]
@@ -143,25 +144,25 @@ mod tests {
     }
 
     #[test]
-    fn repeated_quick_drops_flag_a_clash_and_back_off_hard() {
+    fn repeated_quick_drops_flag_rapid_drops_and_back_off_hard() {
         let mut p = ReconnectPolicy::default();
         let mut t = Instant::now();
         let mut last = None;
-        for _ in 0..CLASH_DROPS {
+        for _ in 0..RAPID_DROPS {
             p.on_connack(t);
             t += secs(2);
             last = Some(p.on_error(t, 0));
             t += secs(1);
         }
         let r = last.unwrap();
-        assert!(r.clash);
-        assert!(r.delay >= CLASH_DELAY);
-        assert!(p.clash_suspected());
+        assert!(r.rapid_drops);
+        assert!(r.delay >= RAPID_DROPS_DELAY);
+        assert!(p.rapid_drops_suspected());
         // A stable connection clears the suspicion.
         p.on_connack(t);
         let r = p.on_error(t + STABLE_AFTER, 0);
-        assert!(!r.clash);
-        assert!(!p.clash_suspected());
+        assert!(!r.rapid_drops);
+        assert!(!p.rapid_drops_suspected());
     }
 
     #[test]
@@ -169,7 +170,7 @@ mod tests {
         let mut p = ReconnectPolicy::default();
         let t0 = Instant::now();
         for i in 0..10 {
-            assert!(!p.on_error(t0 + secs(i), 0).clash);
+            assert!(!p.on_error(t0 + secs(i), 0).rapid_drops);
         }
     }
 

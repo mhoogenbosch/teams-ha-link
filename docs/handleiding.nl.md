@@ -358,11 +358,20 @@ snelkoppeling in het Startmenu moet bestaan; de app maakt hem bij elke start opn
 Windows heeft een functie geweigerd, vaak door een bedrijfsbeleid. De rest werkt door. De
 app vraagt nooit om beheerdersrechten om dit op te lossen.
 
-**"Mogelijk gebruikt een ander apparaat hetzelfde apparaat-id".**
-De broker verbreekt de verbinding steeds direct nadat de app verbinding maakt. Meestal
-gebruiken twee pc's hetzelfde apparaat-id, bijvoorbeeld nadat je de instellingen naar een
-nieuwe laptop hebt gekopieerd. Geef elke pc bij Instellingen een eigen **Apparaat-id**.
-Tot die tijd probeert de app maar eens in de paar minuten opnieuw te verbinden.
+**"De broker verbreekt de verbinding steeds direct na het verbinden".**
+Elke keer dat de app verbinding maakt, valt die binnen een paar seconden weer weg. Tot dat
+is opgelost, probeert de app maar eens in de paar minuten opnieuw. Meestal zit het in een
+van deze twee dingen:
+
+- **Twee pc's gebruiken hetzelfde apparaat-id**, bijvoorbeeld nadat je de instellingen naar
+  een nieuwe laptop hebt gekopieerd. De broker gooit er dan steeds één van de twee uit. Geef
+  elke pc bij Instellingen een eigen **Apparaat-id**.
+- **Er staat een te groot retained bericht** op een van de topics van de app (de
+  opdracht-topics onder `teamshalink/<apparaat-id>/` of `homeassistant/status`). De app
+  weigert pakketten groter dan 256 KiB en moet dan de verbinding verbreken, en de broker
+  stuurt hetzelfde bericht na elke nieuwe verbinding opnieuw. Verwijder dat bericht,
+  bijvoorbeeld in Home Assistant met **mqtt.publish** naar dat topic met een lege payload en
+  *retain* aan, of met een programma als MQTT Explorer.
 
 **De entiteiten in Home Assistant staan op "niet beschikbaar".**
 Dat klopt zolang de app niet draait, de pc slaapt of je niet op je thuisnetwerk zit. Na een
