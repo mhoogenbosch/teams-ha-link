@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -17,9 +17,10 @@ use super::discovery::{self, Topics};
 use super::files;
 use super::logparse::LogState;
 use super::logtail::LogTailer;
-use super::mqtt::{self, MqttClient, MqttEvent, MqttParams};
+use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
 use super::netgate;
 use super::presence::Presence;
+use super::ratelimit::{Coalescer, TokenBucket};
 use super::settings::{Settings, from_hex};
 use super::signals::{Derived, Deriver, RawInputs, Tri};
 use super::stats::{CHECKPOINT_EVERY, Stats, Summary};
@@ -401,7 +402,10 @@ pub struct Engine<P: Platform> {
     last_summary: Option<Summary>,
     conn: Option<Connection>,
     generation: u64,
-    mqtt_tx: UnboundedSender<(u64, MqttEvent)>,
+    mqtt_tx: MqttTx,
+    toast_limit: TokenBucket,
+    mic_limit: TokenBucket,
+    republish: Coalescer,
     next_setup_try: Instant,
     home: HomeState,
     last_tick: Instant,
@@ -419,8 +423,8 @@ impl<P: Platform> Engine<P> {
         shared: Arc<Shared>,
         settings: Settings,
         stats: Stats,
-    ) -> (Self, UnboundedReceiver<(u64, MqttEvent)>) {
-        let (mqtt_tx, mqtt_rx) = unbounded_channel();
+    ) -> (Self, MqttRx) {
+        let (mqtt_tx, mqtt_rx) = mqtt::channel();
         let now = Instant::now();
         let long_ago = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
         let tailer = cfg.teams_log_dir.clone().map(LogTailer::new);
@@ -442,6 +446,9 @@ impl<P: Platform> Engine<P> {
             conn: None,
             generation: 0,
             mqtt_tx,
+            toast_limit: TokenBucket::toasts(),
+            mic_limit: TokenBucket::mic_commands(),
+            republish: Coalescer::republish(),
             next_setup_try: now,
             home: HomeState::AnyNetwork,
             last_tick: now,
@@ -470,7 +477,7 @@ impl<P: Platform> Engine<P> {
         mut self,
         mut cmd_rx: UnboundedReceiver<EngineCmd>,
         mut plat_rx: UnboundedReceiver<PlatformEvent>,
-        mut mqtt_rx: UnboundedReceiver<(u64, MqttEvent)>,
+        mut mqtt_rx: MqttRx,
     ) {
         self.startup();
         let mut tick = tokio::time::interval(TICK);
@@ -543,9 +550,13 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    async fn on_tick(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+    async fn on_tick(&mut self, mqtt_rx: &mut MqttRx) {
         let now = Instant::now();
         self.clear_clash_warning_when_stable(now);
+        if self.republish.poll(now) {
+            tracing::info!("running the scheduled republish");
+            self.publish_everything();
+        }
         let wall = SystemTime::now();
         let mono = now.saturating_duration_since(self.last_tick);
         let wall_elapsed = wall
@@ -704,7 +715,7 @@ impl<P: Platform> Engine<P> {
         MqttStatus::Connecting
     }
 
-    async fn manage_connection(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+    async fn manage_connection(&mut self, mqtt_rx: &mut MqttRx) {
         let want = self.desired_status();
         let should_connect = want == MqttStatus::Connecting;
         match (&self.conn, should_connect) {
@@ -834,7 +845,7 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Publishes `offline`, disconnects cleanly and waits briefly for the task to finish.
-    async fn go_offline(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+    async fn go_offline(&mut self, mqtt_rx: &mut MqttRx) {
         let Some(conn) = self.conn.take() else {
             return;
         };
@@ -892,6 +903,7 @@ impl<P: Platform> Engine<P> {
                 }
                 self.shared.update(|u| u.mqtt = MqttStatus::Connected);
                 self.publish_everything();
+                self.republish.note_run(Instant::now());
             }
             MqttEvent::Disconnected(reason) => {
                 if conn.connected {
@@ -927,7 +939,14 @@ impl<P: Platform> Engine<P> {
 
     fn on_message(&mut self, topic: &str, payload: &[u8], retain: bool) {
         let topics = self.topics();
+        let now = Instant::now();
         match commands::parse_message(&topics, topic, payload, retain) {
+            Ok(Inbound::SetSystemMicMuted(_)) if !self.mic_limit.try_take(now) => {
+                tracing::warn!("microphone command ignored: too many requests");
+            }
+            Ok(Inbound::Toast(_)) if !self.toast_limit.try_take(now) => {
+                tracing::warn!("toast ignored: too many requests");
+            }
             Ok(Inbound::SetSystemMicMuted(m)) => {
                 tracing::info!(muted = m, "system microphone mute requested");
                 if let Err(e) = self.platform.set_system_mic_muted(m) {
@@ -949,19 +968,19 @@ impl<P: Platform> Engine<P> {
                 }
             }
             Ok(Inbound::HaStatus { online: true }) => {
-                tracing::info!("Home Assistant came online: republishing");
-                self.publish_everything();
+                if self.republish.request(now) {
+                    tracing::info!("Home Assistant came online: republishing");
+                    self.publish_everything();
+                } else {
+                    tracing::info!("Home Assistant came online again: republish scheduled");
+                }
             }
             Ok(Inbound::HaStatus { online: false }) => {}
             Err(r) => tracing::warn!(reason = r.as_str(), "ignored inbound MQTT message"),
         }
     }
 
-    async fn on_platform(
-        &mut self,
-        ev: PlatformEvent,
-        mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>,
-    ) {
+    async fn on_platform(&mut self, ev: PlatformEvent, mqtt_rx: &mut MqttRx) {
         match ev {
             PlatformEvent::SessionLocked(l) => {
                 self.session_locked = Tri::from_bool(l);
@@ -986,7 +1005,7 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    async fn on_cmd(&mut self, cmd: EngineCmd, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+    async fn on_cmd(&mut self, cmd: EngineCmd, mqtt_rx: &mut MqttRx) {
         match cmd {
             EngineCmd::ApplySettings(new) => {
                 let old = std::mem::replace(&mut self.settings, *new);
@@ -1276,6 +1295,26 @@ mod tests {
         assert_eq!(connection_warnings(&s), vec![]);
         s.allow_self_signed = true;
         assert_eq!(connection_warnings(&s), vec![Warning::SelfSigned]);
+    }
+
+    #[test]
+    fn inbound_commands_are_rate_limited() {
+        let mut e = engine();
+        let t = e.topics();
+        for _ in 0..20 {
+            e.on_message(&t.toast_command(), b"spam", false);
+        }
+        assert_eq!(e.platform.toasts.len(), 5);
+        let mut flips = 0;
+        for i in 0..20 {
+            let payload: &[u8] = if i % 2 == 0 { b"ON" } else { b"OFF" };
+            let before = e.platform.muted;
+            e.on_message(&t.mic_mute_command(), payload, false);
+            if e.platform.muted != before {
+                flips += 1;
+            }
+        }
+        assert_eq!(flips, 2);
     }
 
     #[test]

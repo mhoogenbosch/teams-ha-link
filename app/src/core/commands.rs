@@ -58,11 +58,21 @@ struct ToastJson {
     message: String,
 }
 
-/// Removes control characters (except newlines), trims and limits the length.
+/// Bidirectional-text control characters. They can make a toast display text in a
+/// different order than it was sent (e.g. to disguise a file name or a URL).
+fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+    )
+}
+
+/// Removes control and bidi-control characters (except newlines), trims and limits the
+/// length.
 fn clean(s: &str, max_chars: usize) -> String {
     let filtered: String = s
         .chars()
-        .filter(|c| *c == '\n' || !c.is_control())
+        .filter(|c| *c == '\n' || !(c.is_control() || is_bidi_control(*c)))
         .take(max_chars)
         .collect();
     filtered.trim().to_owned()
@@ -151,6 +161,21 @@ mod tests {
         );
         for bad in [&b"on"[..], b"ON ", b" OFF", b"1", b"true", b"", b"ON\n"] {
             assert_eq!(parse(&t, &topic, bad), Err(Reject::BadPayload));
+        }
+    }
+
+    #[test]
+    fn toast_text_loses_bidi_and_control_characters() {
+        let t = t();
+        let payload = "pay\u{202E}fdp.exe\u{2066}x\u{2069}\u{200F}\u{0007}\u{001B}[31m ok\nline 2";
+        match parse(&t, &t.toast_command(), payload.as_bytes()) {
+            Ok(Inbound::Toast(c)) => assert_eq!(c.message, "payfdp.exex[31m ok\nline 2"),
+            other => panic!("{other:?}"),
+        }
+        let json = "{\"title\": \"a\u{202B}b\\u0001c\", \"message\": \"m\"}";
+        match parse(&t, &t.toast_command(), json.as_bytes()) {
+            Ok(Inbound::Toast(c)) => assert_eq!(c.title.as_deref(), Some("abc")),
+            other => panic!("{other:?}"),
         }
     }
 

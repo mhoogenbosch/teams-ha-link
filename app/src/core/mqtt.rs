@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rumqttc::{TlsConfiguration, Transport as RTransport};
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::mpsc::{Receiver, Sender, error::TrySendError};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -54,6 +54,37 @@ impl std::fmt::Debug for MqttParams {
             .field("transport", &self.transport)
             .field("protocol", &self.protocol)
             .finish_non_exhaustive()
+    }
+}
+
+/// Capacity of the connection-task → engine channel. Inbound messages that do not fit are
+/// dropped (with a log line); connection state events always wait for room.
+pub const CHANNEL_CAPACITY: usize = 64;
+
+pub type MqttTx = Sender<(u64, MqttEvent)>;
+pub type MqttRx = Receiver<(u64, MqttEvent)>;
+
+/// The bounded channel between connection tasks and the engine.
+pub fn channel() -> (MqttTx, MqttRx) {
+    tokio::sync::mpsc::channel(CHANNEL_CAPACITY)
+}
+
+/// Sends a connection state event, waiting for room. `false` when the engine is gone.
+async fn emit(tx: &MqttTx, generation: u64, ev: MqttEvent) -> bool {
+    tx.send((generation, ev)).await.is_ok()
+}
+
+/// Offers an inbound message without waiting; drops it when the engine is behind.
+fn offer(tx: &MqttTx, generation: u64, ev: MqttEvent, dropped: &mut u64) {
+    if let Err(TrySendError::Full(_)) = tx.try_send((generation, ev)) {
+        *dropped += 1;
+        // Log the 1st, 2nd, 4th, 8th, ... drop so a flood cannot flood the log too.
+        if dropped.is_power_of_two() {
+            tracing::warn!(
+                dropped = *dropped,
+                "inbound MQTT messages arrive faster than they can be handled; dropping"
+            );
+        }
     }
 }
 
@@ -154,7 +185,7 @@ fn transport(p: &MqttParams) -> Result<RTransport, String> {
 pub fn spawn(
     p: &MqttParams,
     generation: u64,
-    tx: UnboundedSender<(u64, MqttEvent)>,
+    tx: MqttTx,
 ) -> Result<(MqttClient, JoinHandle<()>), String> {
     let addr = broker_addr(p);
     let transport = transport(p)?;
@@ -202,13 +233,9 @@ pub fn spawn(
     }
 }
 
-async fn run_v4(
-    mut el: rumqttc::EventLoop,
-    generation: u64,
-    tx: UnboundedSender<(u64, MqttEvent)>,
-) {
+async fn run_v4(mut el: rumqttc::EventLoop, generation: u64, tx: MqttTx) {
     use rumqttc::{ConnectReturnCode, Event, Outgoing, Packet};
-    let send = |ev| tx.send((generation, ev)).is_ok();
+    let mut dropped = 0u64;
     let mut policy = ReconnectPolicy::default();
     let mut closing = false;
     loop {
@@ -216,18 +243,24 @@ async fn run_v4(
             Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                 if ack.code == ConnectReturnCode::Success {
                     policy.on_connack(Instant::now());
-                    let _ = send(MqttEvent::Connected);
+                    let _ = emit(&tx, generation, MqttEvent::Connected).await;
                 } else {
-                    let _ = send(MqttEvent::Disconnected(format!("refused: {:?}", ack.code)));
+                    let _ = emit(
+                        &tx,
+                        generation,
+                        MqttEvent::Disconnected(format!("refused: {:?}", ack.code)),
+                    )
+                    .await;
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
                 if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= MAX_TOPIC {
-                    let _ = send(MqttEvent::Message {
+                    let ev = MqttEvent::Message {
                         topic: p.topic,
                         payload: p.payload.to_vec(),
                         retain: p.retain,
-                    });
+                    };
+                    offer(&tx, generation, ev, &mut dropped);
                 } else {
                     tracing::warn!("ignored oversized inbound message");
                 }
@@ -242,9 +275,9 @@ async fn run_v4(
                 }
                 let retry = policy.on_error(Instant::now(), random_u64());
                 if retry.clash {
-                    let _ = send(MqttEvent::ClientIdClash);
+                    let _ = emit(&tx, generation, MqttEvent::ClientIdClash).await;
                 }
-                let _ = send(MqttEvent::Disconnected(e.to_string()));
+                let _ = emit(&tx, generation, MqttEvent::Disconnected(e.to_string())).await;
                 tokio::time::sleep(retry.delay).await;
             }
         }
@@ -252,18 +285,14 @@ async fn run_v4(
             break;
         }
     }
-    let _ = send(MqttEvent::Closed);
+    let _ = emit(&tx, generation, MqttEvent::Closed).await;
 }
 
-async fn run_v5(
-    mut el: rumqttc::v5::EventLoop,
-    generation: u64,
-    tx: UnboundedSender<(u64, MqttEvent)>,
-) {
+async fn run_v5(mut el: rumqttc::v5::EventLoop, generation: u64, tx: MqttTx) {
     use rumqttc::Outgoing;
     use rumqttc::v5::Event;
     use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Packet};
-    let send = |ev| tx.send((generation, ev)).is_ok();
+    let mut dropped = 0u64;
     let mut policy = ReconnectPolicy::default();
     let mut closing = false;
     loop {
@@ -271,19 +300,25 @@ async fn run_v5(
             Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                 if ack.code == ConnectReturnCode::Success {
                     policy.on_connack(Instant::now());
-                    let _ = send(MqttEvent::Connected);
+                    let _ = emit(&tx, generation, MqttEvent::Connected).await;
                 } else {
-                    let _ = send(MqttEvent::Disconnected(format!("refused: {:?}", ack.code)));
+                    let _ = emit(
+                        &tx,
+                        generation,
+                        MqttEvent::Disconnected(format!("refused: {:?}", ack.code)),
+                    )
+                    .await;
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
                 if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= MAX_TOPIC {
                     if let Ok(topic) = String::from_utf8(p.topic.to_vec()) {
-                        let _ = send(MqttEvent::Message {
+                        let ev = MqttEvent::Message {
                             topic,
                             payload: p.payload.to_vec(),
                             retain: p.retain,
-                        });
+                        };
+                        offer(&tx, generation, ev, &mut dropped);
                     }
                 } else {
                     tracing::warn!("ignored oversized inbound message");
@@ -299,9 +334,9 @@ async fn run_v5(
                 }
                 let retry = policy.on_error(Instant::now(), random_u64());
                 if retry.clash {
-                    let _ = send(MqttEvent::ClientIdClash);
+                    let _ = emit(&tx, generation, MqttEvent::ClientIdClash).await;
                 }
-                let _ = send(MqttEvent::Disconnected(e.to_string()));
+                let _ = emit(&tx, generation, MqttEvent::Disconnected(e.to_string())).await;
                 tokio::time::sleep(retry.delay).await;
             }
         }
@@ -309,12 +344,32 @@ async fn run_v5(
             break;
         }
     }
-    let _ = send(MqttEvent::Closed);
+    let _ = emit(&tx, generation, MqttEvent::Closed).await;
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn full_channel_drops_messages() {
+        let (tx, mut rx) = channel();
+        let mut dropped = 0;
+        for i in 0..(CHANNEL_CAPACITY + 10) {
+            let ev = MqttEvent::Message {
+                topic: format!("t/{i}"),
+                payload: Vec::new(),
+                retain: false,
+            };
+            offer(&tx, 1, ev, &mut dropped);
+        }
+        assert_eq!(dropped, 10);
+        let mut received = 0;
+        while rx.try_recv().is_ok() {
+            received += 1;
+        }
+        assert_eq!(received, CHANNEL_CAPACITY);
+    }
 
     fn params(t: Transport, host: &str) -> MqttParams {
         MqttParams {
