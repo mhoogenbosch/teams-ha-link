@@ -44,6 +44,9 @@ pub struct LogTailer {
     current: Option<PathBuf>,
     offset: u64,
     partial: Vec<u8>,
+    /// Set after an over-long partial line was discarded: the rest of that line (up to the
+    /// next newline) must be skipped too, or its tail would be parsed as a line of its own.
+    skip_to_newline: bool,
 }
 
 impl LogTailer {
@@ -53,7 +56,13 @@ impl LogTailer {
             current: None,
             offset: 0,
             partial: Vec::new(),
+            skip_to_newline: false,
         }
+    }
+
+    fn reset_partial(&mut self) {
+        self.partial.clear();
+        self.skip_to_newline = false;
     }
 
     /// The folder being followed.
@@ -98,7 +107,7 @@ impl LogTailer {
         state.call_muted = newest_state.call_muted;
         self.current = Some(newest);
         self.offset = len;
-        self.partial.clear();
+        self.reset_partial();
         Ok(())
     }
 
@@ -112,26 +121,29 @@ impl LogTailer {
             (_, None) => {
                 self.current = None;
                 self.offset = 0;
-                self.partial.clear();
+                self.reset_partial();
             }
             (None, Some(n)) => {
                 // A log file appeared after start-up: read it from the beginning.
                 self.current = Some(n);
                 self.offset = 0;
-                self.partial.clear();
+                self.reset_partial();
                 self.read_new(&mut events)?;
             }
             (Some(cur), Some(n)) => {
                 if *cur == n {
                     self.read_new(&mut events)?;
                 } else {
-                    // Rotation: finish the old file (if still there), then switch.
-                    if cur.exists() {
-                        self.read_new(&mut events)?;
+                    // Rotation: finish the old file (if still there), then switch. A problem
+                    // with the old file must never keep us from following the new one.
+                    if cur.exists()
+                        && let Err(e) = self.read_new(&mut events)
+                    {
+                        tracing::warn!(error = %e, "could not finish the previous Teams log file");
                     }
                     self.current = Some(n);
                     self.offset = 0;
-                    self.partial.clear();
+                    self.reset_partial();
                     self.read_new(&mut events)?;
                 }
             }
@@ -148,7 +160,7 @@ impl LogTailer {
         if len < self.offset {
             // Truncated or replaced: start again from the beginning.
             self.offset = 0;
-            self.partial.clear();
+            self.reset_partial();
         }
         if len == self.offset {
             return Ok(());
@@ -165,7 +177,15 @@ impl LogTailer {
 
     fn feed(&mut self, chunk: &[u8], events: &mut Vec<LogEvent>) {
         let mut start = 0;
-        for (i, b) in chunk.iter().enumerate() {
+        if self.skip_to_newline {
+            let Some(nl) = chunk.iter().position(|b| *b == b'\n') else {
+                return;
+            };
+            self.skip_to_newline = false;
+            start = nl + 1;
+        }
+        let first = start;
+        for (i, b) in chunk.iter().enumerate().skip(first) {
             if *b == b'\n' {
                 if self.partial.is_empty() {
                     push_line(&chunk[start..i], events);
@@ -181,6 +201,7 @@ impl LogTailer {
             self.partial.extend_from_slice(&chunk[start..]);
             if self.partial.len() > MAX_PARTIAL {
                 self.partial.clear();
+                self.skip_to_newline = true;
             }
         }
     }
@@ -267,6 +288,42 @@ mod tests {
         t.initial_scan(&mut s).unwrap();
         assert_eq!(s.availability, Some(Presence::Busy));
         assert!(!s.in_call());
+    }
+
+    #[test]
+    fn overlong_partial_line_is_skipped_to_its_end() {
+        let mut t = LogTailer::new(PathBuf::from("unused"));
+        let mut ev = Vec::new();
+        t.feed(&vec![b'x'; MAX_PARTIAL + 1], &mut ev);
+        // The rest of the same over-long line happens to look like a call line: ignore it.
+        let rest = format!("{CALL_ACTIVE}\n{CALL_ENDED}\n");
+        t.feed(rest.as_bytes(), &mut ev);
+        assert_eq!(ev, vec![LogEvent::CallEnded { remaining: 0 }]);
+        // Without a newline in the next chunk, everything is still skipped.
+        let mut t = LogTailer::new(PathBuf::from("unused"));
+        let mut ev = Vec::new();
+        t.feed(&vec![b'x'; MAX_PARTIAL + 1], &mut ev);
+        t.feed(b"still the same line", &mut ev);
+        t.feed(format!("tail\n{CALL_ENDED}\n").as_bytes(), &mut ev);
+        assert_eq!(ev, vec![LogEvent::CallEnded { remaining: 0 }]);
+    }
+
+    #[test]
+    fn unreadable_old_file_does_not_stall_rotation() {
+        let d = TempDir::new("rotate-err");
+        // The "current" file has become unreadable (here: a directory with a log name).
+        let old = d.0.join("MSTeams_2030-01-01_08-00-00.00.log");
+        fs::create_dir_all(&old).unwrap();
+        let new = d.0.join("MSTeams_2030-01-02_08-00-00.00.log");
+        write(&new, &[PRESENCE_BUSY]);
+        let mut t = LogTailer::new(d.0.clone());
+        t.current = Some(old);
+        t.offset = 0;
+        assert_eq!(
+            t.poll().unwrap(),
+            vec![LogEvent::Availability(Presence::Busy)]
+        );
+        assert_eq!(t.current.as_deref(), Some(new.as_path()));
     }
 
     #[test]
