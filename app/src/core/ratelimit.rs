@@ -125,6 +125,61 @@ impl Coalescer {
     }
 }
 
+/// Keeps a flood of identical warnings from rotating the log files away: within each window
+/// only the 1st, 2nd, 4th, 8th, ... occurrence is logged, and at the end of the window one
+/// summary line reports how many were not logged.
+#[derive(Debug)]
+pub struct LogThrottle {
+    window: Duration,
+    window_start: Option<Instant>,
+    count: u64,
+    suppressed: u64,
+}
+
+impl LogThrottle {
+    pub const fn new(window: Duration) -> Self {
+        Self {
+            window,
+            window_start: None,
+            count: 0,
+            suppressed: 0,
+        }
+    }
+
+    /// Ignored inbound MQTT messages: summary once a minute.
+    pub const fn inbound() -> Self {
+        Self::new(Duration::from_secs(60))
+    }
+
+    /// Records one occurrence. Returns `true` when this one should be logged.
+    pub fn note(&mut self, now: Instant) -> bool {
+        if self.window_start.is_none() {
+            self.window_start = Some(now);
+        }
+        self.count = self.count.saturating_add(1);
+        if self.count.is_power_of_two() {
+            true
+        } else {
+            self.suppressed = self.suppressed.saturating_add(1);
+            false
+        }
+    }
+
+    /// Call regularly. When the window has passed, starts a new one and returns how many
+    /// occurrences were not logged in it (`None` when there were none).
+    pub fn take_summary(&mut self, now: Instant) -> Option<u64> {
+        let start = self.window_start?;
+        if now.saturating_duration_since(start) < self.window {
+            return None;
+        }
+        let suppressed = self.suppressed;
+        self.window_start = None;
+        self.count = 0;
+        self.suppressed = 0;
+        (suppressed > 0).then_some(suppressed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -170,6 +225,22 @@ mod tests {
         }
         // 10 s at 2/s, plus at most the burst.
         assert!((20..=22).contains(&allowed), "{allowed}");
+    }
+
+    #[test]
+    fn log_throttle_logs_powers_of_two_and_summarises() {
+        let mut l = LogThrottle::inbound();
+        let t0 = Instant::now();
+        let logged: Vec<u64> = (1..=1000u64).filter(|_| l.note(t0)).collect::<Vec<_>>();
+        assert_eq!(logged.len(), 10); // 1, 2, 4, ..., 512
+        assert_eq!(l.take_summary(t0 + Duration::from_secs(59)), None);
+        assert_eq!(l.take_summary(t0 + Duration::from_secs(60)), Some(990));
+        // A new window starts from scratch.
+        let t1 = t0 + Duration::from_secs(61);
+        assert!(l.note(t1));
+        assert!(l.note(t1));
+        assert_eq!(l.take_summary(t1 + Duration::from_secs(60)), None);
+        assert_eq!(l.take_summary(t1 + Duration::from_secs(120)), None);
     }
 
     #[test]

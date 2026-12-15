@@ -20,7 +20,7 @@ use super::logtail::LogTailer;
 use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
 use super::netgate;
 use super::presence::Presence;
-use super::ratelimit::{Coalescer, TokenBucket};
+use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
 use super::settings::{Settings, from_hex};
 use super::signals::{Derived, Deriver, RawInputs, Tri};
 use super::stats::{CHECKPOINT_EVERY, Stats, Summary};
@@ -406,6 +406,7 @@ pub struct Engine<P: Platform> {
     toast_limit: TokenBucket,
     mic_limit: TokenBucket,
     republish: Coalescer,
+    inbound_log: LogThrottle,
     next_setup_try: Instant,
     home: HomeState,
     last_tick: Instant,
@@ -449,6 +450,7 @@ impl<P: Platform> Engine<P> {
             toast_limit: TokenBucket::toasts(),
             mic_limit: TokenBucket::mic_commands(),
             republish: Coalescer::republish(),
+            inbound_log: LogThrottle::inbound(),
             next_setup_try: now,
             home: HomeState::AnyNetwork,
             last_tick: now,
@@ -553,6 +555,12 @@ impl<P: Platform> Engine<P> {
     async fn on_tick(&mut self, mqtt_rx: &mut MqttRx) {
         let now = Instant::now();
         self.clear_rapid_drops_warning_when_stable(now);
+        if let Some(n) = self.inbound_log.take_summary(now) {
+            tracing::warn!(
+                not_logged = n,
+                "more inbound MQTT messages were ignored in the last minute"
+            );
+        }
         if self.republish.poll(now) {
             tracing::info!("running the scheduled republish");
             self.publish_everything();
@@ -942,10 +950,10 @@ impl<P: Platform> Engine<P> {
         let now = Instant::now();
         match commands::parse_message(&topics, topic, payload, retain) {
             Ok(Inbound::SetSystemMicMuted(_)) if !self.mic_limit.try_take(now) => {
-                tracing::warn!("microphone command ignored: too many requests");
+                self.log_ignored(now, "microphone command: too many requests");
             }
             Ok(Inbound::Toast(_)) if !self.toast_limit.try_take(now) => {
-                tracing::warn!("toast ignored: too many requests");
+                self.log_ignored(now, "toast: too many requests");
             }
             Ok(Inbound::SetSystemMicMuted(m)) => {
                 tracing::info!(muted = m, "system microphone mute requested");
@@ -971,12 +979,19 @@ impl<P: Platform> Engine<P> {
                 if self.republish.request(now) {
                     tracing::info!("Home Assistant came online: republishing");
                     self.publish_everything();
-                } else {
+                } else if self.inbound_log.note(now) {
                     tracing::info!("Home Assistant came online again: republish scheduled");
                 }
             }
             Ok(Inbound::HaStatus { online: false }) => {}
-            Err(r) => tracing::warn!(reason = r.as_str(), "ignored inbound MQTT message"),
+            Err(r) => self.log_ignored(now, r.as_str()),
+        }
+    }
+
+    /// Logs an ignored inbound message, throttled so a flood cannot rotate the logs away.
+    fn log_ignored(&mut self, now: Instant, reason: &str) {
+        if self.inbound_log.note(now) {
+            tracing::warn!(reason, "ignored inbound MQTT message");
         }
     }
 
@@ -1315,6 +1330,19 @@ mod tests {
             }
         }
         assert_eq!(flips, 2);
+    }
+
+    #[test]
+    fn ignored_inbound_messages_are_counted_for_throttled_logging() {
+        let mut e = engine();
+        let t = e.topics();
+        for _ in 0..100 {
+            e.on_message(&t.mic_mute_command(), b"garbage", false);
+        }
+        // All 100 went through the throttle: 7 were logged (1, 2, 4, ..., 64), 93 are
+        // reported in the next summary.
+        let later = Instant::now() + Duration::from_secs(61);
+        assert_eq!(e.inbound_log.take_summary(later), Some(93));
     }
 
     #[test]
