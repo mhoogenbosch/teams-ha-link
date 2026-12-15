@@ -300,6 +300,10 @@ data:
 ```
 
 De tekst verschijnt als platte tekst. De app opent nooit links of bestanden uit een melding.
+Tegen een stortvloed aan berichten toont de app hooguit ongeveer één melding per 2 seconden
+(een korte reeks van maximaal 5 mag) en voert hij hooguit twee microfoonopdrachten per
+seconde uit. Opdrachten die de broker als "retained" bericht bewaart, negeert de app: een
+opdracht telt alleen als hij op dat moment wordt verstuurd.
 
 ## 10. Het venster en het pictogram
 
@@ -351,6 +355,12 @@ snelkoppeling in het Startmenu moet bestaan; de app maakt hem bij elke start opn
 **Er staat iets bij "Beperkte functies".**
 Windows heeft een functie geweigerd, vaak door een bedrijfsbeleid. De rest werkt door. De
 app vraagt nooit om beheerdersrechten om dit op te lossen.
+
+**"Mogelijk gebruikt een ander apparaat hetzelfde apparaat-id".**
+De broker verbreekt de verbinding steeds direct nadat de app verbinding maakt. Meestal
+gebruiken twee pc's hetzelfde apparaat-id, bijvoorbeeld nadat je de instellingen naar een
+nieuwe laptop hebt gekopieerd. Geef elke pc bij Instellingen een eigen **Apparaat-id**.
+Tot die tijd probeert de app maar eens in de paar minuten opnieuw te verbinden.
 
 **De entiteiten in Home Assistant staan op "niet beschikbaar".**
 Dat klopt zolang de app niet draait, de pc slaapt of je niet op je thuisnetwerk zit. Na een

@@ -20,4 +20,5 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 ### 🔒 Beveiliging
 
 - Je MQTT-wachtwoord wordt versleuteld bewaard, alleen voor jouw Windows-account, en TLS-certificaten worden altijd gecontroleerd, tenzij je zelf een zelfondertekend certificaat toestaat.
+- De app waarschuwt als je MQTT-login onversleuteld over de lijn zou gaan, negeert verouderde (retained) opdrachten en beperkt hoe vaak Home Assistant de microfoon kan dempen of een melding kan tonen. Ook laadt de app geen DLL's uit de map waar de exe staat.
 

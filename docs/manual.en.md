@@ -292,6 +292,10 @@ data:
 ```
 
 The text is shown as plain text. The app never opens links or files from a notification.
+To protect against floods, the app shows at most about one notification every 2 seconds
+(short bursts of up to 5 are fine) and handles at most two microphone commands per second.
+Commands that the broker keeps as "retained" messages are ignored: a command only counts
+when it is sent live.
 
 ## 10. The window and the tray icon
 
@@ -344,6 +348,11 @@ the Start menu must exist; the app creates it again at every start.
 **Something is shown under "Limited functions".**
 Windows refused one of the functions, often because of a company policy. The rest keeps
 working. The app never asks for administrator rights to fix this.
+
+**"Another device may use the same device id".**
+The broker keeps closing the connection right after the app connects. Usually two PCs
+use the same device id (for example after copying settings to a new laptop). Give each PC
+its own **Device id** in Settings. Until then the app reconnects only every few minutes.
 
 **The entities in Home Assistant are "unavailable".**
 That is normal while the app is not running, the PC sleeps, or you

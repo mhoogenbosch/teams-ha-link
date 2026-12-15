@@ -20,4 +20,5 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 ### 🔒 Security
 
 - Your MQTT password is stored encrypted for your Windows account only, and TLS certificates are always checked unless you explicitly allow a self-signed one.
+- The app warns you when your MQTT login would travel unencrypted, ignores stale (retained) commands and limits how often Home Assistant can mute the microphone or show a notification. It also refuses to load DLLs from the folder the exe sits in.
 
