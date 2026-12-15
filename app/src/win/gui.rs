@@ -57,6 +57,12 @@ enum SaveState {
 
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 
+/// Room for a long password up front, so typing never makes the `String` reallocate and
+/// leave unzeroed copies of earlier contents behind (the buffer itself is zeroised on drop).
+fn empty_password() -> Zeroizing<String> {
+    Zeroizing::new(String::with_capacity(256))
+}
+
 pub struct GuiApp {
     shared: Arc<Shared>,
     cmd: UnboundedSender<EngineCmd>,
@@ -151,7 +157,7 @@ impl GuiApp {
             machine_name: init.machine_name,
             draft: init.settings.clone(),
             settings: init.settings,
-            password: Zeroizing::new(String::new()),
+            password: empty_password(),
             password_dirty: false,
             edited_at: None,
             save_state: SaveState::Idle,
@@ -254,7 +260,7 @@ impl GuiApp {
                     }
                 }
             }
-            self.password = Zeroizing::new(String::new());
+            self.password = empty_password();
             self.password_dirty = false;
         }
         self.draft = draft.clone();
@@ -598,22 +604,29 @@ impl GuiApp {
                 let l = ui.label(T::Password.get(lang));
                 ui.vertical(|ui| {
                     let pw: &mut String = &mut self.password;
-                    if ui
+                    let pw_id = ui.make_persistent_id("mqtt-password");
+                    let pw_changed = ui
                         .add(
                             egui::TextEdit::singleline(pw)
+                                .id(pw_id)
                                 .password(true)
                                 .desired_width(200.0),
                         )
                         .labelled_by(l.id)
-                        .changed()
-                    {
+                        .changed();
+                    // egui keeps an undo history with copies of the text; never for a password.
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), pw_id) {
+                        state.clear_undoer();
+                        egui::TextEdit::store_state(ui.ctx(), pw_id, state);
+                    }
+                    if pw_changed {
                         self.password_dirty = true;
                         changed = true;
                     }
                     if !self.settings.password_protected.is_empty() && !self.password_dirty {
                         ui.label(RichText::new(T::PasswordStored.get(lang)).small());
                         if ui.button(T::PasswordClear.get(lang)).clicked() {
-                            self.password = Zeroizing::new(String::new());
+                            self.password = empty_password();
                             self.password_dirty = true;
                             changed = true;
                         }

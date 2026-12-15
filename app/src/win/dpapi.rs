@@ -8,8 +8,11 @@ use windows::Win32::Security::Cryptography::{
 use windows::core::PCWSTR;
 use zeroize::Zeroizing;
 
-/// App-specific entropy: binds the blob to this app (another app running as the same user
-/// cannot decrypt it with DPAPI alone without knowing this value).
+/// Additional entropy for DPAPI. This is NOT a secret: it is a fixed value in a public
+/// binary, so any program running as the same Windows user can still decrypt the blob by
+/// passing the same value. It only stops the blob from being decrypted by accident with
+/// the plain CurrentUser key. DPAPI protects against other users and offline copies of the
+/// file, not against software running as you.
 const ENTROPY: &[u8] = b"TeamsHaLink.v1.mqtt-password";
 
 fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
