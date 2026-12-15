@@ -124,6 +124,14 @@ Gebruik je MQTT al in Home Assistant? Sla dit hoofdstuk dan over.
 
 Over veiligheid:
 
+- **Gebruik TLS als het kan.** Zonder TLS gaan je MQTT-gebruikersnaam en -wachtwoord
+  leesbaar over het netwerk, voor iedereen op datzelfde netwerk. Het beste is TLS (of
+  WSS) met een echt certificaat, bijvoorbeeld van Let's Encrypt of van je eigen
+  certificaatautoriteit. Daarna komt een zelfondertekend certificaat (zie hieronder).
+  Gewoon TCP is alleen redelijk op een thuisnetwerk dat je vertrouwt.
+- De app waarschuwt als je zonder TLS verbindt terwijl er een gebruikersnaam of
+  wachtwoord is ingesteld, en als je zonder TLS verbindt zonder thuisnetwerk (hoofdstuk
+  6): dan gaan je gegevens ook op kantoor-, hotel- of treinwifi onversleuteld over de lijn.
 - Je wachtwoord wordt versleuteld bewaard met Windows DPAPI, alleen te openen door jouw
   Windows-account. Het komt nooit in een logbestand of in de diagnose.
 - Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
@@ -133,7 +141,7 @@ Over veiligheid:
   niet met wie je praat. Zet het alleen aan als je dat risico snapt; de app waarschuwt je
   ook.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
-  je een waarschuwing. Gebruik in dat geval TLS.
+  je ook een waarschuwing. Gebruik in dat geval TLS.
 
 **Discovery-prefix** laat je op `homeassistant` staan, tenzij je dat in Home Assistant hebt
 veranderd. **Apparaat-id** is de naam in de topics en entiteit-ID's; standaard is dat de
@@ -154,6 +162,10 @@ in de weg: het is genoeg als één van de routers klopt. Is de lijst leeg, dan m
 altijd verbinding.
 
 De vergaderstatistieken tellen gewoon door terwijl de app gepauzeerd is (zie hoofdstuk 8).
+
+**Belangrijk:** de instelling Thuisnetwerk is er voor het gemak, niet voor de beveiliging.
+Een MAC-adres is makkelijk na te maken, dus een netwerk dat zich voordoet als jouw
+thuisnetwerk kan je gegevens alsnog ontvangen. Voor echte bescherming gebruik je TLS.
 
 ## 7. Wat zie je in Home Assistant?
 

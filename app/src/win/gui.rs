@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, RichText};
 use teams_ha_link::core::engine::{
-    EngineCmd, HomeState, LimitReason, MqttStatus, Shared, UiState, Warning,
+    EngineCmd, HomeState, LimitReason, MqttStatus, Shared, UiState, Warning, connection_warnings,
 };
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T, presence_text, problem_text};
@@ -465,6 +465,10 @@ impl GuiApp {
                 Warning::SelfSigned => T::SelfSignedWarning.get(lang).to_owned(),
                 Warning::PlaintextPublic => T::PlaintextWarning.get(lang).to_owned(),
                 Warning::ClientIdClash => T::ClientIdClashWarning.get(lang).to_owned(),
+                Warning::PlaintextCredentials => {
+                    T::PlaintextCredentialsWarning.get(lang).to_owned()
+                }
+                Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning.get(lang).to_owned(),
                 Warning::TlsSetup(e) => format!("TLS: {e}"),
             };
             ui.label(RichText::new(text).color(ORANGE));
@@ -647,11 +651,19 @@ impl GuiApp {
                     ui.end_row();
                 }
             });
-        if !self.draft.transport.uses_tls()
-            && !self.draft.broker_host.is_empty()
-            && !teams_ha_link::core::netgate::is_private_host(&self.draft.broker_host)
-        {
-            ui.label(RichText::new(T::PlaintextWarning.get(lang)).color(ORANGE));
+        if !self.draft.broker_host.is_empty() {
+            for w in connection_warnings(&self.draft) {
+                let text = match w {
+                    Warning::PlaintextPublic => T::PlaintextWarning,
+                    Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
+                    Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning,
+                    // Shown next to its checkbox / on the Status tab.
+                    Warning::SelfSigned | Warning::TlsSetup(_) | Warning::ClientIdClash => {
+                        continue;
+                    }
+                };
+                ui.label(RichText::new(text.get(lang)).color(ORANGE));
+            }
         }
 
         ui.add_space(10.0);

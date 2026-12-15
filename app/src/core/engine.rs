@@ -179,6 +179,11 @@ pub enum HomeState {
 pub enum Warning {
     SelfSigned,
     PlaintextPublic,
+    /// No TLS while a username or password is set: credentials travel readable.
+    PlaintextCredentials,
+    /// No TLS and no home-network list: the app also connects (in plain text) on foreign
+    /// networks such as hotel or office wifi.
+    PlaintextAnyNetwork,
     TlsSetup(String),
     /// The broker keeps dropping us right after connecting.
     ClientIdClash,
@@ -755,15 +760,23 @@ impl<P: Platform> Engine<P> {
         } else {
             None
         };
-        if s.transport.uses_tls() && s.allow_self_signed {
-            tracing::warn!(
-                "self-signed certificates allowed by the user: the broker identity is not verified"
-            );
-            warnings.push(Warning::SelfSigned);
-        }
-        if !s.transport.uses_tls() && !netgate::is_private_host(&s.broker_host) {
-            tracing::warn!("connecting without TLS to a non-private address");
-            warnings.push(Warning::PlaintextPublic);
+        for w in connection_warnings(s) {
+            match w {
+                Warning::SelfSigned => tracing::warn!(
+                    "self-signed certificates allowed by the user: the broker identity is not verified"
+                ),
+                Warning::PlaintextPublic => {
+                    tracing::warn!("connecting without TLS to a non-private address");
+                }
+                Warning::PlaintextCredentials => tracing::warn!(
+                    "connecting without TLS while a username or password is set: credentials are sent readable"
+                ),
+                Warning::PlaintextAnyNetwork => tracing::warn!(
+                    "connecting without TLS and without a home-network list: data is also sent unencrypted on other networks"
+                ),
+                Warning::TlsSetup(_) | Warning::ClientIdClash => {}
+            }
+            warnings.push(w);
         }
         let password = if s.password_protected.is_empty() {
             Zeroizing::new(String::new())
@@ -1119,6 +1132,27 @@ impl<P: Platform> Engine<P> {
     }
 }
 
+/// Warnings that follow from the connection settings alone (also shown live in Settings).
+pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
+    let mut out = Vec::new();
+    if s.transport.uses_tls() {
+        if s.allow_self_signed {
+            out.push(Warning::SelfSigned);
+        }
+        return out;
+    }
+    if !netgate::is_private_host(&s.broker_host) {
+        out.push(Warning::PlaintextPublic);
+    }
+    if !s.username.is_empty() || !s.password_protected.is_empty() {
+        out.push(Warning::PlaintextCredentials);
+    }
+    if s.home_gateway_macs.is_empty() {
+        out.push(Warning::PlaintextAnyNetwork);
+    }
+    out
+}
+
 fn read_limited(path: &str) -> Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("CA file: {e}"))?;
     if meta.len() > tls::MAX_CA_FILE as u64 {
@@ -1210,6 +1244,38 @@ mod tests {
         assert!(e.platform.muted);
         e.on_message(&t.toast_command(), b"hello", false);
         assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    #[test]
+    fn plaintext_warnings() {
+        use crate::core::settings::Transport;
+        let mut s = Settings {
+            broker_host: "192.168.1.10".into(),
+            ..Settings::default()
+        };
+        // TCP, private address, no credentials, no home list.
+        assert_eq!(connection_warnings(&s), vec![Warning::PlaintextAnyNetwork]);
+        s.home_gateway_macs = vec!["aa:bb:cc:dd:ee:ff".into()];
+        assert_eq!(connection_warnings(&s), vec![]);
+        // Credentials over plain text warn whatever the address.
+        s.username = "user".into();
+        assert_eq!(connection_warnings(&s), vec![Warning::PlaintextCredentials]);
+        s.username.clear();
+        s.password_protected = "00ff".into();
+        s.transport = Transport::Ws;
+        assert_eq!(connection_warnings(&s), vec![Warning::PlaintextCredentials]);
+        // Public address.
+        s.broker_host = "mqtt.example.com".into();
+        assert_eq!(
+            connection_warnings(&s),
+            vec![Warning::PlaintextPublic, Warning::PlaintextCredentials]
+        );
+        // TLS: no plaintext warnings, self-signed is flagged.
+        s.transport = Transport::Tls;
+        s.home_gateway_macs.clear();
+        assert_eq!(connection_warnings(&s), vec![]);
+        s.allow_self_signed = true;
+        assert_eq!(connection_warnings(&s), vec![Warning::SelfSigned]);
     }
 
     #[test]

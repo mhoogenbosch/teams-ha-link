@@ -121,6 +121,14 @@ If you already use MQTT in Home Assistant, you can skip this.
 
 About security:
 
+- **Use TLS if you can.** Without TLS, your MQTT username and password travel over the
+  network readable for anyone on the same network. The best choice is TLS (or WSS) with
+  a real certificate, for example from Let's Encrypt or your own certificate authority.
+  Second best is a self-signed certificate (see below). Plain TCP is only reasonable on
+  a home network you trust.
+- The app warns you when you connect without TLS while a username or password is set,
+  and when you connect without TLS and have no home network set (chapter 6), because it
+  would then also send unencrypted data on office, hotel or train wifi.
 - Your password is stored encrypted with Windows DPAPI, for your Windows account only. It
   never appears in logs or in the diagnostics.
 - With **TLS** or **WSS**, the broker's certificate is checked against the certificates
@@ -129,7 +137,7 @@ About security:
 - **Allow self-signed certificate** encrypts the connection but does not check who you
   are talking to. Only use it if you understand the risk; the app shows a warning.
 - If you connect without encryption to an address outside your own network, the app warns
-  you. Use TLS in that case.
+  you too. Use TLS in that case.
 
 **Discovery prefix** stays `homeassistant` unless you changed it in Home Assistant.
 **Device id** is the name used in topics and entity IDs. It is your PC name by default.
@@ -148,6 +156,10 @@ shows the entities as unavailable. VPNs and docking stations do not get in the w
 enough that one of the routers matches. An empty list means: always connect.
 
 Meeting statistics keep counting while the app is paused (see chapter 8).
+
+**Important:** the home network setting is a convenience, not a security feature. A MAC
+address is easy to fake, so a network that pretends to be your home network could still
+get your data. It protects nothing on its own: use TLS for that.
 
 ## 7. What appears in Home Assistant
 
