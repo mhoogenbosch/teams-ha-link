@@ -126,7 +126,7 @@ strings! {
     PlaintextWarning => "Warning: this connection is not encrypted and the broker is not on a private network. Your MQTT password and data travel in plain text. Use TLS.", "Let op: deze verbinding is niet versleuteld en de broker staat niet op een privénetwerk. Je MQTT-wachtwoord en gegevens gaan leesbaar over het internet. Gebruik TLS.";
     HaSection => "Home Assistant", "Home Assistant";
     DiscoveryPrefix => "Discovery prefix", "Discovery-prefix";
-    DeviceId => "Device id (empty = PC name)", "Apparaat-id (leeg = pc-naam)";
+    DeviceId => "Device id", "Apparaat-id";
     HomeSection => "Home network", "Thuisnetwerk";
     HomeHelp => "Only connect when the router (default gateway) has one of these MAC addresses. Leave empty to always connect.", "Alleen verbinden als de router (standaardgateway) een van deze MAC-adressen heeft. Laat leeg om altijd te verbinden.";
     UseCurrentNetwork => "Use current network", "Huidig netwerk gebruiken";
@@ -142,6 +142,15 @@ strings! {
     LangSystem => "System", "Systeem";
     Saved => "Saved.", "Opgeslagen.";
     Save => "Save", "Opslaan";
+    NowSection => "Right now", "Nu";
+    ConnectionHelp => "Connection changes apply when you press Enter, leave the field or click Save.", "Wijzigingen in de verbinding gaan in als je op Enter drukt, het veld verlaat of op Opslaan klikt.";
+    HostHelp => "Name or IP address of your broker, without mqtt:// and without port.", "Naam of IP-adres van je broker, zonder mqtt:// en zonder poort.";
+    TransportHelp => "Choose TLS (or WSS) whenever your broker supports it.", "Kies TLS (of WSS) als je broker dat ondersteunt.";
+    PortHelp => "Usually 1883 for TCP and 8883 for TLS.", "Meestal 1883 voor TCP en 8883 voor TLS.";
+    ProtocolHelp => "Version 5 works with Mosquitto and other current brokers. Choose 3.1.1 only for an old broker.", "Versie 5 werkt met Mosquitto en andere actuele brokers. Kies 3.1.1 alleen voor een oude broker.";
+    CaFileHelp => "Optional: a PEM file with your own CA certificate.", "Optioneel: een PEM-bestand met je eigen CA-certificaat.";
+    PrefixHelp => "The MQTT discovery prefix of Home Assistant, usually homeassistant.", "Het MQTT-discoveryvoorvoegsel van Home Assistant, meestal homeassistant.";
+    DeviceIdHelp => "Leave empty to use the computer name.", "Laat leeg om de computernaam te gebruiken.";
     PendingApply => "Not applied yet: press Enter, leave the field or click Save.", "Nog niet toegepast: druk op Enter, verlaat het veld of klik op Opslaan.";
     NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
     DataSection => "Data", "Gegevens";

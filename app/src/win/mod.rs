@@ -17,6 +17,7 @@ pub mod process;
 pub mod shell;
 pub mod shortcut;
 pub mod single;
+pub mod theme;
 pub mod toast;
 pub mod tray;
 pub mod uia;

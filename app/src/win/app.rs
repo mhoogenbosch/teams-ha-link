@@ -259,8 +259,9 @@ pub fn main() -> ExitCode {
     let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Teams HA Link")
-        .with_inner_size([620.0, 560.0])
-        .with_min_inner_size([420.0, 360.0])
+        // Logical points (scaled by Windows DPI): room for the label column plus inputs.
+        .with_inner_size([720.0, 680.0])
+        .with_min_inner_size([520.0, 440.0])
         .with_visible(!start_hidden);
     if let Some(i) = icon {
         viewport = viewport.with_icon(Arc::new(i));
