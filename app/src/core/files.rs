@@ -1,19 +1,24 @@
 //! Atomic file writes and corrupt-file handling.
 
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+
+use super::backoff::random_u64;
 
 /// Maximum size of a settings or stats file we are willing to read.
 pub const MAX_FILE: u64 = 4 * 1024 * 1024;
 
-/// Writes `data` to `path` atomically: temp file in the same folder, flush to disk, rename.
+/// Writes `data` to `path` atomically: new temp file in the same folder (random name,
+/// created exclusively, so an existing file or link is never written through), flush to
+/// disk, rename.
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let tmp = tmp_path(path);
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(data)?;
-        f.sync_all()?;
+    let (tmp, mut f) = create_tmp(path)?;
+    let written = f.write_all(data).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     // On Windows std::fs::rename replaces an existing file (MoveFileEx with
     // MOVEFILE_REPLACE_EXISTING).
@@ -37,13 +42,38 @@ pub fn folder_target(dir: &std::ffi::OsStr) -> std::ffi::OsString {
     s
 }
 
-fn tmp_path(path: &Path) -> PathBuf {
+fn tmp_path(path: &Path, rnd: u64) -> PathBuf {
     let mut name = path
         .file_name()
         .map(std::ffi::OsStr::to_os_string)
         .unwrap_or_default();
-    name.push(".tmp");
+    name.push(format!(".{:08x}.tmp", rnd & 0xffff_ffff));
     path.with_file_name(name)
+}
+
+fn create_tmp(path: &Path) -> std::io::Result<(PathBuf, fs::File)> {
+    let mut last_err = None;
+    for _ in 0..8 {
+        let tmp = tmp_path(path, random_u64());
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => return Ok((tmp, f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last_err = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("no free temporary file name")))
+}
+
+/// Reads at most [`MAX_FILE`] bytes. `None` when the file is larger or unreadable.
+fn read_limited(path: &Path) -> Option<Vec<u8>> {
+    let f = fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    f.take(MAX_FILE + 1).read_to_end(&mut buf).ok()?;
+    (buf.len() as u64 <= MAX_FILE).then_some(buf)
 }
 
 /// Outcome of loading a file.
@@ -74,16 +104,13 @@ pub fn load_or_default<T, E>(
     default: impl FnOnce() -> T,
     stamp: &str,
 ) -> Loaded<T> {
-    let meta = match fs::metadata(path) {
-        Ok(m) => m,
+    match fs::symlink_metadata(path) {
+        Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Loaded::Missing(default()),
         Err(_) => return Loaded::Corrupt(default(), None),
-    };
-    let text = if meta.len() > MAX_FILE {
-        None
-    } else {
-        fs::read(path).ok().and_then(|b| String::from_utf8(b).ok())
-    };
+    }
+    // One bounded read; no separate size check that could race with the read.
+    let text = read_limited(path).and_then(|b| String::from_utf8(b).ok());
     if let Some(t) = text.as_deref()
         && let Ok(v) = parse(t)
     {
@@ -127,7 +154,42 @@ mod tests {
         atomic_write(&f, b"one").unwrap();
         atomic_write(&f, b"two").unwrap();
         assert_eq!(fs::read(&f).unwrap(), b"two");
-        assert!(!d.join("a.toml.tmp").exists());
+        let leftovers = fs::read_dir(&d)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .is_ok_and(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn temp_names_are_random_and_exclusive() {
+        let p = Path::new("/x/settings.toml");
+        assert_ne!(tmp_path(p, 1), tmp_path(p, 2));
+        let d = dir("tmpname");
+        let f = d.join("s.toml");
+        let (t1, _f1) = create_tmp(&f).unwrap();
+        let (t2, _f2) = create_tmp(&f).unwrap();
+        assert_ne!(t1, t2);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn oversized_file_is_not_read() {
+        let d = dir("oversized");
+        let f = d.join("s.json");
+        let big = vec![b'1'; usize::try_from(MAX_FILE).unwrap() + 1];
+        fs::write(&f, &big).unwrap();
+        assert!(read_limited(&f).is_none());
+        match load_or_default(&f, |s: &str| s.parse::<u8>(), || 7, "x") {
+            Loaded::Corrupt(7, Some(_)) => {}
+            other => panic!("unexpected {other:?}"),
+        }
+        fs::write(&f, "5").unwrap();
+        assert_eq!(read_limited(&f).unwrap(), b"5");
         fs::remove_dir_all(&d).unwrap();
     }
 
