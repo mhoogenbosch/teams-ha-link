@@ -904,13 +904,17 @@ impl<P: Platform> Engine<P> {
             MqttEvent::Closed => {
                 conn.connected = false;
             }
-            MqttEvent::Message { topic, payload } => self.on_message(&topic, &payload),
+            MqttEvent::Message {
+                topic,
+                payload,
+                retain,
+            } => self.on_message(&topic, &payload, retain),
         }
     }
 
-    fn on_message(&mut self, topic: &str, payload: &[u8]) {
+    fn on_message(&mut self, topic: &str, payload: &[u8], retain: bool) {
         let topics = self.topics();
-        match commands::parse(&topics, topic, payload) {
+        match commands::parse_message(&topics, topic, payload, retain) {
             Ok(Inbound::SetSystemMicMuted(m)) => {
                 tracing::info!(muted = m, "system microphone mute requested");
                 if let Err(e) = self.platform.set_system_mic_muted(m) {
@@ -1199,13 +1203,23 @@ mod tests {
     fn inbound_commands() {
         let mut e = engine();
         let t = e.topics();
-        e.on_message(&t.mic_mute_command(), b"ON");
+        e.on_message(&t.mic_mute_command(), b"ON", false);
         assert!(e.platform.muted);
         assert_eq!(e.published.snapshot().system_mic_muted, Tri::On);
-        e.on_message(&t.mic_mute_command(), b"yes please");
+        e.on_message(&t.mic_mute_command(), b"yes please", false);
         assert!(e.platform.muted);
-        e.on_message(&t.toast_command(), b"hello");
+        e.on_message(&t.toast_command(), b"hello", false);
         assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    #[test]
+    fn retained_commands_do_nothing() {
+        let mut e = engine();
+        let t = e.topics();
+        e.on_message(&t.mic_mute_command(), b"ON", true);
+        assert!(!e.platform.muted);
+        e.on_message(&t.toast_command(), b"hello", true);
+        assert_eq!(e.platform.toasts.len(), 0);
     }
 
     #[test]

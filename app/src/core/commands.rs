@@ -3,6 +3,9 @@
 //! * Payloads larger than [`MAX_PAYLOAD`] are rejected.
 //! * The switch accepts exactly `ON` or `OFF`.
 //! * HA status accepts exactly `online` or `offline`.
+//! * Retained messages on our command topics are ignored: a command must be a live request,
+//!   never something the broker replays at every reconnect. HA's retained birth message on
+//!   `<prefix>/status` is still accepted.
 //! * A toast is plain text or JSON `{"title": "...", "message": "..."}`; it only ever becomes
 //!   escaped text in a toast. Nothing inbound can start a process or open a path or URL.
 
@@ -31,6 +34,7 @@ pub enum Reject {
     NotUtf8,
     BadPayload,
     Empty,
+    Retained,
 }
 
 impl Reject {
@@ -41,6 +45,7 @@ impl Reject {
             Reject::NotUtf8 => "payload not UTF-8",
             Reject::BadPayload => "unexpected payload",
             Reject::Empty => "empty payload",
+            Reject::Retained => "retained message on a command topic",
         }
     }
 }
@@ -63,7 +68,20 @@ fn clean(s: &str, max_chars: usize) -> String {
     filtered.trim().to_owned()
 }
 
-/// Parses one inbound message.
+/// Parses one inbound message, taking the MQTT retain flag into account.
+pub fn parse_message(
+    topics: &Topics,
+    topic: &str,
+    payload: &[u8],
+    retained: bool,
+) -> Result<Inbound, Reject> {
+    if retained && (topic == topics.mic_mute_command() || topic == topics.toast_command()) {
+        return Err(Reject::Retained);
+    }
+    parse(topics, topic, payload)
+}
+
+/// Parses one inbound payload (retain flag already checked).
 pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Reject> {
     if payload.len() > MAX_PAYLOAD {
         return Err(Reject::TooLarge);
@@ -134,6 +152,28 @@ mod tests {
         for bad in [&b"on"[..], b"ON ", b" OFF", b"1", b"true", b"", b"ON\n"] {
             assert_eq!(parse(&t, &topic, bad), Err(Reject::BadPayload));
         }
+    }
+
+    #[test]
+    fn retained_commands_are_ignored() {
+        let t = t();
+        assert_eq!(
+            parse_message(&t, &t.mic_mute_command(), b"ON", true),
+            Err(Reject::Retained)
+        );
+        assert_eq!(
+            parse_message(&t, &t.toast_command(), b"hello", true),
+            Err(Reject::Retained)
+        );
+        assert_eq!(
+            parse_message(&t, &t.mic_mute_command(), b"ON", false),
+            Ok(Inbound::SetSystemMicMuted(true))
+        );
+        // HA's birth message is retained and must still work.
+        assert_eq!(
+            parse_message(&t, "homeassistant/status", b"online", true),
+            Ok(Inbound::HaStatus { online: true })
+        );
     }
 
     #[test]

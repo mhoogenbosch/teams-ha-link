@@ -65,6 +65,8 @@ pub enum MqttEvent {
     Message {
         topic: String,
         payload: Vec<u8>,
+        /// The broker delivered a retained message (sent before we subscribed).
+        retain: bool,
     },
     /// Several drops right after connecting: another client probably uses the same client id.
     ClientIdClash,
@@ -224,6 +226,7 @@ async fn run_v4(
                     let _ = send(MqttEvent::Message {
                         topic: p.topic,
                         payload: p.payload.to_vec(),
+                        retain: p.retain,
                     });
                 } else {
                     tracing::warn!("ignored oversized inbound message");
@@ -279,6 +282,7 @@ async fn run_v5(
                         let _ = send(MqttEvent::Message {
                             topic,
                             payload: p.payload.to_vec(),
+                            retain: p.retain,
                         });
                     }
                 } else {
