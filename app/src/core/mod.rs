@@ -1,6 +1,7 @@
 //! Platform-independent logic.
 
 pub mod backoff;
+pub mod brand;
 pub mod commands;
 pub mod debounce;
 pub mod discovery;

@@ -24,6 +24,7 @@ use zeroize::Zeroizing;
 
 use super::icons::APP_PNG_256;
 use super::shell::{self, Link};
+use super::theme::{self, Callout, UNIT};
 use super::tray::{Tray, TrayAction};
 use super::{autostart, dpapi, shortcut};
 
@@ -109,35 +110,19 @@ pub struct GuiInit {
     pub start_hidden: bool,
 }
 
+/// Colour for a three-state signal: `on`, `off`, or gray when unknown.
 fn tri_color(t: Tri, on: Color32, off: Color32) -> Color32 {
     match t {
         Tri::On => on,
         Tri::Off => off,
-        Tri::Unknown => Color32::GRAY,
+        Tri::Unknown => theme::TRAY_GRAY,
     }
 }
 
-const RED: Color32 = Color32::from_rgb(0xE5, 0x38, 0x3B);
-const ORANGE: Color32 = Color32::from_rgb(0xF5, 0x9E, 0x0B);
-const GREEN: Color32 = Color32::from_rgb(0x2E, 0xA0, 0x43);
-const NEUTRAL: Color32 = Color32::from_rgb(0x6B, 0x7A, 0x8A);
-
-fn pill(ui: &mut egui::Ui, label: &str, value: &str, color: Color32) {
-    egui::Frame::new()
-        .fill(color.gamma_multiply(0.18))
-        .stroke(egui::Stroke::new(1.0, color))
-        .corner_radius(12.0)
-        .inner_margin(egui::Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(label).strong());
-                ui.label(value);
-            });
-        });
-}
-
+/// Inline validation message under a field.
 fn error_line(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(RED).small());
+    let p = theme::palette(ui);
+    ui.label(RichText::new(text).small().color(p.error));
 }
 
 impl GuiApp {
@@ -145,6 +130,7 @@ impl GuiApp {
         let autostart = autostart::is_enabled(&init.exe);
         let lang = Lang::resolve(init.settings.language, init.windows_dutch);
         let tray = Tray::new(lang, autostart, init.settings.mqtt_enabled);
+        theme::install(&cc.egui_ctx);
         let logo = eframe::icon_data::from_png_bytes(APP_PNG_256)
             .ok()
             .map(|icon| {
@@ -390,135 +376,179 @@ impl GuiApp {
     // ---------------------------------------------------------------- tabs
 
     fn status_tab(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+        let pal = theme::palette(ui);
         let d = &u.derived;
         let onoff = |t: Tri, on: T, off: T| match t {
             Tri::On => on.get(lang),
             Tri::Off => off.get(lang),
             Tri::Unknown => T::Unknown.get(lang),
         };
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
-            pill(
-                ui,
-                T::Teams.get(lang),
-                onoff(d.teams_running, T::Running, T::NotRunning),
-                tri_color(d.teams_running, GREEN, NEUTRAL),
-            );
-            pill(
-                ui,
-                T::Presence.get(lang),
-                presence_text(d.presence, lang),
-                NEUTRAL,
-            );
-            pill(
-                ui,
-                T::Meeting.get(lang),
-                onoff(d.in_meeting, T::InMeeting, T::NotInMeeting),
-                tri_color(d.in_meeting, RED, NEUTRAL),
-            );
-            pill(
-                ui,
-                T::TeamsMic.get(lang),
-                onoff(d.teams_mic_muted, T::Muted, T::Unmuted),
-                tri_color(d.teams_mic_muted, ORANGE, GREEN),
-            );
-            pill(
-                ui,
-                T::Video.get(lang),
-                onoff(d.video_on, T::On, T::Off),
-                tri_color(d.video_on, RED, NEUTRAL),
-            );
-            pill(
-                ui,
-                T::Mic.get(lang),
-                onoff(d.mic_in_use, T::InUse, T::NotInUse),
-                tri_color(d.mic_in_use, ORANGE, NEUTRAL),
-            );
-            pill(
-                ui,
-                T::Camera.get(lang),
-                onoff(d.camera_in_use, T::InUse, T::NotInUse),
-                tri_color(d.camera_in_use, ORANGE, NEUTRAL),
-            );
-            pill(
-                ui,
-                T::SystemMic.get(lang),
-                onoff(d.system_mic_muted, T::Muted, T::Unmuted),
-                tri_color(d.system_mic_muted, ORANGE, GREEN),
-            );
-            pill(
-                ui,
-                T::Locked.get(lang),
-                onoff(d.session_locked, T::LockedState, T::UnlockedState),
-                tri_color(d.session_locked, NEUTRAL, GREEN),
-            );
-            let (mqtt_text, mqtt_color) = mqtt_text(&u.mqtt, lang);
-            pill(ui, T::Mqtt.get(lang), &mqtt_text, mqtt_color);
-            let (home_text, home_color) = match u.home {
-                HomeState::AnyNetwork => (T::AnyNetwork.get(lang), NEUTRAL),
-                HomeState::Home => (T::AtHome.get(lang), GREEN),
-                HomeState::Away => (T::Away.get(lang), ORANGE),
-                HomeState::Unknown => (T::Unknown.get(lang), Color32::GRAY),
+
+        for w in &u.warnings {
+            let (kind, text) = match w {
+                Warning::SelfSigned => {
+                    (Callout::Warning, T::SelfSignedWarning.get(lang).to_owned())
+                }
+                Warning::PlaintextPublic => {
+                    (Callout::Warning, T::PlaintextWarning.get(lang).to_owned())
+                }
+                Warning::RapidDisconnects => (
+                    Callout::Warning,
+                    T::RapidDisconnectsWarning.get(lang).to_owned(),
+                ),
+                Warning::PlaintextCredentials => (
+                    Callout::Warning,
+                    T::PlaintextCredentialsWarning.get(lang).to_owned(),
+                ),
+                Warning::PlaintextAnyNetwork => (
+                    Callout::Warning,
+                    T::PlaintextAnyNetworkWarning.get(lang).to_owned(),
+                ),
+                Warning::TlsSetup(e) => (Callout::Error, format!("TLS: {e}")),
             };
-            pill(ui, T::HomeNetwork.get(lang), home_text, home_color);
+            theme::callout(ui, kind, &text);
+        }
+        if let MqttStatus::Disconnected(reason) = &u.mqtt {
+            theme::callout(
+                ui,
+                Callout::Error,
+                &format!(
+                    "MQTT: {} ({})",
+                    T::MqttDisconnected.get(lang),
+                    truncate(reason, 120)
+                ),
+            );
+        }
+        if !u.warnings.is_empty() || matches!(u.mqtt, MqttStatus::Disconnected(_)) {
+            ui.add_space(UNIT);
+        }
+
+        theme::card(ui, T::NowSection.get(lang), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(UNIT, UNIT);
+                theme::pill(
+                    ui,
+                    T::Teams.get(lang),
+                    onoff(d.teams_running, T::Running, T::NotRunning),
+                    tri_color(d.teams_running, theme::TRAY_CONNECTED, theme::TRAY_GRAY),
+                );
+                theme::pill(
+                    ui,
+                    T::Presence.get(lang),
+                    presence_text(d.presence, lang),
+                    theme::TRAY_GRAY,
+                );
+                theme::pill(
+                    ui,
+                    T::Meeting.get(lang),
+                    onoff(d.in_meeting, T::InMeeting, T::NotInMeeting),
+                    tri_color(d.in_meeting, theme::TRAY_RED, theme::TRAY_GRAY),
+                );
+                theme::pill(
+                    ui,
+                    T::TeamsMic.get(lang),
+                    onoff(d.teams_mic_muted, T::Muted, T::Unmuted),
+                    tri_color(d.teams_mic_muted, theme::TRAY_AMBER, theme::TRAY_CONNECTED),
+                );
+                theme::pill(
+                    ui,
+                    T::Video.get(lang),
+                    onoff(d.video_on, T::On, T::Off),
+                    tri_color(d.video_on, theme::TRAY_RED, theme::TRAY_GRAY),
+                );
+                theme::pill(
+                    ui,
+                    T::Mic.get(lang),
+                    onoff(d.mic_in_use, T::InUse, T::NotInUse),
+                    tri_color(d.mic_in_use, theme::TRAY_AMBER, theme::TRAY_GRAY),
+                );
+                theme::pill(
+                    ui,
+                    T::Camera.get(lang),
+                    onoff(d.camera_in_use, T::InUse, T::NotInUse),
+                    tri_color(d.camera_in_use, theme::TRAY_AMBER, theme::TRAY_GRAY),
+                );
+                theme::pill(
+                    ui,
+                    T::SystemMic.get(lang),
+                    onoff(d.system_mic_muted, T::Muted, T::Unmuted),
+                    tri_color(d.system_mic_muted, theme::TRAY_AMBER, theme::TRAY_CONNECTED),
+                );
+                theme::pill(
+                    ui,
+                    T::Locked.get(lang),
+                    onoff(d.session_locked, T::LockedState, T::UnlockedState),
+                    tri_color(d.session_locked, theme::TRAY_GRAY, theme::TRAY_CONNECTED),
+                );
+                let (home_text, home_color) = match u.home {
+                    HomeState::AnyNetwork => (T::AnyNetwork.get(lang), theme::TRAY_GRAY),
+                    HomeState::Home => (T::AtHome.get(lang), theme::TRAY_CONNECTED),
+                    HomeState::Away => (T::Away.get(lang), theme::TRAY_AMBER),
+                    HomeState::Unknown => (T::Unknown.get(lang), theme::TRAY_GRAY),
+                };
+                theme::pill(ui, T::HomeNetwork.get(lang), home_text, home_color);
+            });
         });
-        ui.add_space(12.0);
-        ui.heading(T::Totals.get(lang));
-        let s = &u.summary;
+
+        let sum = &u.summary;
         let min = T::MinutesShort.get(lang);
         let mt = T::MeetingsWord.get(lang);
-        egui::Grid::new("totals")
-            .num_columns(3)
-            .spacing([24.0, 4.0])
-            .show(ui, |ui| {
-                ui.label(T::Today.get(lang));
-                ui.label(format!("{} {min}", s.minutes_today));
-                ui.label(format!("{} {mt}", s.meetings_today));
-                ui.end_row();
-                ui.label(T::Yesterday.get(lang));
-                ui.label(format!("{} {min}", s.minutes_yesterday));
-                ui.label("");
-                ui.end_row();
-                ui.label(T::ThisWeek.get(lang));
-                ui.label(format!("{} {min}", s.minutes_week));
-                ui.label(format!("{} {mt}", s.meetings_week));
-                ui.end_row();
-                ui.label(T::LastWeek.get(lang));
-                ui.label(format!("{} {min}", s.minutes_last_week));
-                ui.label(format!("{} {mt}", s.meetings_last_week));
-                ui.end_row();
-                ui.label(T::Total.get(lang));
-                ui.label(format!("{} {min}", s.minutes_total));
-                ui.label(format!("{} {mt}", s.meetings_total));
-                ui.end_row();
+        theme::card(ui, T::Totals.get(lang), |ui| {
+            ui.columns(3, |cols| {
+                theme::stat_tile(
+                    &mut cols[0],
+                    T::Today.get(lang),
+                    &format!("{} {min}", sum.minutes_today),
+                    &format!("{} {mt}", sum.meetings_today),
+                );
+                theme::stat_tile(
+                    &mut cols[1],
+                    T::Yesterday.get(lang),
+                    &format!("{} {min}", sum.minutes_yesterday),
+                    "",
+                );
+                theme::stat_tile(
+                    &mut cols[2],
+                    T::ThisWeek.get(lang),
+                    &format!("{} {min}", sum.minutes_week),
+                    &format!("{} {mt}", sum.meetings_week),
+                );
             });
-        for w in &u.warnings {
-            ui.add_space(8.0);
-            let text = match w {
-                Warning::SelfSigned => T::SelfSignedWarning.get(lang).to_owned(),
-                Warning::PlaintextPublic => T::PlaintextWarning.get(lang).to_owned(),
-                Warning::RapidDisconnects => T::RapidDisconnectsWarning.get(lang).to_owned(),
-                Warning::PlaintextCredentials => {
-                    T::PlaintextCredentialsWarning.get(lang).to_owned()
-                }
-                Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning.get(lang).to_owned(),
-                Warning::TlsSetup(e) => format!("TLS: {e}"),
-            };
-            ui.label(RichText::new(text).color(ORANGE));
-        }
+            ui.add_space(UNIT);
+            egui::Grid::new("totals")
+                .num_columns(3)
+                .min_col_width(theme::LABEL_WIDTH / 1.5)
+                .spacing([UNIT * 3.0, UNIT])
+                .show(ui, |ui| {
+                    for (label, minutes, meetings) in [
+                        (
+                            T::LastWeek,
+                            sum.minutes_last_week,
+                            u64::from(sum.meetings_last_week),
+                        ),
+                        (T::Total, sum.minutes_total, sum.meetings_total),
+                    ] {
+                        ui.label(RichText::new(label.get(lang)).color(pal.weak));
+                        ui.label(format!("{minutes} {min}"));
+                        ui.label(format!("{meetings} {mt}"));
+                        ui.end_row();
+                    }
+                });
+        });
+
         if !u.limitations.is_empty() {
-            ui.add_space(12.0);
-            ui.heading(T::Limitations.get(lang));
-            for (f, r) in &u.limitations {
-                let reason = match r {
-                    LimitReason::AccessDenied => match lang {
-                        Lang::En => "access denied by Windows or a company policy".to_owned(),
-                        Lang::Nl => "geen toegang (Windows of bedrijfsbeleid)".to_owned(),
-                    },
-                    LimitReason::Unavailable(e) => e.clone(),
-                };
-                ui.label(format!("• {}: {reason}", f.name()));
-            }
+            theme::card(ui, T::Limitations.get(lang), |ui| {
+                for (f, r) in &u.limitations {
+                    let reason = match r {
+                        LimitReason::AccessDenied => match lang {
+                            Lang::En => "access denied by Windows or a company policy".to_owned(),
+                            Lang::Nl => "geen toegang (Windows of bedrijfsbeleid)".to_owned(),
+                        },
+                        LimitReason::Unavailable(e) => e.clone(),
+                    };
+                    theme::callout(ui, Callout::Info, &format!("{}: {reason}", f.name()));
+                }
+            });
         }
     }
 
@@ -528,59 +558,72 @@ impl GuiApp {
         }
     }
 
+    /// The Settings tab, as cards. The Save button and the save state live in the bottom
+    /// bar (`action_bar`), so they stay visible while the content scrolls.
     fn settings_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let ctx = ui.ctx().clone();
         let mut changed = false;
         // Connection settings to apply right away (Enter, focus loss, a discrete choice).
         let mut commit = false;
 
-        ui.heading(T::BrokerSection.get(lang));
-        egui::Grid::new("broker")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
+        theme::card(ui, T::BrokerSection.get(lang), |ui| {
+            theme::help(ui, T::ConnectionHelp.get(lang));
+            ui.add_space(UNIT / 2.0);
+            let w = theme::input_width(ui);
+            theme::form_grid("broker").show(ui, |ui| {
                 let l = ui.label(T::Host.get(lang));
                 ui.vertical(|ui| {
                     let r = ui
                         .add(
                             egui::TextEdit::singleline(&mut self.draft.broker_host)
                                 .hint_text("homeassistant.local")
-                                .desired_width(260.0),
+                                .desired_width(w),
                         )
                         .labelled_by(l.id);
                     commit |= self.conn_field(&r);
-                    if !self.draft.broker_host.is_empty() {
+                    if self.draft.broker_host.is_empty() {
+                        theme::help(ui, T::HostHelp.get(lang));
+                    } else {
                         self.field_errors(ui, Field::Host, lang);
                     }
                 });
                 ui.end_row();
 
                 let l = ui.label(T::Transport.get(lang));
-                let before = self.draft.transport;
-                egui::ComboBox::from_id_salt("transport")
-                    .selected_text(self.draft.transport.label())
-                    .show_ui(ui, |ui| {
-                        for t in Transport::ALL {
-                            commit |= ui
-                                .selectable_value(&mut self.draft.transport, t, t.label())
-                                .changed();
-                        }
-                    })
-                    .response
-                    .labelled_by(l.id);
-                if before != self.draft.transport && self.draft.broker_port == before.default_port()
-                {
-                    self.draft.broker_port = self.draft.transport.default_port();
-                }
+                ui.vertical(|ui| {
+                    let before = self.draft.transport;
+                    egui::ComboBox::from_id_salt("transport")
+                        .width(w)
+                        .selected_text(self.draft.transport.label())
+                        .show_ui(ui, |ui| {
+                            for t in Transport::ALL {
+                                commit |= ui
+                                    .selectable_value(&mut self.draft.transport, t, t.label())
+                                    .changed();
+                            }
+                        })
+                        .response
+                        .labelled_by(l.id);
+                    if before != self.draft.transport
+                        && self.draft.broker_port == before.default_port()
+                    {
+                        self.draft.broker_port = self.draft.transport.default_port();
+                    }
+                    theme::help(ui, T::TransportHelp.get(lang));
+                });
                 ui.end_row();
 
                 let l = ui.label(T::Port.get(lang));
                 ui.vertical(|ui| {
                     let r = ui
-                        .add(egui::DragValue::new(&mut self.draft.broker_port).range(1..=65535))
+                        .add_sized(
+                            [w, ui.spacing().interact_size.y],
+                            egui::DragValue::new(&mut self.draft.broker_port).range(1..=65535),
+                        )
                         .labelled_by(l.id);
                     commit |= self.conn_field(&r);
                     self.field_errors(ui, Field::Port, lang);
+                    theme::help(ui, T::PortHelp.get(lang));
                 });
                 ui.end_row();
 
@@ -590,7 +633,7 @@ impl GuiApp {
                         let r = ui
                             .add(
                                 egui::TextEdit::singleline(&mut self.draft.ws_path)
-                                    .desired_width(160.0),
+                                    .desired_width(w),
                             )
                             .labelled_by(l.id);
                         commit |= self.conn_field(&r);
@@ -600,30 +643,31 @@ impl GuiApp {
                 }
 
                 let l = ui.label(T::Protocol.get(lang));
-                egui::ComboBox::from_id_salt("protocol")
-                    .selected_text(match self.draft.protocol {
-                        Protocol::V311 => "3.1.1",
-                        Protocol::V5 => "5",
-                    })
-                    .show_ui(ui, |ui| {
-                        commit |= ui
-                            .selectable_value(&mut self.draft.protocol, Protocol::V5, "5")
-                            .changed();
-                        commit |= ui
-                            .selectable_value(&mut self.draft.protocol, Protocol::V311, "3.1.1")
-                            .changed();
-                    })
-                    .response
-                    .labelled_by(l.id);
+                ui.vertical(|ui| {
+                    egui::ComboBox::from_id_salt("protocol")
+                        .width(w)
+                        .selected_text(match self.draft.protocol {
+                            Protocol::V311 => "3.1.1",
+                            Protocol::V5 => "5",
+                        })
+                        .show_ui(ui, |ui| {
+                            commit |= ui
+                                .selectable_value(&mut self.draft.protocol, Protocol::V5, "5")
+                                .changed();
+                            commit |= ui
+                                .selectable_value(&mut self.draft.protocol, Protocol::V311, "3.1.1")
+                                .changed();
+                        })
+                        .response
+                        .labelled_by(l.id);
+                    theme::help(ui, T::ProtocolHelp.get(lang));
+                });
                 ui.end_row();
 
                 let l = ui.label(T::Username.get(lang));
                 ui.vertical(|ui| {
                     let r = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.draft.username)
-                                .desired_width(200.0),
-                        )
+                        .add(egui::TextEdit::singleline(&mut self.draft.username).desired_width(w))
                         .labelled_by(l.id);
                     commit |= self.conn_field(&r);
                     self.field_errors(ui, Field::Username, lang);
@@ -639,43 +683,39 @@ impl GuiApp {
                             egui::TextEdit::singleline(pw)
                                 .id(pw_id)
                                 .password(true)
-                                .desired_width(200.0),
+                                .desired_width(w),
                         )
                         .labelled_by(l.id);
-                    let pw_changed = pw_resp.changed();
                     // egui keeps an undo history with copies of the text; never for a password.
                     if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), pw_id) {
                         state.clear_undoer();
                         egui::TextEdit::store_state(ui.ctx(), pw_id, state);
                     }
-                    if pw_changed {
+                    if pw_resp.changed() {
                         self.password_dirty = true;
                     }
                     commit |= self.conn_field(&pw_resp);
                     if !self.settings.password_protected.is_empty() && !self.password_dirty {
-                        ui.label(RichText::new(T::PasswordStored.get(lang)).small());
-                        if ui.button(T::PasswordClear.get(lang)).clicked() {
-                            self.password = empty_password();
-                            self.password_dirty = true;
-                            commit = true;
-                        }
+                        ui.horizontal(|ui| {
+                            theme::help(ui, T::PasswordStored.get(lang));
+                            if ui.small_button(T::PasswordClear.get(lang)).clicked() {
+                                self.password = empty_password();
+                                self.password_dirty = true;
+                                commit = true;
+                            }
+                        });
                     }
                 });
                 ui.end_row();
 
                 if self.draft.transport.uses_tls() {
                     ui.label("");
-                    ui.vertical(|ui| {
-                        commit |= ui
-                            .checkbox(
-                                &mut self.draft.allow_self_signed,
-                                T::AllowSelfSigned.get(lang),
-                            )
-                            .changed();
-                        if self.draft.allow_self_signed {
-                            ui.label(RichText::new(T::SelfSignedWarning.get(lang)).color(ORANGE));
-                        }
-                    });
+                    commit |= ui
+                        .checkbox(
+                            &mut self.draft.allow_self_signed,
+                            T::AllowSelfSigned.get(lang),
+                        )
+                        .changed();
                     ui.end_row();
 
                     let l = ui.label(T::CaFile.get(lang));
@@ -684,47 +724,51 @@ impl GuiApp {
                             .add(
                                 egui::TextEdit::singleline(&mut self.draft.ca_file)
                                     .hint_text(r"C:\Users\me\ca.pem")
-                                    .desired_width(300.0),
+                                    .desired_width(w),
                             )
                             .labelled_by(l.id);
                         commit |= self.conn_field(&r);
                         self.field_errors(ui, Field::CaFile, lang);
+                        theme::help(ui, T::CaFileHelp.get(lang));
                     });
                     ui.end_row();
                 }
             });
-        // Only for a host that is complete and valid: no warnings about a half-typed value.
-        if valid_host(self.draft.broker_host.trim()) {
-            for w in connection_warnings(&self.draft) {
-                let text = match w {
-                    Warning::PlaintextPublic => T::PlaintextWarning,
-                    Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
-                    Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning,
-                    // Shown next to its checkbox / on the Status tab.
-                    Warning::SelfSigned | Warning::TlsSetup(_) | Warning::RapidDisconnects => {
-                        continue;
-                    }
-                };
-                ui.label(RichText::new(text.get(lang)).color(ORANGE));
-            }
-        }
 
-        ui.add_space(10.0);
-        ui.heading(T::HaSection.get(lang));
-        egui::Grid::new("ha")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
+            // Only for a host that is complete and valid: no warnings about a half-typed value.
+            if valid_host(self.draft.broker_host.trim()) {
+                let warnings = connection_warnings(&self.draft);
+                if !warnings.is_empty() {
+                    ui.add_space(UNIT);
+                }
+                for w in warnings {
+                    let text = match w {
+                        Warning::SelfSigned => T::SelfSignedWarning,
+                        Warning::PlaintextPublic => T::PlaintextWarning,
+                        Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
+                        Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning,
+                        // Shown on the Status tab.
+                        Warning::TlsSetup(_) | Warning::RapidDisconnects => continue,
+                    };
+                    theme::callout(ui, Callout::Warning, text.get(lang));
+                }
+            }
+        });
+
+        theme::card(ui, T::HaSection.get(lang), |ui| {
+            let w = theme::input_width(ui);
+            theme::form_grid("ha").show(ui, |ui| {
                 let l = ui.label(T::DiscoveryPrefix.get(lang));
                 ui.vertical(|ui| {
                     changed |= ui
                         .add(
                             egui::TextEdit::singleline(&mut self.draft.discovery_prefix)
-                                .desired_width(200.0),
+                                .desired_width(w),
                         )
                         .labelled_by(l.id)
                         .changed();
                     self.field_errors(ui, Field::DiscoveryPrefix, lang);
+                    theme::help(ui, T::PrefixHelp.get(lang));
                 });
                 ui.end_row();
                 let l = ui.label(T::DeviceId.get(lang));
@@ -735,77 +779,81 @@ impl GuiApp {
                                 .hint_text(teams_ha_link::core::settings::sanitize_device_id(
                                     &self.machine_name,
                                 ))
-                                .desired_width(200.0),
+                                .desired_width(w),
                         )
                         .labelled_by(l.id)
                         .changed();
                     self.field_errors(ui, Field::DeviceId, lang);
+                    theme::help(ui, T::DeviceIdHelp.get(lang));
                 });
                 ui.end_row();
             });
+        });
 
-        ui.add_space(10.0);
-        ui.heading(T::HomeSection.get(lang));
-        ui.label(RichText::new(T::HomeHelp.get(lang)).small());
-        let mut remove = None;
-        for (i, m) in self.draft.home_gateway_macs.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.monospace(m);
-                if ui.small_button(T::Remove.get(lang)).clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = remove {
-            self.draft.home_gateway_macs.remove(i);
-            changed = true;
-        }
-        ui.horizontal(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut self.mac_input)
-                    .hint_text("aa:bb:cc:dd:ee:ff")
-                    .desired_width(160.0),
-            );
-            if ui.button(T::AddMac.get(lang)).clicked()
-                && let Some(m) = normalize_mac(&self.mac_input)
-            {
-                if !self.draft.home_gateway_macs.contains(&m) {
-                    self.draft.home_gateway_macs.push(m);
-                    changed = true;
-                }
-                self.mac_input.clear();
+        theme::card(ui, T::HomeSection.get(lang), |ui| {
+            theme::help(ui, T::HomeHelp.get(lang));
+            let mut remove = None;
+            for (i, m) in self.draft.home_gateway_macs.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    ui.monospace(m);
+                    if ui.small_button(T::Remove.get(lang)).clicked() {
+                        remove = Some(i);
+                    }
+                });
             }
-            if ui.button(T::UseCurrentNetwork.get(lang)).clicked() {
-                let _ = self.cmd.send(EngineCmd::RefreshNetwork);
-                for g in &u.gateways {
-                    if !self.draft.home_gateway_macs.contains(g) {
-                        self.draft.home_gateway_macs.push(g.clone());
+            if let Some(i) = remove {
+                self.draft.home_gateway_macs.remove(i);
+                changed = true;
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mac_input)
+                        .hint_text("aa:bb:cc:dd:ee:ff")
+                        .desired_width(UNIT * 22.0),
+                );
+                if theme::secondary_button(ui, T::AddMac.get(lang)).clicked()
+                    && let Some(m) = normalize_mac(&self.mac_input)
+                {
+                    if !self.draft.home_gateway_macs.contains(&m) {
+                        self.draft.home_gateway_macs.push(m);
                         changed = true;
                     }
+                    self.mac_input.clear();
                 }
+                if theme::secondary_button(ui, T::UseCurrentNetwork.get(lang)).clicked() {
+                    let _ = self.cmd.send(EngineCmd::RefreshNetwork);
+                    for g in &u.gateways {
+                        if !self.draft.home_gateway_macs.contains(g) {
+                            self.draft.home_gateway_macs.push(g.clone());
+                            changed = true;
+                        }
+                    }
+                }
+            });
+            if !self.mac_input.is_empty() && normalize_mac(&self.mac_input).is_none() {
+                error_line(ui, &format!("{} {}", T::ProbMac.get(lang), self.mac_input));
             }
+            self.field_errors(ui, Field::GatewayMacs, lang);
         });
-        if !self.mac_input.is_empty() && normalize_mac(&self.mac_input).is_none() {
-            error_line(ui, &format!("{} {}", T::ProbMac.get(lang), self.mac_input));
-        }
-        self.field_errors(ui, Field::GatewayMacs, lang);
 
-        ui.add_space(10.0);
-        ui.heading(T::GeneralSection.get(lang));
-        let mut auto = self.autostart;
-        if ui
-            .checkbox(&mut auto, T::StartWithWindows.get(lang))
-            .changed()
-        {
-            self.toggle_autostart(auto);
-        }
-        if let Some(e) = &self.autostart_err {
-            error_line(ui, e);
-        }
-        egui::Grid::new("general")
-            .num_columns(2)
-            .spacing([12.0, 6.0])
-            .show(ui, |ui| {
+        theme::card(ui, T::GeneralSection.get(lang), |ui| {
+            let w = theme::input_width(ui);
+            theme::form_grid("general").show(ui, |ui| {
+                ui.label("");
+                ui.vertical(|ui| {
+                    let mut auto = self.autostart;
+                    if ui
+                        .checkbox(&mut auto, T::StartWithWindows.get(lang))
+                        .changed()
+                    {
+                        self.toggle_autostart(auto);
+                    }
+                    if let Some(e) = &self.autostart_err {
+                        error_line(ui, e);
+                    }
+                });
+                ui.end_row();
+
                 let l = ui.label(T::Theme.get(lang));
                 let theme_label = |t: Theme| match t {
                     Theme::System => T::ThemeSystem.get(lang),
@@ -813,6 +861,7 @@ impl GuiApp {
                     Theme::Dark => T::ThemeDark.get(lang),
                 };
                 egui::ComboBox::from_id_salt("theme")
+                    .width(w)
                     .selected_text(theme_label(self.draft.theme))
                     .show_ui(ui, |ui| {
                         for t in [Theme::System, Theme::Light, Theme::Dark] {
@@ -824,6 +873,7 @@ impl GuiApp {
                     .response
                     .labelled_by(l.id);
                 ui.end_row();
+
                 let l = ui.label(T::Language.get(lang));
                 let lang_label = |p: LanguagePref| match p {
                     LanguagePref::System => T::LangSystem.get(lang),
@@ -831,6 +881,7 @@ impl GuiApp {
                     LanguagePref::Dutch => "Nederlands",
                 };
                 egui::ComboBox::from_id_salt("language")
+                    .width(w)
                     .selected_text(lang_label(self.draft.language))
                     .show_ui(ui, |ui| {
                         for p in [
@@ -847,33 +898,19 @@ impl GuiApp {
                     .labelled_by(l.id);
                 ui.end_row();
             });
-
-        ui.add_space(10.0);
-        ui.heading(T::DataSection.get(lang));
-        ui.horizontal(|ui| {
-            if ui.button(T::ResetStats.get(lang)).clicked() {
-                self.confirm = Some(Confirm::ResetStats);
-            }
-            if ui.button(T::RemoveData.get(lang)).clicked() {
-                self.confirm = Some(Confirm::RemoveData);
-            }
         });
 
-        ui.add_space(10.0);
-        if ui.button(T::Save.get(lang)).clicked() {
-            commit = true;
-        }
-        match &self.save_state {
-            SaveState::Idle => {}
-            SaveState::Pending => {
-                ui.label(RichText::new(T::PendingApply.get(lang)).color(ORANGE));
-            }
-            SaveState::Saved => {
-                ui.label(RichText::new(T::Saved.get(lang)).color(GREEN));
-            }
-            SaveState::Invalid => error_line(ui, T::NotSaved.get(lang)),
-            SaveState::Error(e) => error_line(ui, e),
-        }
+        theme::card(ui, T::DataSection.get(lang), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if theme::secondary_button(ui, T::ResetStats.get(lang)).clicked() {
+                    self.confirm = Some(Confirm::ResetStats);
+                }
+                let p = theme::palette(ui);
+                if theme::secondary_button_colored(ui, T::RemoveData.get(lang), p.error).clicked() {
+                    self.confirm = Some(Confirm::RemoveData);
+                }
+            });
+        });
 
         if commit {
             self.try_save();
@@ -882,52 +919,129 @@ impl GuiApp {
         }
     }
 
+    /// Bottom bar of the Settings tab: save state on the left, the primary Save on the right.
+    fn action_bar(&mut self, ui: &mut egui::Ui, lang: Lang) {
+        let p = theme::palette(ui);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if theme::primary_button(ui, T::Save.get(lang)).clicked() {
+                    self.try_save();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let (text, color) = match &self.save_state {
+                        SaveState::Idle => (String::new(), p.weak),
+                        SaveState::Pending => (T::PendingApply.get(lang).to_owned(), p.warn),
+                        SaveState::Saved => (format!("✔ {}", T::Saved.get(lang)), p.ok),
+                        SaveState::Invalid => (T::NotSaved.get(lang).to_owned(), p.error),
+                        SaveState::Error(e) => (e.clone(), p.error),
+                    };
+                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+                });
+            });
+        });
+    }
+
     fn about_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+        let p = theme::palette(ui);
+        theme::card(ui, "Teams HA Link", |ui| {
+            ui.horizontal(|ui| {
+                if let Some(tex) = &self.logo {
+                    ui.add(
+                        egui::Image::new((tex.id(), egui::vec2(UNIT * 10.0, UNIT * 10.0)))
+                            .alt_text("Teams HA Link"),
+                    );
+                }
+                ui.vertical(|ui| {
+                    egui::Grid::new("about")
+                        .num_columns(2)
+                        .spacing([UNIT * 2.0, UNIT / 2.0])
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(T::Version.get(lang)).color(p.weak));
+                            ui.label(APP_VERSION);
+                            ui.end_row();
+                            ui.label(RichText::new(T::Architecture.get(lang)).color(p.weak));
+                            ui.label(arch_name());
+                            ui.end_row();
+                            ui.label(RichText::new(T::Licence.get(lang)).color(p.weak));
+                            ui.label("MIT © 2026 Martijn Hoogenbosch");
+                            ui.end_row();
+                        });
+                    ui.add_space(UNIT / 2.0);
+                    theme::callout(ui, Callout::Info, T::NoAdmin.get(lang));
+                });
+            });
+            ui.add_space(UNIT);
+            ui.horizontal_wrapped(|ui| {
+                if theme::secondary_button(ui, T::Manual.get(lang)).clicked() {
+                    shell::open_link(match lang {
+                        Lang::En => Link::ManualEn,
+                        Lang::Nl => Link::ManualNl,
+                    });
+                }
+                if theme::secondary_button(ui, T::Repository.get(lang)).clicked() {
+                    shell::open_link(Link::Repository);
+                }
+                if theme::secondary_button(ui, T::OpenLogFolder.get(lang)).clicked() {
+                    shell::open_folder(&super::paths::logs_dir(&self.data_dir));
+                }
+                if theme::secondary_button(ui, T::CopyDiagnostics.get(lang)).clicked() {
+                    ui.ctx().copy_text(self.diagnostics(u));
+                    self.copied_at = Some(Instant::now());
+                }
+            });
+            if self
+                .copied_at
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
+            {
+                ui.label(RichText::new(format!("✔ {}", T::Copied.get(lang))).color(p.ok));
+            }
+        });
+        theme::help(ui, T::Disclaimer.get(lang));
+    }
+
+    /// Header: app icon and name, the connection status pill on the right, then the tabs.
+    fn header(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+        let p = theme::palette(ui);
         ui.horizontal(|ui| {
             if let Some(tex) = &self.logo {
                 ui.add(
-                    egui::Image::new((tex.id(), egui::vec2(96.0, 96.0))).alt_text("Teams HA Link"),
+                    egui::Image::new((tex.id(), egui::vec2(UNIT * 4.0, UNIT * 4.0)))
+                        .alt_text("Teams HA Link"),
                 );
             }
-            ui.vertical(|ui| {
-                ui.heading("Teams HA Link");
-                ui.label(format!("{}: {APP_VERSION}", T::Version.get(lang)));
-                ui.label(format!("{}: {}", T::Architecture.get(lang), arch_name()));
-                ui.label(format!(
-                    "{}: MIT © 2026 Martijn Hoogenbosch",
-                    T::Licence.get(lang)
-                ));
+            ui.label(
+                RichText::new("Teams HA Link")
+                    .size(20.0)
+                    .strong()
+                    .color(p.text),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (text, color) = mqtt_status(&u.mqtt, lang);
+                theme::pill(ui, "MQTT", text, color);
             });
         });
-        ui.add_space(8.0);
-        ui.label(T::NoAdmin.get(lang));
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            if ui.button(T::Repository.get(lang)).clicked() {
-                shell::open_link(Link::Repository);
-            }
-            if ui.button(T::Manual.get(lang)).clicked() {
-                shell::open_link(match lang {
-                    Lang::En => Link::ManualEn,
-                    Lang::Nl => Link::ManualNl,
-                });
-            }
-            if ui.button(T::OpenLogFolder.get(lang)).clicked() {
-                shell::open_folder(&super::paths::logs_dir(&self.data_dir));
-            }
-            if ui.button(T::CopyDiagnostics.get(lang)).clicked() {
-                ui.ctx().copy_text(self.diagnostics(u));
-                self.copied_at = Some(Instant::now());
+        ui.add_space(UNIT);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = UNIT / 2.0;
+            for (tab, label) in [
+                (Tab::Status, T::TabStatus),
+                (Tab::Settings, T::TabSettings),
+                (Tab::About, T::TabAbout),
+            ] {
+                let selected = self.tab == tab;
+                let text = RichText::new(label.get(lang)).size(15.0);
+                let text = if selected { text.strong() } else { text };
+                if ui
+                    .add(
+                        egui::Button::selectable(selected, text)
+                            .min_size(egui::vec2(UNIT * 10.0, UNIT * 4.0)),
+                    )
+                    .clicked()
+                {
+                    self.tab = tab;
+                }
             }
         });
-        if self
-            .copied_at
-            .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
-        {
-            ui.label(RichText::new(T::Copied.get(lang)).color(GREEN));
-        }
-        ui.add_space(12.0);
-        ui.label(RichText::new(T::Disclaimer.get(lang)).small());
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, lang: Lang) {
@@ -984,22 +1098,16 @@ impl GuiApp {
     }
 }
 
-fn mqtt_text(s: &MqttStatus, lang: Lang) -> (String, Color32) {
+/// Short connection state for the header pill, in the tray-state colours.
+fn mqtt_status(s: &MqttStatus, lang: Lang) -> (&'static str, Color32) {
     match s {
-        MqttStatus::Connected => (T::MqttConnected.get(lang).to_owned(), GREEN),
-        MqttStatus::Connecting => (T::MqttConnecting.get(lang).to_owned(), ORANGE),
-        MqttStatus::Disabled => (T::MqttDisabled.get(lang).to_owned(), NEUTRAL),
-        MqttStatus::NotConfigured => (T::MqttNotConfigured.get(lang).to_owned(), NEUTRAL),
-        MqttStatus::InvalidSettings => (T::NotSaved.get(lang).to_owned(), RED),
-        MqttStatus::Away => (T::MqttAway.get(lang).to_owned(), NEUTRAL),
-        MqttStatus::Disconnected(reason) => (
-            format!(
-                "{} ({})",
-                T::MqttDisconnected.get(lang),
-                truncate(reason, 60)
-            ),
-            RED,
-        ),
+        MqttStatus::Connected => (T::MqttConnected.get(lang), theme::TRAY_CONNECTED),
+        MqttStatus::Connecting => (T::MqttConnecting.get(lang), theme::TRAY_AMBER),
+        MqttStatus::Disabled => (T::MqttDisabled.get(lang), theme::TRAY_GRAY),
+        MqttStatus::NotConfigured => (T::MqttNotConfigured.get(lang), theme::TRAY_GRAY),
+        MqttStatus::InvalidSettings => (T::MqttNotConfigured.get(lang), theme::TRAY_RED),
+        MqttStatus::Away => (T::MqttAway.get(lang), theme::TRAY_GRAY),
+        MqttStatus::Disconnected(_) => (T::MqttDisconnected.get(lang), theme::TRAY_RED),
     }
 }
 
@@ -1087,24 +1195,47 @@ impl eframe::App for GuiApp {
         let u = self.shared.snapshot();
         let lang = self.lang();
         let ctx = ui.ctx().clone();
+        let p = theme::palette(ui);
         let before = self.tab;
-        egui::Panel::top("tabs").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.selectable_value(&mut self.tab, Tab::Status, T::TabStatus.get(lang));
-                ui.selectable_value(&mut self.tab, Tab::Settings, T::TabSettings.get(lang));
-                ui.selectable_value(&mut self.tab, Tab::About, T::TabAbout.get(lang));
-            });
-        });
+        egui::Panel::top("header")
+            .frame(
+                egui::Frame::new()
+                    .fill(p.card)
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .stroke(egui::Stroke::new(1.0, p.card_stroke)),
+            )
+            .show(ui, |ui| self.header(ui, &u, lang));
         if before == Tab::Settings && self.tab != Tab::Settings {
             self.commit_pending();
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            egui::ScrollArea::vertical().show(ui, |ui| match self.tab {
-                Tab::Status => Self::status_tab(ui, &u, lang),
-                Tab::Settings => self.settings_tab(ui, &u, lang),
-                Tab::About => self.about_tab(ui, &u, lang),
+        if self.tab == Tab::Settings {
+            egui::Panel::bottom("actions")
+                .frame(
+                    egui::Frame::new()
+                        .fill(p.card)
+                        .inner_margin(egui::Margin::symmetric(16, 10))
+                        .stroke(egui::Stroke::new(1.0, p.card_stroke)),
+                )
+                .show(ui, |ui| self.action_bar(ui, lang));
+        }
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::new()
+                    .fill(p.panel)
+                    .inner_margin(egui::Margin::same(16)),
+            )
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        ui.set_max_width(theme::MAX_CONTENT_WIDTH);
+                        match self.tab {
+                            Tab::Status => Self::status_tab(ui, &u, lang),
+                            Tab::Settings => self.settings_tab(ui, &u, lang),
+                            Tab::About => self.about_tab(ui, &u, lang),
+                        }
+                    });
             });
-        });
         self.confirm_dialog(&ctx, lang);
     }
 }
