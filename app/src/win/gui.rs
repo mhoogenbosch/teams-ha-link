@@ -578,10 +578,10 @@ impl GuiApp {
                     })
                     .show_ui(ui, |ui| {
                         changed |= ui
-                            .selectable_value(&mut self.draft.protocol, Protocol::V311, "3.1.1")
+                            .selectable_value(&mut self.draft.protocol, Protocol::V5, "5")
                             .changed();
                         changed |= ui
-                            .selectable_value(&mut self.draft.protocol, Protocol::V5, "5")
+                            .selectable_value(&mut self.draft.protocol, Protocol::V311, "3.1.1")
                             .changed();
                     })
                     .response

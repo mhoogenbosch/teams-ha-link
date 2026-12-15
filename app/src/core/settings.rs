@@ -54,9 +54,11 @@ impl Transport {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
-    #[default]
     #[serde(rename = "3.1.1")]
     V311,
+    /// MQTT 5 is the default: it is supported by Mosquitto (the Home Assistant add-on)
+    /// and every current broker. Files that explicitly store "3.1.1" keep it.
+    #[default]
     #[serde(rename = "5")]
     V5,
 }
@@ -113,7 +115,7 @@ impl Default for Settings {
             broker_host: String::new(),
             broker_port: 1883,
             transport: Transport::Tcp,
-            protocol: Protocol::V311,
+            protocol: Protocol::V5,
             ws_path: "/mqtt".to_owned(),
             username: String::new(),
             password_protected: String::new(),
@@ -410,6 +412,18 @@ mod tests {
         let t = s.to_toml().unwrap();
         assert_eq!(Settings::from_toml(&t).unwrap(), s);
         assert_eq!(Settings::from_toml("").unwrap(), s);
+    }
+
+    #[test]
+    fn mqtt5_is_default_and_explicit_311_is_kept() {
+        assert_eq!(Settings::default().protocol, Protocol::V5);
+        assert_eq!(Settings::from_toml("").unwrap().protocol, Protocol::V5);
+        let old = Settings::from_toml("protocol = \"3.1.1\"\n").unwrap();
+        assert_eq!(old.protocol, Protocol::V311);
+        let back = Settings::from_toml(&old.to_toml().unwrap()).unwrap();
+        assert_eq!(back.protocol, Protocol::V311);
+        let v5 = Settings::from_toml("protocol = \"5\"\n").unwrap();
+        assert_eq!(v5.protocol, Protocol::V5);
     }
 
     #[test]

@@ -117,6 +117,8 @@ If you already use MQTT in Home Assistant, you can skip this.
      network you trust; the app then shows a warning, because your login travels
      unencrypted (see "About security" below).
    - **Username** and **Password**: the user from step 4.
+   - **MQTT version**: `5` by default. Only choose `3.1.1` if your broker is too old for
+     MQTT 5.
 3. Settings are saved automatically. Fields with a problem turn red with an explanation.
 4. On the **Status** tab, the MQTT pill turns to "connected". In Home Assistant, a new
    device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration.

@@ -382,7 +382,7 @@ mod tests {
             password: Zeroizing::new("secret".into()),
             tls: None,
             client_id: "x".into(),
-            protocol: Protocol::V311,
+            protocol: Protocol::V5,
             availability_topic: "a".into(),
         }
     }

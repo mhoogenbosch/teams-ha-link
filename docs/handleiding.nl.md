@@ -119,6 +119,8 @@ Gebruik je MQTT al in Home Assistant? Sla dit hoofdstuk dan over.
      thuisnetwerk dat je vertrouwt; de app laat dan een waarschuwing zien, omdat je login
      onversleuteld over de lijn gaat (zie "Over veiligheid" hieronder).
    - **Gebruikersnaam** en **Wachtwoord**: de gebruiker uit hoofdstuk 4.
+   - **MQTT-versie**: standaard `5`. Kies alleen `3.1.1` als je broker te oud is voor
+     MQTT 5.
 3. Opslaan gaat vanzelf. Klopt een veld niet, dan wordt het rood en staat erbij wat er mis
    is.
 4. Op het tabblad **Status** springt MQTT op "verbonden". In Home Assistant verschijnt bij
