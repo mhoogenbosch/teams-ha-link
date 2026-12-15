@@ -139,7 +139,8 @@ Rules for all signals:
 - Window (native Rust GUI, e.g. egui/eframe, small and fast):
   - **Status**: pills for Teams, presence, meeting, mic, camera, system mic, locked, MQTT,
     home network; today/week totals.
-  - **Settings** (auto-saved, validated, with clear inline errors): broker host, port,
+  - **Settings** (validated, with clear inline errors; connection fields apply on Enter,
+    focus loss or Save, the rest auto-saves): broker host, port,
     transport (TCP/TLS/WS/WSS), WS path, username, password (masked), "Allow self-signed
     certificate" (explicit warning text: encrypted but not verified), optional CA file,
     discovery prefix, device id, home gateway MACs, start with Windows, theme
