@@ -1,8 +1,9 @@
-//! Exponential reconnect back-off: 1 s doubling to a 60 s cap, with jitter.
+//! Exponential reconnect back-off: 1 s doubling to a 60 s cap, with jitter, plus the
+//! reconnect policy that decides when the back-off may start over.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BASE_MS: u64 = 1_000;
 const CAP_MS: u64 = 60_000;
@@ -45,9 +46,132 @@ impl Backoff {
     }
 }
 
+/// A connection must stay up this long before the back-off starts over. Resetting on every
+/// CONNACK would turn a broker that accepts and then drops us into a reconnect storm.
+pub const STABLE_AFTER: Duration = Duration::from_secs(45);
+/// A drop this soon after a CONNACK counts as a "quick drop".
+pub const QUICK_DROP: Duration = Duration::from_secs(10);
+/// This many quick drops in a row most likely means another client uses our client id
+/// (the broker kicks the older session each time the other one connects).
+pub const CLASH_DROPS: u32 = 3;
+/// Minimum wait between attempts while a client-id clash is suspected.
+pub const CLASH_DELAY: Duration = Duration::from_secs(300);
+
+/// What to do after a connection error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub delay: Duration,
+    /// Repeated drops right after connecting: probably a client-id clash.
+    pub clash: bool,
+}
+
+/// Reconnect state machine. Pure, so it is tested without a broker.
+#[derive(Debug, Default)]
+pub struct ReconnectPolicy {
+    backoff: Backoff,
+    connected_at: Option<Instant>,
+    quick_drops: u32,
+}
+
+impl ReconnectPolicy {
+    /// The broker accepted the connection at `now`.
+    pub fn on_connack(&mut self, now: Instant) {
+        self.connected_at = Some(now);
+    }
+
+    /// The connection failed or dropped at `now`; `rnd` is the jitter source.
+    pub fn on_error(&mut self, now: Instant, rnd: u64) -> Retry {
+        if let Some(since) = self.connected_at.take() {
+            let up = now.saturating_duration_since(since);
+            if up >= STABLE_AFTER {
+                self.backoff.reset();
+                self.quick_drops = 0;
+            } else if up < QUICK_DROP {
+                self.quick_drops = self.quick_drops.saturating_add(1);
+            }
+        }
+        let mut delay = self.backoff.next_with(rnd);
+        let clash = self.quick_drops >= CLASH_DROPS;
+        if clash {
+            delay = delay.max(CLASH_DELAY + Duration::from_millis(rnd % 30_000));
+        }
+        Retry { delay, clash }
+    }
+
+    pub fn clash_suspected(&self) -> bool {
+        self.quick_drops >= CLASH_DROPS
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn secs(n: u64) -> Duration {
+        Duration::from_secs(n)
+    }
+
+    #[test]
+    fn connack_alone_does_not_reset_backoff() {
+        let mut p = ReconnectPolicy::default();
+        let t0 = Instant::now();
+        // Grow the back-off with plain connection failures.
+        for i in 0..6 {
+            p.on_error(t0 + secs(i), u64::MAX);
+        }
+        // Accepted, but dropped again after 20 s (not stable, not quick).
+        p.on_connack(t0 + secs(100));
+        let r = p.on_error(t0 + secs(120), u64::MAX);
+        assert!(
+            r.delay >= secs(30),
+            "back-off must keep growing: {:?}",
+            r.delay
+        );
+        assert!(!r.clash);
+    }
+
+    #[test]
+    fn stable_connection_resets_backoff() {
+        let mut p = ReconnectPolicy::default();
+        let t0 = Instant::now();
+        for i in 0..6 {
+            p.on_error(t0 + secs(i), u64::MAX);
+        }
+        p.on_connack(t0 + secs(100));
+        let r = p.on_error(t0 + secs(100) + STABLE_AFTER, u64::MAX);
+        assert!(r.delay <= secs(1), "{:?}", r.delay);
+    }
+
+    #[test]
+    fn repeated_quick_drops_flag_a_clash_and_back_off_hard() {
+        let mut p = ReconnectPolicy::default();
+        let mut t = Instant::now();
+        let mut last = None;
+        for _ in 0..CLASH_DROPS {
+            p.on_connack(t);
+            t += secs(2);
+            last = Some(p.on_error(t, 0));
+            t += secs(1);
+        }
+        let r = last.unwrap();
+        assert!(r.clash);
+        assert!(r.delay >= CLASH_DELAY);
+        assert!(p.clash_suspected());
+        // A stable connection clears the suspicion.
+        p.on_connack(t);
+        let r = p.on_error(t + STABLE_AFTER, 0);
+        assert!(!r.clash);
+        assert!(!p.clash_suspected());
+    }
+
+    #[test]
+    fn failures_without_connack_are_not_quick_drops() {
+        let mut p = ReconnectPolicy::default();
+        let t0 = Instant::now();
+        for i in 0..10 {
+            assert!(!p.on_error(t0 + secs(i), 0).clash);
+        }
+    }
 
     #[test]
     fn grows_and_caps() {

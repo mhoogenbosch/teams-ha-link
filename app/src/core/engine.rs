@@ -10,6 +10,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::backoff;
 use super::commands::{self, Inbound};
 use super::debounce::{DEBOUNCE, Debounced};
 use super::discovery::{self, Topics};
@@ -179,6 +180,8 @@ pub enum Warning {
     SelfSigned,
     PlaintextPublic,
     TlsSetup(String),
+    /// The broker keeps dropping us right after connecting.
+    ClientIdClash,
 }
 
 /// State the GUI and tray read.
@@ -371,6 +374,7 @@ struct Connection {
     task: JoinHandle<()>,
     generation: u64,
     connected: bool,
+    connected_since: Option<Instant>,
     topics: Topics,
 }
 
@@ -515,8 +519,28 @@ impl<P: Platform> Engine<P> {
         });
     }
 
+    /// Clears the client-id clash warning once a connection has stayed up long enough.
+    fn clear_clash_warning_when_stable(&mut self, now: Instant) {
+        let stable = self
+            .conn
+            .as_ref()
+            .and_then(|c| c.connected_since)
+            .is_some_and(|t| now.saturating_duration_since(t) >= backoff::STABLE_AFTER);
+        if stable
+            && self
+                .shared
+                .snapshot()
+                .warnings
+                .contains(&Warning::ClientIdClash)
+        {
+            self.shared
+                .update(|u| u.warnings.retain(|w| *w != Warning::ClientIdClash));
+        }
+    }
+
     async fn on_tick(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
         let now = Instant::now();
+        self.clear_clash_warning_when_stable(now);
         let wall = SystemTime::now();
         let mono = now.saturating_duration_since(self.last_tick);
         let wall_elapsed = wall
@@ -767,7 +791,7 @@ impl<P: Platform> Engine<P> {
             username: s.username.clone(),
             password,
             tls: tls_cfg,
-            client_id: format!("teamshalink-{}", topics.device_id),
+            client_id: s.client_id(&topics.device_id),
             protocol: s.protocol,
             availability_topic: topics.availability(),
         };
@@ -780,6 +804,7 @@ impl<P: Platform> Engine<P> {
                     task,
                     generation: self.generation,
                     connected: false,
+                    connected_since: None,
                     topics,
                 });
                 self.shared.update(|u| {
@@ -845,6 +870,7 @@ impl<P: Platform> Engine<P> {
         match ev {
             MqttEvent::Connected => {
                 conn.connected = true;
+                conn.connected_since = Some(Instant::now());
                 tracing::info!("MQTT connected");
                 for t in conn.topics.subscriptions() {
                     if let Err(e) = conn.client.subscribe(&t) {
@@ -861,8 +887,19 @@ impl<P: Platform> Engine<P> {
                     tracing::warn!(reason = %reason, "MQTT connection failed");
                 }
                 conn.connected = false;
+                conn.connected_since = None;
                 self.shared
                     .update(|u| u.mqtt = MqttStatus::Disconnected(reason));
+            }
+            MqttEvent::ClientIdClash => {
+                tracing::warn!(
+                    "the broker keeps closing the connection right after connecting; another device may use the same device id. Reconnecting slowly"
+                );
+                self.shared.update(|u| {
+                    if !u.warnings.contains(&Warning::ClientIdClash) {
+                        u.warnings.push(Warning::ClientIdClash);
+                    }
+                });
             }
             MqttEvent::Closed => {
                 conn.connected = false;

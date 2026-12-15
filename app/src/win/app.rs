@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
+use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::engine::{
     Engine, EngineCmd, EngineConfig, Feature, PlatformEvent, Shared,
 };
-use teams_ha_link::core::files::{Loaded, load_or_default};
+use teams_ha_link::core::files::{Loaded, atomic_write, load_or_default};
 use teams_ha_link::core::settings::Settings;
 use teams_ha_link::core::stats::Stats;
 use teams_ha_link::core::{APP_VERSION, arch_name, logging};
@@ -39,6 +40,21 @@ fn stamp() -> String {
 }
 
 fn load_settings(data: &Path) -> Settings {
+    let mut s = read_settings(data);
+    if s.ensure_client_id_suffix(random_u64()) {
+        match s.to_toml() {
+            Ok(t) => {
+                if let Err(e) = atomic_write(&data.join("settings.toml"), t.as_bytes()) {
+                    tracing::warn!(error = %e, "could not save the new MQTT client id");
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not serialise settings"),
+        }
+    }
+    s
+}
+
+fn read_settings(data: &Path) -> Settings {
     match load_or_default(
         &data.join("settings.toml"),
         Settings::from_toml,

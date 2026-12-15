@@ -101,6 +101,9 @@ pub struct Settings {
     pub home_gateway_macs: Vec<String>,
     pub theme: Theme,
     pub language: LanguagePref,
+    /// Random per-installation suffix for the MQTT client id (6 hex digits), so two PCs
+    /// that end up with the same device id do not kick each other off the broker.
+    pub client_id_suffix: String,
 }
 
 impl Default for Settings {
@@ -121,6 +124,7 @@ impl Default for Settings {
             home_gateway_macs: Vec::new(),
             theme: Theme::System,
             language: LanguagePref::System,
+            client_id_suffix: String::new(),
         }
     }
 }
@@ -268,6 +272,25 @@ impl Settings {
         toml::to_string_pretty(self)
     }
 
+    /// Makes sure a valid client-id suffix exists. Returns `true` when one was created (the
+    /// caller then saves the settings so it stays the same for this installation).
+    pub fn ensure_client_id_suffix(&mut self, rnd: u64) -> bool {
+        if valid_client_suffix(&self.client_id_suffix) {
+            return false;
+        }
+        self.client_id_suffix = format!("{:06x}", rnd & 0x00ff_ffff);
+        true
+    }
+
+    /// MQTT client id: `teamshalink-<device_id>-<suffix>`.
+    pub fn client_id(&self, device_id: &str) -> String {
+        if valid_client_suffix(&self.client_id_suffix) {
+            format!("teamshalink-{device_id}-{}", self.client_id_suffix)
+        } else {
+            format!("teamshalink-{device_id}")
+        }
+    }
+
     /// The device id actually used.
     pub fn effective_device_id(&self, machine_name: &str) -> String {
         if self.device_id.is_empty() {
@@ -348,6 +371,12 @@ impl Settings {
         self.device_id = self.device_id.trim().to_owned();
         self.ca_file = self.ca_file.trim().to_owned();
     }
+}
+
+fn valid_client_suffix(s: &str) -> bool {
+    s.len() == 6
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Hex encoding for the protected password blob.
@@ -478,6 +507,23 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.home_gateway_macs, vec!["aa:bb:cc:dd:ee:ff".to_owned()]);
+    }
+
+    #[test]
+    fn client_id_suffix_is_created_once() {
+        let mut s = Settings::default();
+        assert!(s.ensure_client_id_suffix(0x1234_5678_9abc));
+        assert_eq!(s.client_id_suffix, "789abc");
+        assert!(!s.ensure_client_id_suffix(1));
+        assert_eq!(s.client_id("my_pc"), "teamshalink-my_pc-789abc");
+        // Survives a save/load round trip.
+        let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+        assert_eq!(back.client_id_suffix, "789abc");
+        // A damaged value is replaced.
+        s.client_id_suffix = "XYZ".into();
+        assert_eq!(s.client_id("my_pc"), "teamshalink-my_pc");
+        assert!(s.ensure_client_id_suffix(0x00ab_cdef));
+        assert_eq!(s.client_id_suffix, "abcdef");
     }
 
     #[test]

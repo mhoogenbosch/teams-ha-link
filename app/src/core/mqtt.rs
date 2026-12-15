@@ -1,23 +1,33 @@
 //! MQTT connection handling on top of `rumqttc` (MQTT 3.1.1 and 5).
 //!
 //! The connection task reconnects with exponential back-off (1 s → 60 s, jitter) and reports
-//! [`MqttEvent`]s to the engine. Inbound publishes larger than the limit are dropped here.
+//! [`MqttEvent`]s to the engine. The back-off only starts over after a connection stayed up
+//! for [`STABLE_AFTER`](super::backoff::STABLE_AFTER); repeated drops right after connecting
+//! are reported as a suspected client-id clash and slow reconnects down hard.
+//!
+//! rumqttc drops the whole connection when a packet exceeds its maximum size, and the broker
+//! would send the same retained message again after every reconnect. So the packet limit is
+//! generous and our own (much smaller) payload limit is applied here: an oversized message is
+//! ignored, never a reason to disconnect.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rumqttc::{TlsConfiguration, Transport as RTransport};
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
-use super::backoff::Backoff;
+use super::backoff::{ReconnectPolicy, random_u64};
 use super::commands::MAX_PAYLOAD;
 use super::settings::{Protocol, Transport};
 
 /// Packet size limit for incoming packets. Larger packets make rumqttc drop the connection,
-/// smaller-but-too-large payloads are dropped by the engine.
-const MAX_INCOMING_PACKET: usize = 16 * 1024;
+/// so this is far above anything we accept; payloads over [`MAX_PAYLOAD`] and topics over
+/// [`MAX_TOPIC`] are ignored here instead.
+const MAX_INCOMING_PACKET: usize = 256 * 1024;
+/// Longest topic we look at.
+pub const MAX_TOPIC: usize = 512;
 const MAX_OUTGOING_PACKET: usize = 64 * 1024;
 const KEEP_ALIVE: Duration = Duration::from_secs(30);
 
@@ -56,6 +66,8 @@ pub enum MqttEvent {
         topic: String,
         payload: Vec<u8>,
     },
+    /// Several drops right after connecting: another client probably uses the same client id.
+    ClientIdClash,
     /// The task ended after a clean disconnect.
     Closed,
 }
@@ -195,20 +207,20 @@ async fn run_v4(
 ) {
     use rumqttc::{ConnectReturnCode, Event, Outgoing, Packet};
     let send = |ev| tx.send((generation, ev)).is_ok();
-    let mut backoff = Backoff::default();
+    let mut policy = ReconnectPolicy::default();
     let mut closing = false;
     loop {
         match el.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                 if ack.code == ConnectReturnCode::Success {
-                    backoff.reset();
+                    policy.on_connack(Instant::now());
                     let _ = send(MqttEvent::Connected);
                 } else {
                     let _ = send(MqttEvent::Disconnected(format!("refused: {:?}", ack.code)));
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= 512 {
+                if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= MAX_TOPIC {
                     let _ = send(MqttEvent::Message {
                         topic: p.topic,
                         payload: p.payload.to_vec(),
@@ -225,8 +237,12 @@ async fn run_v4(
                 if closing {
                     break;
                 }
+                let retry = policy.on_error(Instant::now(), random_u64());
+                if retry.clash {
+                    let _ = send(MqttEvent::ClientIdClash);
+                }
                 let _ = send(MqttEvent::Disconnected(e.to_string()));
-                tokio::time::sleep(backoff.next_delay()).await;
+                tokio::time::sleep(retry.delay).await;
             }
         }
         if closing && tx.is_closed() {
@@ -245,20 +261,20 @@ async fn run_v5(
     use rumqttc::v5::Event;
     use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Packet};
     let send = |ev| tx.send((generation, ev)).is_ok();
-    let mut backoff = Backoff::default();
+    let mut policy = ReconnectPolicy::default();
     let mut closing = false;
     loop {
         match el.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(ack))) => {
                 if ack.code == ConnectReturnCode::Success {
-                    backoff.reset();
+                    policy.on_connack(Instant::now());
                     let _ = send(MqttEvent::Connected);
                 } else {
                     let _ = send(MqttEvent::Disconnected(format!("refused: {:?}", ack.code)));
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= 512 {
+                if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= MAX_TOPIC {
                     if let Ok(topic) = String::from_utf8(p.topic.to_vec()) {
                         let _ = send(MqttEvent::Message {
                             topic,
@@ -277,8 +293,12 @@ async fn run_v5(
                 if closing {
                     break;
                 }
+                let retry = policy.on_error(Instant::now(), random_u64());
+                if retry.clash {
+                    let _ = send(MqttEvent::ClientIdClash);
+                }
                 let _ = send(MqttEvent::Disconnected(e.to_string()));
-                tokio::time::sleep(backoff.next_delay()).await;
+                tokio::time::sleep(retry.delay).await;
             }
         }
         if closing && tx.is_closed() {

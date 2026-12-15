@@ -464,6 +464,7 @@ impl GuiApp {
             let text = match w {
                 Warning::SelfSigned => T::SelfSignedWarning.get(lang).to_owned(),
                 Warning::PlaintextPublic => T::PlaintextWarning.get(lang).to_owned(),
+                Warning::ClientIdClash => T::ClientIdClashWarning.get(lang).to_owned(),
                 Warning::TlsSetup(e) => format!("TLS: {e}"),
             };
             ui.label(RichText::new(text).color(ORANGE));

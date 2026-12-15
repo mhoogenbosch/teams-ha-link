@@ -119,6 +119,7 @@ strings! {
     PasswordClear => "Remove password", "Wachtwoord verwijderen";
     AllowSelfSigned => "Allow self-signed certificate", "Zelfondertekend certificaat toestaan";
     SelfSignedWarning => "Warning: the connection is encrypted, but the broker's identity is NOT verified. Anyone on the network path could pretend to be your broker.", "Let op: de verbinding is versleuteld, maar de identiteit van de broker wordt NIET gecontroleerd. Iemand op het netwerk kan zich dan voordoen als jouw broker.";
+    ClientIdClashWarning => "The broker keeps closing the connection right after connecting. Another device may use the same device id: give each PC its own device id. Reconnecting slowly until this is solved.", "De broker verbreekt de verbinding steeds direct na het verbinden. Mogelijk gebruikt een ander apparaat hetzelfde apparaat-id: geef elke pc een eigen apparaat-id. Tot dat is opgelost, verbindt de app langzaam opnieuw.";
     CaFile => "Extra CA certificate (PEM file, optional)", "Extra CA-certificaat (PEM-bestand, optioneel)";
     PlaintextWarning => "Warning: this connection is not encrypted and the broker is not on a private network. Your MQTT password and data travel in plain text. Use TLS.", "Let op: deze verbinding is niet versleuteld en de broker staat niet op een privénetwerk. Je MQTT-wachtwoord en gegevens gaan leesbaar over het internet. Gebruik TLS.";
     HaSection => "Home Assistant", "Home Assistant";
