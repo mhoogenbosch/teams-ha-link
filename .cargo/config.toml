@@ -5,7 +5,11 @@ xtask = "run --quiet --package xtask --"
 # - static CRT, so no VC++ redistributable is needed;
 # - Control Flow Guard (/guard:cf);
 # - CET shadow-stack compatible (x64 only; CET does not exist on ARM64);
-# - ASLR/DEP are on by default with the MSVC linker.
+# - ASLR/DEP are on by default with the MSVC linker;
+# - DLL-planting protection: /DEPENDENTLOADFLAG:0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32) makes
+#   the loader resolve the exe's own imports from System32 only, never from the folder the
+#   exe sits in (e.g. Downloads). The app also calls SetDefaultDllDirectories at start.
+# The release workflow must not set RUSTFLAGS: that would replace these flags.
 [target.x86_64-pc-windows-msvc]
 rustflags = [
   "-C", "target-feature=+crt-static",
@@ -14,6 +18,7 @@ rustflags = [
   "-C", "link-arg=/DYNAMICBASE",
   "-C", "link-arg=/HIGHENTROPYVA",
   "-C", "link-arg=/NXCOMPAT",
+  "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
 ]
 
 [target.aarch64-pc-windows-msvc]
@@ -23,4 +28,5 @@ rustflags = [
   "-C", "link-arg=/DYNAMICBASE",
   "-C", "link-arg=/HIGHENTROPYVA",
   "-C", "link-arg=/NXCOMPAT",
+  "-C", "link-arg=/DEPENDENTLOADFLAG:0x800",
 ]

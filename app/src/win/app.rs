@@ -164,7 +164,19 @@ fn spawn_engine(s: EngineStart) {
     }
 }
 
+/// Restricts DLL loading for the rest of the process to System32 (DLL-planting protection;
+/// complements `/DEPENDENTLOADFLAG` for DLLs that are loaded later at run time).
+fn restrict_dll_search() {
+    use windows::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+    };
+    // SAFETY: plain call with a constant flag; affects only this process. It cannot fail on
+    // supported Windows versions, and logging is not set up yet, so the result is ignored.
+    let _ = unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) };
+}
+
 pub fn main() -> ExitCode {
+    restrict_dll_search();
     let start_hidden = std::env::args().any(|a| a == autostart::AUTOSTART_FLAG);
 
     let instance = match acquire() {

@@ -79,8 +79,11 @@ There is no installer. The app is a single file.
 2. Optional but recommended: check the download. Next to each exe there is a `.sha256`
    file. In PowerShell: `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256` and
    compare the result with the content of the `.sha256` file.
-3. Put the exe in a folder of your own, for example `%LOCALAPPDATA%\Programs\TeamsHaLink\`
+3. Put the exe in a folder of its own, for example `%LOCALAPPDATA%\Programs\TeamsHaLink\`
    (type that in the Explorer address bar; create the folder if it does not exist).
+   Do not run it from your Downloads folder: a folder full of other downloaded files is
+   not a safe place to start programs from. The app already protects itself against
+   this, but its own folder is the safest choice.
 4. Double-click the exe. Windows may show a blue "Windows protected your PC" (SmartScreen)
    window, because the first versions are not yet code-signed. Click **More info → Run
    anyway**. On a company laptop, your IT department may block unsigned programs; in that

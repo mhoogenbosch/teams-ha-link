@@ -82,6 +82,9 @@ Er is geen installatieprogramma: de app is één bestand.
    aan wat in het `.sha256`-bestand staat.
 3. Zet de exe in een eigen map, bijvoorbeeld `%LOCALAPPDATA%\Programs\TeamsHaLink\`
    (typ dat in de adresbalk van Verkenner en maak de map aan als hij nog niet bestaat).
+   Start hem niet vanuit je map Downloads: tussen allerlei andere gedownloade bestanden
+   is geen veilige plek om programma's te starten. De app beschermt zich daar zelf al
+   tegen, maar een eigen map is het veiligst.
 4. Dubbelklik op de exe. Mogelijk toont Windows een blauw venster "Uw pc is beveiligd"
    (SmartScreen), omdat de eerste versies nog geen digitale handtekening hebben. Klik op
    **Meer informatie → Toch uitvoeren**. Op een laptop van de zaak kan IT niet-ondertekende
