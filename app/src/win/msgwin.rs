@@ -9,7 +9,9 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+    WTSSessionInfoEx,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, GetMessageW,
@@ -19,6 +21,48 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WTS_SESSION_UNLOCK,
 };
 use windows::core::w;
+
+/// Asks Windows whether the current session is locked right now. `None` when that cannot be
+/// determined; the signal then stays unknown until the first lock/unlock notification.
+pub fn current_session_locked() -> Option<bool> {
+    let mut buf = windows::core::PWSTR::null();
+    let mut len = 0u32;
+    // SAFETY: Windows allocates the buffer and reports its size; it is freed below.
+    unsafe {
+        WTSQuerySessionInformationW(
+            None,
+            WTS_CURRENT_SESSION,
+            WTSSessionInfoEx,
+            &raw mut buf,
+            &raw mut len,
+        )
+        .ok()?;
+    }
+    if buf.is_null() {
+        return None;
+    }
+    let result = if (len as usize) >= std::mem::size_of::<WTSINFOEXW>() {
+        // SAFETY: the buffer holds at least one WTSINFOEXW (checked above); it is copied out
+        // with an unaligned read, so the buffer's alignment does not matter.
+        let info: WTSINFOEXW = unsafe { buf.0.cast::<WTSINFOEXW>().read_unaligned() };
+        if info.Level == 1 {
+            // SAFETY: Level 1 means the union holds WTSInfoExLevel1.
+            let flags = unsafe { info.Data.WTSInfoExLevel1.SessionFlags };
+            match u32::try_from(flags) {
+                Ok(WTS_SESSIONSTATE_LOCK) => Some(true),
+                Ok(WTS_SESSIONSTATE_UNLOCK) => Some(false),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    // SAFETY: frees the buffer WTSQuerySessionInformationW allocated.
+    unsafe { WTSFreeMemory(buf.0.cast()) };
+    result
+}
 
 struct Hooks {
     tx: UnboundedSender<PlatformEvent>,

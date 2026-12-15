@@ -231,8 +231,12 @@ pub fn main() -> ExitCode {
         let _ = rx.recv_timeout(Duration::from_secs(3));
     });
     let session_events_ok = matches!(ready.recv_timeout(Duration::from_secs(3)), Ok(Ok(())));
-    // The app starts in an unlocked session (it is started by the user or at log-on).
-    let _ = plat_tx.send(PlatformEvent::SessionLocked(false));
+    // Ask for the current lock state instead of assuming one: unknown is not "unlocked".
+    if let Some(locked) = msgwin::current_session_locked() {
+        let _ = plat_tx.send(PlatformEvent::SessionLocked(locked));
+    } else {
+        tracing::info!("session lock state unknown until the next lock or unlock");
+    }
     if let Err(e) = network::watch_routes(plat_tx.clone()) {
         tracing::warn!(error = %e, "network change notifications unavailable; checking every 30 s");
     }

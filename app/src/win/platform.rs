@@ -80,17 +80,21 @@ impl WinPlatform {
 impl Platform for WinPlatform {
     fn sample(&mut self, full: bool) -> RawInputs {
         let mut raw = RawInputs::default();
-        match process::scan() {
+        let processes_known = match process::scan() {
             Ok(p) => {
                 self.ok(Feature::ProcessList);
                 raw.teams_running = Tri::from_bool(p.running());
                 self.teams_pids = p.tree;
+                true
             }
             Err(e) => {
+                // Unknown is not "off": without a process list we cannot tell whether Teams
+                // has audio sessions, so those signals stay unknown.
                 self.limit(Feature::ProcessList, &e);
                 self.teams_pids.clear();
+                false
             }
-        }
+        };
         let (mic_any, _) = self.consent("microphone");
         let (cam_any, cam_teams) = self.consent("webcam");
         raw.mic_in_use = mic_any;
@@ -103,7 +107,10 @@ impl Platform for WinPlatform {
             if full && let Err(e) = a.ensure_endpoint() {
                 mic_err = Some(e);
             }
-            if self.teams_pids.is_empty() {
+            if !processes_known {
+                raw.teams_capture_active = Tri::Unknown;
+                raw.teams_render_active = Tri::Unknown;
+            } else if self.teams_pids.is_empty() {
                 raw.teams_capture_active = Tri::Off;
                 raw.teams_render_active = Tri::Off;
             } else {
