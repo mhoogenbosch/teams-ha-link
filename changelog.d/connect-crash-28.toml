@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "The app no longer closes by itself when it connects to the broker."
+detail = "Connection settings now take effect when you press Enter, leave the field or click Save, never halfway through typing. A partly typed IP address such as 192.168 is no longer accepted as a host name."
+
+[nl]
+summary = "De app sluit niet meer vanzelf af zodra hij verbinding maakt met de broker."
+detail = "Verbindingsinstellingen gaan nu in als je op Enter drukt, het veld verlaat of op Opslaan klikt, nooit halverwege het typen. Een half getypt IP-adres zoals 192.168 wordt niet meer als hostnaam geaccepteerd."
