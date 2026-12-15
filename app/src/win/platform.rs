@@ -13,12 +13,13 @@ use tokio::sync::mpsc::UnboundedSender;
 use zeroize::Zeroizing;
 
 use super::audio::Audio;
-use super::uia::Uia;
+use super::uia::UiaProbe;
 use super::{consent, dpapi, network, process, toast};
+use teams_ha_link::core::probe::ProbeStatus;
 
 pub struct WinPlatform {
     audio: Option<Audio>,
-    uia: Option<Uia>,
+    uia: Option<UiaProbe>,
     teams_pids: HashSet<u32>,
     ui_muted: Option<bool>,
     limits: BTreeMap<u8, (Feature, LimitReason)>,
@@ -41,7 +42,7 @@ impl WinPlatform {
             Ok(a) => p.audio = Some(a),
             Err(e) => p.limit(Feature::AudioSessions, &e),
         }
-        match Uia::new() {
+        match UiaProbe::start() {
             Ok(u) => p.uia = Some(u),
             Err(e) => p.limit(Feature::UiAutomation, &e),
         }
@@ -131,19 +132,32 @@ impl Platform for WinPlatform {
             None => {}
         }
 
-        if raw.teams_capture_active != Tri::On {
-            self.ui_muted = None;
-        } else if full && let Some(u) = self.uia.as_ref() {
-            match u.teams_muted(&self.teams_pids) {
-                Ok(m) => {
-                    self.ui_muted = m;
-                    self.ok(Feature::UiAutomation);
+        if raw.teams_capture_active == Tri::On {
+            if let Some(u) = self.uia.as_ref() {
+                if full {
+                    u.request(&self.teams_pids);
                 }
-                Err(e) => {
-                    self.ui_muted = None;
-                    self.limit(Feature::UiAutomation, &e);
+                // Never waits: picks up an answer from the worker thread if there is one.
+                match u.status() {
+                    ProbeStatus::Done(Ok(m)) => {
+                        self.ui_muted = m;
+                        self.ok(Feature::UiAutomation);
+                    }
+                    ProbeStatus::Done(Err(e)) => {
+                        self.ui_muted = None;
+                        self.limit(Feature::UiAutomation, &e);
+                    }
+                    ProbeStatus::TimedOut => {
+                        if self.ui_muted.is_some() {
+                            tracing::info!("UI Automation probe is slow; Teams mute state unknown");
+                        }
+                        self.ui_muted = None;
+                    }
+                    ProbeStatus::Pending | ProbeStatus::Idle => {}
                 }
             }
+        } else {
+            self.ui_muted = None;
         }
         raw.teams_ui_muted = self.ui_muted;
         raw

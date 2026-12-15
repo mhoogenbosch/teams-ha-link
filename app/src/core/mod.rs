@@ -14,6 +14,7 @@ pub mod logtail;
 pub mod mqtt;
 pub mod netgate;
 pub mod presence;
+pub mod probe;
 pub mod ratelimit;
 pub mod settings;
 pub mod signals;

@@ -4,8 +4,15 @@
 //! meeting microphone button: first by its automation id, then by button names in English
 //! and Dutch. The button *label* tells the current state: "Unmute"/"Dempen opheffen" means
 //! the microphone is muted, "Mute"/"Dempen" means it is live. Nothing is clicked or changed.
+//!
+//! UI Automation calls go into another process and can hang when Teams is busy, so the probe
+//! runs on its own worker thread ([`UiaProbe`]). The engine never waits for it; an answer
+//! that takes longer than [`UIA_TIMEOUT`] counts as unknown.
 
 use std::collections::HashSet;
+use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -21,6 +28,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, BSTR};
 
 use teams_ha_link::core::engine::PlatformError;
+use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_TIMEOUT};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use super::util::map_err;
 
@@ -144,6 +153,63 @@ impl Uia {
             }
         }
         Ok(None)
+    }
+}
+
+type ProbeResult = Result<Option<bool>, PlatformError>;
+
+/// Runs [`Uia::teams_muted`] on a dedicated worker thread.
+pub struct UiaProbe {
+    tx: SyncSender<HashSet<u32>>,
+    slot: Arc<Mutex<ProbeSlot<ProbeResult>>>,
+}
+
+impl UiaProbe {
+    /// Starts the worker thread. Fails only when the thread cannot be created.
+    pub fn start() -> Result<Self, PlatformError> {
+        let (tx, rx) = sync_channel::<HashSet<u32>>(1);
+        let slot = Arc::new(Mutex::new(ProbeSlot::new(UIA_TIMEOUT)));
+        let worker_slot = Arc::clone(&slot);
+        std::thread::Builder::new()
+            .name("uia-probe".into())
+            .spawn(move || {
+                // SAFETY: initialises COM (multithreaded) for this worker thread only.
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                let uia = Uia::new();
+                while let Ok(pids) = rx.recv() {
+                    let result = match &uia {
+                        Ok(u) => u.teams_muted(&pids),
+                        Err(e) => Err(e.clone()),
+                    };
+                    worker_slot
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .finish(result);
+                }
+            })
+            .map_err(|e| PlatformError::Other(format!("UI Automation thread: {e}")))?;
+        Ok(Self { tx, slot })
+    }
+
+    fn slot(&self) -> std::sync::MutexGuard<'_, ProbeSlot<ProbeResult>> {
+        self.slot.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Asks the worker for a new answer, unless it is still busy with the previous one.
+    pub fn request(&self, pids: &HashSet<u32>) {
+        let mut slot = self.slot();
+        if !slot.begin(Instant::now()) {
+            return;
+        }
+        match self.tx.try_send(pids.clone()) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => slot.cancel(),
+        }
+    }
+
+    /// Never blocks: the latest answer, or the fact that the probe is pending or stuck.
+    pub fn status(&self) -> ProbeStatus<ProbeResult> {
+        self.slot().poll(Instant::now())
     }
 }
 
