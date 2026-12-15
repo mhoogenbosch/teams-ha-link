@@ -18,6 +18,12 @@
 //!    `NotifyCallMuteStateChanged` with a `muteState: true|false` field, or one containing
 //!    `reportMuteStateChange for callId:` with a `mute state:true|false` field.
 //!
+//! Every marker must sit at a fixed position: at the very start of the message, right after
+//! the line header (timestamp, thread id, level) and, where Teams writes one, the component
+//! name (`native_modules::UserDataCrossCloudModule: Received Action: ` for presence,
+//! `CallInfo: ` or `HfpVoipCallCoordinatorImpl: ` for mute). A marker that only appears
+//! somewhere later in a line (for example inside quoted text or a URL) is ignored.
+//!
 //! Call/meeting ids, URLs, names and every other part of a line are never stored.
 
 use super::presence::Presence;
@@ -39,48 +45,65 @@ pub enum LogEvent {
     CallMuted(bool),
 }
 
-const PRESENCE_MARKER: &str = "UserPresenceAction:";
+const PRESENCE_MARKER: &str =
+    "native_modules::UserDataCrossCloudModule: Received Action: UserPresenceAction:";
 const AVAILABILITY_FIELD: &str = "availability: ";
 const CALL_ACTIVE_MARKER: &str = "TeamsCallTracker: Call became active:";
 const CALL_ACTIVE_COUNT: &str = "(total: ";
 const CALL_ENDED_MARKER: &str = "TeamsCallTracker: Call ended:";
 const CALL_ENDED_COUNT: &str = "(remaining: ";
-const MUTE_MARKER_A: &str = "NotifyCallMuteStateChanged";
+const MUTE_MARKERS_A: [&str; 2] = [
+    "CallInfo: NotifyCallMuteStateChanged",
+    "HfpVoipCallCoordinatorImpl: NotifyCallMuteStateChanged",
+];
 const MUTE_FIELD_A: &str = "muteState: ";
-const MUTE_MARKER_B: &str = "reportMuteStateChange for callId:";
+const MUTE_MARKER_B: &str = "HfpVoipCallCoordinatorImpl: reportMuteStateChange for callId:";
 const MUTE_FIELD_B: &str = "mute state:";
+
+/// Returns the message part of a log line: what follows the header
+/// `<timestamp> 0x<thread> <LEVEL>` and the spaces after it. `None` when the line does not
+/// start with such a header.
+fn message(line: &str) -> Option<&str> {
+    let (ts, rest) = line.split_once(' ')?;
+    if !ts.starts_with(|c: char| c.is_ascii_digit()) || !ts.contains('T') {
+        return None;
+    }
+    let (thread, rest) = rest.split_once(' ')?;
+    if !thread.starts_with("0x") {
+        return None;
+    }
+    let (level, rest) = rest.split_once(' ')?;
+    if !(level.starts_with('<') && level.ends_with('>')) {
+        return None;
+    }
+    Some(rest.trim_start_matches(' '))
+}
 
 /// Parses one log line. Returns `None` for every line that is not one of the known patterns.
 pub fn parse_line(line: &str) -> Option<LogEvent> {
     if line.len() > MAX_LINE_LEN {
         return None;
     }
-    if let Some(pos) = line.find(PRESENCE_MARKER) {
-        let rest = &line[pos + PRESENCE_MARKER.len()..];
+    let msg = message(line)?;
+    if let Some(rest) = msg.strip_prefix(PRESENCE_MARKER) {
         let token = word_after(rest, AVAILABILITY_FIELD)?;
         return Presence::from_teams_token(token).map(LogEvent::Availability);
     }
-    if let Some(pos) = line.find(CALL_ACTIVE_MARKER) {
-        let rest = &line[pos + CALL_ACTIVE_MARKER.len()..];
+    if let Some(rest) = msg.strip_prefix(CALL_ACTIVE_MARKER) {
         let active = number_after(rest, CALL_ACTIVE_COUNT).unwrap_or(1);
         return Some(LogEvent::CallStarted { active });
     }
-    if let Some(pos) = line.find(CALL_ENDED_MARKER) {
-        let rest = &line[pos + CALL_ENDED_MARKER.len()..];
+    if let Some(rest) = msg.strip_prefix(CALL_ENDED_MARKER) {
         let remaining = number_after(rest, CALL_ENDED_COUNT).unwrap_or(0);
         return Some(LogEvent::CallEnded { remaining });
     }
-    if let Some(pos) = line.find(MUTE_MARKER_A) {
-        let rest = &line[pos + MUTE_MARKER_A.len()..];
-        if let Some(b) = bool_after(rest, MUTE_FIELD_A) {
-            return Some(LogEvent::CallMuted(b));
+    for marker in MUTE_MARKERS_A {
+        if let Some(rest) = msg.strip_prefix(marker) {
+            return bool_after(rest, MUTE_FIELD_A).map(LogEvent::CallMuted);
         }
     }
-    if let Some(pos) = line.find(MUTE_MARKER_B) {
-        let rest = &line[pos + MUTE_MARKER_B.len()..];
-        if let Some(b) = bool_after(rest, MUTE_FIELD_B) {
-            return Some(LogEvent::CallMuted(b));
-        }
+    if let Some(rest) = msg.strip_prefix(MUTE_MARKER_B) {
+        return bool_after(rest, MUTE_FIELD_B).map(LogEvent::CallMuted);
     }
     None
 }
@@ -219,6 +242,29 @@ mod tests {
         assert_eq!(parse_line(""), None);
         let long = "x".repeat(MAX_LINE_LEN + 1) + PRESENCE_BUSY;
         assert_eq!(parse_line(&long), None);
+    }
+
+    #[test]
+    fn markers_must_be_at_the_start_of_the_message() {
+        // The same markers later in a line (e.g. inside text or a URL) do not count.
+        let fake_presence = "2030-01-02T09:00:00.000001+01:00 0x00001111 <INFO> Chat: preview \"native_modules::UserDataCrossCloudModule: Received Action: UserPresenceAction: {availability: Busy}\"";
+        assert_eq!(parse_line(fake_presence), None);
+        let fake_call = "2030-01-02T10:00:00.000001+01:00 0x00002222 <INFO> Link: https://example.invalid/?q=TeamsCallTracker: Call became active: x (total: 1)";
+        assert_eq!(parse_line(fake_call), None);
+        let fake_mute = "2030-01-02T10:01:00.000001+01:00 0x00002222 <DBG>  Other: CallInfo: NotifyCallMuteStateChanged muteState: true";
+        assert_eq!(parse_line(fake_mute), None);
+        // A line without a proper header is ignored, even if it starts with a marker.
+        assert_eq!(
+            parse_line("TeamsCallTracker: Call became active: x (total: 1)"),
+            None
+        );
+        // The known positions still work, with either spacing after the level.
+        assert_eq!(
+            parse_line(&CALL_ACTIVE.replace("<INFO> ", "<DBG>  ")),
+            Some(LogEvent::CallStarted { active: 1 })
+        );
+        let mute_hfp = MUTE_TRUE_A.replace("CallInfo:", "HfpVoipCallCoordinatorImpl:");
+        assert_eq!(parse_line(&mute_hfp), Some(LogEvent::CallMuted(true)));
     }
 
     #[test]
