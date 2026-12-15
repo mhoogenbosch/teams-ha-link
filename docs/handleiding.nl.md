@@ -114,8 +114,10 @@ Gebruik je MQTT al in Home Assistant? Sla dit hoofdstuk dan over.
      `homeassistant.local` of `192.168.1.10`. Alleen de naam of het adres, dus zonder
      `mqtt://` en zonder poort.
    - **Poort**: `1883` voor een gewone verbinding, `8883` voor TLS.
-   - **Verbinding**: TCP, TLS, WebSocket (WS) of beveiligde WebSocket (WSS). Thuis is TCP
-     meestal prima.
+   - **Verbinding**: TCP, TLS, WebSocket (WS) of beveiligde WebSocket (WSS). Kies **TLS**
+     (of WSS) als je broker dat ondersteunt. Gewoon TCP of WS kan alleen op een
+     thuisnetwerk dat je vertrouwt; de app laat dan een waarschuwing zien, omdat je login
+     onversleuteld over de lijn gaat (zie "Over veiligheid" hieronder).
    - **Gebruikersnaam** en **Wachtwoord**: de gebruiker uit hoofdstuk 4.
 3. Opslaan gaat vanzelf. Klopt een veld niet, dan wordt het rood en staat erbij wat er mis
    is.

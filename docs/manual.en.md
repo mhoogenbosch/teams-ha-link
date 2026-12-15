@@ -112,8 +112,10 @@ If you already use MQTT in Home Assistant, you can skip this.
      `homeassistant.local` or `192.168.1.10`. Just the name or address: no `mqtt://`
      and no port.
    - **Port**: `1883` for a normal connection, `8883` for TLS.
-   - **Transport**: TCP, TLS, WebSocket (WS) or secure WebSocket (WSS). Choose TCP at home
-     unless you know you need something else.
+   - **Transport**: TCP, TLS, WebSocket (WS) or secure WebSocket (WSS). Choose **TLS** (or
+     WSS) whenever your broker supports it. Plain TCP or WS is only acceptable on a home
+     network you trust; the app then shows a warning, because your login travels
+     unencrypted (see "About security" below).
    - **Username** and **Password**: the user from step 4.
 3. Settings are saved automatically. Fields with a problem turn red with an explanation.
 4. On the **Status** tab, the MQTT pill turns to "connected". In Home Assistant, a new
