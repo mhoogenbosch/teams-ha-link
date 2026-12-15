@@ -22,6 +22,21 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// A folder path with a trailing backslash. Handing a folder to the Windows shell this way
+/// guarantees it is opened as a folder: without the backslash, `...\logs` could resolve to a
+/// program such as `logs.exe` or `logs.cmd` placed next to it.
+pub fn folder_target(dir: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut s = dir.to_os_string();
+    let ends_with_sep = dir
+        .as_encoded_bytes()
+        .last()
+        .is_some_and(|b| *b == b'\\' || *b == b'/');
+    if !ends_with_sep {
+        s.push("\\");
+    }
+    s
+}
+
 fn tmp_path(path: &Path) -> PathBuf {
     let mut name = path
         .file_name()
@@ -93,6 +108,16 @@ mod tests {
         let _ = fs::remove_dir_all(&p);
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn folder_target_ends_with_backslash() {
+        use std::ffi::OsStr;
+        assert_eq!(
+            folder_target(OsStr::new(r"C:\Users\a\AppData\Local\TeamsHaLink\logs")),
+            OsStr::new(r"C:\Users\a\AppData\Local\TeamsHaLink\logs\")
+        );
+        assert_eq!(folder_target(OsStr::new(r"C:\x\")), OsStr::new(r"C:\x\"));
     }
 
     #[test]

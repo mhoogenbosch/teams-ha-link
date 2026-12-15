@@ -3,10 +3,11 @@
 
 use std::path::Path;
 
+use teams_ha_link::core::files::folder_target;
 use teams_ha_link::core::{MANUAL_URL_EN, MANUAL_URL_NL, REPO_URL};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-use windows::core::{HSTRING, w};
+use windows::core::HSTRING;
 
 /// Fixed links.
 #[derive(Clone, Copy, Debug)]
@@ -16,11 +17,15 @@ pub enum Link {
     ManualNl,
 }
 
-fn open(target: &HSTRING) {
-    // SAFETY: "open" verb on a fixed URL or our own folder; no parameters are passed.
+fn shell_execute(verb: &HSTRING, target: &HSTRING) {
+    // SAFETY: fixed verb on a fixed URL or our own folder; no parameters are passed.
     unsafe {
-        let _ = ShellExecuteW(None, w!("open"), target, None, None, SW_SHOWNORMAL);
+        let _ = ShellExecuteW(None, verb, target, None, None, SW_SHOWNORMAL);
     }
+}
+
+fn open(target: &HSTRING) {
+    shell_execute(&HSTRING::from("open"), target);
 }
 
 pub fn open_link(l: Link) {
@@ -32,9 +37,14 @@ pub fn open_link(l: Link) {
     open(&HSTRING::from(url));
 }
 
-/// Opens our own log folder in Explorer.
+/// Opens our own log folder in Explorer. The `explore` verb plus a trailing backslash make
+/// sure only a folder can be opened, never a program with the same name.
 pub fn open_folder(dir: &Path) {
     if dir.is_dir() {
-        open(&HSTRING::from(dir.as_os_str()));
+        let target = folder_target(dir.as_os_str());
+        shell_execute(
+            &HSTRING::from("explore"),
+            &HSTRING::from(target.as_os_str()),
+        );
     }
 }
