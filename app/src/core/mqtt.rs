@@ -560,6 +560,70 @@ mod tests {
         connect_end_to_end(Protocol::V5, Transport::Tls, Some(trusted_test_ca()));
     }
 
+    /// #28 (a): every host the settings accept must lead to a connection attempt that ends
+    /// in an error event, never in a panic (the panic hook would end the app). The broker
+    /// accepts TCP and hangs up at once, so TLS, WebSocket and MQTT handshakes all run into
+    /// a closed socket. A panic in the connection task drops its sender: `recv` gives `None`.
+    #[test]
+    fn accepted_settings_never_panic_on_connect() {
+        use crate::core::settings::Settings;
+        let rt = crate::core::runtime::engine_runtime().unwrap();
+        rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let hangup = tokio::spawn(async move {
+                while let Ok((s, _)) = listener.accept().await {
+                    drop(s);
+                }
+            });
+            let self_signed = Arc::new(
+                crate::core::tls::build_client_config(Vec::new(), Vec::new(), true).unwrap(),
+            );
+            let mut generation = 0;
+            for host in ["127.0.0.1", "localhost", "LOCALHOST", "localhost."] {
+                for transport in Transport::ALL {
+                    for protocol in [Protocol::V311, Protocol::V5] {
+                        let settings = Settings {
+                            broker_host: host.into(),
+                            broker_port: port,
+                            transport,
+                            protocol,
+                            ..Settings::default()
+                        };
+                        if !settings.blocking_errors().is_empty() {
+                            continue;
+                        }
+                        generation += 1;
+                        let p = MqttParams {
+                            host: settings.broker_host.clone(),
+                            port,
+                            transport,
+                            ws_path: settings.ws_path.clone(),
+                            username: "u".into(),
+                            password: Zeroizing::new("p".into()),
+                            tls: transport.uses_tls().then(|| self_signed.clone()),
+                            client_id: "teamshalink-test".into(),
+                            protocol,
+                            availability_topic: "teamshalink/test/availability".into(),
+                        };
+                        let (tx, mut rx) = channel();
+                        let (_client, task) = spawn(&p, generation, tx).unwrap();
+                        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                            .await
+                            .unwrap_or_else(|_| panic!("{host} {transport:?}: no event"));
+                        match ev {
+                            Some((_, MqttEvent::Disconnected(_))) => {}
+                            other => panic!("{host} {transport:?} {protocol:?}: {other:?}"),
+                        }
+                        task.abort();
+                    }
+                }
+            }
+            assert!(generation >= 16, "too few combinations were tried");
+            hangup.abort();
+        });
+    }
+
     #[test]
     fn end_to_end_tls_self_signed_allowed() {
         let cfg = crate::core::tls::build_client_config(Vec::new(), Vec::new(), true).unwrap();
