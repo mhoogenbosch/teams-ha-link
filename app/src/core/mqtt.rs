@@ -412,4 +412,157 @@ mod tests {
         let s = format!("{:?}", params(Transport::Tcp, "h"));
         assert!(!s.contains("secret"));
     }
+
+    // End-to-end connect tests (#28). They run on the production runtime
+    // (`runtime::engine_runtime`) against a tiny local broker that only answers CONNECT
+    // with a successful CONNACK. Before #28 no test opened a socket, so a runtime without
+    // the I/O driver went unnoticed until the app crashed on its first connect.
+
+    use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Test-only certificates (`app/testdata/tls`): a throw-away CA (its key was discarded)
+    /// and a server certificate for 127.0.0.1/localhost. Not secret.
+    const TEST_CA: &[u8] = include_bytes!("../../testdata/tls/ca.pem");
+    const TEST_SERVER_CERT: &[u8] = include_bytes!("../../testdata/tls/server.pem");
+    const TEST_SERVER_KEY: &[u8] = include_bytes!("../../testdata/tls/server.key");
+
+    /// Reads one CONNECT packet, answers with a successful CONNACK for the same protocol
+    /// level, reports the level and then keeps the connection open until the client leaves.
+    async fn fake_broker<S: AsyncRead + AsyncWrite + Unpin>(
+        mut s: S,
+        level_tx: tokio::sync::oneshot::Sender<u8>,
+    ) {
+        let first = s.read_u8().await.unwrap();
+        assert_eq!(first >> 4, 1, "first packet must be CONNECT");
+        let mut len = 0usize;
+        for shift in [0, 7, 14, 21] {
+            let b = s.read_u8().await.unwrap();
+            len |= usize::from(b & 0x7f) << shift;
+            if b & 0x80 == 0 {
+                break;
+            }
+        }
+        let mut body = vec![0u8; len];
+        s.read_exact(&mut body).await.unwrap();
+        assert_eq!(&body[..6], b"\x00\x04MQTT");
+        let level = body[6];
+        let connack: &[u8] = match level {
+            4 => &[0x20, 0x02, 0x00, 0x00],
+            5 => &[0x20, 0x03, 0x00, 0x00, 0x00],
+            other => panic!("unexpected protocol level {other}"),
+        };
+        s.write_all(connack).await.unwrap();
+        s.flush().await.unwrap();
+        let _ = level_tx.send(level);
+        let mut sink = [0u8; 1024];
+        while let Ok(n) = s.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    }
+
+    fn tls_acceptor() -> tokio_rustls::TlsAcceptor {
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(TEST_SERVER_CERT)
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let key = PrivateKeyDer::from_pem_slice(TEST_SERVER_KEY).unwrap();
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .unwrap();
+        tokio_rustls::TlsAcceptor::from(Arc::new(cfg))
+    }
+
+    /// Connects through `spawn` (the production code path) and waits for `Connected`.
+    fn connect_end_to_end(
+        protocol: Protocol,
+        transport: Transport,
+        tls: Option<Arc<rustls::ClientConfig>>,
+    ) {
+        let rt = crate::core::runtime::engine_runtime().unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (level_tx, level_rx) = tokio::sync::oneshot::channel();
+            let use_tls = transport.uses_tls();
+            let broker = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                if use_tls {
+                    let s = tls_acceptor().accept(tcp).await.unwrap();
+                    fake_broker(s, level_tx).await;
+                } else {
+                    fake_broker(tcp, level_tx).await;
+                }
+            });
+            let p = MqttParams {
+                host: "127.0.0.1".into(),
+                port,
+                transport,
+                ws_path: "/mqtt".into(),
+                username: "user".into(),
+                password: Zeroizing::new("pw".into()),
+                tls,
+                client_id: "teamshalink-test-abcdef".into(),
+                protocol,
+                availability_topic: "teamshalink/test/availability".into(),
+            };
+            let (tx, mut rx) = channel();
+            let (client, task) = spawn(&p, 7, tx).unwrap();
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("no MQTT event within 10 s")
+                .expect("channel closed");
+            match ev {
+                (7, MqttEvent::Connected) => {}
+                other => panic!("expected Connected, got {other:?}"),
+            }
+            let want = match protocol {
+                Protocol::V311 => 4,
+                Protocol::V5 => 5,
+            };
+            assert_eq!(level_rx.await.unwrap(), want);
+            client.disconnect().unwrap();
+            task.abort();
+            broker.abort();
+        });
+    }
+
+    fn trusted_test_ca() -> Arc<rustls::ClientConfig> {
+        let ca = crate::core::tls::parse_ca_pem(TEST_CA).unwrap();
+        Arc::new(crate::core::tls::build_client_config(Vec::new(), ca, false).unwrap())
+    }
+
+    #[test]
+    fn end_to_end_tcp_v311() {
+        connect_end_to_end(Protocol::V311, Transport::Tcp, None);
+    }
+
+    #[test]
+    fn end_to_end_tcp_v5() {
+        connect_end_to_end(Protocol::V5, Transport::Tcp, None);
+    }
+
+    #[test]
+    fn end_to_end_tls_v311_verified() {
+        connect_end_to_end(Protocol::V311, Transport::Tls, Some(trusted_test_ca()));
+    }
+
+    #[test]
+    fn end_to_end_tls_v5_verified() {
+        connect_end_to_end(Protocol::V5, Transport::Tls, Some(trusted_test_ca()));
+    }
+
+    #[test]
+    fn end_to_end_tls_self_signed_allowed() {
+        let cfg = crate::core::tls::build_client_config(Vec::new(), Vec::new(), true).unwrap();
+        connect_end_to_end(Protocol::V5, Transport::Tls, Some(Arc::new(cfg)));
+    }
 }

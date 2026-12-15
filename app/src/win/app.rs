@@ -144,10 +144,8 @@ fn spawn_engine(s: EngineStart) {
                     ),
                 );
             }
-            let rt = match tokio::runtime::Builder::new_current_thread()
-                .enable_time()
-                .build()
-            {
+            // Shared with the tests (#28: a runtime without I/O panicked on the first connect).
+            let rt = match teams_ha_link::core::runtime::engine_runtime() {
                 Ok(rt) => rt,
                 Err(e) => {
                     tracing::error!(error = %e, "could not start the engine runtime");
