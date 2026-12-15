@@ -135,7 +135,27 @@ impl Stats {
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         let mut st: Stats = serde_json::from_str(s)?;
         st.version = FILE_VERSION;
+        st.sanitize();
         Ok(st)
+    }
+
+    /// Clamps values from a loaded (possibly edited or damaged) file to what is possible:
+    /// at most a full day of meeting time per day, at most one counted meeting per minute,
+    /// and no more days of history than we keep.
+    fn sanitize(&mut self) {
+        let max_meetings_per_day =
+            u32::try_from(MS_PER_DAY / duration_ms(MIN_MEETING)).unwrap_or(u32::MAX);
+        for d in self.days.values_mut() {
+            d.ms = d.ms.min(MS_PER_DAY);
+            d.meetings = d.meetings.min(max_meetings_per_day);
+        }
+        let keep = usize::try_from(HISTORY_DAYS).unwrap_or(usize::MAX);
+        while self.days.len() > keep {
+            self.days.pop_first();
+        }
+        if let Some(r) = self.running.as_mut() {
+            r.ms = r.ms.min(MS_PER_DAY);
+        }
     }
 
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
@@ -242,7 +262,9 @@ impl Stats {
     fn sum(&self, from: Date, to: Date) -> (u64, u32) {
         self.days
             .range(from..=to)
-            .fold((0, 0), |(ms, n), (_, d)| (ms + d.ms, n + d.meetings))
+            .fold((0u64, 0u32), |(ms, n), (_, d)| {
+                (ms.saturating_add(d.ms), n.saturating_add(d.meetings))
+            })
     }
 
     /// Computes the published numbers for local date `today`.
@@ -291,6 +313,43 @@ mod tests {
     }
     fn d(s: &str) -> Date {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn loaded_values_are_clamped_and_sums_saturate() {
+        let json = r#"{
+            "version": 1,
+            "days": {
+                "2030-01-07": {"ms": 18446744073709551615, "meetings": 4294967295},
+                "2030-01-08": {"ms": 18446744073709551615, "meetings": 4294967295}
+            },
+            "total_ms": 18446744073709551615,
+            "total_meetings": 18446744073709551615,
+            "running": {"start_date": "2030-01-08", "ms": 18446744073709551615, "counted": false}
+        }"#;
+        let mut st = Stats::from_json(json).unwrap();
+        assert_eq!(st.days[&d("2030-01-07")].ms, MS_PER_DAY);
+        assert_eq!(st.days[&d("2030-01-07")].meetings, 1440);
+        assert_eq!(st.running.as_ref().unwrap().ms, MS_PER_DAY);
+        let s = st.summary(d("2030-01-08"));
+        assert_eq!(s.minutes_week, 2 * 1440);
+        assert_eq!(s.meetings_week, 2 * 1440);
+        // Totals saturate instead of overflowing.
+        st.advance(Duration::from_secs(60), dt("2030-01-08 12:00:00"));
+        assert_eq!(st.total_ms, u64::MAX);
+        assert_eq!(st.total_meetings, u64::MAX);
+        // Too much history is trimmed to the newest days.
+        let mut many = Stats::default();
+        let start = d("2020-01-01");
+        for i in 0..(HISTORY_DAYS + 50) {
+            many.days.insert(
+                start.saturating_add(i.days()),
+                DayStats { ms: 1, meetings: 0 },
+            );
+        }
+        let back = Stats::from_json(&many.to_json().unwrap()).unwrap();
+        assert_eq!(back.days.len(), usize::try_from(HISTORY_DAYS).unwrap());
+        assert!(!back.days.contains_key(&start));
     }
 
     /// Simulates a meeting from `start` lasting `secs`, ticking every 10 s.
