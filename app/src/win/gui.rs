@@ -63,10 +63,14 @@ enum SaveState {
 /// on Enter, when the field loses focus, or with Save, never halfway through typing (#28).
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 
-/// Room for a long password up front, so typing never makes the `String` reallocate and
-/// leave unzeroed copies of earlier contents behind (the buffer itself is zeroised on drop).
+/// Longest password the field accepts, in characters. Also caps pasted text (#30).
+const MAX_PASSWORD_CHARS: usize = 256;
+
+/// Room for the longest password up front (4 bytes per character at most), so typing or
+/// pasting never makes the `String` reallocate and leave unzeroed copies of earlier
+/// contents behind (the buffer itself is zeroised on drop).
 fn empty_password() -> Zeroizing<String> {
-    Zeroizing::new(String::with_capacity(256))
+    Zeroizing::new(String::with_capacity(MAX_PASSWORD_CHARS * 4))
 }
 
 pub struct GuiApp {
@@ -680,9 +684,12 @@ impl GuiApp {
                     let pw_id = ui.make_persistent_id("mqtt-password");
                     let pw_resp = ui
                         .add(
+                            // Paste works (#30); egui never copies or cuts out of a
+                            // password field.
                             egui::TextEdit::singleline(pw)
                                 .id(pw_id)
                                 .password(true)
+                                .char_limit(MAX_PASSWORD_CHARS)
                                 .desired_width(w),
                         )
                         .labelled_by(l.id);
