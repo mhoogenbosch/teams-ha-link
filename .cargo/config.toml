@@ -1,0 +1,26 @@
+[alias]
+xtask = "run --quiet --package xtask --"
+
+# Hardening for the shipped Windows binaries (SPEC section 7.9):
+# - static CRT, so no VC++ redistributable is needed;
+# - Control Flow Guard (/guard:cf);
+# - CET shadow-stack compatible (x64 only; CET does not exist on ARM64);
+# - ASLR/DEP are on by default with the MSVC linker.
+[target.x86_64-pc-windows-msvc]
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "control-flow-guard",
+  "-C", "link-arg=/CETCOMPAT",
+  "-C", "link-arg=/DYNAMICBASE",
+  "-C", "link-arg=/HIGHENTROPYVA",
+  "-C", "link-arg=/NXCOMPAT",
+]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "control-flow-guard",
+  "-C", "link-arg=/DYNAMICBASE",
+  "-C", "link-arg=/HIGHENTROPYVA",
+  "-C", "link-arg=/NXCOMPAT",
+]

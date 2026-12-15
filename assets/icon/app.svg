@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>Teams HA Link</title>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#19C3A8"/>
+      <stop offset="1" stop-color="#0B5C8C"/>
+    </linearGradient>
+    <linearGradient id="node" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#12A894"/>
+      <stop offset="1" stop-color="#0B5C8C"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="60" fill="url(#bg)"/>
+  <!-- speech bubble -->
+  <rect x="52" y="58" width="152" height="118" rx="34" fill="#FFFFFF"/>
+    <path fill="#FFFFFF" d="M82 160v44a4 4 0 0 0 6.4 3.2L140 160z"/>
+  <!-- link: two nodes joined -->
+  <rect x="104" y="110" width="48" height="14" rx="7" fill="url(#node)"/>
+  <circle cx="100" cy="117" r="20" fill="url(#node)"/>
+  <circle cx="156" cy="117" r="20" fill="url(#node)"/>
+  <circle cx="100" cy="117" r="8" fill="#FFFFFF"/>
+  <circle cx="156" cy="117" r="8" fill="#FFFFFF"/>
+</svg>

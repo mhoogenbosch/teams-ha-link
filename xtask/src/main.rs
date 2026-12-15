@@ -1,0 +1,543 @@
+//! `cargo xtask changelog <version> [--date YYYY-MM-DD]` and `cargo xtask changelog --check`.
+//!
+//! One source, two languages: every change adds `changelog.d/<pr-or-slug>.toml`; a release adds
+//! `changelog.d/_release.toml` with a short summary. The tool validates the fragments, renders
+//! them into `CHANGELOG.md` (English) and `CHANGELOG.nl.md` (Dutch) and
+//! `target/release-notes.md` (English, Dutch in a `<details>` block), then deletes them.
+#![deny(unsafe_code)]
+
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+
+use serde::Deserialize;
+
+const MARKER: &str = "<!-- next-release -->";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Kind {
+    HeadsUp,
+    New,
+    Improved,
+    Fixed,
+    Security,
+}
+
+impl Kind {
+    const ORDER: [Kind; 5] = [
+        Kind::HeadsUp,
+        Kind::New,
+        Kind::Improved,
+        Kind::Fixed,
+        Kind::Security,
+    ];
+
+    fn heading(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (Kind::HeadsUp, Lang::En) => "⚠️ Heads-up",
+            (Kind::HeadsUp, Lang::Nl) => "⚠️ Let op",
+            (Kind::New, Lang::En) => "✨ New",
+            (Kind::New, Lang::Nl) => "✨ Nieuw",
+            (Kind::Improved, Lang::En) => "👍 Improved",
+            (Kind::Improved, Lang::Nl) => "👍 Verbeterd",
+            (Kind::Fixed, Lang::En) => "🐛 Fixed",
+            (Kind::Fixed, Lang::Nl) => "🐛 Opgelost",
+            (Kind::Security, Lang::En) => "🔒 Security",
+            (Kind::Security, Lang::Nl) => "🔒 Beveiliging",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lang {
+    En,
+    Nl,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Text {
+    summary: String,
+    #[serde(default)]
+    detail: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Fragment {
+    #[serde(rename = "type")]
+    kind: Kind,
+    #[serde(default)]
+    pr: Option<u32>,
+    en: Text,
+    nl: Text,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tldr {
+    tldr: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Release {
+    en: Tldr,
+    nl: Tldr,
+}
+
+/// Counts sentences: a terminator (`.`, `!`, `?`) followed by whitespace or the end.
+fn sentence_count(s: &str) -> usize {
+    let chars: Vec<char> = s.trim().chars().collect();
+    let mut n = 0;
+    for (i, c) in chars.iter().enumerate() {
+        if matches!(c, '.' | '!' | '?') {
+            let next = chars.get(i + 1);
+            if next.is_none_or(|n| n.is_whitespace()) {
+                n += 1;
+            }
+        }
+    }
+    n
+}
+
+fn ends_like_sentence(s: &str) -> bool {
+    s.trim_end().ends_with(['.', '!', '?'])
+}
+
+fn validate_text(t: &Text, lang: &str, name: &str) -> Vec<String> {
+    let mut e = Vec::new();
+    let s = t.summary.trim();
+    if s.is_empty() {
+        e.push(format!("{name}: [{lang}] summary is empty"));
+    } else if !ends_like_sentence(s) || sentence_count(s) != 1 {
+        e.push(format!(
+            "{name}: [{lang}] summary must be exactly one sentence"
+        ));
+    }
+    if s.contains('\n') {
+        e.push(format!("{name}: [{lang}] summary must be on one line"));
+    }
+    if let Some(d) = &t.detail {
+        let d = d.trim();
+        if d.is_empty() || !ends_like_sentence(d) || sentence_count(d) > 2 {
+            e.push(format!(
+                "{name}: [{lang}] detail must be one or two sentences"
+            ));
+        }
+    }
+    e
+}
+
+fn parse_fragment(name: &str, text: &str) -> Result<Fragment, Vec<String>> {
+    let f: Fragment = toml::from_str(text).map_err(|e| vec![format!("{name}: {e}")])?;
+    let mut errs = validate_text(&f.en, "en", name);
+    errs.extend(validate_text(&f.nl, "nl", name));
+    if errs.is_empty() { Ok(f) } else { Err(errs) }
+}
+
+fn parse_release(text: &str) -> Result<Release, Vec<String>> {
+    let r: Release = toml::from_str(text).map_err(|e| vec![format!("_release.toml: {e}")])?;
+    let mut errs = Vec::new();
+    for (l, t) in [("en", &r.en.tldr), ("nl", &r.nl.tldr)] {
+        if t.trim().is_empty() {
+            errs.push(format!("_release.toml: [{l}] tldr is empty"));
+        }
+    }
+    if errs.is_empty() { Ok(r) } else { Err(errs) }
+}
+
+struct Loaded {
+    fragments: Vec<(String, Fragment)>,
+    release: Option<Release>,
+    paths: Vec<PathBuf>,
+}
+
+fn load(dir: &Path) -> Result<Loaded, Vec<String>> {
+    let mut fragments = Vec::new();
+    let mut release = None;
+    let mut paths = Vec::new();
+    let mut errs = Vec::new();
+    let mut entries: Vec<PathBuf> = match fs::read_dir(dir) {
+        Ok(rd) => rd.filter_map(Result::ok).map(|e| e.path()).collect(),
+        Err(e) => return Err(vec![format!("{}: {e}", dir.display())]),
+    };
+    entries.sort();
+    for p in entries {
+        let Some(name) = p.file_name().and_then(|n| n.to_str()).map(str::to_owned) else {
+            continue;
+        };
+        if p.extension().and_then(|e| e.to_str()) != Some("toml") {
+            continue;
+        }
+        let text = match fs::read_to_string(&p) {
+            Ok(t) => t,
+            Err(e) => {
+                errs.push(format!("{name}: {e}"));
+                continue;
+            }
+        };
+        if name == "_release.toml" {
+            match parse_release(&text) {
+                Ok(r) => release = Some(r),
+                Err(e) => errs.extend(e),
+            }
+        } else {
+            match parse_fragment(&name, &text) {
+                Ok(f) => fragments.push((name, f)),
+                Err(e) => errs.extend(e),
+            }
+        }
+        paths.push(p);
+    }
+    if errs.is_empty() {
+        Ok(Loaded {
+            fragments,
+            release,
+            paths,
+        })
+    } else {
+        Err(errs)
+    }
+}
+
+fn render(
+    version: &str,
+    date: &str,
+    lang: Lang,
+    release: &Release,
+    fragments: &[(String, Fragment)],
+    deps: &[String],
+    heading_level: usize,
+) -> String {
+    let h = "#".repeat(heading_level);
+    let mut out = String::new();
+    let _ = writeln!(out, "{h} v{version} — {date}\n");
+    let (short, tldr) = match lang {
+        Lang::En => ("In short", &release.en.tldr),
+        Lang::Nl => ("In het kort", &release.nl.tldr),
+    };
+    let _ = writeln!(out, "**{short}:** {}\n", tldr.trim());
+    for kind in Kind::ORDER {
+        let mut items: Vec<&(String, Fragment)> =
+            fragments.iter().filter(|(_, f)| f.kind == kind).collect();
+        if items.is_empty() {
+            continue;
+        }
+        items.sort_by_key(|(n, f)| (f.pr.unwrap_or(u32::MAX), n.clone()));
+        let _ = writeln!(out, "{h}# {}\n", kind.heading(lang));
+        for (_, f) in items {
+            let t = match lang {
+                Lang::En => &f.en,
+                Lang::Nl => &f.nl,
+            };
+            let mut line = format!("- {}", t.summary.trim());
+            if let Some(d) = &t.detail {
+                let _ = write!(line, " {}", d.trim());
+            }
+            if let Some(pr) = f.pr {
+                let _ = write!(line, " (#{pr})");
+            }
+            let _ = writeln!(out, "{line}");
+        }
+        out.push('\n');
+    }
+    if !deps.is_empty() {
+        let label = match lang {
+            Lang::En => format!("Under the hood: {} dependency updates", deps.len()),
+            Lang::Nl => format!(
+                "Onder de motorkap: {} afhankelijkheden bijgewerkt",
+                deps.len()
+            ),
+        };
+        let _ = writeln!(out, "<details><summary>{label}</summary>\n");
+        for d in deps {
+            let _ = writeln!(out, "- {d}");
+        }
+        let _ = writeln!(out, "\n</details>\n");
+    }
+    out
+}
+
+fn insert_into_changelog(existing: Option<String>, lang: Lang, section: &str) -> String {
+    let header = match lang {
+        Lang::En => format!(
+            "# Changelog\n\nAll notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG.nl.md).\n\n{MARKER}\n\n"
+        ),
+        Lang::Nl => format!(
+            "# Wijzigingen\n\nAlle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CHANGELOG.md).\n\n{MARKER}\n\n"
+        ),
+    };
+    let base = existing.unwrap_or(header);
+    match base.find(MARKER) {
+        Some(pos) => {
+            let (a, b) = base.split_at(pos + MARKER.len());
+            format!("{a}\n\n{}{}", section, b.trim_start_matches('\n'))
+        }
+        None => format!("{base}\n{section}"),
+    }
+}
+
+/// Dependabot PR titles since the previous tag (squash-merged commit subjects).
+fn dependency_updates(root: &Path) -> Vec<String> {
+    let prev = Command::new("git")
+        .args(["describe", "--tags", "--abbrev=0", "--match", "v*"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
+    let range = prev.map_or_else(|| "HEAD".to_owned(), |t| format!("{t}..HEAD"));
+    let out = Command::new("git")
+        .args(["log", &range, "--format=%an%x09%s"])
+        .current_dir(root)
+        .output();
+    let Ok(out) = out else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|l| l.split_once('\t'))
+        .filter(|(author, _)| author.starts_with("dependabot"))
+        .map(|(_, subject)| subject.trim().to_owned())
+        .collect()
+}
+
+fn workspace_root() -> PathBuf {
+    let here = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    here.parent().map_or(here.clone(), Path::to_path_buf)
+}
+
+fn valid_version(v: &str) -> bool {
+    let core = v.split(['-', '+']).next().unwrap_or("");
+    let parts: Vec<&str> = core.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn valid_date(d: &str) -> bool {
+    let b = d.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && d.chars()
+            .enumerate()
+            .all(|(i, c)| i == 4 || i == 7 || c.is_ascii_digit())
+}
+
+fn today() -> String {
+    // Days since the epoch to a civil date (proleptic Gregorian, UTC).
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = i64::try_from(secs / 86_400).unwrap_or(0);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn run(args: &[String]) -> Result<(), Vec<String>> {
+    let root = workspace_root();
+    let dir = root.join("changelog.d");
+    match args {
+        [cmd, flag] if cmd == "changelog" && flag == "--check" => {
+            let l = load(&dir)?;
+            println!(
+                "changelog.d: {} fragment(s) valid{}",
+                l.fragments.len(),
+                if l.release.is_some() { ", release summary present" } else { "" }
+            );
+            Ok(())
+        }
+        [cmd, version, rest @ ..] if cmd == "changelog" => {
+            let version = version.trim_start_matches('v');
+            if !valid_version(version) {
+                return Err(vec![format!("invalid version '{version}'")]);
+            }
+            let date = match rest {
+                [] => today(),
+                [f, d] if f == "--date" && valid_date(d) => d.clone(),
+                _ => return Err(vec!["usage: cargo xtask changelog <version> [--date YYYY-MM-DD]".into()]),
+            };
+            let l = load(&dir)?;
+            let Some(release) = l.release else {
+                return Err(vec!["changelog.d/_release.toml is missing".into()]);
+            };
+            if l.fragments.is_empty() {
+                return Err(vec!["no changelog fragments found".into()]);
+            }
+            let deps = dependency_updates(&root);
+            for (lang, file) in [(Lang::En, "CHANGELOG.md"), (Lang::Nl, "CHANGELOG.nl.md")] {
+                let section = render(version, &date, lang, &release, &l.fragments, &deps, 2);
+                let path = root.join(file);
+                let existing = fs::read_to_string(&path).ok();
+                let new = insert_into_changelog(existing, lang, &section);
+                fs::write(&path, new).map_err(|e| vec![format!("{file}: {e}")])?;
+            }
+            let en = render(version, &date, Lang::En, &release, &l.fragments, &deps, 2);
+            let nl = render(version, &date, Lang::Nl, &release, &l.fragments, &deps, 3);
+            let notes = format!("{en}\n<details><summary>🇳🇱 Nederlands</summary>\n\n{nl}</details>\n");
+            let target = root.join("target");
+            fs::create_dir_all(&target).map_err(|e| vec![format!("target/: {e}")])?;
+            fs::write(target.join("release-notes.md"), notes)
+                .map_err(|e| vec![format!("release-notes.md: {e}")])?;
+            for p in &l.paths {
+                fs::remove_file(p).map_err(|e| vec![format!("{}: {e}", p.display())])?;
+            }
+            println!(
+                "Rendered v{version} ({date}) from {} fragment(s); fragments removed.",
+                l.fragments.len()
+            );
+            Ok(())
+        }
+        _ => Err(vec![
+            "usage: cargo xtask changelog <version> [--date YYYY-MM-DD] | cargo xtask changelog --check"
+                .into(),
+        ]),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(errs) => {
+            for e in errs {
+                eprintln!("error: {e}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OK: &str = r#"
+type = "fixed"
+pr = 42
+[en]
+summary = "The tray icon no longer flickers."
+detail = "It was redrawn twice. Now once."
+[nl]
+summary = "Het tray-icoon knippert niet meer."
+"#;
+
+    fn release() -> Release {
+        toml::from_str("[en]\ntldr = \"First release.\"\n[nl]\ntldr = \"Eerste versie.\"\n")
+            .unwrap()
+    }
+
+    #[test]
+    fn valid_fragment() {
+        let f = parse_fragment("42.toml", OK).unwrap();
+        assert_eq!(f.kind, Kind::Fixed);
+        assert_eq!(f.pr, Some(42));
+    }
+
+    #[test]
+    fn rejects_bad_fragments() {
+        let two = OK.replace(
+            "The tray icon no longer flickers.",
+            "It flickered. Now it does not.",
+        );
+        assert!(parse_fragment("x.toml", &two).is_err());
+        let no_nl = "type = \"new\"\n[en]\nsummary = \"A.\"\n";
+        assert!(parse_fragment("x.toml", no_nl).is_err());
+        let bad_type = OK.replace("fixed", "misc");
+        assert!(parse_fragment("x.toml", &bad_type).is_err());
+        let no_dot = OK.replace("flickers.", "flickers");
+        assert!(parse_fragment("x.toml", &no_dot).is_err());
+        let long_detail = OK.replace("It was redrawn twice. Now once.", "One. Two. Three.");
+        assert!(parse_fragment("x.toml", &long_detail).is_err());
+        let extra = format!("{OK}\nfoo = 1\n");
+        assert!(parse_fragment("x.toml", &extra).is_err());
+    }
+
+    #[test]
+    fn sentences() {
+        assert_eq!(sentence_count("Version 1.2 is out."), 1);
+        assert_eq!(sentence_count("Works with e.g. TLS."), 2);
+        assert_eq!(sentence_count("One! Two?"), 2);
+    }
+
+    #[test]
+    fn render_order_and_languages() {
+        let mut frags = vec![
+            ("b.toml".to_owned(), parse_fragment("b.toml", OK).unwrap()),
+            (
+                "a.toml".to_owned(),
+                parse_fragment(
+                    "a.toml",
+                    "type = \"new\"\n[en]\nsummary = \"New thing.\"\n[nl]\nsummary = \"Nieuw ding.\"\n",
+                )
+                .unwrap(),
+            ),
+        ];
+        frags.push((
+            "c.toml".to_owned(),
+            parse_fragment(
+                "c.toml",
+                "type = \"heads-up\"\n[en]\nsummary = \"Careful.\"\n[nl]\nsummary = \"Pas op.\"\n",
+            )
+            .unwrap(),
+        ));
+        let en = render("0.1.0", "2026-12-15", Lang::En, &release(), &frags, &[], 2);
+        assert!(en.starts_with("## v0.1.0 — 2026-12-15\n\n**In short:** First release."));
+        let hu = en.find("Heads-up").unwrap();
+        let new = en.find("✨ New").unwrap();
+        let fixed = en.find("🐛 Fixed").unwrap();
+        assert!(hu < new && new < fixed);
+        assert!(!en.contains("Improved"));
+        assert!(!en.contains("Under the hood"));
+        assert!(en.contains("(#42)"));
+        let nl = render(
+            "0.1.0",
+            "2026-12-15",
+            Lang::Nl,
+            &release(),
+            &frags,
+            &["Bump x from 1 to 2".into()],
+            2,
+        );
+        assert!(nl.contains("**In het kort:** Eerste versie."));
+        assert!(nl.contains("🐛 Opgelost"));
+        assert!(nl.contains("Onder de motorkap: 1 afhankelijkheden bijgewerkt"));
+    }
+
+    #[test]
+    fn changelog_insertion() {
+        let first = insert_into_changelog(None, Lang::En, "## v0.1.0 — x\n\nA\n\n");
+        assert!(first.starts_with("# Changelog"));
+        let second = insert_into_changelog(Some(first), Lang::En, "## v0.2.0 — y\n\nB\n\n");
+        let a = second.find("v0.2.0").unwrap();
+        let b = second.find("v0.1.0").unwrap();
+        assert!(a < b);
+        assert_eq!(second.matches(MARKER).count(), 1);
+    }
+
+    #[test]
+    fn versions_and_dates() {
+        assert!(valid_version("0.1.0"));
+        assert!(valid_version("1.2.3-rc.1"));
+        assert!(!valid_version("1.2"));
+        assert!(valid_date("2026-12-15"));
+        assert!(!valid_date("15-12-2026"));
+        assert_eq!(today().len(), 10);
+    }
+}

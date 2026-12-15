@@ -1,0 +1,260 @@
+//! Extracts state from Teams' own local log lines.
+//!
+//! # Patterns we rely on (new Teams, observed on a real machine, described neutrally)
+//!
+//! Each log line starts with an ISO-8601 timestamp, a thread id and a level in angle brackets,
+//! followed by a component name and a message. We only look at four kinds of messages and
+//! only extract a single word or number from each; the rest of the line is discarded at once.
+//!
+//! 1. **Presence**: a message from the cross-cloud user-data module that reports a received
+//!    *user presence action*. It contains the marker `UserPresenceAction:` followed by a small
+//!    record with an `availability: <Token>` field. `<Token>` is an availability word such as
+//!    `Available`, `Busy`, `Away`, `BusyIdle`, `DoNotDisturb` or `PresenceUnknown`.
+//! 2. **Call started**: a message from the call tracker of the form
+//!    `TeamsCallTracker: Call became active: <id> (total: <n>)`, where `<n>` is the number of
+//!    active calls.
+//! 3. **Call ended**: `TeamsCallTracker: Call ended: <id> (remaining: <n>)`.
+//! 4. **Microphone mute inside the call**: either a message containing
+//!    `NotifyCallMuteStateChanged` with a `muteState: true|false` field, or one containing
+//!    `reportMuteStateChange for callId:` with a `mute state:true|false` field.
+//!
+//! Call/meeting ids, URLs, names and every other part of a line are never stored.
+
+use super::presence::Presence;
+
+/// Lines longer than this are ignored (Teams writes some very long diagnostic lines; none of
+/// the lines we need comes close).
+pub const MAX_LINE_LEN: usize = 8 * 1024;
+
+/// One fact extracted from a log line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogEvent {
+    /// Teams reported this availability.
+    Availability(Presence),
+    /// A call became active; `active` calls are active now.
+    CallStarted { active: u32 },
+    /// A call ended; `remaining` calls are still active.
+    CallEnded { remaining: u32 },
+    /// Mute state inside the current call.
+    CallMuted(bool),
+}
+
+const PRESENCE_MARKER: &str = "UserPresenceAction:";
+const AVAILABILITY_FIELD: &str = "availability: ";
+const CALL_ACTIVE_MARKER: &str = "TeamsCallTracker: Call became active:";
+const CALL_ACTIVE_COUNT: &str = "(total: ";
+const CALL_ENDED_MARKER: &str = "TeamsCallTracker: Call ended:";
+const CALL_ENDED_COUNT: &str = "(remaining: ";
+const MUTE_MARKER_A: &str = "NotifyCallMuteStateChanged";
+const MUTE_FIELD_A: &str = "muteState: ";
+const MUTE_MARKER_B: &str = "reportMuteStateChange for callId:";
+const MUTE_FIELD_B: &str = "mute state:";
+
+/// Parses one log line. Returns `None` for every line that is not one of the known patterns.
+pub fn parse_line(line: &str) -> Option<LogEvent> {
+    if line.len() > MAX_LINE_LEN {
+        return None;
+    }
+    if let Some(pos) = line.find(PRESENCE_MARKER) {
+        let rest = &line[pos + PRESENCE_MARKER.len()..];
+        let token = word_after(rest, AVAILABILITY_FIELD)?;
+        return Presence::from_teams_token(token).map(LogEvent::Availability);
+    }
+    if let Some(pos) = line.find(CALL_ACTIVE_MARKER) {
+        let rest = &line[pos + CALL_ACTIVE_MARKER.len()..];
+        let active = number_after(rest, CALL_ACTIVE_COUNT).unwrap_or(1);
+        return Some(LogEvent::CallStarted { active });
+    }
+    if let Some(pos) = line.find(CALL_ENDED_MARKER) {
+        let rest = &line[pos + CALL_ENDED_MARKER.len()..];
+        let remaining = number_after(rest, CALL_ENDED_COUNT).unwrap_or(0);
+        return Some(LogEvent::CallEnded { remaining });
+    }
+    if let Some(pos) = line.find(MUTE_MARKER_A) {
+        let rest = &line[pos + MUTE_MARKER_A.len()..];
+        if let Some(b) = bool_after(rest, MUTE_FIELD_A) {
+            return Some(LogEvent::CallMuted(b));
+        }
+    }
+    if let Some(pos) = line.find(MUTE_MARKER_B) {
+        let rest = &line[pos + MUTE_MARKER_B.len()..];
+        if let Some(b) = bool_after(rest, MUTE_FIELD_B) {
+            return Some(LogEvent::CallMuted(b));
+        }
+    }
+    None
+}
+
+/// Returns the ASCII-alphabetic word directly after `field` in `s`.
+fn word_after<'a>(s: &'a str, field: &str) -> Option<&'a str> {
+    let start = s.find(field)? + field.len();
+    let rest = &s[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_alphabetic())
+        .unwrap_or(rest.len());
+    if end == 0 || end > 40 {
+        return None;
+    }
+    Some(&rest[..end])
+}
+
+fn number_after(s: &str, field: &str) -> Option<u32> {
+    let start = s.find(field)? + field.len();
+    let rest = &s[start..];
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 || end > 4 {
+        return None;
+    }
+    rest[..end].parse().ok()
+}
+
+fn bool_after(s: &str, field: &str) -> Option<bool> {
+    let start = s.find(field)? + field.len();
+    let rest = s[start..].trim_start();
+    if rest.starts_with("true") {
+        Some(true)
+    } else if rest.starts_with("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// State folded from a stream of log events. Holds only derived values.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LogState {
+    /// Last availability Teams reported, if any.
+    pub availability: Option<Presence>,
+    /// Number of active calls according to the log.
+    pub active_calls: u32,
+    /// Last mute state inside a call, if reported since the call started.
+    pub call_muted: Option<bool>,
+}
+
+impl LogState {
+    /// Applies one event.
+    pub fn apply(&mut self, ev: LogEvent) {
+        match ev {
+            LogEvent::Availability(p) => self.availability = Some(p),
+            LogEvent::CallStarted { active } => {
+                if self.active_calls == 0 {
+                    // A new call starts unmuted until Teams says otherwise.
+                    self.call_muted = None;
+                }
+                self.active_calls = active.max(1);
+            }
+            LogEvent::CallEnded { remaining } => {
+                self.active_calls = remaining;
+                if remaining == 0 {
+                    self.call_muted = None;
+                }
+            }
+            LogEvent::CallMuted(m) => {
+                if self.active_calls > 0 {
+                    self.call_muted = Some(m);
+                }
+            }
+        }
+    }
+
+    /// Forgets call state, e.g. when Teams stopped or the audio evidence says the call is over
+    /// although the end line was missed.
+    pub fn clear_call(&mut self) {
+        self.active_calls = 0;
+        self.call_muted = None;
+    }
+
+    /// True when the log says a call is active.
+    pub fn in_call(&self) -> bool {
+        self.active_calls > 0
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod fixtures {
+    //! Synthetic log lines. They only mimic the structure of real lines; every id, URL and
+    //! value here is made up.
+
+    pub const PRESENCE_AVAILABLE: &str = "2030-01-02T09:00:00.000001+01:00 0x00001111 <INFO> native_modules::UserDataCrossCloudModule: Received Action: UserPresenceAction: {cloud_context: https://example.invalid, availability: Available}";
+    pub const PRESENCE_BUSY: &str = "2030-01-02T09:05:00.000001+01:00 0x00001111 <INFO> native_modules::UserDataCrossCloudModule: Received Action: UserPresenceAction: {cloud_context: https://example.invalid, availability: Busy}";
+    pub const PRESENCE_AWAY_IDLE: &str = "2030-01-02T09:06:00.000001+01:00 0x00001111 <INFO> native_modules::UserDataCrossCloudModule: Received Action: UserPresenceAction: {cloud_context: https://example.invalid, availability: AvailableIdle}";
+    pub const GLOBAL_STATE_NOISE: &str = "2030-01-02T09:00:00.000001+01:00 0x00001111 <INFO> native_modules::UserDataCrossCloudModule: BroadcastGlobalState: New Global State Event: { availability: Busy, unread notification count: 3 }";
+    pub const CALL_ACTIVE: &str = "2030-01-02T10:00:00.000001+01:00 0x00002222 <INFO> TeamsCallTracker: Call became active: 00000000-1111-2222-3333-444444444444 (total: 1)";
+    pub const CALL_ENDED: &str = "2030-01-02T10:30:00.000001+01:00 0x00002222 <INFO> TeamsCallTracker: Call ended: 00000000-1111-2222-3333-444444444444 (remaining: 0)";
+    pub const MUTE_TRUE_A: &str = "2030-01-02T10:01:00.000001+01:00 0x00002222 <DBG>  CallInfo: NotifyCallMuteStateChanged causeId: 00000000-aaaa-bbbb-cccc-dddddddddddd, muteState: true";
+    pub const MUTE_FALSE_B: &str = "2030-01-02T10:02:00.000001+01:00 0x00002222 <INFO> HfpVoipCallCoordinatorImpl: reportMuteStateChange for callId: 00000000-aaaa-bbbb-cccc-dddddddddddd mute state:false";
+    pub const MUTE_NOISE: &str = "2030-01-02T10:02:00.000001+01:00 0x00002222 <INFO> HfpVoipCallCoordinatorImpl: NotifyCallMuteStateChanged callId: 00000000-aaaa-bbbb-cccc-ddddddddddddmore";
+    pub const UNRELATED: &str =
+        "2030-01-02T10:02:00.000001+01:00 0x00002222 <INFO> Window: something unrelated happened";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fixtures::*;
+    use super::*;
+
+    #[test]
+    fn parses_presence() {
+        assert_eq!(
+            parse_line(PRESENCE_AVAILABLE),
+            Some(LogEvent::Availability(Presence::Available))
+        );
+        assert_eq!(
+            parse_line(PRESENCE_BUSY),
+            Some(LogEvent::Availability(Presence::Busy))
+        );
+        assert_eq!(
+            parse_line(PRESENCE_AWAY_IDLE),
+            Some(LogEvent::Availability(Presence::Away))
+        );
+    }
+
+    #[test]
+    fn ignores_noise() {
+        assert_eq!(parse_line(GLOBAL_STATE_NOISE), None);
+        assert_eq!(parse_line(UNRELATED), None);
+        assert_eq!(parse_line(MUTE_NOISE), None);
+        assert_eq!(parse_line(""), None);
+        let long = "x".repeat(MAX_LINE_LEN + 1) + PRESENCE_BUSY;
+        assert_eq!(parse_line(&long), None);
+    }
+
+    #[test]
+    fn ignores_unknown_token() {
+        let l = PRESENCE_BUSY.replace("Busy", "SomethingNew");
+        assert_eq!(parse_line(&l), None);
+    }
+
+    #[test]
+    fn parses_calls_and_mute() {
+        assert_eq!(
+            parse_line(CALL_ACTIVE),
+            Some(LogEvent::CallStarted { active: 1 })
+        );
+        assert_eq!(
+            parse_line(CALL_ENDED),
+            Some(LogEvent::CallEnded { remaining: 0 })
+        );
+        assert_eq!(parse_line(MUTE_TRUE_A), Some(LogEvent::CallMuted(true)));
+        assert_eq!(parse_line(MUTE_FALSE_B), Some(LogEvent::CallMuted(false)));
+    }
+
+    #[test]
+    fn folds_state() {
+        let mut s = LogState::default();
+        for l in [PRESENCE_AVAILABLE, CALL_ACTIVE, MUTE_TRUE_A, PRESENCE_BUSY] {
+            s.apply(parse_line(l).unwrap());
+        }
+        assert!(s.in_call());
+        assert_eq!(s.call_muted, Some(true));
+        assert_eq!(s.availability, Some(Presence::Busy));
+        s.apply(parse_line(CALL_ENDED).unwrap());
+        assert!(!s.in_call());
+        assert_eq!(s.call_muted, None);
+        // Mute outside a call is ignored.
+        s.apply(parse_line(MUTE_TRUE_A).unwrap());
+        assert_eq!(s.call_muted, None);
+    }
+}

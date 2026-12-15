@@ -1,0 +1,188 @@
+//! [`Platform`] implementation for Windows. Lives on the engine thread (COM MTA).
+//!
+//! Every source is read with standard-user rights. When one fails (for example access denied
+//! by a policy), the signal becomes `unknown` and the feature is listed as limited in the UI;
+//! the app never asks for elevation.
+
+use std::collections::{BTreeMap, HashSet};
+
+use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
+use teams_ha_link::core::signals::{RawInputs, Tri};
+use teams_ha_link::core::toast::ToastContent;
+use tokio::sync::mpsc::UnboundedSender;
+use zeroize::Zeroizing;
+
+use super::audio::Audio;
+use super::uia::Uia;
+use super::{consent, dpapi, network, process, toast};
+
+pub struct WinPlatform {
+    audio: Option<Audio>,
+    uia: Option<Uia>,
+    teams_pids: HashSet<u32>,
+    ui_muted: Option<bool>,
+    limits: BTreeMap<u8, (Feature, LimitReason)>,
+}
+
+fn slot(f: Feature) -> u8 {
+    f as u8
+}
+
+impl WinPlatform {
+    pub fn new(tx: UnboundedSender<PlatformEvent>) -> Self {
+        let mut p = Self {
+            audio: None,
+            uia: None,
+            teams_pids: HashSet::new(),
+            ui_muted: None,
+            limits: BTreeMap::new(),
+        };
+        match Audio::new(tx) {
+            Ok(a) => p.audio = Some(a),
+            Err(e) => p.limit(Feature::AudioSessions, &e),
+        }
+        match Uia::new() {
+            Ok(u) => p.uia = Some(u),
+            Err(e) => p.limit(Feature::UiAutomation, &e),
+        }
+        p
+    }
+
+    pub fn limit(&mut self, f: Feature, e: &PlatformError) {
+        if !self.limits.contains_key(&slot(f)) {
+            tracing::warn!(feature = f.name(), error = %e, "feature limited");
+        }
+        self.limits.insert(slot(f), (f, e.reason()));
+    }
+
+    pub fn ok(&mut self, f: Feature) {
+        if self.limits.remove(&slot(f)).is_some() {
+            tracing::info!(feature = f.name(), "feature available again");
+        }
+    }
+
+    fn consent(&mut self, cap: &str) -> (Tri, Tri) {
+        match consent::usage(cap) {
+            Ok(u) => {
+                self.ok(Feature::PrivacyRegistry);
+                (Tri::from_bool(u.any), Tri::from_bool(u.teams))
+            }
+            Err(e) if consent::is_not_found(&e) => (Tri::Off, Tri::Off),
+            Err(e) => {
+                self.limit(Feature::PrivacyRegistry, &e);
+                (Tri::Unknown, Tri::Unknown)
+            }
+        }
+    }
+}
+
+impl Platform for WinPlatform {
+    fn sample(&mut self, full: bool) -> RawInputs {
+        let mut raw = RawInputs::default();
+        match process::scan() {
+            Ok(p) => {
+                self.ok(Feature::ProcessList);
+                raw.teams_running = Tri::from_bool(p.running());
+                self.teams_pids = p.tree;
+            }
+            Err(e) => {
+                self.limit(Feature::ProcessList, &e);
+                self.teams_pids.clear();
+            }
+        }
+        let (mic_any, _) = self.consent("microphone");
+        let (cam_any, cam_teams) = self.consent("webcam");
+        raw.mic_in_use = mic_any;
+        raw.camera_in_use = cam_any;
+        raw.teams_camera_in_use = cam_teams;
+
+        let mut audio_err = None;
+        let mut mic_err = None;
+        if let Some(a) = self.audio.as_mut() {
+            if full && let Err(e) = a.ensure_endpoint() {
+                mic_err = Some(e);
+            }
+            if self.teams_pids.is_empty() {
+                raw.teams_capture_active = Tri::Off;
+                raw.teams_render_active = Tri::Off;
+            } else {
+                let (cap, ren) = a.teams_sessions(&self.teams_pids);
+                match (cap, ren) {
+                    (Ok(c), Ok(r)) => {
+                        raw.teams_capture_active = Tri::from_bool(c);
+                        raw.teams_render_active = Tri::from_bool(r);
+                    }
+                    (Err(e), _) | (_, Err(e)) => audio_err = Some(e),
+                }
+            }
+            match a.system_mic_muted() {
+                Ok(m) => raw.system_mic_muted = Tri::from_bool(m),
+                Err(e) => mic_err = Some(e),
+            }
+        }
+        match audio_err {
+            Some(e) => self.limit(Feature::AudioSessions, &e),
+            None if self.audio.is_some() => self.ok(Feature::AudioSessions),
+            None => {}
+        }
+        match mic_err {
+            Some(e) => self.limit(Feature::SystemMic, &e),
+            None if self.audio.is_some() => self.ok(Feature::SystemMic),
+            None => {}
+        }
+
+        if raw.teams_capture_active != Tri::On {
+            self.ui_muted = None;
+        } else if full && let Some(u) = self.uia.as_ref() {
+            match u.teams_muted(&self.teams_pids) {
+                Ok(m) => {
+                    self.ui_muted = m;
+                    self.ok(Feature::UiAutomation);
+                }
+                Err(e) => {
+                    self.ui_muted = None;
+                    self.limit(Feature::UiAutomation, &e);
+                }
+            }
+        }
+        raw.teams_ui_muted = self.ui_muted;
+        raw
+    }
+
+    fn set_system_mic_muted(&mut self, muted: bool) -> Result<(), PlatformError> {
+        let Some(a) = self.audio.as_mut() else {
+            return Err(PlatformError::Other("audio not available".into()));
+        };
+        let r = a.set_system_mic_muted(muted);
+        if let Err(e) = &r {
+            self.limit(Feature::SystemMic, e);
+        }
+        r
+    }
+
+    fn gateway_macs(&mut self) -> Result<Vec<String>, PlatformError> {
+        let r = network::gateway_macs();
+        match &r {
+            Ok(_) => self.ok(Feature::NetworkInfo),
+            Err(e) => self.limit(Feature::NetworkInfo, e),
+        }
+        r
+    }
+
+    fn show_toast(&mut self, content: &ToastContent) -> Result<(), PlatformError> {
+        let r = toast::show(content);
+        match &r {
+            Ok(()) => self.ok(Feature::Toasts),
+            Err(e) => self.limit(Feature::Toasts, e),
+        }
+        r
+    }
+
+    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+        dpapi::unprotect(blob)
+    }
+
+    fn limitations(&self) -> Vec<(Feature, LimitReason)> {
+        self.limits.values().cloned().collect()
+    }
+}

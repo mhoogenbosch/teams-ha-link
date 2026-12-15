@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Tray glyph, pixel-tuned for 16/20/24/32 px. STATUS colour is replaced per state by the render script. -->
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#19C3A8"/>
+      <stop offset="1" stop-color="#0B5C8C"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="30" height="30" rx="8" fill="url(#bg)"/>
+  <rect x="5" y="6" width="22" height="16" rx="5" fill="#FFFFFF"/>
+  <path fill="#FFFFFF" d="M9 20v6l7-6z"/>
+  <rect x="12" y="13" width="8" height="2" fill="#0F7F95"/>
+  <circle cx="11.5" cy="14" r="3" fill="#0F7F95"/>
+  <circle cx="20.5" cy="14" r="3" fill="#0F7F95"/>
+  <g id="status">
+    <circle cx="25" cy="25" r="6.5" fill="#FFFFFF"/>
+    <circle cx="25" cy="25" r="5" fill="STATUS"/>
+  </g>
+</svg>

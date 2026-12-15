@@ -1,0 +1,34 @@
+name: Bug report / Fout melden
+description: Something does not work as described in the manual.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please do **not** paste Teams log lines or anything with names, e-mail addresses or meeting titles.
+        Security problems: use "Report a vulnerability" on the Security tab instead.
+        Nederlands mag ook. Plak **geen** Teams-logregels of iets met namen of vergadertitels.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened? / Wat gebeurde er?
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect? / Wat verwachtte je?
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics / Diagnose
+      description: About tab → "Copy diagnostics". It contains no passwords or host names.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: ha
+    attributes:
+      label: Home Assistant and broker version / Versie van Home Assistant en broker

@@ -1,0 +1,370 @@
+<p align="center"><img src="../assets/logo/logo.png" alt="Teams HA Link" width="360"></p>
+
+# Teams HA Link — handleiding
+
+Teams HA Link is een kleine app die rechtsonder in het systeemvak naast de klok staat. De
+app laat in Home Assistant zien wat je in Microsoft Teams doet: zit je in een vergadering,
+staat je microfoon uit, is je camera aan? Daar kun je automatiseringen op bouwen. Denk aan
+een rode lamp bij de deur van je werkkamer zolang je vergadert, of muziek die vanzelf
+pauzeert als er een gesprek begint.
+
+Je hoeft geen programmeur te zijn. Deze handleiding neemt je stap voor stap mee.
+
+## Inhoud
+
+1. [Wat heb je nodig?](#1-wat-heb-je-nodig)
+2. [Geen beheerdersrechten nodig](#2-geen-beheerdersrechten-nodig)
+3. [Installeren](#3-installeren)
+4. [Home Assistant klaarzetten](#4-home-assistant-klaarzetten)
+5. [De eerste verbinding](#5-de-eerste-verbinding)
+6. [Alleen thuis: het thuisnetwerk](#6-alleen-thuis-het-thuisnetwerk)
+7. [Wat zie je in Home Assistant?](#7-wat-zie-je-in-home-assistant)
+8. [Vergaderstatistieken](#8-vergaderstatistieken)
+9. [Voorbeeldautomatiseringen](#9-voorbeeldautomatiseringen)
+10. [Het venster en het pictogram](#10-het-venster-en-het-pictogram)
+11. [Problemen oplossen](#11-problemen-oplossen)
+12. [De app verwijderen](#12-de-app-verwijderen)
+13. [Privacy](#13-privacy)
+
+## 1. Wat heb je nodig?
+
+- Windows 10 (22H2) of Windows 11. Dat mag een gewone pc zijn (x64) of een ARM-pc, zoals
+  een Surface met een Snapdragon-chip.
+- De nieuwe Microsoft Teams, dus niet "Teams klassiek".
+- Home Assistant met een MQTT-broker. De makkelijkste route is de app (add-on) **Mosquitto
+  broker** samen met de integratie **MQTT**.
+- Een pc die de broker kan bereiken: op hetzelfde thuisnetwerk, of via een VPN.
+
+## 2. Geen beheerdersrechten nodig
+
+Teams HA Link werkt helemaal als **gewone gebruiker**. De app vraagt nooit om
+beheerdersrechten en je krijgt dus ook nooit het Windows-venster "Wilt u toestaan dat deze
+app wijzigingen aanbrengt?" te zien. Daarmee is de app geschikt voor een laptop van de zaak
+waarop je geen beheerder bent.
+
+Concreet:
+
+- Alles wat de app bewaart, staat in je eigen gebruikersmap
+  (`%LOCALAPPDATA%\TeamsHaLink\`) en in jouw deel van het register (`HKCU`).
+- Er komt geen service, geen geplande taak, geen stuurprogramma en geen firewallregel bij.
+  De app opent ook geen poort waar anderen mee kunnen verbinden: hij maakt alleen zelf
+  een uitgaande verbinding met je MQTT-broker.
+- Elke functie gebruikt onderdelen van Windows die iedere gebruiker mag gebruiken:
+
+| Functie | Zo werkt het zonder beheerdersrechten |
+|---|---|
+| Teams-status lezen | Leest de logbestanden van Teams in je eigen gebruikersmap, alleen lezen |
+| Microfoon/camera in gebruik | Leest je eigen privacy-instellingen in `HKCU`, dezelfde plek waar Windows het privacy-icoontje op baseert |
+| Windows-microfoon dempen | De gewone volumeregeling van je eigen audioapparaat, net als de volumeschuif |
+| Dempknop in Teams | UI Automation van Windows (de toegankelijkheidslaag die ook schermlezers gebruiken) op je eigen Teams-venster |
+| Meldingen | Gewone Windows-meldingen, via een snelkoppeling in je eigen Startmenu |
+| Starten met Windows | Een waarde in je eigen `HKCU\...\Run`, net als bij "Opstart-apps" |
+| Thuisnetwerk herkennen | Leest het adres van de router uit de netwerktabel; dat mag iedere gebruiker |
+| Wachtwoord bewaren | Windows DPAPI voor jouw eigen account |
+
+Weigert Windows toch iets, bijvoorbeeld door een bedrijfsbeleid? Dan werkt de app door met
+wat wel kan en zie je op het tabblad Status een blok **Beperkte functies**. Om meer rechten
+vraagt de app nooit.
+
+## 3. Installeren
+
+Er is geen installatieprogramma: de app is één bestand.
+
+1. Download het juiste bestand van de pagina Releases:
+   - `teams-ha-link-x64.exe` voor de meeste pc's (Intel of AMD);
+   - `teams-ha-link-arm64.exe` voor ARM-pc's (Snapdragon).
+
+   Weet je het niet zeker? Kijk bij **Instellingen → Systeem → Info**. Bij "Systeemtype"
+   staat "x64" of "ARM".
+2. Wil je zeker weten dat het bestand niet onderweg is veranderd? Naast elke exe staat
+   een `.sha256`-bestand. In PowerShell:
+   `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256`. De uitkomst moet gelijk zijn
+   aan wat in het `.sha256`-bestand staat.
+3. Zet de exe in een eigen map, bijvoorbeeld `%LOCALAPPDATA%\Programs\TeamsHaLink\`
+   (typ dat in de adresbalk van Verkenner en maak de map aan als hij nog niet bestaat).
+4. Dubbelklik op de exe. Mogelijk toont Windows een blauw venster "Uw pc is beveiligd"
+   (SmartScreen), omdat de eerste versies nog geen digitale handtekening hebben. Klik op
+   **Meer informatie → Toch uitvoeren**. Op een laptop van de zaak kan IT niet-ondertekende
+   programma's blokkeren. Vraag het dan na, of wacht op een ondertekende versie.
+
+Bij de eerste start zet de app een snelkoppeling "Teams HA Link" in je Startmenu. Die heeft
+Windows nodig voor de meldingen. Het pictogram verschijnt in het systeemvak; zie je het
+niet, klik dan op het pijltje naast de klok.
+
+## 4. Home Assistant klaarzetten
+
+Gebruik je MQTT al in Home Assistant? Sla dit hoofdstuk dan over.
+
+1. Ga in Home Assistant naar **Instellingen → Apps** (of **Add-ons**), installeer
+   **Mosquitto broker** en start hem.
+2. Ga naar **Instellingen → Apparaten & diensten**. Meestal vindt Home Assistant MQTT
+   zelf; klik dan op **Configureren**. Zo niet, voeg de integratie **MQTT** toe.
+3. Maak een aparte gebruiker voor de app aan via **Instellingen → Personen → Gebruikers →
+   Gebruiker toevoegen**, bijvoorbeeld `teamshalink`, met een sterk wachtwoord. Mosquitto
+   accepteert Home Assistant-gebruikers.
+
+## 5. De eerste verbinding
+
+1. Klik op het pictogram om het venster te openen en ga naar **Instellingen**.
+2. Vul onder **MQTT-broker** in:
+   - **Host**: het adres van je Home Assistant of broker, bijvoorbeeld
+     `homeassistant.local` of `192.168.1.10`. Alleen de naam of het adres, dus zonder
+     `mqtt://` en zonder poort.
+   - **Poort**: `1883` voor een gewone verbinding, `8883` voor TLS.
+   - **Verbinding**: TCP, TLS, WebSocket (WS) of beveiligde WebSocket (WSS). Thuis is TCP
+     meestal prima.
+   - **Gebruikersnaam** en **Wachtwoord**: de gebruiker uit hoofdstuk 4.
+3. Opslaan gaat vanzelf. Klopt een veld niet, dan wordt het rood en staat erbij wat er mis
+   is.
+4. Op het tabblad **Status** springt MQTT op "verbonden". In Home Assistant verschijnt bij
+   de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)".
+
+Over veiligheid:
+
+- Je wachtwoord wordt versleuteld bewaard met Windows DPAPI, alleen te openen door jouw
+  Windows-account. Het komt nooit in een logbestand of in de diagnose.
+- Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
+  certificaten die Windows vertrouwt. Heeft je broker een eigen certificaatautoriteit?
+  Kies dan het CA-bestand bij **Extra CA-certificaat**.
+- **Zelfondertekend certificaat toestaan** versleutelt de verbinding wel, maar controleert
+  niet met wie je praat. Zet het alleen aan als je dat risico snapt; de app waarschuwt je
+  ook.
+- Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
+  je een waarschuwing. Gebruik in dat geval TLS.
+
+**Discovery-prefix** laat je op `homeassistant` staan, tenzij je dat in Home Assistant hebt
+veranderd. **Apparaat-id** is de naam in de topics en entiteit-ID's; standaard is dat de
+naam van je pc.
+
+## 6. Alleen thuis: het thuisnetwerk
+
+Op een laptop wil je waarschijnlijk alleen thuis gegevens versturen. Daarvoor voeg je bij
+**Thuisnetwerk** het MAC-adres van je router toe:
+
+1. Zorg dat je thuis bent en op je eigen netwerk zit.
+2. Klik op **Huidig netwerk gebruiken**. Het MAC-adres van je router komt in de lijst.
+
+Vanaf dan maakt de app alleen verbinding als een van deze routers je huidige router (de
+"standaardgateway") is. Op kantoor of op een ander netwerk pauzeert de app, en in Home
+Assistant staan de entiteiten dan op niet beschikbaar. Een VPN of dockingstation zit niet
+in de weg: het is genoeg als één van de routers klopt. Is de lijst leeg, dan maakt de app
+altijd verbinding.
+
+De vergaderstatistieken tellen gewoon door terwijl de app gepauzeerd is (zie hoofdstuk 8).
+
+## 7. Wat zie je in Home Assistant?
+
+Alle entiteiten horen bij het apparaat "Teams HA Link (pc-naam)". De entiteit-ID's beginnen
+met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg je bijvoorbeeld
+`binary_sensor.teamshalink_laptop_1234_in_meeting`. De namen in Home Assistant zijn Engels.
+
+| Entiteit | Soort | Betekenis |
+|---|---|---|
+| Teams running | binaire sensor | Teams is geopend |
+| Presence | sensor | Je Teams-status: `available` (beschikbaar), `busy` (bezet), `do_not_disturb` (niet storen), `away` (afwezig), `be_right_back` (ben zo terug), `in_a_meeting`, `in_a_call`, `presenting`, `offline`, of onbekend |
+| In meeting | binaire sensor | Je zit in een Teams-vergadering of -gesprek |
+| Teams microphone muted | binaire sensor | Gedempt in de Teams-vergadering; onbekend buiten een vergadering |
+| Video on | binaire sensor | Je camera staat aan in de vergadering |
+| Microphone in use | binaire sensor | Een app gebruikt de microfoon |
+| Camera in use | binaire sensor | Een app gebruikt de camera |
+| Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
+| System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
+| Toast | melding (notify) | Laat een Windows-melding op de pc zien |
+| Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |
+| Meetings today / this week / last week / total | sensor | Aantal vergaderingen |
+
+Stopt de app, slaapt de pc of valt de verbinding weg, dan gaan alle entiteiten naar **niet
+beschikbaar**. Dat is bewust: Home Assistant moet geen oude "in vergadering" blijven tonen.
+
+Verder zet de app een klein, blijvend (retained) bericht op het topic
+`teamshalink/<apparaat-id>/info`, met de versie, de architectuur en de lijst met functies.
+Daar staan geen persoonlijke gegevens in. Het is bedoeld voor hulpmiddelen die de app
+willen vinden.
+
+## 8. Vergaderstatistieken
+
+De app telt je vergadertijd **zelf, op de pc**. Dat gaat ook door als er geen verbinding met
+Home Assistant is, bijvoorbeeld op kantoor of als de broker plat ligt. Zodra de verbinding
+terug is, staan de juiste getallen weer in Home Assistant.
+
+- Een vergadering telt mee vanaf 60 seconden. Kortere gesprekken tellen alleen in minuten.
+- Loopt een vergadering over middernacht heen, dan wordt de tijd over beide dagen verdeeld.
+- Een week loopt van maandag tot en met zondag.
+- De klok verzetten of de overgang naar zomer- of wintertijd verandert niets aan de
+  getallen.
+- De geschiedenis van de laatste 400 dagen staat in `%LOCALAPPDATA%\TeamsHaLink\stats.json`.
+- **Meeting minutes today** heeft een attribuut `history` met de laatste 14 dagen.
+- Getallen gaan alleen omlaag bij een nieuwe dag of week, of als je bij Instellingen op
+  **Statistieken wissen** klikt (na bevestiging).
+
+Voor grafieken en de statistieken van Home Assistant gebruik je **Meeting minutes total** en
+**Meetings total**. Die gaan alleen omhoog en halen een periode zonder verbinding netjes in.
+Wil je een maand- of jaartotaal, koppel ze dan aan een `utility_meter`-helper. "Gisteren" en
+"vorige week" zijn overzichten en krijgen bewust geen langetermijnstatistiek.
+
+## 9. Voorbeeldautomatiseringen
+
+Vervang `laptop_1234` door je eigen apparaat-id. Je plakt de voorbeelden in Home Assistant
+via **Instellingen → Automatiseringen → Nieuwe automatisering → ⋮ → Bewerken in YAML**.
+
+### Rode lamp bij de deur zolang je vergadert
+
+```yaml
+alias: Lamp werkkamer rood tijdens Teams-vergadering
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
+actions:
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+            state: "on"
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: light.deur_werkkamer
+            data:
+              rgb_color: [255, 0, 0]
+              brightness_pct: 80
+    default:
+      - action: light.turn_off
+        target:
+          entity_id: light.deur_werkkamer
+```
+
+### Muziek op pauze als een vergadering begint
+
+```yaml
+alias: Muziek pauzeren bij Teams-vergadering
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+    from: "off"
+    to: "on"
+actions:
+  - action: media_player.media_pause
+    target:
+      entity_id: media_player.werkkamer
+```
+
+### Microfoon dempen met een knop
+
+```yaml
+alias: Bureauknop dempt de microfoon van de pc
+triggers:
+  - trigger: state
+    entity_id: event.bureauknop
+    not_from: [unavailable, unknown]
+actions:
+  - action: switch.turn_on
+    target:
+      entity_id: switch.teamshalink_laptop_1234_system_mic_muted
+```
+
+### Een melding naar de pc sturen
+
+```yaml
+action: notify.send_message
+target:
+  entity_id: notify.teamshalink_laptop_1234_toast
+data:
+  message: "De wasmachine is klaar."
+```
+
+Wil je er ook een titel bij? Stuur dan JSON naar het topic voor meldingen:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: teamshalink/laptop_1234/toast/send
+  payload: '{"title": "Voordeur", "message": "Er staat iemand voor de deur."}'
+```
+
+De tekst verschijnt als platte tekst. De app opent nooit links of bestanden uit een melding.
+
+## 10. Het venster en het pictogram
+
+Aan het pictogram zie je in één oogopslag hoe het ervoor staat:
+
+| Pictogram | Betekenis |
+|---|---|
+| zonder stip | Niets bijzonders |
+| rode stip | In een vergadering |
+| oranje stip | In een vergadering en gedempt |
+| grijs | Geen verbinding met MQTT |
+
+Met de linkermuisknop open je het venster. Met de rechtermuisknop krijg je het menu:
+**Openen**, **Verbinden/Verbinding verbreken**, **Starten met Windows** en **Afsluiten**.
+Sluit je het venster, dan verdwijnt alleen het venster; de app blijft draaien. Met
+**Afsluiten** stop je hem echt.
+
+Het venster heeft drie tabbladen:
+
+- **Status**: alle signalen, de MQTT-verbinding, het thuisnetwerk en je vergadertijd.
+- **Instellingen**: alles uit hoofdstuk 5 en 6, plus starten met Windows, thema en taal.
+- **Over**: versie, architectuur, licentie, links naar deze handleiding, **Logmap openen**
+  en **Diagnose kopiëren** (zonder wachtwoorden; handig als je een probleem meldt).
+
+## 11. Problemen oplossen
+
+**MQTT blijft op "niet verbonden" of "verbinden…" staan.**
+Controleer host, poort en verbinding. Horen poort en verbinding bij elkaar (1883 met TCP,
+8883 met TLS)? Kloppen gebruikersnaam en wachtwoord? In het logbestand (Over → **Logmap
+openen**) staat wat er misging.
+
+**Er staat "gepauzeerd (niet op het thuisnetwerk)".**
+Je huidige router staat niet in de lijst bij Thuisnetwerk. Klik thuis op **Huidig netwerk
+gebruiken**, of maak de lijst leeg.
+
+**Aanwezigheid blijft "onbekend".**
+De app leest de logbestanden van Teams. Start Teams en zet je status één keer om; dan
+verschijnt hij. Alleen de nieuwe Teams wordt ondersteund.
+
+**"Teams microphone muted" blijft onbekend tijdens een vergadering.**
+De app zoekt de dempknop in het vergadervenster van Teams. Verandert Teams dat scherm, dan
+kan dit even niet werken. "In meeting" en de andere signalen werken gewoon door.
+
+**Er verschijnen geen meldingen.**
+Kijk in Windows bij **Instellingen → Systeem → Meldingen**: meldingen moeten aan staan, ook
+voor "Teams HA Link". In de focusmodus ("Niet storen") houdt Windows meldingen tegen. De
+snelkoppeling in het Startmenu moet bestaan; de app maakt hem bij elke start opnieuw aan.
+
+**Er staat iets bij "Beperkte functies".**
+Windows heeft een functie geweigerd, vaak door een bedrijfsbeleid. De rest werkt door. De
+app vraagt nooit om beheerdersrechten om dit op te lossen.
+
+**De entiteiten in Home Assistant staan op "niet beschikbaar".**
+Dat klopt zolang de app niet draait, de pc slaapt of je niet op je thuisnetwerk zit. Na een
+herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
+
+## 12. De app verwijderen
+
+1. Ga in het venster naar **Instellingen → App-gegevens verwijderen** en bevestig. Je
+   instellingen, statistieken, logbestanden, de autostart en de snelkoppeling in het
+   Startmenu verdwijnen, en de app sluit af.
+2. Verwijder de exe.
+3. Verwijder in Home Assistant het apparaat "Teams HA Link (pc-naam)" bij de
+   MQTT-integratie, als het er nog staat.
+
+Liever met de hand? Sluit de app af, zet **Starten met Windows** uit, en verwijder de exe en
+de map `%LOCALAPPDATA%\TeamsHaLink\`.
+
+## 13. Privacy
+
+- De app leest de logbestanden van Teams alleen om je status, gesprekken en demping te
+  bepalen. Alleen die status blijft bewaard. Logregels, chatberichten, namen en titels van
+  vergaderingen worden nooit opgeslagen of verstuurd.
+- De app praat nooit met Microsoft en heeft je Teams-login niet nodig.
+- Gegevens gaan alleen naar de MQTT-broker die je zelf instelt.
+- De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
+  wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
+- In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.
+
+---
+
+Teams HA Link is niet verbonden aan, goedgekeurd door of gesponsord door Microsoft.
+"Microsoft Teams" is een handelsmerk van Microsoft Corporation.

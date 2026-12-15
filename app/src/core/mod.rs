@@ -1,0 +1,41 @@
+//! Platform-independent logic.
+
+pub mod backoff;
+pub mod commands;
+pub mod debounce;
+pub mod discovery;
+pub mod engine;
+pub mod files;
+pub mod i18n;
+pub mod ico;
+pub mod logging;
+pub mod logparse;
+pub mod logtail;
+pub mod mqtt;
+pub mod netgate;
+pub mod presence;
+pub mod settings;
+pub mod signals;
+pub mod stats;
+pub mod tls;
+pub mod toast;
+
+/// Application version, from Cargo.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Fixed repository URL (the only web address the app ever opens, together with the manuals).
+pub const REPO_URL: &str = "https://github.com/mhoogenbosch/teams-ha-link";
+/// Fixed manual URLs.
+pub const MANUAL_URL_EN: &str =
+    "https://github.com/mhoogenbosch/teams-ha-link/blob/main/docs/manual.en.md";
+/// Fixed Dutch manual URL.
+pub const MANUAL_URL_NL: &str =
+    "https://github.com/mhoogenbosch/teams-ha-link/blob/main/docs/handleiding.nl.md";
+
+/// Target architecture name, used as `hw_version` in Home Assistant.
+pub fn arch_name() -> &'static str {
+    match std::env::consts::ARCH {
+        "x86_64" => "x64",
+        "aarch64" => "ARM64",
+        other => other,
+    }
+}

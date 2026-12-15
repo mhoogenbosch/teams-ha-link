@@ -1,0 +1,44 @@
+<p align="center"><img src="assets/logo/logo.png" alt="Teams HA Link" width="420"></p>
+
+# Teams HA Link
+
+A small Windows tray app that shows your Microsoft Teams status in Home Assistant.
+
+It reads Teams' own local log files plus a few Windows signals and publishes them to
+Home Assistant over MQTT, using MQTT Discovery. The entities appear in Home Assistant
+by themselves: presence, in a meeting, Teams microphone muted, camera on, microphone and
+camera in use, session locked, and meeting statistics. You can also mute the Windows
+microphone and send a notification to the PC from Home Assistant.
+
+- One portable `.exe` per architecture (x64 and ARM64). Windows 10 22H2 and Windows 11.
+- **No admin rights needed, ever.** Everything stays under your own user account.
+- No cloud, no Microsoft account access, no message content. Only the derived state
+  leaves the PC, and only to your own MQTT broker.
+- 100% Rust, MIT licence.
+
+Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/handleiding.nl.md).
+
+Changes: [CHANGELOG.md](CHANGELOG.md). Security: [SECURITY.md](SECURITY.md).
+Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Nederlands
+
+Teams HA Link is een kleine Windows-app in het systeemvak die je Microsoft Teams-status
+naar Home Assistant stuurt. De app leest de eigen logbestanden van Teams en een paar
+Windows-signalen, en publiceert die via MQTT. In Home Assistant verschijnen de entiteiten
+vanzelf: aanwezigheid, in een vergadering, microfoon gedempt in Teams, camera aan, en
+statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de Windows-microfoon
+dempen en een melding op de pc laten verschijnen.
+
+Je hebt **geen beheerdersrechten** nodig. Alles blijft onder je eigen gebruikersaccount,
+en er gaat niets naar de cloud: alleen de status, en alleen naar je eigen MQTT-broker.
+
+Lees de [handleiding](docs/handleiding.nl.md) om te beginnen.
+
+---
+
+Teams HA Link is not affiliated with, endorsed by or sponsored by Microsoft.
+"Microsoft Teams" is a trademark of Microsoft Corporation.
+
+The icon and logo are original artwork made for this project and are released under the
+same MIT licence as the code.

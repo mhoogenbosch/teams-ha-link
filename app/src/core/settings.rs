@@ -1,0 +1,490 @@
+//! Settings model, (de)serialisation and validation.
+//!
+//! The MQTT password is never stored here in plain text: the field holds the DPAPI-protected
+//! blob as hex, produced and consumed by the Windows layer.
+
+use serde::{Deserialize, Serialize};
+
+use super::netgate::normalize_mac;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    #[default]
+    Tcp,
+    Tls,
+    Ws,
+    Wss,
+}
+
+impl Transport {
+    pub const ALL: [Transport; 4] = [
+        Transport::Tcp,
+        Transport::Tls,
+        Transport::Ws,
+        Transport::Wss,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Transport::Tcp => "TCP",
+            Transport::Tls => "TLS",
+            Transport::Ws => "WebSocket",
+            Transport::Wss => "WebSocket + TLS",
+        }
+    }
+
+    pub fn uses_tls(self) -> bool {
+        matches!(self, Transport::Tls | Transport::Wss)
+    }
+
+    pub fn is_websocket(self) -> bool {
+        matches!(self, Transport::Ws | Transport::Wss)
+    }
+
+    pub fn default_port(self) -> u16 {
+        match self {
+            Transport::Tcp => 1883,
+            Transport::Tls => 8883,
+            Transport::Ws => 80,
+            Transport::Wss => 443,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Protocol {
+    #[default]
+    #[serde(rename = "3.1.1")]
+    V311,
+    #[serde(rename = "5")]
+    V5,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LanguagePref {
+    #[default]
+    System,
+    English,
+    Dutch,
+}
+
+/// Persistent settings (`settings.toml`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    /// Whether the app should connect at all (tray "Connect/Disconnect").
+    pub mqtt_enabled: bool,
+    pub broker_host: String,
+    pub broker_port: u16,
+    pub transport: Transport,
+    pub protocol: Protocol,
+    pub ws_path: String,
+    pub username: String,
+    /// DPAPI-protected password, hex encoded. Empty = no password.
+    pub password_protected: String,
+    pub allow_self_signed: bool,
+    pub ca_file: String,
+    pub discovery_prefix: String,
+    /// Empty = derived from the machine name.
+    pub device_id: String,
+    pub home_gateway_macs: Vec<String>,
+    pub theme: Theme,
+    pub language: LanguagePref,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            mqtt_enabled: true,
+            broker_host: String::new(),
+            broker_port: 1883,
+            transport: Transport::Tcp,
+            protocol: Protocol::V311,
+            ws_path: "/mqtt".to_owned(),
+            username: String::new(),
+            password_protected: String::new(),
+            allow_self_signed: false,
+            ca_file: String::new(),
+            discovery_prefix: "homeassistant".to_owned(),
+            device_id: String::new(),
+            home_gateway_macs: Vec::new(),
+            theme: Theme::System,
+            language: LanguagePref::System,
+        }
+    }
+}
+
+/// Settings fields, for inline error display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Field {
+    Host,
+    Port,
+    WsPath,
+    Username,
+    CaFile,
+    DiscoveryPrefix,
+    DeviceId,
+    GatewayMacs,
+}
+
+/// Validation problems. Rendered into the UI language by the GUI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Problem {
+    HostEmpty,
+    HostInvalid,
+    PortZero,
+    WsPathInvalid,
+    UsernameInvalid,
+    CaFileInvalid,
+    PrefixInvalid,
+    DeviceIdInvalid,
+    MacInvalid(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FieldError {
+    pub field: Field,
+    pub problem: Problem,
+}
+
+/// Maximum sizes, to keep a corrupt or hostile settings file harmless.
+const MAX_HOST: usize = 253;
+const MAX_PATH: usize = 128;
+const MAX_USER: usize = 256;
+const MAX_PREFIX: usize = 64;
+const MAX_DEVICE_ID: usize = 64;
+const MAX_MACS: usize = 16;
+const MAX_CA_PATH: usize = 1024;
+
+/// Checks a broker host name or IP literal (no scheme, no port, no path).
+pub fn valid_host(h: &str) -> bool {
+    if h.is_empty() || h.len() > MAX_HOST {
+        return false;
+    }
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    // Bracketed IPv6 literals are accepted too.
+    if let Some(inner) = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return inner.parse::<std::net::Ipv6Addr>().is_ok();
+    }
+    h.split('.').all(|label| {
+        !label.is_empty()
+            && label.len() <= 63
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
+/// Checks an MQTT topic prefix: no wildcards, no empty levels, conservative characters.
+pub fn valid_prefix(p: &str) -> bool {
+    !p.is_empty()
+        && p.len() <= MAX_PREFIX
+        && !p.starts_with('/')
+        && !p.ends_with('/')
+        && !p.contains("//")
+        && p.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '/'))
+}
+
+/// Checks a device id: `[a-z0-9_]{1,64}`.
+pub fn valid_device_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_DEVICE_ID
+        && id
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Turns a machine name into a device id: lowercase, `[a-z0-9_]`, no leading/trailing or
+/// doubled underscores.
+pub fn sanitize_device_id(machine: &str) -> String {
+    let mut out = String::new();
+    let mut last_us = true;
+    for c in machine.chars() {
+        let c = c.to_ascii_lowercase();
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            out.push(c);
+            last_us = false;
+        } else if !last_us {
+            out.push('_');
+            last_us = true;
+        }
+        if out.len() >= MAX_DEVICE_ID {
+            break;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() { "pc".to_owned() } else { out }
+}
+
+fn valid_ws_path(p: &str) -> bool {
+    p.starts_with('/')
+        && p.len() <= MAX_PATH
+        && p.chars()
+            .all(|c| c.is_ascii_graphic() && c != '#' && c != '?')
+}
+
+fn valid_text(s: &str, max: usize) -> bool {
+    s.len() <= max && !s.chars().any(char::is_control)
+}
+
+fn valid_ca_path(p: &str) -> bool {
+    if p.is_empty() {
+        return true;
+    }
+    if p.len() > MAX_CA_PATH || p.chars().any(char::is_control) {
+        return false;
+    }
+    let lower = p.to_ascii_lowercase();
+    [".pem", ".crt", ".cer"]
+        .iter()
+        .any(|ext| lower.ends_with(ext))
+}
+
+impl Settings {
+    /// Parses `settings.toml`.
+    pub fn from_toml(s: &str) -> Result<Self, toml::de::Error> {
+        toml::from_str(s)
+    }
+
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        toml::to_string_pretty(self)
+    }
+
+    /// The device id actually used.
+    pub fn effective_device_id(&self, machine_name: &str) -> String {
+        if self.device_id.is_empty() {
+            sanitize_device_id(machine_name)
+        } else {
+            self.device_id.clone()
+        }
+    }
+
+    /// True when enough is configured to try a connection.
+    pub fn is_configured(&self) -> bool {
+        !self.broker_host.is_empty()
+    }
+
+    /// Validates every field. An empty host is allowed (not configured yet) but reported.
+    pub fn validate(&self) -> Vec<FieldError> {
+        let mut e = Vec::new();
+        let mut push = |field, problem| e.push(FieldError { field, problem });
+        if self.broker_host.is_empty() {
+            push(Field::Host, Problem::HostEmpty);
+        } else if !valid_host(&self.broker_host) {
+            push(Field::Host, Problem::HostInvalid);
+        }
+        if self.broker_port == 0 {
+            push(Field::Port, Problem::PortZero);
+        }
+        if self.transport.is_websocket() && !valid_ws_path(&self.ws_path) {
+            push(Field::WsPath, Problem::WsPathInvalid);
+        }
+        if !valid_text(&self.username, MAX_USER) {
+            push(Field::Username, Problem::UsernameInvalid);
+        }
+        if !valid_ca_path(&self.ca_file) {
+            push(Field::CaFile, Problem::CaFileInvalid);
+        }
+        if !valid_prefix(&self.discovery_prefix) {
+            push(Field::DiscoveryPrefix, Problem::PrefixInvalid);
+        }
+        if !self.device_id.is_empty() && !valid_device_id(&self.device_id) {
+            push(Field::DeviceId, Problem::DeviceIdInvalid);
+        }
+        if self.home_gateway_macs.len() > MAX_MACS {
+            push(Field::GatewayMacs, Problem::MacInvalid(String::new()));
+        }
+        for m in &self.home_gateway_macs {
+            if normalize_mac(m).is_none() {
+                push(
+                    Field::GatewayMacs,
+                    Problem::MacInvalid(m.chars().take(40).collect()),
+                );
+            }
+        }
+        e
+    }
+
+    /// Validation errors that block saving. An empty host does not block saving.
+    pub fn blocking_errors(&self) -> Vec<FieldError> {
+        self.validate()
+            .into_iter()
+            .filter(|e| e.problem != Problem::HostEmpty)
+            .collect()
+    }
+
+    /// Normalises MAC addresses (lowercase, colon separated) and removes duplicates.
+    pub fn normalize(&mut self) {
+        let mut macs: Vec<String> = self
+            .home_gateway_macs
+            .iter()
+            .map(|m| normalize_mac(m).unwrap_or_else(|| m.trim().to_owned()))
+            .filter(|m| !m.is_empty())
+            .collect();
+        macs.dedup();
+        let mut seen = std::collections::HashSet::new();
+        macs.retain(|m| seen.insert(m.clone()));
+        self.home_gateway_macs = macs;
+        self.broker_host = self.broker_host.trim().to_owned();
+        self.discovery_prefix = self.discovery_prefix.trim().to_owned();
+        self.device_id = self.device_id.trim().to_owned();
+        self.ca_file = self.ca_file.trim().to_owned();
+    }
+}
+
+/// Hex encoding for the protected password blob.
+pub fn to_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+/// Hex decoding; `None` on invalid input.
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) || s.len() > 64 * 1024 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_roundtrip() {
+        let s = Settings::default();
+        let t = s.to_toml().unwrap();
+        assert_eq!(Settings::from_toml(&t).unwrap(), s);
+        assert_eq!(Settings::from_toml("").unwrap(), s);
+    }
+
+    #[test]
+    fn partial_file_uses_defaults() {
+        let s = Settings::from_toml("broker_host = \"ha.local\"\ntransport = \"wss\"\n").unwrap();
+        assert_eq!(s.broker_host, "ha.local");
+        assert_eq!(s.transport, Transport::Wss);
+        assert_eq!(s.discovery_prefix, "homeassistant");
+    }
+
+    #[test]
+    fn garbage_is_error() {
+        assert!(Settings::from_toml("broker_port = \"abc\"").is_err());
+        assert!(Settings::from_toml("transport = \"carrier-pigeon\"").is_err());
+        assert!(Settings::from_toml("=====").is_err());
+    }
+
+    #[test]
+    fn host_validation() {
+        assert!(valid_host("homeassistant.local"));
+        assert!(valid_host("192.168.1.10"));
+        assert!(valid_host("fd00::1"));
+        assert!(valid_host("[fd00::1]"));
+        assert!(valid_host("mqtt"));
+        assert!(!valid_host(""));
+        assert!(!valid_host("mqtt://host"));
+        assert!(!valid_host("host:1883"));
+        assert!(!valid_host("host name"));
+        assert!(!valid_host("-bad.example"));
+        assert!(!valid_host(&"a".repeat(300)));
+    }
+
+    #[test]
+    fn prefix_and_device_id() {
+        assert!(valid_prefix("homeassistant"));
+        assert!(valid_prefix("ha/discovery"));
+        assert!(!valid_prefix(""));
+        assert!(!valid_prefix("ha/#"));
+        assert!(!valid_prefix("ha/+/x"));
+        assert!(!valid_prefix("/ha"));
+        assert!(!valid_prefix("ha//x"));
+        assert!(valid_device_id("my_pc_01"));
+        assert!(!valid_device_id("My-PC"));
+        assert!(!valid_device_id(""));
+    }
+
+    #[test]
+    fn sanitize() {
+        assert_eq!(sanitize_device_id("DSC-LAPTOP 01"), "dsc_laptop_01");
+        assert_eq!(sanitize_device_id("--Wéird__Name--"), "w_ird_name");
+        assert_eq!(sanitize_device_id("###"), "pc");
+        assert!(sanitize_device_id(&"X".repeat(200)).len() <= 64);
+        assert!(valid_device_id(&sanitize_device_id("Any Thing!")));
+    }
+
+    #[test]
+    fn validate_reports_fields() {
+        let mut s = Settings {
+            broker_host: "bad host".into(),
+            broker_port: 0,
+            transport: Transport::Ws,
+            ws_path: "no-slash".into(),
+            discovery_prefix: "a/#".into(),
+            device_id: "UPPER".into(),
+            home_gateway_macs: vec!["zz".into()],
+            ca_file: "C:\\certs\\ca.exe".into(),
+            ..Settings::default()
+        };
+        let fields: Vec<Field> = s.validate().iter().map(|e| e.field).collect();
+        for f in [
+            Field::Host,
+            Field::Port,
+            Field::WsPath,
+            Field::DiscoveryPrefix,
+            Field::DeviceId,
+            Field::GatewayMacs,
+            Field::CaFile,
+        ] {
+            assert!(fields.contains(&f), "{f:?} missing");
+        }
+        s = Settings::default();
+        assert_eq!(s.validate().len(), 1); // only "host empty"
+        assert_eq!(s.blocking_errors(), vec![]);
+    }
+
+    #[test]
+    fn normalize_macs() {
+        let mut s = Settings {
+            home_gateway_macs: vec![
+                "AA-BB-CC-DD-EE-FF".into(),
+                "aa:bb:cc:dd:ee:ff".into(),
+                " ".into(),
+            ],
+            ..Settings::default()
+        };
+        s.normalize();
+        assert_eq!(s.home_gateway_macs, vec!["aa:bb:cc:dd:ee:ff".to_owned()]);
+    }
+
+    #[test]
+    fn hex() {
+        let b = vec![0u8, 1, 0xab, 0xff];
+        assert_eq!(from_hex(&to_hex(&b)).unwrap(), b);
+        assert!(from_hex("abc").is_none());
+        assert!(from_hex("zz").is_none());
+    }
+}

@@ -1,0 +1,315 @@
+# Teams HA Link — functional specification
+
+Status: v0.1.0 target. Owner: Martijn Hoogenbosch. Licence: MIT.
+
+This document says **what** the app does. It deliberately says nothing about how any other
+program does it. Teams HA Link is an independent, from-scratch implementation.
+
+> Teams HA Link is not affiliated with, endorsed by or sponsored by Microsoft.
+> "Microsoft Teams" is a trademark of Microsoft Corporation.
+
+## 1. Purpose
+
+A small Windows tray app that publishes the user's Microsoft Teams state and a few Windows
+signals to Home Assistant (HA) over MQTT, using MQTT Discovery, so they appear as native HA
+entities. It is used for automations such as a "do not disturb" lamp at the office door,
+pausing music during meetings, or knowing whether someone is at their desk.
+
+## 2. Platform and packaging
+
+- Windows 10 22H2 and Windows 11, **x64 and ARM64** (native binaries for both:
+  `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`).
+- 100% Rust. No web view, no Node/npm, no Tauri/Electron.
+- Distributed as **one portable `.exe` per architecture** (plus a SHA-256 file). No installer,
+  no admin rights ever. Everything the app writes lives under the current user:
+  `%LOCALAPPDATA%\TeamsHaLink\` (settings, stats, logs) and `HKCU`.
+- On first start the app creates a per-user Start-menu shortcut carrying its
+  AppUserModelID (`TeamsHaLink.App`), needed for Windows toast notifications. Removing the
+  app = quit, untick autostart, delete the exe and `%LOCALAPPDATA%\TeamsHaLink\` (the
+  manual explains this, and Settings has a "Remove app data" button that does all but
+  deleting the exe).
+- Single instance: a second launch brings the existing window to the front and exits.
+- No auto-updater in v0.x/v1.0 (planned later, with signed releases).
+- Must stay Authenticode-signable (Certum Open Source): embed version info resource
+  (ProductName "Teams HA Link", CompanyName "Martijn Hoogenbosch", FileVersion from Cargo),
+  an application manifest (asInvoker, PerMonitorV2 DPI, common-controls v6, UTF-8 code page),
+  and an icon.
+
+## 3. Signals the app detects
+
+All detection is read-only and local. The app never talks to Microsoft services, never reads
+Teams message content, and never needs Teams credentials.
+
+| Key | Meaning | Source (facts, verify on a real machine) |
+|---|---|---|
+| `teams_running` | New Teams (`ms-teams.exe`) is running | Process list |
+| `presence` | Teams presence: `available`, `busy`, `do_not_disturb`, `away`, `be_right_back`, `in_a_meeting`, `in_a_call`, `presenting`, `offline`, `unknown` | Teams' own local log files (new Teams: `%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\Logs\`). Determine the relevant lines by inspecting real logs on the developer machine. On startup also scan older log files so the last known presence is found even if the newest file has no presence line yet. Tail the newest file; follow rotation to a new file. |
+| `in_meeting` | User is in a Teams meeting or call | Combination of: Teams has an active capture/render audio session (WASAPI session enumeration per process) and/or log evidence of a call; must be robust: becomes `off` when the call ends even if a log line is missed (re-evaluate on a timer). |
+| `teams_mic_muted` | Muted inside the Teams meeting | UI Automation: the toggle state of the mute button in the Teams meeting window, combined with the audio capture session state. `unknown` outside a meeting. |
+| `video_on` | Camera on in Teams | Camera in use by Teams (see next row) while in a meeting |
+| `mic_in_use` | Any app uses the microphone | `HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone` (packaged + `NonPackaged` subkeys; in use while `LastUsedTimeStop == 0` and `LastUsedTimeStart > 0`) |
+| `camera_in_use` | Any app uses the webcam | Same, under `...\ConsentStore\webcam` |
+| `system_mic_muted` | Windows-level mute of the default **communications** capture device | Core Audio `IAudioEndpointVolume`, with change notifications. **Controllable from HA** (switch). |
+| `session_locked` | Windows session locked | `WTSRegisterSessionNotification` (WM_WTSSESSION_CHANGE) |
+| meeting totals | Minutes in meetings and number of meetings, today and this ISO week (Mon–Sun, local time) | Counted by the app from `in_meeting` transitions, persisted in `stats.json` so totals survive restarts and time away from home. A meeting shorter than 60 s does not count as a meeting (but its minutes do). Midnight / week rollover handled even if the PC slept through it. See §3a. |
+
+### 3a. Offline-proof meeting statistics
+
+The app is the source of truth for meeting statistics, not HA. Totals must be correct even
+when HA never saw the meeting (away from home, broker down, VPN, HA restart).
+
+- Counting never depends on MQTT: the app counts locally while disconnected, outside the
+  home network and while HA is offline.
+- `stats.json` keeps a **per-day history** (date → minutes, meetings) for the last 400 days,
+  plus a running meeting that is checkpointed every 60 s, so a crash or power loss loses at
+  most one minute. A meeting spanning midnight is split over both days.
+- Published on every (re)connect and on every change:
+  - `meeting_minutes_today`, `meetings_today`, `meeting_minutes_week`, `meetings_week`;
+  - `meeting_minutes_yesterday`, `meeting_minutes_last_week`, `meetings_last_week`, so a
+    day or week spent entirely away still shows up in HA afterwards;
+  - `meeting_minutes_total` and `meetings_total`: monotonic lifetime counters
+    (`state_class: total_increasing`), so HA's long-term statistics, utility_meter and the
+    statistics graph get correct day and week sums after an offline period;
+  - an attribute `history` on `meeting_minutes_today` with the last 14 days
+    (`[{date, minutes, meetings}]`), for dashboards.
+- Clock changes (DST, manual time change, time-zone change) must not create or lose
+  minutes: measure durations with a monotonic clock and assign them to local dates
+  afterwards.
+- Settings has "Reset statistics" (with confirmation). It is the only way the totals ever
+  go down; the total counters then start over, and HA sees that as a meter reset.
+
+Rules for all signals:
+- Unknown is not "off": when a source cannot be read, publish `unknown`/leave the previous
+  state rather than inventing `off`.
+- Debounce flapping inputs (≥ 2 s) before publishing.
+- Re-evaluate everything on a 15 s timer as a safety net for missed events.
+
+## 4. Home Assistant integration (MQTT)
+
+- MQTT 3.1.1 and 5 via a maintained pure-Rust client; TLS via rustls only (no OpenSSL).
+- Transports: TCP, TLS, WebSocket, WebSocket-TLS.
+- Discovery prefix configurable (default `homeassistant`).
+- **New, own topic namespace**: base topic `teamshalink/<device_id>/…`.
+  `device_id` = sanitised machine name (lowercase, `[a-z0-9_]`), overridable in Settings.
+- unique_id per entity: `teamshalink_<device_id>_<key>`; object ids follow the same pattern.
+- Device block: name "Teams HA Link (<PC name>)", manufacturer "Teams HA Link",
+  model "Windows tray app", `sw_version` = app version, `hw_version` = architecture.
+- Entities:
+  - binary_sensor: `teams_running`, `in_meeting`, `teams_mic_muted`, `video_on`,
+    `mic_in_use`, `camera_in_use`, `session_locked` (with sensible `device_class`/icons)
+  - sensor: `presence` (`device_class: enum` with the option list above),
+    `meeting_minutes_today`, `meeting_minutes_week` (unit `min`, `state_class: total`,
+    resets reflected via `last_reset` or as `measurement` — pick what HA's statistics
+    handle correctly and document it), `meetings_today`, `meetings_week`
+  - switch: `system_mic_muted` (command topic; the app applies it and then publishes the
+    real resulting state, never an optimistic one)
+  - notify: `toast` — `notify.send_message` shows a Windows toast. Payload plain text, or
+    JSON `{"title": "...", "message": "..."}`. Payload max 2 KiB; text is shown as plain
+    text only (no toast XML injection: build the toast XML with proper escaping).
+- Availability: every entity uses `teamshalink/<device_id>/availability` with
+  `online`/`offline`, retained, with a Last Will of `offline`. Published `offline`
+  explicitly on clean quit, sleep, session logoff and when leaving the home network.
+- State topics retained; discovery configs retained; republish discovery + full state on
+  every (re)connect and on HA's birth message (`homeassistant/status` = `online`).
+- Reconnect with exponential back-off (1 s → 60 s cap, with jitter).
+- Resume from sleep / Modern Standby: detect via power-broadcast messages **and** a
+  wall-clock gap check (Modern Standby does not always deliver resume events); then
+  reconnect and republish.
+- Retained `teamshalink/<device_id>/info` JSON: `{"protocol": 1, "version", "arch",
+  "device_id", "name", "features": [...]}`. No secrets, no user data. Lets a future
+  companion integration (§10.14) discover apps and stay compatible across versions.
+- Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
+  logged and ignored.
+
+## 5. Home-network gating
+
+- Optional. Settings holds a list of "home" default-gateway MAC addresses.
+- The app connects to MQTT only while **any** default-route gateway's MAC matches the list
+  (so VPN/Tailscale exit nodes and docks don't break it). Empty list = always connect.
+- "Use current network" button adds the current gateway MAC(s).
+- Re-check on network change notifications and every 30 s.
+- Meeting totals keep counting while away.
+
+## 6. User interface
+
+- Tray icon: neutral when idle, **red dot** in a meeting, **orange dot** when muted in a
+  meeting, grey when MQTT is disconnected. Tooltip shows the state in words.
+- Tray menu: Open, Connect/Disconnect, Start with Windows (check), Quit.
+- Left click opens the window. Closing the window hides it to the tray; Quit exits.
+- Window (native Rust GUI, e.g. egui/eframe, small and fast):
+  - **Status**: pills for Teams, presence, meeting, mic, camera, system mic, locked, MQTT,
+    home network; today/week totals.
+  - **Settings** (auto-saved, validated, with clear inline errors): broker host, port,
+    transport (TCP/TLS/WS/WSS), WS path, username, password (masked), "Allow self-signed
+    certificate" (explicit warning text: encrypted but not verified), optional CA file,
+    discovery prefix, device id, home gateway MACs, start with Windows, theme
+    (System/Light/Dark, following Windows live when System), language (System/English/
+    Nederlands).
+  - **About**: version, architecture, licence, link to the repository and manual, "Open
+    log folder", "Copy diagnostics" (no secrets in it).
+- UI language: English and Dutch, chosen from the Windows UI language by default.
+- Accessible: keyboard navigable, readable at 100–200% scaling.
+
+## 7. Security requirements (hard)
+
+The app runs on managed company laptops. Treat every input as hostile.
+
+1. **Secrets**: the MQTT password is stored encrypted with DPAPI (CurrentUser scope, with
+   app-specific entropy). Never logged, never in diagnostics, zeroised in memory after use
+   where practical.
+2. **TLS**: certificate verification on by default against the Windows/webpki roots (plus
+   optional user CA file). Never silently fall back to plaintext or to unverified TLS.
+   "Allow self-signed" is an explicit opt-in shown with a warning in the UI and the log.
+   Connecting without TLS to a non-private address shows a warning.
+3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
+   payloads, no shell/process execution of any kind triggered by MQTT, no file paths or
+   URLs from MQTT are opened. Toast text is escaped.
+4. **No arbitrary execution**: the app never launches other programs except Explorer to open
+   its own log folder and the default browser for the fixed repository/manual URLs.
+5. **Files**: all paths are fixed under `%LOCALAPPDATA%\TeamsHaLink`; settings and stats are
+   written atomically (temp file + rename). Corrupt files are backed up and replaced by
+   defaults rather than crashing. Log files rotate (5 × 1 MB) and never contain secrets,
+   message content or full Teams log lines (only the extracted state).
+6. **Teams logs** may contain personal and company data: parse only the minimum needed,
+   keep nothing but the derived state, and never copy raw lines anywhere (including test
+   fixtures: fixtures are synthetic).
+7. **Minimal privileges — must fully work as a standard (non-admin) user** on a managed
+   laptop: asInvoker manifest, never request elevation (no UAC prompt in any flow), never
+   write to `HKLM`, `Program Files`, `ProgramData` or other users' profiles, no services, no
+   scheduled tasks, no firewall rules, no listening sockets, no drivers. Every feature
+   (including system-mic mute, toasts, autostart, home-network detection) must use APIs that
+   work without admin rights; if an API fails with access denied, degrade gracefully and say
+   so in the UI instead of asking for elevation. The manual states this explicitly.
+8. **`unsafe`** only in small, documented FFI wrappers (`// SAFETY:` comment on each block);
+   `#![deny(unsafe_op_in_unsafe_fn)]`, clippy pedantic-clean where reasonable, no
+   `unwrap()`/`expect()` on runtime data (panics only for programmer errors).
+   A panic hook writes a crash note to the log; the app then exits cleanly (LWT marks it
+   offline).
+9. **Supply chain**: minimal dependency tree; `Cargo.lock` committed; `cargo deny`
+   (licences MIT-compatible only, no unknown registries/git deps, bans duplicates where
+   feasible, advisories) and `cargo audit` in CI; `RUSTFLAGS` hardening for MSVC
+   (CFG `/guard:cf`, CET-compatible, static CRT `+crt-static` so no VC++ redistributable).
+10. **Defender-friendly**: no packers, no self-modifying behaviour, no hidden persistence
+    beyond the user-chosen `HKCU\...\Run` value.
+
+## 8. Repository
+
+- GitHub `mhoogenbosch/teams-ha-link`, public, default branch `main`, MIT `LICENSE`
+  (© 2026 Martijn Hoogenbosch).
+- Layout: Cargo workspace — `app/` (binary `teams-ha-link`), `xtask/` (changelog tool),
+  platform-independent logic (log parsing, state machine, stats, discovery payloads,
+  settings validation) in modules that compile and are unit-tested on Linux too.
+- Docs: `README.md` (short, EN with NL section), `docs/manual.en.md`,
+  `docs/handleiding.nl.md` (human, friendly, step by step with HA examples: install, first
+  connection, home network, entities table, example automations, troubleshooting, removal,
+  privacy), `SECURITY.md`, `CONTRIBUTING.md`, `CHANGELOG.md`, `CHANGELOG.nl.md`.
+- `.github/`: CI (fmt, clippy, tests on Linux + Windows, cross build x64 + ARM64), CodeQL
+  (Rust), cargo-audit (weekly + on PR), cargo-deny, Dependabot (cargo + actions, grouped
+  minor/patch, weekly Monday 05:00 Europe/Amsterdam), release workflow on tag `v*` (builds
+  both exes, SHA-256 files, release notes from the changelog fragments, bilingual), issue
+  templates, PR template with changelog-fragment checkbox. Workflow token permissions
+  read-only by default; actions pinned by full commit SHA.
+
+## 9. Changelog system
+
+One source, two languages. Each PR adds `changelog.d/<pr-or-slug>.toml`:
+
+```toml
+type = "fixed"          # heads-up | new | improved | fixed | security
+pr   = 42
+[en]
+summary = "One sentence: what the user notices."
+detail  = "Optional, at most two sentences on why."
+[nl]
+summary = "Eén zin: wat de gebruiker merkt."
+detail  = "Optioneel, hooguit twee zinnen over het waarom."
+```
+
+Release fragment `changelog.d/_release.toml` with `[en] tldr` / `[nl] tldr`.
+`cargo xtask changelog <version>` validates (both languages present, known type, summary is
+one sentence), renders into `CHANGELOG.md` (EN) and `CHANGELOG.nl.md` (NL) and
+`target/release-notes.md` (EN, NL in a `<details>` block), then deletes the fragments.
+Section order: ⚠️ Heads-up / Let op, ✨ New / Nieuw, 👍 Improved / Verbeterd,
+🐛 Fixed / Opgelost, 🔒 Security / Beveiliging, then a collapsed "Under the hood /
+Onder de motorkap: N dependency updates" list built from Dependabot PR titles since the
+previous tag. Empty sections are omitted. Each release starts with "In short / In het kort".
+`cargo xtask changelog --check` runs in CI on PRs.
+
+## 10. Wish list (NOT in scope for v0.1 — do not implement)
+
+Kept here so the design leaves room for it. Each item becomes a GitHub issue once the repo
+exists.
+
+1. **Rich toasts with image and action buttons.** Use case: the doorbell rings, the toast
+   shows the camera snapshot with "Open door" / "Ignore" buttons, and the chosen button
+   goes back to HA as an event, so HASS.Agent is no longer needed for this.
+   Security design points to settle first:
+   - the image comes in as bytes over MQTT (size cap, PNG/JPEG only, decoded with a
+     memory-safe decoder), never as a URL the app fetches;
+   - buttons are a whitelist of up to 3 `{id, title}` pairs; a click publishes only the
+     `id` to a fixed `teamshalink/<device_id>/toast/action` topic (or an HA `event` entity);
+   - the toast expires (default 30 s), and nothing runs locally on a click.
+2. **Auto-updater** with signed releases (after Certum signing works).
+3. **Suppress toasts during screen sharing** + binary_sensor `screen_sharing`. Privacy: a
+   doorbell snapshot must never appear on a screen shared with a customer. Queue or drop
+   toasts while sharing (setting).
+4. **Audio output device sensor**: `audio_output` (headset / speakers / other, plus
+   device name) from the default communications render device. Lets HA lower the speakers
+   only when the meeting audio comes from the speakers.
+5. **Keyboard/mouse activity**: `idle_minutes` from `GetLastInputInfo` (no hooks, no
+   keylogging, only the time since the last input). Reliable "at the desk" signal.
+6. **Docked / displays / power**: `display_count`, `on_ac_power`, optionally `docked`
+   (external display connected). "Docked + home network" ≈ at the office desk.
+7. **Teams log health**: diagnostic sensor `teams_log_health` (`ok` / `stale` /
+   `unknown_format` / `not_found`) plus `last_valid_log_line` timestamp, so a Teams update
+   that changes the log format shows up in HA immediately.
+8. **Meeting timing**: `current_meeting_minutes` and `minutes_since_last_meeting` (e.g.
+   break reminders after back-to-back meetings).
+9. **Speaking detection**: binary_sensor `speaking` from the capture peak level
+   (`IAudioMeterInformation`); only a debounced on/off, never audio data, nothing stored.
+10. **Auto-mute on lock**: setting (default off) that sets `system_mic_muted` on session
+    lock and optionally restores it on unlock.
+11. **Other meeting apps**: detect calls in Zoom, Webex and browsers (Meet/Teams web) via
+    per-app microphone/camera use; sensor `meeting_app`.
+12. **Windows Focus / Do Not Disturb state** as a sensor.
+13. **Replace HASS.Agent for this user**: with 1, 5, 6 and session state, Teams HA Link
+    covers what HASS.Agent is used for here. One signed app instead of two means less attack
+    surface and less ASR hassle.
+
+14. **Companion Home Assistant integration** (phase 2; separate repo
+    `teams-ha-link-ha`, Python, HACS first, then the HA Marketplace). It rides on MQTT
+    via HA's own MQTT client: the app still opens no ports and never holds an HA token.
+    Without it, plain MQTT Discovery keeps working. Features:
+    - **Statistics backfill**: imports meeting minutes/counts per hour via
+      `async_import_statistics`, so days the laptop was away appear at the right time in HA's
+      long-term statistics instead of as one jump at reconnect.
+    - **Action `teams_ha_link.send_toast`** with a target device, title, message, optional
+      `camera` entity (the integration fetches the snapshot inside HA and sends the bytes),
+      up to 3 buttons and a timeout; returns the chosen button as **response data**
+      (`response_variable`), so an automation can simply wait for the answer.
+    - **Repairs**: Teams log format unknown, app version outdated, clock skew, home-network
+      list empty while away for a long time, MQTT TLS unverified.
+    - **Manage the app from HA**: options flow for home gateway MACs, auto-mute on lock, toast
+      behaviour during screen sharing, etc., pushed as a signed/validated settings message;
+      one place for all laptops.
+    - **Diagnostics download** (redacted) and an **update entity** showing the installed app
+      version against the latest GitHub release.
+    - **Config flow** with automatic discovery of apps announcing themselves on MQTT,
+      NL/EN translations, proper device and entity naming.
+    - **Device triggers and conditions** in the automation editor ("meeting started",
+      "camera switched on", "muted"), plus bundled **blueprints** (do-not-disturb lamp,
+      lower speakers during meetings, break reminder).
+    - **Person-level aggregate**: "in a meeting on any device" per person (laptop at home +
+      privé Surface Pro), so automations don't care which machine is in use.
+    - **Assist intents**: "Zit Martijn in een meeting?" / "Is anyone in a call?".
+    - **Dashboard**: a ready-made view or card with status, today/week totals and history.
+    App-side prerequisite (cheap, already in v0.1): the retained `info` topic with a protocol
+    version (§4).
+
+Deliberately excluded (conflicts with "never talk to Microsoft services", §3): setting
+Teams presence from HA, reading the Teams/Outlook calendar.
+
+## 11. Release rule
+
+No release is tagged until an independent security review (Fable) of the full diff since the
+previous release has passed and its findings are fixed or explicitly accepted by the owner.

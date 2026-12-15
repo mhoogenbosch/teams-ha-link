@@ -1,0 +1,1201 @@
+//! The engine: samples the platform, derives and debounces the signals, keeps the statistics
+//! and talks MQTT. Runs on its own thread with a single-threaded tokio runtime. All OS access
+//! goes through the [`Platform`] trait, so this module stays platform-independent.
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::task::JoinHandle;
+use zeroize::Zeroizing;
+
+use super::commands::{self, Inbound};
+use super::debounce::{DEBOUNCE, Debounced};
+use super::discovery::{self, Topics};
+use super::files;
+use super::logparse::LogState;
+use super::logtail::LogTailer;
+use super::mqtt::{self, MqttClient, MqttEvent, MqttParams};
+use super::netgate;
+use super::presence::Presence;
+use super::settings::{Settings, from_hex};
+use super::signals::{Derived, Deriver, RawInputs, Tri};
+use super::stats::{CHECKPOINT_EVERY, Stats, Summary};
+use super::tls;
+use super::toast::ToastContent;
+
+/// Main loop period.
+pub const TICK: Duration = Duration::from_secs(1);
+/// Fast sampling period (process list, registry, audio sessions).
+pub const SAMPLE_EVERY: Duration = Duration::from_secs(2);
+/// Safety-net full re-evaluation (SPEC: 15 s).
+pub const FULL_EVERY: Duration = Duration::from_secs(15);
+/// Home-network re-check (SPEC: 30 s).
+pub const NETWORK_EVERY: Duration = Duration::from_secs(30);
+/// A gap larger than this between ticks (monotonic or wall clock) means the PC slept.
+pub const RESUME_GAP: Duration = Duration::from_secs(30);
+/// How long to wait for a clean MQTT disconnect.
+pub const DISCONNECT_WAIT: Duration = Duration::from_millis(1500);
+/// Retry period when a connection cannot even be set up (bad CA file etc.).
+const SETUP_RETRY: Duration = Duration::from_secs(60);
+
+/// Features that can be degraded on a locked-down machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Feature {
+    TeamsLogs,
+    ProcessList,
+    AudioSessions,
+    SystemMic,
+    PrivacyRegistry,
+    UiAutomation,
+    Toasts,
+    NetworkInfo,
+    SessionEvents,
+    Autostart,
+    Shortcut,
+}
+
+impl Feature {
+    pub fn name(self) -> &'static str {
+        match self {
+            Feature::TeamsLogs => "Teams log files",
+            Feature::ProcessList => "process list",
+            Feature::AudioSessions => "audio sessions",
+            Feature::SystemMic => "system microphone",
+            Feature::PrivacyRegistry => "microphone/camera usage (privacy registry)",
+            Feature::UiAutomation => "Teams window (UI Automation)",
+            Feature::Toasts => "notifications (toasts)",
+            Feature::NetworkInfo => "network information",
+            Feature::SessionEvents => "lock/sleep notifications",
+            Feature::Autostart => "start with Windows",
+            Feature::Shortcut => "Start-menu shortcut",
+        }
+    }
+}
+
+/// Why a feature is degraded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LimitReason {
+    AccessDenied,
+    Unavailable(String),
+}
+
+/// A platform error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlatformError {
+    AccessDenied,
+    Other(String),
+}
+
+impl std::fmt::Display for PlatformError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlatformError::AccessDenied => write!(f, "access denied"),
+            PlatformError::Other(s) => write!(f, "{s}"),
+        }
+    }
+}
+
+impl PlatformError {
+    pub fn reason(&self) -> LimitReason {
+        match self {
+            PlatformError::AccessDenied => LimitReason::AccessDenied,
+            PlatformError::Other(s) => LimitReason::Unavailable(s.clone()),
+        }
+    }
+}
+
+/// OS access needed by the engine.
+pub trait Platform {
+    /// Reads all raw inputs. `full` = also the slower probes (UI Automation, device
+    /// re-registration).
+    fn sample(&mut self, full: bool) -> RawInputs;
+    /// Sets the Windows mute of the default communications capture device.
+    fn set_system_mic_muted(&mut self, muted: bool) -> Result<(), PlatformError>;
+    /// MAC addresses of the current default-route gateways.
+    fn gateway_macs(&mut self) -> Result<Vec<String>, PlatformError>;
+    /// Shows a toast.
+    fn show_toast(&mut self, content: &ToastContent) -> Result<(), PlatformError>;
+    /// Decrypts the DPAPI-protected password.
+    fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError>;
+    /// Features that currently do not work, with the reason.
+    fn limitations(&self) -> Vec<(Feature, LimitReason)>;
+}
+
+/// Events delivered by OS notification threads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlatformEvent {
+    SessionLocked(bool),
+    Suspend,
+    Resume,
+    NetworkChanged,
+    SystemMicChanged,
+}
+
+/// Commands from the GUI/tray.
+#[derive(Debug)]
+pub enum EngineCmd {
+    ApplySettings(Box<Settings>),
+    SetMqttEnabled(bool),
+    ResetStats,
+    RefreshNetwork,
+    /// Publish offline, disconnect, save, then acknowledge. `save` = false when the app data
+    /// is about to be removed.
+    Shutdown {
+        save: bool,
+        done: std::sync::mpsc::Sender<()>,
+    },
+}
+
+/// MQTT status shown in the UI.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum MqttStatus {
+    #[default]
+    Disabled,
+    NotConfigured,
+    InvalidSettings,
+    Away,
+    Connecting,
+    Connected,
+    Disconnected(String),
+}
+
+/// Home-network state shown in the UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HomeState {
+    /// No home list configured: always connect.
+    #[default]
+    AnyNetwork,
+    Home,
+    Away,
+    /// Gateway could not be determined.
+    Unknown,
+}
+
+/// Warnings about the connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Warning {
+    SelfSigned,
+    PlaintextPublic,
+    TlsSetup(String),
+}
+
+/// State the GUI and tray read.
+#[derive(Clone, Debug, Default)]
+pub struct UiState {
+    pub derived: Derived,
+    pub mqtt: MqttStatus,
+    pub home: HomeState,
+    pub gateways: Vec<String>,
+    pub summary: Summary,
+    pub warnings: Vec<Warning>,
+    pub limitations: Vec<(Feature, LimitReason)>,
+    pub device_id: String,
+    pub teams_log_dir_found: bool,
+}
+
+type Notifier = Box<dyn Fn() + Send + Sync>;
+
+/// Shared between the engine thread and the GUI thread.
+#[derive(Default)]
+pub struct Shared {
+    pub ui: Mutex<UiState>,
+    notifiers: Mutex<Vec<Notifier>>,
+}
+
+impl std::fmt::Debug for Shared {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Shared").finish_non_exhaustive()
+    }
+}
+
+impl Shared {
+    /// Registers a callback that runs whenever the UI state changed (e.g. request a repaint).
+    pub fn add_notifier(&self, f: Notifier) {
+        if let Ok(mut n) = self.notifiers.lock() {
+            n.push(f);
+        }
+    }
+
+    pub fn snapshot(&self) -> UiState {
+        self.ui.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+
+    fn update(&self, f: impl FnOnce(&mut UiState)) {
+        if let Ok(mut u) = self.ui.lock() {
+            f(&mut u);
+        }
+        if let Ok(n) = self.notifiers.lock() {
+            for cb in n.iter() {
+                cb();
+            }
+        }
+    }
+}
+
+/// Static configuration of the engine.
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub data_dir: PathBuf,
+    pub machine_name: String,
+    pub teams_log_dir: Option<PathBuf>,
+}
+
+/// Debounced published values.
+struct Published {
+    teams_running: Debounced<Tri>,
+    presence: Debounced<Presence>,
+    in_meeting: Debounced<Tri>,
+    teams_mic_muted: Debounced<Tri>,
+    video_on: Debounced<Tri>,
+    mic_in_use: Debounced<Tri>,
+    camera_in_use: Debounced<Tri>,
+    system_mic_muted: Debounced<Tri>,
+    session_locked: Debounced<Tri>,
+}
+
+impl Published {
+    fn new() -> Self {
+        let d = || Debounced::new(Tri::Unknown, DEBOUNCE);
+        Self {
+            teams_running: d(),
+            presence: Debounced::new(Presence::Unknown, DEBOUNCE),
+            in_meeting: d(),
+            teams_mic_muted: d(),
+            video_on: d(),
+            mic_in_use: d(),
+            camera_in_use: d(),
+            // User-visible feedback for the switch: no extra delay.
+            system_mic_muted: Debounced::new(Tri::Unknown, Duration::ZERO),
+            // Lock state comes from OS events, which do not flap.
+            session_locked: Debounced::new(Tri::Unknown, Duration::ZERO),
+        }
+    }
+
+    /// Feeds raw derived values; returns the keys whose published value changed.
+    fn update(&mut self, d: &Derived, now: Instant) -> Vec<&'static str> {
+        let mut changed = Vec::new();
+        let mut upd = |deb: &mut Debounced<Tri>, v: Tri, key: &'static str| {
+            if deb.update(v, now) {
+                changed.push(key);
+            }
+        };
+        upd(&mut self.teams_running, d.teams_running, "teams_running");
+        upd(&mut self.in_meeting, d.in_meeting, "in_meeting");
+        upd(
+            &mut self.teams_mic_muted,
+            d.teams_mic_muted,
+            "teams_mic_muted",
+        );
+        upd(&mut self.video_on, d.video_on, "video_on");
+        upd(&mut self.mic_in_use, d.mic_in_use, "mic_in_use");
+        upd(&mut self.camera_in_use, d.camera_in_use, "camera_in_use");
+        upd(
+            &mut self.system_mic_muted,
+            d.system_mic_muted,
+            "system_mic_muted",
+        );
+        upd(&mut self.session_locked, d.session_locked, "session_locked");
+        if self.presence.update(d.presence, now) {
+            changed.push("presence");
+        }
+        changed
+    }
+
+    fn snapshot(&self) -> Derived {
+        Derived {
+            teams_running: *self.teams_running.get(),
+            presence: *self.presence.get(),
+            in_meeting: *self.in_meeting.get(),
+            teams_mic_muted: *self.teams_mic_muted.get(),
+            video_on: *self.video_on.get(),
+            mic_in_use: *self.mic_in_use.get(),
+            camera_in_use: *self.camera_in_use.get(),
+            system_mic_muted: *self.system_mic_muted.get(),
+            session_locked: *self.session_locked.get(),
+        }
+    }
+}
+
+/// Payload of one signal key.
+fn signal_payload(d: &Derived, key: &str) -> Option<&'static str> {
+    Some(match key {
+        "teams_running" => d.teams_running.payload(),
+        "in_meeting" => d.in_meeting.payload(),
+        "teams_mic_muted" => d.teams_mic_muted.payload(),
+        "video_on" => d.video_on.payload(),
+        "mic_in_use" => d.mic_in_use.payload(),
+        "camera_in_use" => d.camera_in_use.payload(),
+        "system_mic_muted" => d.system_mic_muted.payload(),
+        "session_locked" => d.session_locked.payload(),
+        "presence" => d.presence.as_str(),
+        _ => return None,
+    })
+}
+
+const SIGNAL_KEYS: [&str; 9] = [
+    "teams_running",
+    "presence",
+    "in_meeting",
+    "teams_mic_muted",
+    "video_on",
+    "mic_in_use",
+    "camera_in_use",
+    "system_mic_muted",
+    "session_locked",
+];
+
+/// Statistics as (key, payload).
+pub fn stats_payloads(s: &Summary) -> Vec<(&'static str, String)> {
+    vec![
+        ("meeting_minutes_today", s.minutes_today.to_string()),
+        ("meetings_today", s.meetings_today.to_string()),
+        ("meeting_minutes_yesterday", s.minutes_yesterday.to_string()),
+        ("meeting_minutes_week", s.minutes_week.to_string()),
+        ("meetings_week", s.meetings_week.to_string()),
+        ("meeting_minutes_last_week", s.minutes_last_week.to_string()),
+        ("meetings_last_week", s.meetings_last_week.to_string()),
+        ("meeting_minutes_total", s.minutes_total.to_string()),
+        ("meetings_total", s.meetings_total.to_string()),
+    ]
+}
+
+/// The `history` attribute payload.
+pub fn history_payload(s: &Summary) -> String {
+    serde_json::json!({ "history": s.history }).to_string()
+}
+
+struct Connection {
+    client: MqttClient,
+    task: JoinHandle<()>,
+    generation: u64,
+    connected: bool,
+    topics: Topics,
+}
+
+/// The engine state.
+pub struct Engine<P: Platform> {
+    cfg: EngineConfig,
+    platform: P,
+    shared: Arc<Shared>,
+    settings: Settings,
+    stats: Stats,
+    stats_dirty: bool,
+    last_save: Instant,
+    log_state: LogState,
+    tailer: Option<LogTailer>,
+    deriver: Deriver,
+    published: Published,
+    raw: RawInputs,
+    session_locked: Tri,
+    last_summary: Option<Summary>,
+    conn: Option<Connection>,
+    generation: u64,
+    mqtt_tx: UnboundedSender<(u64, MqttEvent)>,
+    next_setup_try: Instant,
+    home: HomeState,
+    last_tick: Instant,
+    last_wall: SystemTime,
+    last_sample: Instant,
+    last_full: Instant,
+    last_network: Instant,
+}
+
+impl<P: Platform> Engine<P> {
+    /// Creates the engine. `stats` must already be loaded (and recovered).
+    pub fn new(
+        cfg: EngineConfig,
+        platform: P,
+        shared: Arc<Shared>,
+        settings: Settings,
+        stats: Stats,
+    ) -> (Self, UnboundedReceiver<(u64, MqttEvent)>) {
+        let (mqtt_tx, mqtt_rx) = unbounded_channel();
+        let now = Instant::now();
+        let long_ago = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
+        let tailer = cfg.teams_log_dir.clone().map(LogTailer::new);
+        let e = Self {
+            cfg,
+            platform,
+            shared,
+            settings,
+            stats,
+            stats_dirty: false,
+            last_save: now,
+            log_state: LogState::default(),
+            tailer,
+            deriver: Deriver::default(),
+            published: Published::new(),
+            raw: RawInputs::default(),
+            session_locked: Tri::Unknown,
+            last_summary: None,
+            conn: None,
+            generation: 0,
+            mqtt_tx,
+            next_setup_try: now,
+            home: HomeState::AnyNetwork,
+            last_tick: now,
+            last_wall: SystemTime::now(),
+            last_sample: long_ago,
+            last_full: long_ago,
+            last_network: long_ago,
+        };
+        (e, mqtt_rx)
+    }
+
+    fn device_id(&self) -> String {
+        self.settings.effective_device_id(&self.cfg.machine_name)
+    }
+
+    fn topics(&self) -> Topics {
+        Topics::new(&self.device_id(), &self.settings.discovery_prefix)
+    }
+
+    fn stats_path(&self) -> PathBuf {
+        self.cfg.data_dir.join("stats.json")
+    }
+
+    /// Runs until a `Shutdown` command arrives.
+    pub async fn run(
+        mut self,
+        mut cmd_rx: UnboundedReceiver<EngineCmd>,
+        mut plat_rx: UnboundedReceiver<PlatformEvent>,
+        mut mqtt_rx: UnboundedReceiver<(u64, MqttEvent)>,
+    ) {
+        self.startup();
+        let mut tick = tokio::time::interval(TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => self.on_tick(&mut mqtt_rx).await,
+                cmd = cmd_rx.recv() => match cmd {
+                    Some(EngineCmd::Shutdown { save, done }) => {
+                        self.go_offline(&mut mqtt_rx).await;
+                        if save {
+                            self.save_stats();
+                        }
+                        let _ = done.send(());
+                        break;
+                    }
+                    Some(c) => self.on_cmd(c, &mut mqtt_rx).await,
+                    None => {
+                        self.go_offline(&mut mqtt_rx).await;
+                        self.save_stats();
+                        break;
+                    }
+                },
+                Some(ev) = plat_rx.recv() => self.on_platform(ev, &mut mqtt_rx).await,
+                Some((g, ev)) = mqtt_rx.recv() => self.on_mqtt(g, ev),
+            }
+        }
+    }
+
+    fn startup(&mut self) {
+        let found = if let Some(t) = self.tailer.as_mut() {
+            match t.initial_scan(&mut self.log_state) {
+                Ok(()) => true,
+                Err(e) => {
+                    tracing::warn!(error = %e, "Teams log folder not readable yet");
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        tracing::info!(
+            presence = ?self.log_state.availability.map(Presence::as_str),
+            in_call = self.log_state.in_call(),
+            "initial Teams log scan done"
+        );
+        let device_id = self.device_id();
+        self.shared.update(|u| {
+            u.teams_log_dir_found = found;
+            u.device_id = device_id;
+        });
+    }
+
+    async fn on_tick(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+        let now = Instant::now();
+        let wall = SystemTime::now();
+        let mono = now.saturating_duration_since(self.last_tick);
+        let wall_elapsed = wall
+            .duration_since(self.last_wall)
+            .unwrap_or(Duration::ZERO);
+        self.last_tick = now;
+        self.last_wall = wall;
+
+        let gap = mono > RESUME_GAP
+            || wall_elapsed.saturating_sub(mono) > RESUME_GAP
+            || mono.saturating_sub(wall_elapsed) > RESUME_GAP;
+
+        // Statistics: credit the elapsed monotonic time to the meeting state of the interval.
+        let local_now = jiff::ZonedDateTime::now().datetime();
+        if self.stats.advance(mono, local_now) {
+            self.stats_dirty = true;
+        }
+
+        if gap {
+            tracing::info!("time gap detected (sleep/resume or clock change): reconnecting");
+            self.on_resume();
+        }
+
+        self.poll_logs();
+
+        let full = now.saturating_duration_since(self.last_full) >= FULL_EVERY;
+        if full || now.saturating_duration_since(self.last_sample) >= SAMPLE_EVERY {
+            self.last_sample = now;
+            if full {
+                self.last_full = now;
+            }
+            self.sample(full, now);
+        }
+
+        if now.saturating_duration_since(self.last_network) >= NETWORK_EVERY {
+            self.check_network();
+        }
+
+        self.publish_stats_if_changed(false);
+        if self.stats_dirty
+            && (!self.stats.in_meeting()
+                || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
+        {
+            self.save_stats();
+        }
+        self.manage_connection(mqtt_rx).await;
+        if full {
+            self.republish_signals();
+        }
+    }
+
+    fn poll_logs(&mut self) {
+        let Some(t) = self.tailer.as_mut() else {
+            return;
+        };
+        // An error means the folder is missing (Teams not installed yet) or unreadable: keep
+        // the last state.
+        if let Ok(events) = t.poll() {
+            for ev in events {
+                self.log_state.apply(ev);
+            }
+        }
+    }
+
+    fn sample(&mut self, full: bool, now: Instant) {
+        let mut raw = self.platform.sample(full);
+        // Lock state is event driven; the platform may also report it on start.
+        if self.session_locked != Tri::Unknown {
+            raw.session_locked = self.session_locked;
+        }
+        self.raw = raw;
+        self.evaluate(now);
+        if full {
+            let lim = self.platform.limitations();
+            self.shared.update(|u| u.limitations = lim);
+        }
+    }
+
+    fn evaluate(&mut self, now: Instant) {
+        let derived = self.deriver.derive(&self.raw, &mut self.log_state, now);
+        let changed = self.published.update(&derived, now);
+        if changed.is_empty() {
+            return;
+        }
+        let snap = self.published.snapshot();
+        for key in &changed {
+            if let Some(p) = signal_payload(&snap, key) {
+                tracing::info!(signal = key, state = p, "state changed");
+            }
+        }
+        if changed.contains(&"in_meeting") {
+            let local_now = jiff::ZonedDateTime::now().datetime();
+            if self
+                .stats
+                .set_in_meeting(snap.in_meeting.is_on(), local_now)
+            {
+                self.stats_dirty = true;
+                self.save_stats();
+            }
+        }
+        for key in &changed {
+            if let Some(p) = signal_payload(&snap, key) {
+                self.publish_state(key, p);
+            }
+        }
+        self.shared.update(|u| u.derived = snap);
+        self.publish_stats_if_changed(false);
+    }
+
+    fn check_network(&mut self) {
+        self.last_network = Instant::now();
+        let list = self.settings.home_gateway_macs.clone();
+        match self.platform.gateway_macs() {
+            Ok(gws) => {
+                self.home = if list.is_empty() {
+                    HomeState::AnyNetwork
+                } else if netgate::is_home(&gws, &list) {
+                    HomeState::Home
+                } else {
+                    HomeState::Away
+                };
+                let home = self.home;
+                self.shared.update(|u| {
+                    u.gateways = gws;
+                    u.home = home;
+                });
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the default gateway");
+                // Unknown network: with a home list we do not connect (fail closed), without
+                // one we always connect.
+                self.home = if list.is_empty() {
+                    HomeState::AnyNetwork
+                } else {
+                    HomeState::Unknown
+                };
+                let home = self.home;
+                self.shared.update(|u| u.home = home);
+            }
+        }
+    }
+
+    fn desired_status(&self) -> MqttStatus {
+        if !self.settings.mqtt_enabled {
+            return MqttStatus::Disabled;
+        }
+        if !self.settings.is_configured() {
+            return MqttStatus::NotConfigured;
+        }
+        if !self.settings.blocking_errors().is_empty() {
+            return MqttStatus::InvalidSettings;
+        }
+        if matches!(self.home, HomeState::Away | HomeState::Unknown) {
+            return MqttStatus::Away;
+        }
+        MqttStatus::Connecting
+    }
+
+    async fn manage_connection(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+        let want = self.desired_status();
+        let should_connect = want == MqttStatus::Connecting;
+        match (&self.conn, should_connect) {
+            (Some(_), false) => {
+                if want == MqttStatus::Away {
+                    tracing::info!("left the home network: disconnecting");
+                }
+                self.go_offline(mqtt_rx).await;
+                self.shared.update(|u| u.mqtt = want);
+            }
+            (None, true) => {
+                if Instant::now() >= self.next_setup_try {
+                    self.connect();
+                }
+            }
+            (None, false) => {
+                let differs = self.shared.snapshot().mqtt != want;
+                if differs {
+                    self.shared.update(|u| u.mqtt = want);
+                }
+            }
+            (Some(_), true) => {}
+        }
+    }
+
+    fn connect(&mut self) {
+        let s = &self.settings;
+        let mut warnings = Vec::new();
+        let tls_cfg = if s.transport.uses_tls() {
+            let extra = if s.ca_file.is_empty() {
+                Ok(Vec::new())
+            } else {
+                read_limited(&s.ca_file)
+                    .and_then(|b| tls::parse_ca_pem(&b).map_err(|e| e.to_string()))
+            };
+            let built = extra.and_then(|extra| {
+                tls::build_client_config(tls::native_roots(), extra, s.allow_self_signed)
+                    .map_err(|e| e.to_string())
+            });
+            match built {
+                Ok(c) => Some(Arc::new(c)),
+                Err(e) => {
+                    tracing::error!(error = %e, "TLS setup failed; not connecting (no fallback to plaintext)");
+                    warnings.push(Warning::TlsSetup(e));
+                    self.next_setup_try = Instant::now() + SETUP_RETRY;
+                    self.shared.update(|u| {
+                        u.warnings = warnings;
+                        u.mqtt = MqttStatus::Disconnected("TLS".into());
+                    });
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        if s.transport.uses_tls() && s.allow_self_signed {
+            tracing::warn!(
+                "self-signed certificates allowed by the user: the broker identity is not verified"
+            );
+            warnings.push(Warning::SelfSigned);
+        }
+        if !s.transport.uses_tls() && !netgate::is_private_host(&s.broker_host) {
+            tracing::warn!("connecting without TLS to a non-private address");
+            warnings.push(Warning::PlaintextPublic);
+        }
+        let password = if s.password_protected.is_empty() {
+            Zeroizing::new(String::new())
+        } else {
+            let decrypted = from_hex(&s.password_protected)
+                .ok_or(PlatformError::Other("stored password is damaged".into()))
+                .and_then(|b| self.platform.unprotect(&b));
+            match decrypted {
+                Ok(bytes) => match std::str::from_utf8(&bytes) {
+                    Ok(p) => Zeroizing::new(p.to_owned()),
+                    Err(_) => Zeroizing::new(String::new()),
+                },
+                Err(e) => {
+                    tracing::error!(error = %e, "stored password could not be decrypted; please enter it again");
+                    Zeroizing::new(String::new())
+                }
+            }
+        };
+        let topics = self.topics();
+        let params = MqttParams {
+            host: s.broker_host.clone(),
+            port: s.broker_port,
+            transport: s.transport,
+            ws_path: s.ws_path.clone(),
+            username: s.username.clone(),
+            password,
+            tls: tls_cfg,
+            client_id: format!("teamshalink-{}", topics.device_id),
+            protocol: s.protocol,
+            availability_topic: topics.availability(),
+        };
+        self.generation += 1;
+        match mqtt::spawn(&params, self.generation, self.mqtt_tx.clone()) {
+            Ok((client, task)) => {
+                tracing::info!(host = %params.host, port = params.port, transport = ?params.transport, "connecting to MQTT");
+                self.conn = Some(Connection {
+                    client,
+                    task,
+                    generation: self.generation,
+                    connected: false,
+                    topics,
+                });
+                self.shared.update(|u| {
+                    u.warnings = warnings;
+                    u.mqtt = MqttStatus::Connecting;
+                });
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "MQTT setup failed");
+                self.next_setup_try = Instant::now() + SETUP_RETRY;
+                self.shared.update(|u| u.mqtt = MqttStatus::Disconnected(e));
+            }
+        }
+    }
+
+    /// Publishes `offline`, disconnects cleanly and waits briefly for the task to finish.
+    async fn go_offline(&mut self, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        if conn.connected {
+            let _ = conn
+                .client
+                .publish(&conn.topics.availability(), b"offline", true);
+            let _ = conn.client.disconnect();
+            let deadline = tokio::time::Instant::now() + DISCONNECT_WAIT;
+            loop {
+                match tokio::time::timeout_at(deadline, mqtt_rx.recv()).await {
+                    Ok(Some((g, MqttEvent::Closed | MqttEvent::Disconnected(_))))
+                        if g == conn.generation =>
+                    {
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        }
+        conn.task.abort();
+        tracing::info!("MQTT disconnected");
+        self.shared.update(|u| u.mqtt = MqttStatus::Disabled);
+    }
+
+    fn on_resume(&mut self) {
+        // Drop the (probably dead) connection and reconnect right away.
+        if let Some(conn) = self.conn.take() {
+            conn.task.abort();
+        }
+        self.next_setup_try = Instant::now();
+        self.last_full = Instant::now()
+            .checked_sub(FULL_EVERY)
+            .unwrap_or_else(Instant::now);
+        self.check_network();
+    }
+
+    fn on_mqtt(&mut self, generation: u64, ev: MqttEvent) {
+        let Some(conn) = self.conn.as_mut() else {
+            return;
+        };
+        if conn.generation != generation {
+            return;
+        }
+        match ev {
+            MqttEvent::Connected => {
+                conn.connected = true;
+                tracing::info!("MQTT connected");
+                for t in conn.topics.subscriptions() {
+                    if let Err(e) = conn.client.subscribe(&t) {
+                        tracing::warn!(error = %e, "subscribe failed");
+                    }
+                }
+                self.shared.update(|u| u.mqtt = MqttStatus::Connected);
+                self.publish_everything();
+            }
+            MqttEvent::Disconnected(reason) => {
+                if conn.connected {
+                    tracing::warn!(reason = %reason, "MQTT connection lost");
+                } else {
+                    tracing::warn!(reason = %reason, "MQTT connection failed");
+                }
+                conn.connected = false;
+                self.shared
+                    .update(|u| u.mqtt = MqttStatus::Disconnected(reason));
+            }
+            MqttEvent::Closed => {
+                conn.connected = false;
+            }
+            MqttEvent::Message { topic, payload } => self.on_message(&topic, &payload),
+        }
+    }
+
+    fn on_message(&mut self, topic: &str, payload: &[u8]) {
+        let topics = self.topics();
+        match commands::parse(&topics, topic, payload) {
+            Ok(Inbound::SetSystemMicMuted(m)) => {
+                tracing::info!(muted = m, "system microphone mute requested");
+                if let Err(e) = self.platform.set_system_mic_muted(m) {
+                    tracing::warn!(error = %e, "could not change the system microphone mute");
+                }
+                // Publish the real resulting state, never the requested one.
+                let raw = self.platform.sample(false);
+                self.raw.system_mic_muted = raw.system_mic_muted;
+                if self.published.system_mic_muted.force(raw.system_mic_muted) {
+                    let snap = self.published.snapshot();
+                    self.shared.update(|u| u.derived = snap);
+                }
+                self.publish_state("system_mic_muted", raw.system_mic_muted.payload());
+            }
+            Ok(Inbound::Toast(content)) => {
+                tracing::info!(chars = content.message.chars().count(), "toast requested");
+                if let Err(e) = self.platform.show_toast(&content) {
+                    tracing::warn!(error = %e, "toast could not be shown");
+                }
+            }
+            Ok(Inbound::HaStatus { online: true }) => {
+                tracing::info!("Home Assistant came online: republishing");
+                self.publish_everything();
+            }
+            Ok(Inbound::HaStatus { online: false }) => {}
+            Err(r) => tracing::warn!(reason = r.as_str(), "ignored inbound MQTT message"),
+        }
+    }
+
+    async fn on_platform(
+        &mut self,
+        ev: PlatformEvent,
+        mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>,
+    ) {
+        match ev {
+            PlatformEvent::SessionLocked(l) => {
+                self.session_locked = Tri::from_bool(l);
+                self.raw.session_locked = self.session_locked;
+                self.evaluate(Instant::now());
+            }
+            PlatformEvent::SystemMicChanged => {
+                let raw = self.platform.sample(false);
+                self.raw.system_mic_muted = raw.system_mic_muted;
+                self.evaluate(Instant::now());
+            }
+            PlatformEvent::Suspend => {
+                tracing::info!("system is going to sleep");
+                self.save_stats();
+                self.go_offline(mqtt_rx).await;
+            }
+            PlatformEvent::Resume => {
+                tracing::info!("system resumed");
+                self.on_resume();
+            }
+            PlatformEvent::NetworkChanged => self.check_network(),
+        }
+    }
+
+    async fn on_cmd(&mut self, cmd: EngineCmd, mqtt_rx: &mut UnboundedReceiver<(u64, MqttEvent)>) {
+        match cmd {
+            EngineCmd::ApplySettings(new) => {
+                let old = std::mem::replace(&mut self.settings, *new);
+                let reconnect = old.broker_host != self.settings.broker_host
+                    || old.broker_port != self.settings.broker_port
+                    || old.transport != self.settings.transport
+                    || old.protocol != self.settings.protocol
+                    || old.ws_path != self.settings.ws_path
+                    || old.username != self.settings.username
+                    || old.password_protected != self.settings.password_protected
+                    || old.allow_self_signed != self.settings.allow_self_signed
+                    || old.ca_file != self.settings.ca_file;
+                let old_topics = Topics::new(
+                    &old.effective_device_id(&self.cfg.machine_name),
+                    &old.discovery_prefix,
+                );
+                let topics_changed = old_topics != self.topics();
+                if topics_changed {
+                    // Remove the old retained discovery configs and state, then reconnect so
+                    // the Last Will uses the new availability topic.
+                    if let Some(conn) = self.conn.as_ref().filter(|c| c.connected) {
+                        for e in discovery::ENTITIES {
+                            let _ = conn.client.publish(
+                                &old_topics.config(e.component.as_str(), e.key),
+                                b"",
+                                true,
+                            );
+                        }
+                        let _ = conn.client.publish(&old_topics.info(), b"", true);
+                    }
+                    let id = self.device_id();
+                    self.shared.update(|u| u.device_id = id);
+                }
+                if reconnect || topics_changed {
+                    self.go_offline(mqtt_rx).await;
+                    self.next_setup_try = Instant::now();
+                }
+                if old.home_gateway_macs != self.settings.home_gateway_macs {
+                    self.check_network();
+                }
+                self.manage_connection(mqtt_rx).await;
+            }
+            EngineCmd::SetMqttEnabled(on) => {
+                self.settings.mqtt_enabled = on;
+                self.next_setup_try = Instant::now();
+                self.manage_connection(mqtt_rx).await;
+            }
+            EngineCmd::ResetStats => {
+                tracing::info!("statistics reset by the user");
+                self.stats.reset();
+                self.stats_dirty = true;
+                self.save_stats();
+                self.publish_stats_if_changed(true);
+            }
+            EngineCmd::RefreshNetwork => self.check_network(),
+            EngineCmd::Shutdown { .. } => {}
+        }
+    }
+
+    fn save_stats(&mut self) {
+        match self.stats.to_json() {
+            Ok(j) => {
+                if let Err(e) = files::atomic_write(&self.stats_path(), j.as_bytes()) {
+                    tracing::warn!(error = %e, "could not save statistics");
+                } else {
+                    self.stats_dirty = false;
+                    self.last_save = Instant::now();
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "could not serialise statistics"),
+        }
+    }
+
+    fn publish_state(&self, key: &str, payload: &str) {
+        if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
+            && let Err(e) = conn
+                .client
+                .publish(&conn.topics.state(key), payload.as_bytes(), true)
+        {
+            tracing::warn!(error = %e, "publish failed");
+        }
+    }
+
+    fn publish_stats_if_changed(&mut self, force: bool) {
+        let today = jiff::ZonedDateTime::now().date();
+        let summary = self.stats.summary(today);
+        if !force && self.last_summary.as_ref() == Some(&summary) {
+            return;
+        }
+        self.publish_stats(&summary);
+        let s2 = summary.clone();
+        self.shared.update(|u| u.summary = s2);
+        self.last_summary = Some(summary);
+    }
+
+    fn publish_stats(&self, summary: &Summary) {
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        for (key, payload) in stats_payloads(summary) {
+            let _ = conn
+                .client
+                .publish(&conn.topics.state(key), payload.as_bytes(), true);
+        }
+        let _ = conn.client.publish(
+            &conn.topics.attributes("meeting_minutes_today"),
+            history_payload(summary).as_bytes(),
+            true,
+        );
+    }
+
+    fn republish_signals(&self) {
+        let snap = self.published.snapshot();
+        for key in SIGNAL_KEYS {
+            if let Some(p) = signal_payload(&snap, key) {
+                self.publish_state(key, p);
+            }
+        }
+    }
+
+    /// Availability, discovery and every state: on (re)connect and on HA's birth message.
+    fn publish_everything(&mut self) {
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        for (topic, payload) in discovery::all_configs(&conn.topics, &self.cfg.machine_name) {
+            if let Err(e) = conn.client.publish(&topic, payload.as_bytes(), true) {
+                tracing::warn!(error = %e, "discovery publish failed");
+            }
+        }
+        let info = discovery::info_payload(&conn.topics, &self.cfg.machine_name);
+        if let Err(e) = conn
+            .client
+            .publish(&conn.topics.info(), info.as_bytes(), true)
+        {
+            tracing::warn!(error = %e, "info publish failed");
+        }
+        let _ = conn
+            .client
+            .publish(&conn.topics.availability(), b"online", true);
+        self.republish_signals();
+        self.publish_stats_if_changed(true);
+    }
+}
+
+fn read_limited(path: &str) -> Result<Vec<u8>, String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("CA file: {e}"))?;
+    if meta.len() > tls::MAX_CA_FILE as u64 {
+        return Err("CA file too large".into());
+    }
+    std::fs::read(path).map_err(|e| format!("CA file: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Fake {
+        raw: RawInputs,
+        muted: bool,
+        toasts: Vec<ToastContent>,
+    }
+
+    impl Platform for Fake {
+        fn sample(&mut self, _full: bool) -> RawInputs {
+            let mut r = self.raw;
+            r.system_mic_muted = Tri::from_bool(self.muted);
+            r
+        }
+        fn set_system_mic_muted(&mut self, muted: bool) -> Result<(), PlatformError> {
+            self.muted = muted;
+            Ok(())
+        }
+        fn gateway_macs(&mut self) -> Result<Vec<String>, PlatformError> {
+            Ok(vec!["aa:bb:cc:dd:ee:ff".into()])
+        }
+        fn show_toast(&mut self, c: &ToastContent) -> Result<(), PlatformError> {
+            self.toasts.push(c.clone());
+            Ok(())
+        }
+        fn unprotect(&self, b: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
+            Ok(Zeroizing::new(b.to_vec()))
+        }
+        fn limitations(&self) -> Vec<(Feature, LimitReason)> {
+            vec![]
+        }
+    }
+
+    fn engine() -> Engine<Fake> {
+        let cfg = EngineConfig {
+            data_dir: std::env::temp_dir().join(format!("thl-engine-{}", std::process::id())),
+            machine_name: "TEST-PC".into(),
+            teams_log_dir: None,
+        };
+        let _ = std::fs::create_dir_all(&cfg.data_dir);
+        Engine::new(
+            cfg,
+            Fake::default(),
+            Arc::new(Shared::default()),
+            Settings::default(),
+            Stats::default(),
+        )
+        .0
+    }
+
+    #[test]
+    fn meeting_drives_stats_and_ui() {
+        let mut e = engine();
+        e.raw = RawInputs {
+            teams_running: Tri::On,
+            teams_capture_active: Tri::On,
+            teams_render_active: Tri::On,
+            teams_camera_in_use: Tri::Off,
+            ..RawInputs::default()
+        };
+        let t0 = Instant::now();
+        e.evaluate(t0);
+        assert_eq!(e.published.snapshot().in_meeting, Tri::Unknown);
+        e.evaluate(t0 + DEBOUNCE);
+        assert_eq!(e.published.snapshot().in_meeting, Tri::On);
+        assert!(e.stats.in_meeting());
+        assert_eq!(e.shared.snapshot().derived.in_meeting, Tri::On);
+    }
+
+    #[test]
+    fn inbound_commands() {
+        let mut e = engine();
+        let t = e.topics();
+        e.on_message(&t.mic_mute_command(), b"ON");
+        assert!(e.platform.muted);
+        assert_eq!(e.published.snapshot().system_mic_muted, Tri::On);
+        e.on_message(&t.mic_mute_command(), b"yes please");
+        assert!(e.platform.muted);
+        e.on_message(&t.toast_command(), b"hello");
+        assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    #[test]
+    fn desired_status_rules() {
+        let mut e = engine();
+        assert_eq!(e.desired_status(), MqttStatus::NotConfigured);
+        e.settings.broker_host = "ha.local".into();
+        assert_eq!(e.desired_status(), MqttStatus::Connecting);
+        e.settings.home_gateway_macs = vec!["11:22:33:44:55:66".into()];
+        e.check_network();
+        assert_eq!(e.desired_status(), MqttStatus::Away);
+        e.settings.home_gateway_macs = vec!["aa:bb:cc:dd:ee:ff".into()];
+        e.check_network();
+        assert_eq!(e.desired_status(), MqttStatus::Connecting);
+        e.settings.mqtt_enabled = false;
+        assert_eq!(e.desired_status(), MqttStatus::Disabled);
+    }
+
+    #[test]
+    fn stats_payload_keys_match_discovery() {
+        let s = Summary::default();
+        for (k, _) in stats_payloads(&s) {
+            assert!(discovery::ENTITIES.iter().any(|e| e.key == k), "{k}");
+        }
+        for k in SIGNAL_KEYS {
+            assert!(discovery::ENTITIES.iter().any(|e| e.key == k), "{k}");
+        }
+        assert!(history_payload(&s).starts_with("{\"history\""));
+    }
+}

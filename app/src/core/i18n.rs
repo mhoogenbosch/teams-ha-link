@@ -1,0 +1,237 @@
+//! UI strings in English and Dutch.
+
+use super::presence::Presence;
+use super::settings::{LanguagePref, Problem};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lang {
+    En,
+    Nl,
+}
+
+impl Lang {
+    /// Resolves the preference; `windows_ui_is_dutch` comes from the Windows UI language.
+    pub fn resolve(pref: LanguagePref, windows_ui_is_dutch: bool) -> Lang {
+        match pref {
+            LanguagePref::English => Lang::En,
+            LanguagePref::Dutch => Lang::Nl,
+            LanguagePref::System => {
+                if windows_ui_is_dutch {
+                    Lang::Nl
+                } else {
+                    Lang::En
+                }
+            }
+        }
+    }
+}
+
+macro_rules! strings {
+    ($($key:ident => $en:expr, $nl:expr;)*) => {
+        /// Translatable string keys.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub enum T { $($key),* }
+
+        impl T {
+            /// All keys (for tests).
+            pub const ALL: &'static [T] = &[$(T::$key),*];
+
+            pub fn get(self, lang: Lang) -> &'static str {
+                match lang {
+                    Lang::En => match self { $(T::$key => $en),* },
+                    Lang::Nl => match self { $(T::$key => $nl),* },
+                }
+            }
+        }
+    };
+}
+
+strings! {
+    AppName => "Teams HA Link", "Teams HA Link";
+    TabStatus => "Status", "Status";
+    TabSettings => "Settings", "Instellingen";
+    TabAbout => "About", "Over";
+
+    Teams => "Teams", "Teams";
+    Presence => "Presence", "Aanwezigheid";
+    Meeting => "Meeting", "Vergadering";
+    TeamsMic => "Teams microphone", "Teams-microfoon";
+    Video => "Video", "Video";
+    Mic => "Microphone", "Microfoon";
+    Camera => "Camera", "Camera";
+    SystemMic => "System microphone", "Systeemmicrofoon";
+    Locked => "Screen", "Scherm";
+    Mqtt => "MQTT", "MQTT";
+    HomeNetwork => "Home network", "Thuisnetwerk";
+
+    Running => "running", "actief";
+    NotRunning => "not running", "niet actief";
+    InMeeting => "in a meeting", "in vergadering";
+    NotInMeeting => "not in a meeting", "geen vergadering";
+    Muted => "muted", "gedempt";
+    Unmuted => "unmuted", "niet gedempt";
+    InUse => "in use", "in gebruik";
+    NotInUse => "not in use", "niet in gebruik";
+    On => "on", "aan";
+    Off => "off", "uit";
+    LockedState => "locked", "vergrendeld";
+    UnlockedState => "unlocked", "ontgrendeld";
+    Unknown => "unknown", "onbekend";
+    AtHome => "at home", "thuis";
+    Away => "away", "niet thuis";
+    AnyNetwork => "any network", "elk netwerk";
+
+    MqttConnected => "connected", "verbonden";
+    MqttConnecting => "connecting…", "verbinden…";
+    MqttDisconnected => "disconnected", "niet verbonden";
+    MqttDisabled => "switched off", "uitgeschakeld";
+    MqttNotConfigured => "not set up yet", "nog niet ingesteld";
+    MqttAway => "paused (not on the home network)", "gepauzeerd (niet op het thuisnetwerk)";
+
+    Totals => "Meeting time", "Vergadertijd";
+    Today => "Today", "Vandaag";
+    Yesterday => "Yesterday", "Gisteren";
+    ThisWeek => "This week", "Deze week";
+    LastWeek => "Last week", "Vorige week";
+    Total => "Total", "Totaal";
+    MinutesShort => "min", "min";
+    MeetingsWord => "meetings", "vergaderingen";
+
+    PresenceAvailable => "available", "beschikbaar";
+    PresenceBusy => "busy", "bezet";
+    PresenceDnd => "do not disturb", "niet storen";
+    PresenceAway => "away", "afwezig";
+    PresenceBrb => "be right back", "ben zo terug";
+    PresenceInMeeting => "in a meeting", "in een vergadering";
+    PresenceInCall => "in a call", "in gesprek";
+    PresencePresenting => "presenting", "presenteert";
+    PresenceOffline => "offline", "offline";
+
+    BrokerSection => "MQTT broker", "MQTT-broker";
+    Host => "Host", "Host";
+    Port => "Port", "Poort";
+    Transport => "Transport", "Verbinding";
+    Protocol => "MQTT version", "MQTT-versie";
+    WsPath => "WebSocket path", "WebSocket-pad";
+    Username => "Username", "Gebruikersnaam";
+    Password => "Password", "Wachtwoord";
+    PasswordStored => "A password is stored (encrypted). Type to replace it.", "Er is een wachtwoord opgeslagen (versleuteld). Typ om het te vervangen.";
+    PasswordClear => "Remove password", "Wachtwoord verwijderen";
+    AllowSelfSigned => "Allow self-signed certificate", "Zelfondertekend certificaat toestaan";
+    SelfSignedWarning => "Warning: the connection is encrypted, but the broker's identity is NOT verified. Anyone on the network path could pretend to be your broker.", "Let op: de verbinding is versleuteld, maar de identiteit van de broker wordt NIET gecontroleerd. Iemand op het netwerk kan zich dan voordoen als jouw broker.";
+    CaFile => "Extra CA certificate (PEM file, optional)", "Extra CA-certificaat (PEM-bestand, optioneel)";
+    PlaintextWarning => "Warning: this connection is not encrypted and the broker is not on a private network. Your MQTT password and data travel in plain text. Use TLS.", "Let op: deze verbinding is niet versleuteld en de broker staat niet op een privénetwerk. Je MQTT-wachtwoord en gegevens gaan leesbaar over het internet. Gebruik TLS.";
+    HaSection => "Home Assistant", "Home Assistant";
+    DiscoveryPrefix => "Discovery prefix", "Discovery-prefix";
+    DeviceId => "Device id (empty = PC name)", "Apparaat-id (leeg = pc-naam)";
+    HomeSection => "Home network", "Thuisnetwerk";
+    HomeHelp => "Only connect when the router (default gateway) has one of these MAC addresses. Leave empty to always connect.", "Alleen verbinden als de router (standaardgateway) een van deze MAC-adressen heeft. Laat leeg om altijd te verbinden.";
+    UseCurrentNetwork => "Use current network", "Huidig netwerk gebruiken";
+    Remove => "Remove", "Verwijderen";
+    AddMac => "Add", "Toevoegen";
+    GeneralSection => "General", "Algemeen";
+    StartWithWindows => "Start with Windows", "Starten met Windows";
+    Theme => "Theme", "Thema";
+    ThemeSystem => "System", "Systeem";
+    ThemeLight => "Light", "Licht";
+    ThemeDark => "Dark", "Donker";
+    Language => "Language", "Taal";
+    LangSystem => "System", "Systeem";
+    Saved => "Saved.", "Opgeslagen.";
+    NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
+    DataSection => "Data", "Gegevens";
+    ResetStats => "Reset statistics", "Statistieken wissen";
+    ResetStatsConfirm => "Really reset all meeting statistics? This cannot be undone.", "Echt alle vergaderstatistieken wissen? Dit kan niet ongedaan worden gemaakt.";
+    RemoveData => "Remove app data", "App-gegevens verwijderen";
+    RemoveDataConfirm => "This removes your settings, statistics, logs, the autostart entry and the Start-menu shortcut, and then quits. Continue?", "Dit verwijdert je instellingen, statistieken, logbestanden, de autostart en de snelkoppeling in het Startmenu, en sluit daarna de app af. Doorgaan?";
+    Yes => "Yes", "Ja";
+    Cancel => "Cancel", "Annuleren";
+
+    Version => "Version", "Versie";
+    Architecture => "Architecture", "Architectuur";
+    Licence => "Licence", "Licentie";
+    Repository => "Repository", "Repository";
+    Manual => "Manual", "Handleiding";
+    OpenLogFolder => "Open log folder", "Logmap openen";
+    CopyDiagnostics => "Copy diagnostics", "Diagnose kopiëren";
+    Copied => "Copied to the clipboard.", "Gekopieerd naar het klembord.";
+    Disclaimer => "Teams HA Link is not affiliated with, endorsed by or sponsored by Microsoft. \"Microsoft Teams\" is a trademark of Microsoft Corporation.", "Teams HA Link is niet verbonden aan, goedgekeurd door of gesponsord door Microsoft. \"Microsoft Teams\" is een handelsmerk van Microsoft Corporation.";
+    NoAdmin => "Runs as a normal user. It never asks for administrator rights.", "Werkt als gewone gebruiker. Vraagt nooit om beheerdersrechten.";
+
+    Limitations => "Limited functions", "Beperkte functies";
+
+    TrayOpen => "Open", "Openen";
+    TrayConnect => "Connect", "Verbinden";
+    TrayDisconnect => "Disconnect", "Verbinding verbreken";
+    TrayQuit => "Quit", "Afsluiten";
+
+    ProbHostEmpty => "Enter the host name or IP address of your MQTT broker.", "Vul de hostnaam of het IP-adres van je MQTT-broker in.";
+    ProbHostInvalid => "Not a valid host name or IP address (no mqtt:// and no port here).", "Geen geldige hostnaam of IP-adres (zonder mqtt:// en zonder poort).";
+    ProbPort => "Port must be between 1 and 65535.", "De poort moet tussen 1 en 65535 liggen.";
+    ProbWsPath => "Must start with / and contain no spaces.", "Moet beginnen met / en mag geen spaties bevatten.";
+    ProbUsername => "Too long or contains invalid characters.", "Te lang of bevat ongeldige tekens.";
+    ProbCaFile => "Choose a .pem, .crt or .cer file.", "Kies een .pem-, .crt- of .cer-bestand.";
+    ProbPrefix => "Letters, digits, _ - and / only; no # or +.", "Alleen letters, cijfers, _ - en /; geen # of +.";
+    ProbDeviceId => "Lowercase letters, digits and _ only (max 64).", "Alleen kleine letters, cijfers en _ (max. 64).";
+    ProbMac => "Not a valid MAC address:", "Geen geldig MAC-adres:";
+}
+
+/// Text for a validation problem.
+pub fn problem_text(p: &Problem, lang: Lang) -> String {
+    match p {
+        Problem::HostEmpty => T::ProbHostEmpty.get(lang).to_owned(),
+        Problem::HostInvalid => T::ProbHostInvalid.get(lang).to_owned(),
+        Problem::PortZero => T::ProbPort.get(lang).to_owned(),
+        Problem::WsPathInvalid => T::ProbWsPath.get(lang).to_owned(),
+        Problem::UsernameInvalid => T::ProbUsername.get(lang).to_owned(),
+        Problem::CaFileInvalid => T::ProbCaFile.get(lang).to_owned(),
+        Problem::PrefixInvalid => T::ProbPrefix.get(lang).to_owned(),
+        Problem::DeviceIdInvalid => T::ProbDeviceId.get(lang).to_owned(),
+        Problem::MacInvalid(m) => format!("{} {m}", T::ProbMac.get(lang)),
+    }
+}
+
+/// Human text for a presence value.
+pub fn presence_text(p: Presence, lang: Lang) -> &'static str {
+    let k = match p {
+        Presence::Available => T::PresenceAvailable,
+        Presence::Busy => T::PresenceBusy,
+        Presence::DoNotDisturb => T::PresenceDnd,
+        Presence::Away => T::PresenceAway,
+        Presence::BeRightBack => T::PresenceBrb,
+        Presence::InAMeeting => T::PresenceInMeeting,
+        Presence::InACall => T::PresenceInCall,
+        Presence::Presenting => T::PresencePresenting,
+        Presence::Offline => T::PresenceOffline,
+        Presence::Unknown => T::Unknown,
+    };
+    k.get(lang)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_empty_strings() {
+        for k in T::ALL {
+            assert_ne!(k.get(Lang::En), "", "{k:?} en");
+            assert_ne!(k.get(Lang::Nl), "", "{k:?} nl");
+        }
+    }
+
+    #[test]
+    fn resolve() {
+        assert_eq!(Lang::resolve(LanguagePref::System, true), Lang::Nl);
+        assert_eq!(Lang::resolve(LanguagePref::System, false), Lang::En);
+        assert_eq!(Lang::resolve(LanguagePref::English, true), Lang::En);
+        assert_eq!(Lang::resolve(LanguagePref::Dutch, false), Lang::Nl);
+    }
+
+    #[test]
+    fn presence_texts() {
+        for p in Presence::ALL {
+            assert_ne!(presence_text(p, Lang::Nl), "");
+        }
+    }
+}

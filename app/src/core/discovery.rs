@@ -1,0 +1,472 @@
+//! MQTT topics and Home Assistant discovery payloads.
+//!
+//! Statistics sensors and their `state_class`:
+//! * `meeting_minutes_today`, `meetings_today`, `meeting_minutes_week`, `meetings_week`:
+//!   `total_increasing`. They only grow during a day/week and drop to 0 at midnight/Monday;
+//!   HA's long-term statistics treat such a drop as the start of a new meter cycle, which is
+//!   exactly right.
+//! * `meeting_minutes_total`, `meetings_total`: `total_increasing`, lifetime counters that only
+//!   reset when the user resets the statistics. These are the best source for `utility_meter`
+//!   and statistics graphs, because they catch up correctly after an offline period.
+//! * `meeting_minutes_yesterday`, `meeting_minutes_last_week`, `meetings_last_week`: no
+//!   `state_class` (they are reports, not meters, so they should not get long-term statistics).
+
+use serde_json::{Map, Value, json};
+
+use super::presence::Presence;
+use super::{APP_VERSION, REPO_URL, arch_name};
+
+/// Base of our own topic namespace.
+pub const BASE: &str = "teamshalink";
+
+/// All topics for one device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Topics {
+    pub device_id: String,
+    pub discovery_prefix: String,
+}
+
+impl Topics {
+    pub fn new(device_id: &str, discovery_prefix: &str) -> Self {
+        Self {
+            device_id: device_id.to_owned(),
+            discovery_prefix: discovery_prefix.to_owned(),
+        }
+    }
+
+    pub fn base(&self) -> String {
+        format!("{BASE}/{}", self.device_id)
+    }
+
+    pub fn availability(&self) -> String {
+        format!("{}/availability", self.base())
+    }
+
+    pub fn state(&self, key: &str) -> String {
+        format!("{}/{key}/state", self.base())
+    }
+
+    pub fn attributes(&self, key: &str) -> String {
+        format!("{}/{key}/attributes", self.base())
+    }
+
+    /// Retained app description for tools that want to find Teams HA Link instances.
+    pub fn info(&self) -> String {
+        format!("{}/info", self.base())
+    }
+
+    pub fn mic_mute_command(&self) -> String {
+        format!("{}/system_mic_muted/set", self.base())
+    }
+
+    pub fn toast_command(&self) -> String {
+        format!("{}/toast/send", self.base())
+    }
+
+    /// HA's birth/LWT topic.
+    pub fn ha_status(&self) -> String {
+        format!("{}/status", self.discovery_prefix)
+    }
+
+    pub fn unique_id(&self, key: &str) -> String {
+        format!("teamshalink_{}_{key}", self.device_id)
+    }
+
+    pub fn config(&self, component: &str, key: &str) -> String {
+        format!(
+            "{}/{component}/teamshalink_{}/{key}/config",
+            self.discovery_prefix, self.device_id
+        )
+    }
+
+    /// Topics the app subscribes to.
+    pub fn subscriptions(&self) -> Vec<String> {
+        vec![
+            self.mic_mute_command(),
+            self.toast_command(),
+            self.ha_status(),
+        ]
+    }
+}
+
+/// Entity kinds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Component {
+    BinarySensor,
+    Sensor,
+    Switch,
+    Notify,
+}
+
+impl Component {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Component::BinarySensor => "binary_sensor",
+            Component::Sensor => "sensor",
+            Component::Switch => "switch",
+            Component::Notify => "notify",
+        }
+    }
+}
+
+/// Static description of one entity.
+#[derive(Clone, Copy, Debug)]
+pub struct EntityDef {
+    pub key: &'static str,
+    pub component: Component,
+    pub name: &'static str,
+    pub icon: &'static str,
+    pub device_class: Option<&'static str>,
+    pub state_class: Option<&'static str>,
+    pub unit: Option<&'static str>,
+    pub diagnostic: bool,
+}
+
+const fn bs(key: &'static str, name: &'static str, icon: &'static str) -> EntityDef {
+    EntityDef {
+        key,
+        component: Component::BinarySensor,
+        name,
+        icon,
+        device_class: None,
+        state_class: None,
+        unit: None,
+        diagnostic: false,
+    }
+}
+
+const fn minutes(
+    key: &'static str,
+    name: &'static str,
+    state_class: Option<&'static str>,
+) -> EntityDef {
+    EntityDef {
+        key,
+        component: Component::Sensor,
+        name,
+        icon: "mdi:timer-outline",
+        device_class: Some("duration"),
+        state_class,
+        unit: Some("min"),
+        diagnostic: false,
+    }
+}
+
+const fn count(
+    key: &'static str,
+    name: &'static str,
+    state_class: Option<&'static str>,
+) -> EntityDef {
+    EntityDef {
+        key,
+        component: Component::Sensor,
+        name,
+        icon: "mdi:counter",
+        device_class: None,
+        state_class,
+        unit: None,
+        diagnostic: false,
+    }
+}
+
+const TI: Option<&str> = Some("total_increasing");
+
+/// Every entity the app publishes.
+pub const ENTITIES: &[EntityDef] = &[
+    EntityDef {
+        device_class: Some("running"),
+        ..bs("teams_running", "Teams running", "mdi:microsoft-teams")
+    },
+    bs("in_meeting", "In meeting", "mdi:account-group"),
+    bs(
+        "teams_mic_muted",
+        "Teams microphone muted",
+        "mdi:microphone-off",
+    ),
+    bs("video_on", "Video on", "mdi:video"),
+    bs("mic_in_use", "Microphone in use", "mdi:microphone"),
+    bs("camera_in_use", "Camera in use", "mdi:webcam"),
+    bs("session_locked", "Session locked", "mdi:monitor-lock"),
+    EntityDef {
+        key: "presence",
+        component: Component::Sensor,
+        name: "Presence",
+        icon: "mdi:account-circle",
+        device_class: Some("enum"),
+        state_class: None,
+        unit: None,
+        diagnostic: false,
+    },
+    minutes("meeting_minutes_today", "Meeting minutes today", TI),
+    minutes("meeting_minutes_week", "Meeting minutes this week", TI),
+    minutes(
+        "meeting_minutes_yesterday",
+        "Meeting minutes yesterday",
+        None,
+    ),
+    minutes(
+        "meeting_minutes_last_week",
+        "Meeting minutes last week",
+        None,
+    ),
+    minutes("meeting_minutes_total", "Meeting minutes total", TI),
+    count("meetings_today", "Meetings today", TI),
+    count("meetings_week", "Meetings this week", TI),
+    count("meetings_last_week", "Meetings last week", None),
+    count("meetings_total", "Meetings total", TI),
+    EntityDef {
+        key: "system_mic_muted",
+        component: Component::Switch,
+        name: "System microphone muted",
+        icon: "mdi:microphone-off",
+        device_class: Some("switch"),
+        state_class: None,
+        unit: None,
+        diagnostic: false,
+    },
+    EntityDef {
+        key: "toast",
+        component: Component::Notify,
+        name: "Toast",
+        icon: "mdi:message-badge",
+        device_class: None,
+        state_class: None,
+        unit: None,
+        diagnostic: false,
+    },
+];
+
+/// Device block shared by all entities.
+pub fn device_block(t: &Topics, pc_name: &str) -> Value {
+    json!({
+        "identifiers": [format!("teamshalink_{}", t.device_id)],
+        "name": format!("Teams HA Link ({pc_name})"),
+        "manufacturer": "Teams HA Link",
+        "model": "Windows tray app",
+        "sw_version": APP_VERSION,
+        "hw_version": arch_name(),
+    })
+}
+
+/// Version of the `info` payload layout. Bump only on incompatible changes; new fields
+/// may be added without a bump.
+pub const INFO_PROTOCOL: u32 = 1;
+
+/// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
+/// install: no broker details, no credentials and no Teams or meeting data. `features`
+/// lists the entity keys this version publishes.
+pub fn info_payload(t: &Topics, pc_name: &str) -> String {
+    let features: Vec<&str> = ENTITIES.iter().map(|e| e.key).collect();
+    json!({
+        "protocol": INFO_PROTOCOL,
+        "version": APP_VERSION,
+        "arch": arch_name(),
+        "device_id": t.device_id,
+        "name": format!("Teams HA Link ({pc_name})"),
+        "features": features,
+    })
+    .to_string()
+}
+
+/// Builds one discovery config.
+pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
+    let mut m = Map::new();
+    m.insert("name".into(), json!(e.name));
+    m.insert("unique_id".into(), json!(t.unique_id(e.key)));
+    m.insert(
+        "default_entity_id".into(),
+        json!(format!("{}.{}", e.component.as_str(), t.unique_id(e.key))),
+    );
+    m.insert("icon".into(), json!(e.icon));
+    m.insert("availability_topic".into(), json!(t.availability()));
+    m.insert("payload_available".into(), json!("online"));
+    m.insert("payload_not_available".into(), json!("offline"));
+    m.insert("device".into(), device_block(t, pc_name));
+    m.insert(
+        "origin".into(),
+        json!({"name": "Teams HA Link", "sw_version": APP_VERSION, "support_url": REPO_URL}),
+    );
+    if let Some(dc) = e.device_class {
+        m.insert("device_class".into(), json!(dc));
+    }
+    if let Some(sc) = e.state_class {
+        m.insert("state_class".into(), json!(sc));
+    }
+    if let Some(u) = e.unit {
+        m.insert("unit_of_measurement".into(), json!(u));
+    }
+    if e.diagnostic {
+        m.insert("entity_category".into(), json!("diagnostic"));
+    }
+    match e.component {
+        Component::BinarySensor => {
+            m.insert("state_topic".into(), json!(t.state(e.key)));
+            m.insert("payload_on".into(), json!("ON"));
+            m.insert("payload_off".into(), json!("OFF"));
+        }
+        Component::Sensor => {
+            m.insert("state_topic".into(), json!(t.state(e.key)));
+            if e.key == "presence" {
+                let opts: Vec<&str> = Presence::ALL.iter().map(|p| p.as_str()).collect();
+                m.insert("options".into(), json!(opts));
+            }
+            if e.key == "meeting_minutes_today" {
+                m.insert("json_attributes_topic".into(), json!(t.attributes(e.key)));
+            }
+        }
+        Component::Switch => {
+            m.insert("state_topic".into(), json!(t.state(e.key)));
+            m.insert("command_topic".into(), json!(t.mic_mute_command()));
+            m.insert("payload_on".into(), json!("ON"));
+            m.insert("payload_off".into(), json!("OFF"));
+            m.insert("state_on".into(), json!("ON"));
+            m.insert("state_off".into(), json!("OFF"));
+            m.insert("optimistic".into(), json!(false));
+            m.insert("retain".into(), json!(false));
+        }
+        Component::Notify => {
+            m.insert("command_topic".into(), json!(t.toast_command()));
+            m.insert("retain".into(), json!(false));
+        }
+    }
+    Value::Object(m)
+}
+
+/// All discovery messages as (topic, payload).
+pub fn all_configs(t: &Topics, pc_name: &str) -> Vec<(String, String)> {
+    ENTITIES
+        .iter()
+        .map(|e| {
+            (
+                t.config(e.component.as_str(), e.key),
+                config_payload(t, pc_name, e).to_string(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t() -> Topics {
+        Topics::new("my_pc", "homeassistant")
+    }
+
+    #[test]
+    fn info_payload_layout() {
+        assert_eq!(t().info(), "teamshalink/my_pc/info");
+        let v: Value = serde_json::from_str(&info_payload(&t(), "MY-PC")).unwrap();
+        let obj = v.as_object().unwrap();
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "arch",
+                "device_id",
+                "features",
+                "name",
+                "protocol",
+                "version"
+            ]
+        );
+        assert_eq!(v["protocol"], 1);
+        assert_eq!(v["version"], APP_VERSION);
+        assert_eq!(v["arch"], arch_name());
+        assert_eq!(v["device_id"], "my_pc");
+        assert_eq!(v["name"], "Teams HA Link (MY-PC)");
+        let features: Vec<&str> = v["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f.as_str().unwrap())
+            .collect();
+        assert_eq!(features.len(), ENTITIES.len());
+        assert!(features.contains(&"in_meeting"));
+        assert!(features.contains(&"system_mic_muted"));
+        assert!(features.contains(&"toast"));
+    }
+
+    #[test]
+    fn topics() {
+        let t = t();
+        assert_eq!(t.availability(), "teamshalink/my_pc/availability");
+        assert_eq!(t.state("presence"), "teamshalink/my_pc/presence/state");
+        assert_eq!(
+            t.config("sensor", "presence"),
+            "homeassistant/sensor/teamshalink_my_pc/presence/config"
+        );
+        assert_eq!(t.unique_id("presence"), "teamshalink_my_pc_presence");
+        assert_eq!(t.ha_status(), "homeassistant/status");
+        assert_eq!(t.subscriptions().len(), 3);
+    }
+
+    #[test]
+    fn every_entity_has_config() {
+        let cfgs = all_configs(&t(), "MY-PC");
+        assert_eq!(cfgs.len(), ENTITIES.len());
+        let mut uids = std::collections::HashSet::new();
+        for (topic, payload) in &cfgs {
+            assert!(topic.ends_with("/config"));
+            let v: Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(v["availability_topic"], "teamshalink/my_pc/availability");
+            assert_eq!(v["device"]["name"], "Teams HA Link (MY-PC)");
+            assert_eq!(v["device"]["manufacturer"], "Teams HA Link");
+            assert_eq!(v["device"]["model"], "Windows tray app");
+            assert_eq!(v["device"]["sw_version"], APP_VERSION);
+            let uid = v["unique_id"].as_str().unwrap().to_owned();
+            assert!(uid.starts_with("teamshalink_my_pc_"));
+            assert!(v["default_entity_id"].as_str().unwrap().ends_with(&uid));
+            assert!(uids.insert(uid));
+        }
+    }
+
+    #[test]
+    fn presence_enum_options() {
+        let e = ENTITIES.iter().find(|e| e.key == "presence").unwrap();
+        let v = config_payload(&t(), "PC", e);
+        assert_eq!(v["device_class"], "enum");
+        assert_eq!(v["options"].as_array().unwrap().len(), 10);
+        assert!(
+            v["options"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("do_not_disturb"))
+        );
+    }
+
+    #[test]
+    fn switch_is_not_optimistic() {
+        let e = ENTITIES
+            .iter()
+            .find(|e| e.key == "system_mic_muted")
+            .unwrap();
+        let v = config_payload(&t(), "PC", e);
+        assert_eq!(v["optimistic"], false);
+        assert_eq!(v["command_topic"], "teamshalink/my_pc/system_mic_muted/set");
+    }
+
+    #[test]
+    fn stats_state_classes() {
+        let get = |k: &str| {
+            let e = ENTITIES.iter().find(|e| e.key == k).unwrap();
+            config_payload(&t(), "PC", e)
+        };
+        assert_eq!(
+            get("meeting_minutes_total")["state_class"],
+            "total_increasing"
+        );
+        assert_eq!(get("meetings_total")["state_class"], "total_increasing");
+        assert_eq!(get("meeting_minutes_today")["unit_of_measurement"], "min");
+        assert!(
+            get("meeting_minutes_yesterday")
+                .get("state_class")
+                .is_none()
+        );
+        assert_eq!(
+            get("meeting_minutes_today")["json_attributes_topic"],
+            "teamshalink/my_pc/meeting_minutes_today/attributes"
+        );
+    }
+}

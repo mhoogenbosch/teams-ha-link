@@ -1,0 +1,364 @@
+<p align="center"><img src="../assets/logo/logo.png" alt="Teams HA Link" width="360"></p>
+
+# Teams HA Link — manual
+
+Teams HA Link is a small app for the Windows system tray (the icons next to the clock).
+It shows what you are doing in Microsoft Teams inside Home Assistant: whether you are in a
+meeting, whether your microphone is muted, whether your camera is on, and more. You can use
+that for automations, such as a red lamp at your office door during meetings, or pausing
+the music when a call starts.
+
+This manual takes you through it step by step. You do not need to be a developer.
+
+## Contents
+
+1. [What you need](#1-what-you-need)
+2. [No administrator rights needed](#2-no-administrator-rights-needed)
+3. [Installing](#3-installing)
+4. [Preparing Home Assistant](#4-preparing-home-assistant)
+5. [First connection](#5-first-connection)
+6. [Only at home: the home network](#6-only-at-home-the-home-network)
+7. [What appears in Home Assistant](#7-what-appears-in-home-assistant)
+8. [Meeting statistics](#8-meeting-statistics)
+9. [Example automations](#9-example-automations)
+10. [The window and the tray icon](#10-the-window-and-the-tray-icon)
+11. [Troubleshooting](#11-troubleshooting)
+12. [Removing the app](#12-removing-the-app)
+13. [Privacy](#13-privacy)
+
+## 1. What you need
+
+- Windows 10 (22H2) or Windows 11, on a normal PC (x64) or an ARM PC (for example a
+  Surface with a Snapdragon chip).
+- The new Microsoft Teams (the one that came after "classic Teams").
+- Home Assistant with an MQTT broker, for example the **Mosquitto broker** app (add-on)
+  and the **MQTT** integration.
+- The PC and the broker must be able to reach each other, for example on the same home
+  network, or through a VPN.
+
+## 2. No administrator rights needed
+
+Teams HA Link works completely as a **normal user**. It never asks for administrator
+rights and never shows a Windows "Do you want to allow this app to make changes" (UAC)
+prompt. That makes it suitable for a company laptop where you are not an administrator.
+
+What that means in practice:
+
+- Everything the app stores is in your own user folder,
+  `%LOCALAPPDATA%\TeamsHaLink\`, and in your own part of the registry (`HKCU`).
+- It does not install a service, a scheduled task, a driver or a firewall rule, and it
+  does not open a port that others can connect to. It only makes an outgoing connection
+  to your MQTT broker.
+- Every function uses Windows features that any user may use:
+
+| Function | How it works without admin rights |
+|---|---|
+| Reading the Teams state | Reads Teams' log files in your own user folder, read-only |
+| Microphone/camera in use | Reads your own privacy settings in `HKCU` (the same place the Windows privacy icon uses) |
+| Muting the Windows microphone | The normal Windows volume control for your own audio device, just like the volume slider |
+| Teams mute button | Windows UI Automation (the accessibility interface screen readers use) on your own Teams window |
+| Notifications | Normal Windows notifications, through a shortcut in your own Start menu |
+| Start with Windows | A value in your own `HKCU\...\Run` key, the same as the "Startup apps" setting |
+| Home network detection | Reads the router address from the network table, which any user may read |
+| Password storage | Windows DPAPI for your own account |
+
+If Windows refuses something anyway (for example because your company blocks it), the app
+keeps working with what is left and shows this under **Limited functions** on the Status
+tab. It never asks for more rights.
+
+## 3. Installing
+
+There is no installer. The app is a single file.
+
+1. Download the right file from the Releases page:
+   - `teams-ha-link-x64.exe` for most PCs (Intel or AMD);
+   - `teams-ha-link-arm64.exe` for ARM PCs (Snapdragon).
+
+   Not sure? Open **Settings → System → About**. Under "System type" it says "x64" or
+   "ARM-based".
+2. Optional but recommended: check the download. Next to each exe there is a `.sha256`
+   file. In PowerShell: `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256` and
+   compare the result with the content of the `.sha256` file.
+3. Put the exe in a folder of your own, for example `%LOCALAPPDATA%\Programs\TeamsHaLink\`
+   (type that in the Explorer address bar; create the folder if it does not exist).
+4. Double-click the exe. Windows may show a blue "Windows protected your PC" (SmartScreen)
+   window, because the first versions are not yet code-signed. Click **More info → Run
+   anyway**. On a company laptop, your IT department may block unsigned programs; in that
+   case, ask them or wait for a signed release.
+
+On the first start, the app places a shortcut called "Teams HA Link" in your Start menu.
+Windows needs that for notifications. The app icon appears in the system tray. If you do
+not see it, click the small arrow next to the clock.
+
+## 4. Preparing Home Assistant
+
+If you already use MQTT in Home Assistant, you can skip this.
+
+1. In Home Assistant go to **Settings → Apps** (or **Add-ons**), install **Mosquitto
+   broker** and start it.
+2. Go to **Settings → Devices & services**. Home Assistant usually finds MQTT by itself;
+   click **Configure** on it. Otherwise add the **MQTT** integration.
+3. Make a separate user for the app: **Settings → People → Users → Add user**, for example
+   `teamshalink`, with a strong password. (Mosquitto accepts Home Assistant users.)
+
+## 5. First connection
+
+1. Click the tray icon to open the window, and go to **Settings**.
+2. Under **MQTT broker**, fill in:
+   - **Host**: the address of your Home Assistant or broker, for example
+     `homeassistant.local` or `192.168.1.10`. Just the name or address: no `mqtt://`
+     and no port.
+   - **Port**: `1883` for a normal connection, `8883` for TLS.
+   - **Transport**: TCP, TLS, WebSocket (WS) or secure WebSocket (WSS). Choose TCP at home
+     unless you know you need something else.
+   - **Username** and **Password**: the user from step 4.
+3. Settings are saved automatically. Fields with a problem turn red with an explanation.
+4. On the **Status** tab, the MQTT pill turns to "connected". In Home Assistant, a new
+   device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration.
+
+About security:
+
+- Your password is stored encrypted with Windows DPAPI, for your Windows account only. It
+  never appears in logs or in the diagnostics.
+- With **TLS** or **WSS**, the broker's certificate is checked against the certificates
+  Windows trusts. Does your broker use its own certificate authority? Choose its CA file
+  under **Extra CA certificate**.
+- **Allow self-signed certificate** encrypts the connection but does not check who you
+  are talking to. Only use it if you understand the risk; the app shows a warning.
+- If you connect without encryption to an address outside your own network, the app warns
+  you. Use TLS in that case.
+
+**Discovery prefix** stays `homeassistant` unless you changed it in Home Assistant.
+**Device id** is the name used in topics and entity IDs. It is your PC name by default.
+
+## 6. Only at home: the home network
+
+With a laptop, you probably only want to send data when you are at home. Under **Home
+network** you can add the MAC address of your router:
+
+1. Connect to your home network.
+2. Click **Use current network**. The router's MAC address is added to the list.
+
+From now on the app only connects when one of these routers is your current router (the
+"default gateway"). At the office or on another network it pauses, and Home Assistant
+shows the entities as unavailable. VPNs and docking stations do not get in the way: it is
+enough that one of the routers matches. An empty list means: always connect.
+
+Meeting statistics keep counting while the app is paused (see chapter 8).
+
+## 7. What appears in Home Assistant
+
+All entities belong to the device "Teams HA Link (PC name)". The entity IDs start with
+`teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
+`binary_sensor.teamshalink_laptop_1234_in_meeting`.
+
+| Entity | Type | What it means |
+|---|---|---|
+| Teams running | binary sensor | Teams is open |
+| Presence | sensor | Your Teams status: `available`, `busy`, `do_not_disturb`, `away`, `be_right_back`, `in_a_meeting`, `in_a_call`, `presenting`, `offline` (or unknown) |
+| In meeting | binary sensor | You are in a Teams meeting or call |
+| Teams microphone muted | binary sensor | Muted inside the Teams meeting; unknown outside a meeting |
+| Video on | binary sensor | Your camera is on in the meeting |
+| Microphone in use | binary sensor | Any app uses the microphone |
+| Camera in use | binary sensor | Any app uses the camera |
+| Session locked | binary sensor | Your Windows screen is locked |
+| System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
+| Toast | notify | Shows a Windows notification on the PC |
+| Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
+| Meetings today / this week / last week / total | sensor | Number of meetings |
+
+When the app stops, the PC sleeps or the connection drops, all entities become
+**unavailable**. That is on purpose: Home Assistant should not show an old "in meeting".
+
+Good to know: the app also keeps a small retained message on the topic
+`teamshalink/<device id>/info`, with the app version, architecture and the list of
+functions. It contains no personal data. It is meant for tools that want to find the app.
+
+## 8. Meeting statistics
+
+The app counts meeting time **itself, on the PC**, also when there is no connection to
+Home Assistant (for example at the office, or when the broker is down). As soon as the
+connection is back, the right numbers show up again.
+
+- A meeting counts as a meeting from 60 seconds on. Shorter calls only add minutes.
+- A meeting that runs past midnight is split over both days.
+- A week runs from Monday to Sunday.
+- Changing the clock or daylight saving time does not affect the numbers.
+- The history of the last 400 days is kept in `%LOCALAPPDATA%\TeamsHaLink\stats.json`.
+- **Meeting minutes today** has an attribute `history` with the last 14 days.
+- Numbers only go down at the start of a new day or week, or when you click **Reset
+  statistics** in Settings (with confirmation).
+
+For graphs and the Home Assistant statistics, use **Meeting minutes total** and **Meetings
+total**. They only go up and also catch up correctly after a period offline. You can feed
+them into a `utility_meter` helper for a month or year total. "Yesterday" and "last week"
+are reports and deliberately have no long-term statistics.
+
+## 9. Example automations
+
+Replace `laptop_1234` with your own device id. You can paste these in Home Assistant under
+**Settings → Automations → New automation → ⋮ → Edit in YAML**.
+
+### A red lamp at the door during meetings
+
+```yaml
+alias: Office lamp red during Teams meetings
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
+actions:
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+            state: "on"
+        sequence:
+          - action: light.turn_on
+            target:
+              entity_id: light.office_door
+            data:
+              rgb_color: [255, 0, 0]
+              brightness_pct: 80
+    default:
+      - action: light.turn_off
+        target:
+          entity_id: light.office_door
+```
+
+### Pause the music when a meeting starts
+
+```yaml
+alias: Pause music during Teams meetings
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+    from: "off"
+    to: "on"
+actions:
+  - action: media_player.media_pause
+    target:
+      entity_id: media_player.office
+```
+
+### Mute your microphone with a button
+
+```yaml
+alias: Desk button mutes the PC microphone
+triggers:
+  - trigger: state
+    entity_id: event.desk_button
+    not_from: [unavailable, unknown]
+actions:
+  - action: switch.turn_on
+    target:
+      entity_id: switch.teamshalink_laptop_1234_system_mic_muted
+```
+
+### Send a notification to the PC
+
+```yaml
+action: notify.send_message
+target:
+  entity_id: notify.teamshalink_laptop_1234_toast
+data:
+  message: "The washing machine is done."
+```
+
+Want a title too? Publish JSON to the toast topic:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: teamshalink/laptop_1234/toast/send
+  payload: '{"title": "Front door", "message": "Someone is at the door."}'
+```
+
+The text is shown as plain text. The app never opens links or files from a notification.
+
+## 10. The window and the tray icon
+
+The tray icon shows the state at a glance:
+
+| Icon | Meaning |
+|---|---|
+| no dot | Idle |
+| red dot | In a meeting |
+| orange dot | In a meeting and muted |
+| grey | Not connected to MQTT |
+
+Left-click opens the window. Right-click gives the menu: **Open**, **Connect/Disconnect**,
+**Start with Windows** and **Quit**. Closing the window only hides it; the app keeps
+running. Use **Quit** to stop it.
+
+The window has three tabs:
+
+- **Status**: all signals, the MQTT connection, the home network, and your meeting time.
+- **Settings**: everything from chapters 5 and 6, plus start with Windows, theme and
+  language.
+- **About**: version, architecture, licence, links to this manual, **Open log folder** and
+  **Copy diagnostics** (without passwords; handy when you report a problem).
+
+## 11. Troubleshooting
+
+**The MQTT pill stays on "disconnected" or "connecting".**
+Check the host, port and transport. Do port and transport belong together (1883 with
+TCP, 8883 with TLS)? Is the username and password right? The log file (About → **Open log
+folder**) says what went wrong.
+
+**It says "paused (not on the home network)".**
+Your current router is not in the home network list. Click **Use current network** while
+you are at home, or empty the list.
+
+**Presence stays "unknown".**
+The app reads Teams' log files. Start Teams and change your status once; then it appears.
+Only the new Teams is supported.
+
+**"Teams microphone muted" stays unknown during a meeting.**
+The app looks for the mute button in the Teams meeting window. If Teams changes its
+screen, this may stop working for a while. "In meeting" and the other signals keep
+working.
+
+**No notifications appear.**
+Check **Settings → System → Notifications** in Windows: notifications must be on, also for
+"Teams HA Link". Focus mode ("Do not disturb") holds notifications back. The shortcut in
+the Start menu must exist; the app creates it again at every start.
+
+**Something is shown under "Limited functions".**
+Windows refused one of the functions, often because of a company policy. The rest keeps
+working. The app never asks for administrator rights to fix this.
+
+**The entities in Home Assistant are "unavailable".**
+That is normal while the app is not running, the PC sleeps, or you
+are not on your home network. When Home Assistant restarts, the app sends everything again
+automatically.
+
+## 12. Removing the app
+
+1. In the window, go to **Settings → Remove app data** and confirm. This removes your
+   settings, statistics, logs, the autostart entry and the Start-menu shortcut, and quits
+   the app.
+2. Delete the exe.
+3. In Home Assistant, delete the device "Teams HA Link (PC name)" under the MQTT
+   integration if it is still there.
+
+Doing it by hand: quit the app, untick **Start with Windows**, delete the exe and the
+folder `%LOCALAPPDATA%\TeamsHaLink\`.
+
+## 13. Privacy
+
+- The app reads Teams' log files only to find your status, calls and mute state. It keeps
+  nothing but that state. It never stores or sends log lines, chat messages, names or
+  meeting titles.
+- It never talks to Microsoft and does not need your Teams login.
+- Data only goes to the MQTT broker you configure yourself.
+- The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
+  Teams content, and are limited to 5 files of 1 MB.
+- The diagnostics you can copy contain no passwords or host names.
+
+---
+
+Teams HA Link is not affiliated with, endorsed by or sponsored by Microsoft.
+"Microsoft Teams" is a trademark of Microsoft Corporation.

@@ -1,0 +1,300 @@
+//! Start-up: single instance, paths, logging, panic hook, threads, GUI.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use eframe::egui;
+use teams_ha_link::core::engine::{
+    Engine, EngineCmd, EngineConfig, Feature, PlatformEvent, Shared,
+};
+use teams_ha_link::core::files::{Loaded, load_or_default};
+use teams_ha_link::core::settings::Settings;
+use teams_ha_link::core::stats::Stats;
+use teams_ha_link::core::{APP_VERSION, arch_name, logging};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tray_icon::menu::MenuEvent;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx};
+use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
+use windows::core::HSTRING;
+
+use super::gui::{GuiApp, GuiInit, GuiMsg};
+use super::platform::WinPlatform;
+use super::single::{Acquire, acquire, signal_existing};
+use super::{AUMID, autostart, msgwin, network, paths, shortcut};
+
+fn windows_ui_is_dutch() -> bool {
+    // SAFETY: plain query without arguments.
+    let lang = unsafe { GetUserDefaultUILanguage() };
+    (lang & 0x3ff) == 0x13 // LANG_DUTCH
+}
+
+fn stamp() -> String {
+    jiff::ZonedDateTime::now()
+        .strftime("%Y%m%d-%H%M%S")
+        .to_string()
+}
+
+fn load_settings(data: &Path) -> Settings {
+    match load_or_default(
+        &data.join("settings.toml"),
+        Settings::from_toml,
+        Settings::default,
+        &stamp(),
+    ) {
+        Loaded::Corrupt(s, backup) => {
+            tracing::warn!(backup = ?backup, "settings file was corrupt; defaults used and the old file backed up");
+            s
+        }
+        other => other.into_inner(),
+    }
+}
+
+fn load_stats(data: &Path) -> Stats {
+    let mut st = match load_or_default(
+        &data.join("stats.json"),
+        Stats::from_json,
+        Stats::default,
+        &stamp(),
+    ) {
+        Loaded::Corrupt(s, backup) => {
+            tracing::warn!(backup = ?backup, "statistics file was corrupt; started fresh and backed up the old file");
+            s
+        }
+        other => other.into_inner(),
+    };
+    if st.recover_after_load() {
+        tracing::info!(
+            "a meeting was running when the app stopped; counted up to the last checkpoint"
+        );
+    }
+    st
+}
+
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        // The payload is a programmer error message; no user data flows into panics.
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        tracing::error!(location = %loc, message = %msg, "crash: the app stops (Home Assistant marks it offline via the Last Will)");
+        std::process::exit(2);
+    }));
+}
+
+struct EngineStart {
+    cfg: EngineConfig,
+    shared: Arc<Shared>,
+    settings: Settings,
+    stats: Stats,
+    plat_tx: UnboundedSender<PlatformEvent>,
+    plat_rx: tokio::sync::mpsc::UnboundedReceiver<PlatformEvent>,
+    cmd_rx: tokio::sync::mpsc::UnboundedReceiver<EngineCmd>,
+    session_events_ok: bool,
+}
+
+fn spawn_engine(s: EngineStart) {
+    let EngineStart {
+        cfg,
+        shared,
+        settings,
+        stats,
+        plat_tx,
+        plat_rx,
+        cmd_rx,
+        session_events_ok,
+    } = s;
+    let spawned = std::thread::Builder::new()
+        .name("engine".into())
+        .spawn(move || {
+            // SAFETY: initialises COM (multithreaded) for this thread only.
+            let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+            let mut platform = WinPlatform::new(plat_tx);
+            if !session_events_ok {
+                platform.limit(
+                    Feature::SessionEvents,
+                    &teams_ha_link::core::engine::PlatformError::Other(
+                        "lock/sleep notifications unavailable".into(),
+                    ),
+                );
+            }
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(error = %e, "could not start the engine runtime");
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let (engine, mqtt_rx) = Engine::new(cfg, platform, shared, settings, stats);
+                engine.run(cmd_rx, plat_rx, mqtt_rx).await;
+            });
+        });
+    if let Err(e) = spawned {
+        tracing::error!(error = %e, "could not start the engine thread");
+    }
+}
+
+pub fn main() -> ExitCode {
+    let start_hidden = std::env::args().any(|a| a == autostart::AUTOSTART_FLAG);
+
+    let instance = match acquire() {
+        Acquire::First(i) => i,
+        Acquire::AlreadyRunning => {
+            signal_existing();
+            return ExitCode::SUCCESS;
+        }
+    };
+
+    let Some(data_dir) = paths::data_dir() else {
+        return ExitCode::FAILURE;
+    };
+    if std::fs::create_dir_all(&data_dir).is_err() {
+        return ExitCode::FAILURE;
+    }
+    let _log = logging::init(&paths::logs_dir(&data_dir));
+    install_panic_hook();
+    tracing::info!(
+        version = APP_VERSION,
+        arch = arch_name(),
+        "Teams HA Link starting"
+    );
+
+    // SAFETY: COM apartment for the GUI thread (shell links); winit uses OLE on this thread
+    // too, which is compatible with an STA.
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    // SAFETY: sets this process's AppUserModelID (for toasts and taskbar grouping).
+    let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(AUMID)) };
+
+    let exe: PathBuf = std::env::current_exe().unwrap_or_default();
+    if let Err(e) = shortcut::ensure(&exe) {
+        tracing::warn!(error = %e, "Start-menu shortcut could not be created; toasts may not appear");
+    }
+
+    let settings = load_settings(&data_dir);
+    let stats = load_stats(&data_dir);
+    let machine_name = paths::machine_name();
+    let shared = Arc::new(Shared::default());
+
+    let (plat_tx, plat_rx) = unbounded_channel();
+    let (cmd_tx, cmd_rx) = unbounded_channel::<EngineCmd>();
+
+    // Log-off/shutdown: publish offline and save statistics before the process ends.
+    let end_cmd = cmd_tx.clone();
+    let ready = msgwin::start(plat_tx.clone(), move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = end_cmd.send(EngineCmd::Shutdown {
+            save: true,
+            done: tx,
+        });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
+    });
+    let session_events_ok = matches!(ready.recv_timeout(Duration::from_secs(3)), Ok(Ok(())));
+    // The app starts in an unlocked session (it is started by the user or at log-on).
+    let _ = plat_tx.send(PlatformEvent::SessionLocked(false));
+    if let Err(e) = network::watch_routes(plat_tx.clone()) {
+        tracing::warn!(error = %e, "network change notifications unavailable; checking every 30 s");
+    }
+
+    let cfg = EngineConfig {
+        data_dir: data_dir.clone(),
+        machine_name: machine_name.clone(),
+        teams_log_dir: paths::teams_log_dir(),
+    };
+    spawn_engine(EngineStart {
+        cfg,
+        shared: shared.clone(),
+        settings: settings.clone(),
+        stats,
+        plat_tx,
+        plat_rx,
+        cmd_rx,
+        session_events_ok,
+    });
+
+    let (gui_tx, gui_rx) = std::sync::mpsc::channel::<GuiMsg>();
+    let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Teams HA Link")
+        .with_inner_size([620.0, 560.0])
+        .with_min_inner_size([420.0, 360.0])
+        .with_visible(!start_hidden);
+    if let Some(i) = icon {
+        viewport = viewport.with_icon(Arc::new(i));
+    }
+    let options = eframe::NativeOptions {
+        viewport,
+        centered: true,
+        persist_window: false,
+        ..Default::default()
+    };
+    let windows_dutch = windows_ui_is_dutch();
+    let result = eframe::run_native(
+        "Teams HA Link",
+        options,
+        Box::new(move |cc| {
+            let ctx = cc.egui_ctx.clone();
+            // Repaint (and run `logic`) whenever the engine changed something, also while
+            // the window is hidden, so the tray stays current.
+            let c1 = ctx.clone();
+            shared.add_notifier(Box::new(move || c1.request_repaint()));
+            let (c2, t2) = (ctx.clone(), gui_tx.clone());
+            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = e
+                {
+                    let _ = t2.send(GuiMsg::TrayLeftClick);
+                    c2.request_repaint();
+                }
+            }));
+            let (c3, t3) = (ctx.clone(), gui_tx.clone());
+            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+                let _ = t3.send(GuiMsg::Menu(e.id));
+                c3.request_repaint();
+            })));
+            let (c4, t4) = (ctx.clone(), gui_tx.clone());
+            instance.listen(move || {
+                let _ = t4.send(GuiMsg::Show);
+                c4.request_repaint();
+            });
+            // The single-instance handles are plain kernel handles without `Drop`; they stay
+            // open for the life of the process.
+            let _ = &instance;
+            Ok(Box::new(GuiApp::new(
+                cc,
+                GuiInit {
+                    shared,
+                    cmd: cmd_tx,
+                    rx: gui_rx,
+                    exe,
+                    data_dir,
+                    machine_name,
+                    settings,
+                    windows_dutch,
+                    start_hidden,
+                },
+            )))
+        }),
+    );
+    if let Err(e) = result {
+        tracing::error!(error = %e, "window could not be created");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
