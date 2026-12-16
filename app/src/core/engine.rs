@@ -249,6 +249,8 @@ pub struct UiState {
     pub teams_log_dir_found: bool,
     /// Set when a self-signed certificate was trusted on first use; the GUI saves it.
     pub learned_pin: Option<LearnedPin>,
+    /// The plaintext broker host whose addresses are all private (#32).
+    pub private_broker: Option<String>,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -466,6 +468,8 @@ pub struct Engine<P: Platform> {
     /// Default gateways seen at the last network check.
     gateways: Vec<String>,
     last_network_restart: Option<Instant>,
+    /// Broker host name whose addresses were all private at the last lookup (#32).
+    private_broker: Option<String>,
 }
 
 /// Whether a network change should restart a connection that is not up (#20).
@@ -524,6 +528,7 @@ impl<P: Platform> Engine<P> {
             last_network: long_ago,
             gateways: Vec::new(),
             last_network_restart: None,
+            private_broker: None,
         };
         (e, mqtt_rx)
     }
@@ -879,25 +884,20 @@ impl<P: Platform> Engine<P> {
         } else {
             None
         };
-        for w in connection_warnings(s) {
-            match w {
-                Warning::SelfSigned => tracing::warn!(
-                    pinned = !s.cert_pin.is_empty(),
-                    "self-signed certificates allowed by the user: the broker certificate is pinned (trust on first use), not verified by a CA"
-                ),
-                Warning::PlaintextPublic => {
-                    tracing::warn!("connecting without TLS to a non-private address");
-                }
-                Warning::PlaintextCredentials => tracing::warn!(
-                    "connecting without TLS while a username or password is set: credentials are sent readable"
-                ),
-                Warning::PlaintextAnyNetwork => tracing::warn!(
-                    "connecting without TLS and without a home-network list: data is also sent unencrypted on other networks"
-                ),
-                Warning::TlsSetup(_) | Warning::RapidDisconnects | Warning::CertChanged(_) => {}
-            }
-            warnings.push(w);
+        let resolved_private = self.private_broker.as_deref() == Some(s.broker_host.as_str());
+        let conn_warnings = connection_warnings_for(s, resolved_private);
+        if conn_warnings.contains(&Warning::SelfSigned) {
+            tracing::warn!(
+                pinned = !s.cert_pin.is_empty(),
+                "self-signed certificates allowed by the user: the broker certificate is pinned (trust on first use), not verified by a CA"
+            );
         }
+        // One line for all plaintext reasons, most severe first (#32).
+        let reasons: Vec<&str> = conn_warnings.iter().filter_map(plaintext_reason).collect();
+        if !reasons.is_empty() {
+            tracing::warn!(reasons = %reasons.join("; "), "connecting without TLS");
+        }
+        warnings.extend(conn_warnings);
         let password = if s.password_protected.is_empty() {
             Zeroizing::new(String::new())
         } else {
@@ -932,6 +932,14 @@ impl<P: Platform> Engine<P> {
         match mqtt::spawn(&params, self.generation, self.mqtt_tx.clone()) {
             Ok((client, task)) => {
                 tracing::info!(host = %params.host, port = params.port, transport = ?params.transport, "connecting to MQTT");
+                if !params.transport.uses_tls() && !netgate::is_private_host(&params.host) {
+                    mqtt::spawn_resolve(
+                        &params.host,
+                        params.port,
+                        self.generation,
+                        self.mqtt_tx.clone(),
+                    );
+                }
                 self.conn = Some(Connection {
                     client,
                     task,
@@ -1075,11 +1083,40 @@ impl<P: Platform> Engine<P> {
             MqttEvent::Closed => {
                 conn.connected = false;
             }
+            MqttEvent::Resolved(ips) => self.on_resolved(&ips),
             MqttEvent::Message {
                 topic,
                 payload,
                 retain,
             } => self.on_message(&topic, &payload, retain),
+        }
+    }
+
+    /// The plaintext broker name was looked up: judge "private" by its addresses (#32).
+    fn on_resolved(&mut self, ips: &[std::net::IpAddr]) {
+        let private = !ips.is_empty() && ips.iter().all(|ip| netgate::is_private_ip(*ip));
+        let host = self.settings.broker_host.clone();
+        if private {
+            if self.private_broker.as_deref() != Some(host.as_str()) {
+                tracing::info!(
+                    "the broker name resolves to private addresses only; no public-network warning"
+                );
+            }
+            self.private_broker = Some(host.clone());
+            self.shared.update(|u| {
+                u.warnings.retain(|w| *w != Warning::PlaintextPublic);
+                u.private_broker = Some(host);
+            });
+        } else if self.private_broker.take().is_some() {
+            tracing::warn!("the broker name now resolves to a public address");
+            let s = &self.settings;
+            let want = connection_warnings(s).contains(&Warning::PlaintextPublic);
+            self.shared.update(|u| {
+                u.private_broker = None;
+                if want && !u.warnings.contains(&Warning::PlaintextPublic) {
+                    u.warnings.insert(0, Warning::PlaintextPublic);
+                }
+            });
         }
     }
 
@@ -1311,6 +1348,12 @@ impl<P: Platform> Engine<P> {
 
 /// Warnings that follow from the connection settings alone (also shown live in Settings).
 pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
+    connection_warnings_for(s, false)
+}
+
+/// Like [`connection_warnings`]; `resolved_private` = the broker name was looked up and all
+/// its addresses are private, so the name heuristic is overruled (#32).
+pub fn connection_warnings_for(s: &Settings, resolved_private: bool) -> Vec<Warning> {
     let mut out = Vec::new();
     if s.transport.uses_tls() {
         if s.allow_self_signed {
@@ -1318,7 +1361,7 @@ pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
         }
         return out;
     }
-    if !netgate::is_private_host(&s.broker_host) {
+    if !resolved_private && !netgate::is_private_host(&s.broker_host) {
         out.push(Warning::PlaintextPublic);
     }
     if !s.username.is_empty() || !s.password_protected.is_empty() {
@@ -1328,6 +1371,23 @@ pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
         out.push(Warning::PlaintextAnyNetwork);
     }
     out
+}
+
+/// Short reason for the combined plaintext log line, `None` for other warnings.
+fn plaintext_reason(w: &Warning) -> Option<&'static str> {
+    Some(match w {
+        Warning::PlaintextPublic => "the broker is not on a private network",
+        Warning::PlaintextCredentials => "a username or password is sent readable",
+        Warning::PlaintextAnyNetwork => {
+            "no home network set, so this also happens on other networks"
+        }
+        _ => return None,
+    })
+}
+
+/// True for the warnings that are shown together as one "no encryption" callout.
+pub fn is_plaintext(w: &Warning) -> bool {
+    plaintext_reason(w).is_some()
 }
 
 fn read_limited(path: &str) -> Result<Vec<u8>, String> {
@@ -1526,6 +1586,29 @@ mod tests {
         assert!(!restart_after_network_change(true, false, recent, now));
         let old = now.checked_sub(NETWORK_RESTART_MIN);
         assert!(restart_after_network_change(true, false, old, now));
+    }
+
+    #[test]
+    fn resolved_private_address_overrules_the_name() {
+        let s = Settings {
+            broker_host: "mqtt.example.com".into(),
+            home_gateway_macs: vec!["aa:bb:cc:dd:ee:ff".into()],
+            ..Settings::default()
+        };
+        assert_eq!(connection_warnings(&s), vec![Warning::PlaintextPublic]);
+        assert_eq!(connection_warnings_for(&s, true), Vec::<Warning>::new());
+        let mut e = engine();
+        e.settings = s;
+        e.on_resolved(&["192.168.20.72".parse().unwrap()]);
+        assert_eq!(e.private_broker.as_deref(), Some("mqtt.example.com"));
+        e.on_resolved(&["192.168.20.72".parse().unwrap(), "8.8.8.8".parse().unwrap()]);
+        assert_eq!(e.private_broker, None);
+        assert!(
+            e.shared
+                .snapshot()
+                .warnings
+                .contains(&Warning::PlaintextPublic)
+        );
     }
 
     #[test]
