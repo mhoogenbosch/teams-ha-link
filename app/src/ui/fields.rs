@@ -24,15 +24,53 @@ pub enum PasswordChange {
 }
 
 /// Decides the password change on save. `typed`: the field was edited; `empty`: the field is
-/// empty now; `clear`: the explicit "Remove password" button was used. An emptied field
-/// means "unchanged": only the button removes a stored password.
+/// empty now; `clear`: the explicit "Remove password" button was used. A typed password
+/// wins over an earlier clear. An emptied field means "unchanged": only the button removes
+/// a stored password.
 pub fn password_change(typed: bool, empty: bool, clear: bool) -> PasswordChange {
-    if clear {
-        PasswordChange::Clear
-    } else if typed && !empty {
+    if typed && !empty {
         PasswordChange::Set
+    } else if clear {
+        PasswordChange::Clear
     } else {
         PasswordChange::Keep
+    }
+}
+
+/// Edits to the password field since the last successful save. A save can be refused (an
+/// invalid draft), so a requested clear may still be pending when the user types again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasswordEdit {
+    typed: bool,
+    clear: bool,
+}
+
+impl PasswordEdit {
+    /// The password field changed: a new password replaces a pending clear.
+    pub fn edited(&mut self) {
+        self.typed = true;
+        self.clear = false;
+    }
+
+    /// The "Remove password" button was used (the field is emptied with it).
+    pub fn clear_requested(&mut self) {
+        self.typed = false;
+        self.clear = true;
+    }
+
+    /// A clear waits for the next successful save.
+    pub fn clear_pending(self) -> bool {
+        self.clear
+    }
+
+    /// What the next save does, given whether the field is empty now.
+    pub fn change(self, empty: bool) -> PasswordChange {
+        password_change(self.typed, empty, self.clear)
+    }
+
+    /// After a successful save.
+    pub fn saved(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -49,7 +87,27 @@ mod tests {
         assert_eq!(password_change(true, true, false), Keep);
         assert_eq!(password_change(true, false, false), Set);
         assert_eq!(password_change(false, true, true), Clear);
-        assert_eq!(password_change(true, false, true), Clear);
+        // A password typed after Remove password wins.
+        assert_eq!(password_change(true, false, true), Set);
+    }
+
+    /// Remove password while the draft is invalid (the save is refused and keeps the edit
+    /// state), then a new password, then a valid save: the new password is stored.
+    #[test]
+    fn password_typed_after_a_refused_clear_is_stored() {
+        let mut e = PasswordEdit::default();
+        e.clear_requested();
+        assert!(e.clear_pending());
+        // The save is refused (invalid host): nothing resets the edit state.
+        e.edited();
+        assert!(!e.clear_pending());
+        assert_eq!(e.change(false), PasswordChange::Set);
+        e.saved();
+        assert_eq!(e.change(true), PasswordChange::Keep);
+
+        // A clear that is still pending at the next valid save removes the password.
+        e.clear_requested();
+        assert_eq!(e.change(true), PasswordChange::Clear);
     }
 
     #[derive(Default)]

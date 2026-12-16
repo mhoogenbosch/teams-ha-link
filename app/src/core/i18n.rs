@@ -145,6 +145,7 @@ strings! {
     YesLower => "yes", "ja";
     NoLower => "no", "nee";
     PasswordSavedHint => "saved, type to replace", "opgeslagen, typ om te vervangen";
+    PasswordClearPending => "removed when saved", "wordt verwijderd bij opslaan";
     NowSection => "Right now", "Nu";
     ConnectionHelp => "Connection changes apply when you press Enter, leave the field or click Save.", "Wijzigingen in de verbinding gaan in als je op Enter drukt, het veld verlaat of op Opslaan klikt.";
     HostHelp => "Name or IP address of your broker, without mqtt:// and without port.", "Naam of IP-adres van je broker, zonder mqtt:// en zonder poort.";
