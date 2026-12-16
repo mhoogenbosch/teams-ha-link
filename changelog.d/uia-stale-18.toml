@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "The Teams microphone state no longer flickers when Teams answers slowly, and no longer starts a new call with the value from the previous one."
+detail = "A slow answer keeps the last known state for up to 30 seconds. An answer that arrives after a call ended is thrown away."
+
+[nl]
+summary = "De status van de Teams-microfoon knippert niet meer als Teams traag antwoordt, en begint een nieuw gesprek niet meer met de waarde van het vorige."
+detail = "Bij een traag antwoord blijft de laatst bekende status tot 30 seconden staan. Een antwoord dat pas na het einde van een gesprek binnenkomt, wordt weggegooid."
