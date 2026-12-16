@@ -27,6 +27,51 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     })
 }
 
+/// A temporary file must be at least this old before [`remove_stale_tmp`] deletes it, so a
+/// write that is still running (another instance) is never disturbed.
+pub const STALE_TMP_AGE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// True for the temporary name [`atomic_write`] uses for `base`: `<base>.<8 hex>.tmp`.
+fn is_tmp_of(name: &str, base: &str) -> bool {
+    name.strip_prefix(base)
+        .and_then(|r| r.strip_prefix('.'))
+        .and_then(|r| r.strip_suffix(".tmp"))
+        .is_some_and(|hex| hex.len() == 8 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Removes temporary files left behind by an [`atomic_write`] that was cut off (crash,
+/// power loss). Only regular files named after one of `bases` and older than `min_age`.
+/// Returns how many were removed.
+pub fn remove_stale_tmp(dir: &Path, bases: &[&str], min_age: std::time::Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let now = std::time::SystemTime::now();
+    let mut removed = 0;
+    for e in entries.flatten() {
+        let name = e.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !bases.iter().any(|b| is_tmp_of(name, b)) {
+            continue;
+        }
+        // No symlink following: only plain files that are old enough.
+        let Ok(meta) = fs::symlink_metadata(e.path()) else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age >= min_age);
+        if meta.is_file() && old && fs::remove_file(e.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 /// A folder path with a trailing backslash. Handing a folder to the Windows shell this way
 /// guarantees it is opened as a folder: without the backslash, `...\logs` could resolve to a
 /// program such as `logs.exe` or `logs.cmd` placed next to it.
@@ -162,6 +207,28 @@ mod tests {
             })
             .count();
         assert_eq!(leftovers, 0);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn stale_temp_files_are_removed() {
+        let d = dir("stale");
+        let tmp = d.join("settings.toml.0badc0de.tmp");
+        let other = d.join("notes.txt.0badc0de.tmp");
+        let odd = d.join("settings.toml.xyz.tmp");
+        for f in [&tmp, &other, &odd] {
+            fs::write(f, b"x").unwrap();
+        }
+        let bases = ["settings.toml", "stats.json"];
+        // Too young: kept.
+        assert_eq!(remove_stale_tmp(&d, &bases, STALE_TMP_AGE), 0);
+        assert!(tmp.exists());
+        assert_eq!(remove_stale_tmp(&d, &bases, std::time::Duration::ZERO), 1);
+        assert!(!tmp.exists());
+        assert!(other.exists() && odd.exists());
+        assert!(is_tmp_of("stats.json.0123abcd.tmp", "stats.json"));
+        assert!(!is_tmp_of("stats.json.tmp", "stats.json"));
+        assert!(!is_tmp_of("stats.json.0123abcd.tmp.bak", "stats.json"));
         fs::remove_dir_all(&d).unwrap();
     }
 

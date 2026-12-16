@@ -18,17 +18,15 @@ ignore = [
     # `webpki::Error` type. All certificate verification in this app goes through the
     # rustls 0.23 config we build ourselves, which uses rustls-webpki 0.103. CRLs are
     # not used. Drop these when rumqttc moves to rustls-webpki 0.103.
-    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki 0.102 via rumqttc: error type only, not used for verification" },
-    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki 0.102 via rumqttc: error type only, not used for verification" },
-    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki 0.102 via rumqttc: error type only, not used for verification" },
-    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki 0.102 via rumqttc: error type only, no CRL parsing" },
-    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki 0.102 via rumqttc: error type only, not used for verification" },
-    # Unmaintained, no known vulnerability; dependency of rumqttc's TLS helpers.
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile via rumqttc; unmaintained only" },
-    # Unmaintained, Linux-only accessibility stack of eframe (not in the Windows build).
-    { id = "RUSTSEC-2026-0370", reason = "zvariant: Linux-only (accesskit_unix), unmaintained only" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus_names: Linux-only (accesskit_unix), unmaintained only" },
-    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive: Linux-only (accesskit_unix), unmaintained only" },
+    #
+    # Every reason starts with the one `crate@version` the ignore was reviewed for.
+    # `cargo xtask advisories --check` fails when an ignored advisory also matches another
+    # crate or version, or no longer matches anything (#20).
+    { id = "RUSTSEC-2026-0049", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
+    { id = "RUSTSEC-2026-0098", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
+    { id = "RUSTSEC-2026-0099", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
+    { id = "RUSTSEC-2026-0104", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, no CRL parsing" },
+    { id = "RUSTSEC-2026-0382", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
 ]
 
 [licenses]

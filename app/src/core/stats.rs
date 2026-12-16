@@ -32,6 +32,9 @@ pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 
 const FILE_VERSION: u32 = 1;
 const MS_PER_DAY: u64 = 86_400_000;
+/// The longest local day: 25 hours, when the clocks go back at the end of daylight saving
+/// time. Loaded values are clamped to this, not to 24 hours (#20).
+const MAX_DAY_MS: u64 = 25 * 3_600_000;
 
 /// Totals for one local date.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,13 +144,14 @@ impl Stats {
     }
 
     /// Clamps values from a loaded (possibly edited or damaged) file to what is possible:
-    /// at most a full day of meeting time per day, at most one counted meeting per minute,
+    /// at most the longest local day (25 h) of meeting time per day, at most one counted
+    /// meeting per minute,
     /// and no more days of history than we keep.
     fn sanitize(&mut self) {
         let max_meetings_per_day =
-            u32::try_from(MS_PER_DAY / duration_ms(MIN_MEETING)).unwrap_or(u32::MAX);
+            u32::try_from(MAX_DAY_MS / duration_ms(MIN_MEETING)).unwrap_or(u32::MAX);
         for d in self.days.values_mut() {
-            d.ms = d.ms.min(MS_PER_DAY);
+            d.ms = d.ms.min(MAX_DAY_MS);
             d.meetings = d.meetings.min(max_meetings_per_day);
         }
         let keep = usize::try_from(HISTORY_DAYS).unwrap_or(usize::MAX);
@@ -155,7 +159,7 @@ impl Stats {
             self.days.pop_first();
         }
         if let Some(r) = self.running.as_mut() {
-            r.ms = r.ms.min(MS_PER_DAY);
+            r.ms = r.ms.min(MAX_DAY_MS);
         }
     }
 
@@ -317,6 +321,21 @@ mod tests {
         s.parse().unwrap()
     }
 
+    /// #20: a 25-hour day (end of daylight saving time) survives a reload.
+    #[test]
+    fn a_25_hour_day_survives_a_reload() {
+        let mut st = Stats::default();
+        st.days.insert(
+            d("2030-10-27"),
+            DayStats {
+                ms: MAX_DAY_MS,
+                meetings: 1,
+            },
+        );
+        let back = Stats::from_json(&st.to_json().unwrap()).unwrap();
+        assert_eq!(back.days[&d("2030-10-27")].ms, 25 * 3_600_000);
+    }
+
     #[test]
     fn loaded_values_are_clamped_and_sums_saturate() {
         let json = r#"{
@@ -330,12 +349,12 @@ mod tests {
             "running": {"start_date": "2030-01-08", "ms": 18446744073709551615, "counted": false}
         }"#;
         let mut st = Stats::from_json(json).unwrap();
-        assert_eq!(st.days[&d("2030-01-07")].ms, MS_PER_DAY);
-        assert_eq!(st.days[&d("2030-01-07")].meetings, 1440);
-        assert_eq!(st.running.as_ref().unwrap().ms, MS_PER_DAY);
+        assert_eq!(st.days[&d("2030-01-07")].ms, MAX_DAY_MS);
+        assert_eq!(st.days[&d("2030-01-07")].meetings, 1500);
+        assert_eq!(st.running.as_ref().unwrap().ms, MAX_DAY_MS);
         let s = st.summary(d("2030-01-08"));
-        assert_eq!(s.minutes_week, 2 * 1440);
-        assert_eq!(s.meetings_week, 2 * 1440);
+        assert_eq!(s.minutes_week, 2 * 1500);
+        assert_eq!(s.meetings_week, 2 * 1500);
         // Totals saturate instead of overflowing.
         st.advance(Duration::from_secs(60), dt("2030-01-08 12:00:00"));
         assert_eq!(st.total_ms, u64::MAX);
