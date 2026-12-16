@@ -34,6 +34,13 @@ not to be.
 
 Anything that breaks one of these promises is a security bug.
 
+## Out of scope
+
+Other programs running as the same Windows user are inside the trust boundary: they can
+already read the app's memory, end it or change its files. For example, such a program can
+answer the single-instance check in the app's place. The app does check that something
+really answers, so merely holding the instance lock no longer stops it from starting.
+
 ## Beveiligingsproblemen melden (NL)
 
 Meld een beveiligingsprobleem **niet** in een openbaar issue, maar via de knop "Report a
