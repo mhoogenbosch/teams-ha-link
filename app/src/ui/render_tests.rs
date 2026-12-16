@@ -59,6 +59,7 @@ fn busy_state() -> UiState {
     u.summary.minutes_today = 125;
     u.summary.meetings_today = 4;
     u.summary.minutes_yesterday = 2380;
+    u.summary.meetings_yesterday = 5;
     u.summary.minutes_week = 12345;
     u.summary.meetings_week = 31;
     u.warnings = vec![Warning::PlaintextCredentials, Warning::RapidDisconnects];
