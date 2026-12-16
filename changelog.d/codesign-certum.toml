@@ -1,0 +1,9 @@
+type = "security"
+
+[en]
+summary = "Releases can now be code-signed with a Certum certificate, and the release notes say whether a release is signed."
+detail = "Signing stays off until it is configured; docs/CODESIGNING.md explains how it works and how to check a download."
+
+[nl]
+summary = "Releases kunnen nu een digitale handtekening krijgen met een Certum-certificaat, en de release-notes vermelden of een release ondertekend is."
+detail = "Ondertekenen staat uit tot het is ingesteld; docs/CODESIGNING.md legt uit hoe het werkt en hoe je een download controleert."

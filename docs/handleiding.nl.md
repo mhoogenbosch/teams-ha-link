@@ -85,10 +85,13 @@ Er is geen installatieprogramma: de app is één bestand.
    Start hem niet vanuit je map Downloads: tussen allerlei andere gedownloade bestanden
    is geen veilige plek om programma's te starten. De app beschermt zich daar zelf al
    tegen, maar een eigen map is het veiligst.
-4. Dubbelklik op de exe. Mogelijk toont Windows een blauw venster "Uw pc is beveiligd"
-   (SmartScreen), omdat de eerste versies nog geen digitale handtekening hebben. Klik op
-   **Meer informatie → Toch uitvoeren**. Op een laptop van de zaak kan IT niet-ondertekende
-   programma's blokkeren. Vraag het dan na, of wacht op een ondertekende versie.
+4. Dubbelklik op de exe. In de release-notes staat of die versie een digitale handtekening
+   heeft. Bij een exe zonder handtekening toont Windows mogelijk een blauw venster "Uw pc
+   is beveiligd" (SmartScreen): klik op **Meer informatie → Toch uitvoeren**. Op een laptop
+   van de zaak kan IT niet-ondertekende programma's blokkeren. Vraag het dan na, of gebruik
+   een ondertekende versie. Een ondertekende exe noemt de uitgever; controleren kan met
+   `Get-AuthenticodeSignature .\teams-ha-link-x64.exe` (Status `Valid`). Zie
+   [Code signing](CODESIGNING.md).
 
 Bij de eerste start zet de app een snelkoppeling "Teams HA Link" in je Startmenu. Die heeft
 Windows nodig voor de meldingen. Het pictogram verschijnt in het systeemvak; zie je het
