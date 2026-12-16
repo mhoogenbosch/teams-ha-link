@@ -8,8 +8,23 @@ updates:
       time: "05:00"
       timezone: Europe/Amsterdam
     groups:
+      # eframe/egui-wgpu pin one wgpu major; bumping wgpu alone puts two
+      # copies in the tree and moves our dx12 feature selection to the
+      # unused one. These crates move together, in one PR.
+      egui-stack:
+        patterns: ["egui*", "eframe", "epaint*", "emath", "ecolor", "wgpu*", "naga"]
+      # windows and windows-core must share a version (tray-icon/winit
+      # still use 0.62; see #27).
+      windows-rs:
+        patterns: ["windows", "windows-*"]
       cargo-minor-patch:
         update-types: [minor, patch]
+    ignore:
+      # wgpu majors follow eframe, not the other way round.
+      - dependency-name: "wgpu*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "naga"
+        update-types: ["version-update:semver-major"]
     open-pull-requests-limit: 10
 
   - package-ecosystem: github-actions
