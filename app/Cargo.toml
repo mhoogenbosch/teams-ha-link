@@ -42,7 +42,7 @@ zeroize = "=1.9.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu_no_default_features"] }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "std", "wgsl"] }
 tray-icon = { version = "=0.28.0", default-features = false }
-windows = { version = "=0.62.2", features = [
+windows = { version = "=0.101.0", features = [
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
