@@ -177,6 +177,22 @@ strings! {
     NoAdmin => "Runs as a normal user. It never asks for administrator rights.", "Werkt als gewone gebruiker. Vraagt nooit om beheerdersrechten.";
 
     Limitations => "Limited functions", "Beperkte functies";
+    FeatTeamsLogs => "Teams log files", "Teams-logbestanden";
+    FeatProcessList => "Process list", "Proceslijst";
+    FeatAudioSessions => "Audio sessions", "Audiosessies";
+    FeatSystemMic => "System microphone", "Systeemmicrofoon";
+    FeatPrivacyRegistry => "Microphone and camera use", "Gebruik van microfoon en camera";
+    FeatUiAutomation => "Teams window", "Teams-venster";
+    FeatToasts => "Notifications", "Meldingen";
+    FeatNetworkInfo => "Network information", "Netwerkgegevens";
+    FeatSessionEvents => "Lock and sleep notifications", "Meldingen bij vergrendelen en slaapstand";
+    FeatAutostart => "Start with Windows", "Starten met Windows";
+    FeatShortcut => "Start menu shortcut", "Snelkoppeling in het Startmenu";
+    ReasonNoAccess => "no access (Windows or company policy)", "geen toegang (Windows of bedrijfsbeleid)";
+    ReasonNoMicrophone => "no microphone found", "geen microfoon gevonden";
+    ReasonNoAudioDevice => "no audio device found", "geen audioapparaat gevonden";
+    ReasonNotFound => "not found", "niet gevonden";
+    ReasonNotAvailable => "not available", "niet beschikbaar";
 
     TrayOpen => "Open", "Openen";
     TrayConnect => "Connect", "Verbinden";

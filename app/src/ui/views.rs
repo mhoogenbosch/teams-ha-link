@@ -5,7 +5,7 @@
 use egui::{self, Color32, RichText};
 
 use super::theme::{self, Callout, UNIT};
-use crate::core::engine::{HomeState, LimitReason, MqttStatus, UiState, Warning};
+use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, Warning};
 use crate::core::i18n::{Lang, T, presence_text};
 use crate::core::signals::Tri;
 
@@ -249,17 +249,43 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
     if !u.limitations.is_empty() {
         theme::card(ui, T::Limitations.get(lang), |ui| {
             for (f, r) in &u.limitations {
-                let reason = match r {
-                    LimitReason::AccessDenied => match lang {
-                        Lang::En => "access denied by Windows or a company policy".to_owned(),
-                        Lang::Nl => "geen toegang (Windows of bedrijfsbeleid)".to_owned(),
-                    },
-                    LimitReason::Unavailable(e) => e.clone(),
-                };
-                theme::callout(ui, Callout::Info, &format!("{}: {reason}", f.name()));
+                theme::callout(ui, Callout::Info, &limitation_text(*f, r, lang));
             }
         });
     }
+}
+
+/// Translated name of a feature.
+pub fn feature_text(f: Feature, lang: Lang) -> &'static str {
+    match f {
+        Feature::TeamsLogs => T::FeatTeamsLogs,
+        Feature::ProcessList => T::FeatProcessList,
+        Feature::AudioSessions => T::FeatAudioSessions,
+        Feature::SystemMic => T::FeatSystemMic,
+        Feature::PrivacyRegistry => T::FeatPrivacyRegistry,
+        Feature::UiAutomation => T::FeatUiAutomation,
+        Feature::Toasts => T::FeatToasts,
+        Feature::NetworkInfo => T::FeatNetworkInfo,
+        Feature::SessionEvents => T::FeatSessionEvents,
+        Feature::Autostart => T::FeatAutostart,
+        Feature::Shortcut => T::FeatShortcut,
+    }
+    .get(lang)
+}
+
+/// "Feature: reason" for the Limited functions card, translated. The raw error code stays
+/// in the log and the diagnostics.
+pub fn limitation_text(f: Feature, r: &LimitReason, lang: Lang) -> String {
+    let reason = match r {
+        LimitReason::AccessDenied => T::ReasonNoAccess,
+        LimitReason::NotFound(_) => match f {
+            Feature::SystemMic => T::ReasonNoMicrophone,
+            Feature::AudioSessions => T::ReasonNoAudioDevice,
+            _ => T::ReasonNotFound,
+        },
+        LimitReason::Unavailable(_) => T::ReasonNotAvailable,
+    };
+    format!("{}: {}", feature_text(f, lang), reason.get(lang))
 }
 
 /// Colour for a three-state signal: `on`, `off`, or gray when unknown.
@@ -268,5 +294,52 @@ pub fn tri(t: Tri, on: Color32, off: Color32) -> Color32 {
         Tri::On => on,
         Tri::Off => off,
         Tri::Unknown => theme::TRAY_GRAY,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::engine::PlatformError;
+
+    #[test]
+    fn limitations_are_translated_without_raw_codes() {
+        let no_mic = PlatformError::Other("0x80070490".into()).reason();
+        assert_eq!(no_mic, LimitReason::NotFound("0x80070490".into()));
+        assert_eq!(
+            limitation_text(Feature::SystemMic, &no_mic, Lang::Nl),
+            "Systeemmicrofoon: geen microfoon gevonden"
+        );
+        assert_eq!(
+            limitation_text(Feature::SystemMic, &no_mic, Lang::En),
+            "System microphone: no microphone found"
+        );
+        let denied = PlatformError::AccessDenied.reason();
+        assert_eq!(
+            limitation_text(Feature::Toasts, &denied, Lang::Nl),
+            "Meldingen: geen toegang (Windows of bedrijfsbeleid)"
+        );
+        let other = PlatformError::Other("0x80004005".into()).reason();
+        assert_eq!(
+            limitation_text(Feature::NetworkInfo, &other, Lang::En),
+            "Network information: not available"
+        );
+        let reasons = [
+            denied,
+            no_mic,
+            other,
+            LimitReason::Unavailable("UI Automation thread: failed".into()),
+        ];
+        for lang in [Lang::En, Lang::Nl] {
+            for f in Feature::ALL {
+                for r in &reasons {
+                    let t = limitation_text(f, r, lang);
+                    assert!(!t.contains("0x") && !t.contains("thread"), "{t}");
+                    if lang == Lang::Nl {
+                        assert_ne!(feature_text(f, lang), f.name(), "{f:?} not translated");
+                    }
+                }
+            }
+        }
     }
 }

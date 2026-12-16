@@ -59,6 +59,22 @@ pub enum Feature {
 }
 
 impl Feature {
+    /// All features (for tests).
+    pub const ALL: [Feature; 11] = [
+        Feature::TeamsLogs,
+        Feature::ProcessList,
+        Feature::AudioSessions,
+        Feature::SystemMic,
+        Feature::PrivacyRegistry,
+        Feature::UiAutomation,
+        Feature::Toasts,
+        Feature::NetworkInfo,
+        Feature::SessionEvents,
+        Feature::Autostart,
+        Feature::Shortcut,
+    ];
+
+    /// English name for the log and the diagnostics; the window uses a translated name.
     pub fn name(self) -> &'static str {
         match self {
             Feature::TeamsLogs => "Teams log files",
@@ -76,12 +92,20 @@ impl Feature {
     }
 }
 
-/// Why a feature is degraded.
+/// Why a feature is degraded. The strings hold the raw detail (an HRESULT such as
+/// `0x80070490`) for the log and the diagnostics; the window shows a translated reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LimitReason {
     AccessDenied,
+    /// The device or item does not exist (e.g. no microphone in a VM).
+    NotFound(String),
     Unavailable(String),
 }
+
+/// HRESULTs (as `PlatformError::Other` formats them) that mean "does not exist":
+/// `ERROR_FILE_NOT_FOUND`, `ERROR_PATH_NOT_FOUND` and `ERROR_NOT_FOUND` (`E_NOTFOUND`, returned
+/// by Core Audio when there is no default device).
+const NOT_FOUND_CODES: [&str; 3] = ["0x80070002", "0x80070003", "0x80070490"];
 
 /// A platform error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -103,6 +127,9 @@ impl PlatformError {
     pub fn reason(&self) -> LimitReason {
         match self {
             PlatformError::AccessDenied => LimitReason::AccessDenied,
+            PlatformError::Other(s) if NOT_FOUND_CODES.contains(&s.as_str()) => {
+                LimitReason::NotFound(s.clone())
+            }
             PlatformError::Other(s) => LimitReason::Unavailable(s.clone()),
         }
     }

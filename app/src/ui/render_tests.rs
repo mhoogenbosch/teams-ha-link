@@ -62,10 +62,16 @@ fn busy_state() -> UiState {
     u.summary.minutes_week = 12345;
     u.summary.meetings_week = 31;
     u.warnings = vec![Warning::PlaintextCredentials, Warning::RapidDisconnects];
-    u.limitations = vec![(
-        Feature::UiAutomation,
-        LimitReason::Unavailable("meeting window not readable".into()),
-    )];
+    u.limitations = vec![
+        (
+            Feature::UiAutomation,
+            LimitReason::Unavailable("meeting window not readable".into()),
+        ),
+        (
+            Feature::SessionEvents,
+            LimitReason::NotFound("0x80070490".into()),
+        ),
+    ];
     u
 }
 

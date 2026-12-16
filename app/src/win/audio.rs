@@ -9,6 +9,7 @@ use std::collections::HashSet;
 
 use teams_ha_link::core::engine::{PlatformError, PlatformEvent};
 use tokio::sync::mpsc::UnboundedSender;
+use windows::Win32::Foundation::ERROR_NOT_FOUND;
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
@@ -20,7 +21,7 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
 use windows::core::{Interface, PWSTR, implement};
 
-use super::util::map_err;
+use super::util::{map_err, map_win32};
 
 #[implement(IAudioEndpointVolumeCallback)]
 struct MuteCallback {
@@ -114,7 +115,8 @@ impl Audio {
             self.ensure_endpoint()?;
         }
         let Some((_, vol, _)) = &self.endpoint else {
-            return Err(PlatformError::Other("no microphone".into()));
+            // ERROR_NOT_FOUND: shown as "no microphone found".
+            return Err(map_win32(ERROR_NOT_FOUND));
         };
         // SAFETY: COM call on a valid interface.
         let m = unsafe { vol.GetMute() }.map_err(|e| map_err(&e))?;
@@ -124,7 +126,8 @@ impl Audio {
     pub fn set_system_mic_muted(&mut self, muted: bool) -> Result<(), PlatformError> {
         self.ensure_endpoint()?;
         let Some((_, vol, _)) = &self.endpoint else {
-            return Err(PlatformError::Other("no microphone".into()));
+            // ERROR_NOT_FOUND: shown as "no microphone found".
+            return Err(map_win32(ERROR_NOT_FOUND));
         };
         // SAFETY: COM call on a valid interface; a null event context is allowed.
         unsafe { vol.SetMute(muted, std::ptr::null()) }.map_err(|e| map_err(&e))
