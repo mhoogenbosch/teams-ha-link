@@ -96,6 +96,8 @@ temporary file in the install folder, reads it back and compares size and SHA-25
 replaces the installed exe. It refuses if the install folder is a link to somewhere else.
 After the switch nothing is started from the download folder, and the downloaded file is
 only deleted when you ask and when it is byte-for-byte the same as the installed app.
+If an installed copy already exists and its version is newer than the one you start the
+install from, or its version cannot be read, the app asks before it replaces it.
 
 On every start the app also checks **Start with Windows**: if it points to a file that no
 longer exists, or the installed copy runs while the entry starts another copy, the Status

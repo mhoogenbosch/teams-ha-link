@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
-    HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, install_dir, installed_exe, same_path,
+    HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir, installed_exe,
+    same_path,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -59,6 +60,66 @@ fn sha256(data: &[u8]) -> [u8; 32] {
 
 fn is_reparse_point(p: &Path) -> bool {
     fs::symlink_metadata(p).is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+/// Largest version resource we read; ours is well under 2 KB.
+const MAX_VERSION_INFO: u32 = 64 * 1024;
+const VS_FFI_SIGNATURE: u32 = 0xFEEF_04BD;
+
+/// An existing installed copy.
+pub struct InstalledCopy {
+    /// `None` when its version resource cannot be read.
+    pub version: Option<Version>,
+}
+
+/// The installed copy, if there is one.
+pub fn installed_copy() -> Option<InstalledCopy> {
+    let t = target()?;
+    t.is_file().then(|| InstalledCopy {
+        version: exe_version(&t),
+    })
+}
+
+/// The file version from an exe's version resource (`major.minor.patch`).
+fn exe_version(path: &Path) -> Option<Version> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows::core::{HSTRING, w};
+    let name = HSTRING::from(path.as_os_str());
+    // SAFETY: NUL-terminated file name; the handle argument is optional.
+    let size = unsafe { GetFileVersionInfoSizeW(&name, None) };
+    if size == 0 || size > MAX_VERSION_INFO {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: the buffer is exactly `size` bytes, as the call requires.
+    unsafe { GetFileVersionInfoW(&name, None, size, buf.as_mut_ptr().cast()) }.ok()?;
+    let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: `buf` holds the version block filled above; on success `ptr` points inside it.
+    let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), w!("\\"), &mut ptr, &mut len) };
+    if !ok.as_bool() || ptr.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+        return None;
+    }
+    let start = buf.as_ptr() as usize;
+    let at = ptr as usize;
+    if at < start || at + size_of::<VS_FIXEDFILEINFO>() > start + buf.len() {
+        return None;
+    }
+    // SAFETY: bounds checked above against `buf`, which is still alive; the block need not
+    // be aligned, so it is read unaligned.
+    let ffi = unsafe { std::ptr::read_unaligned(ptr.cast::<VS_FIXEDFILEINFO>()) };
+    if ffi.dwSignature != VS_FFI_SIGNATURE {
+        return None;
+    }
+    let hi = |v: u32| (v >> 16) as u16;
+    let lo = |v: u32| (v & 0xffff) as u16;
+    Some(Version(
+        hi(ffi.dwFileVersionMS),
+        lo(ffi.dwFileVersionMS),
+        hi(ffi.dwFileVersionLS),
+    ))
 }
 
 /// Copies our own running image to the install folder and returns the installed path.

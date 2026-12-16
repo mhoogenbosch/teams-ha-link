@@ -185,6 +185,9 @@ strings! {
     RunRepairOther => "Start with Windows starts another copy of the app: {}", "Starten met Windows start een andere kopie van de app: {}";
     RunRepairFix => "Start this copy with Windows", "Deze kopie starten met Windows";
     NotNow => "Not now", "Niet nu";
+    ReplaceNewer => "The installed version ({}) is newer than this one ({}). Replace it with the older version?", "De geïnstalleerde versie ({}) is nieuwer dan deze ({}). Vervangen door de oudere versie?";
+    ReplaceUnknown => "The version of the installed copy could not be read. Replace it with this version ({})?", "De versie van de geïnstalleerde kopie is niet te lezen. Vervangen door deze versie ({})?";
+    Replace => "Replace", "Vervangen";
     Yes => "Yes", "Ja";
     Cancel => "Cancel", "Annuleren";
 
