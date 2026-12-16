@@ -33,6 +33,14 @@ not to be.
 
 Anything that breaks one of these promises is a security bug.
 
+## Releases
+
+GitHub Actions builds the release exes from a tagged commit, with a `.sha256` file per exe.
+When code signing is turned on, the exes are Authenticode-signed with a Certum certificate
+before the hashes are made. The release notes say whether a release is signed. See
+[docs/CODESIGNING.md](docs/CODESIGNING.md), which also says what to do if a signing secret
+leaks.
+
 ## Beveiligingsproblemen melden (NL)
 
 Meld een beveiligingsprobleem **niet** in een openbaar issue, maar via de knop "Report a

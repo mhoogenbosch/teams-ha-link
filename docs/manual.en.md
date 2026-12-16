@@ -84,10 +84,12 @@ There is no installer. The app is a single file.
    Do not run it from your Downloads folder: a folder full of other downloaded files is
    not a safe place to start programs from. The app already protects itself against
    this, but its own folder is the safest choice.
-4. Double-click the exe. Windows may show a blue "Windows protected your PC" (SmartScreen)
-   window, because the first versions are not yet code-signed. Click **More info → Run
-   anyway**. On a company laptop, your IT department may block unsigned programs; in that
-   case, ask them or wait for a signed release.
+4. Double-click the exe. The release notes say whether that release is code-signed. For an
+   unsigned exe, Windows may show a blue "Windows protected your PC" (SmartScreen) window:
+   click **More info → Run anyway**. On a company laptop, your IT department may block
+   unsigned programs; in that case, ask them or use a signed release. A signed exe names
+   its publisher; check it with `Get-AuthenticodeSignature .\teams-ha-link-x64.exe`
+   (Status `Valid`). See [Code signing](CODESIGNING.md).
 
 On the first start, the app places a shortcut called "Teams HA Link" in your Start menu.
 Windows needs that for notifications. The app icon appears in the system tray. If you do
