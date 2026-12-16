@@ -6,20 +6,16 @@ use std::sync::Arc;
 use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, RichText};
-use teams_ha_link::core::engine::{EngineCmd, Shared, UiState, Warning, connection_warnings_for};
+use eframe::egui;
+use teams_ha_link::core::engine::{EngineCmd, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
-use teams_ha_link::core::i18n::{Lang, T, problem_text};
+use teams_ha_link::core::i18n::{Lang, T};
 use teams_ha_link::core::install::{RunRepair, Version, confirm_replace, run_repair};
-use teams_ha_link::core::netgate::{MAX_MAC_TEXT, normalize_mac};
-use teams_ha_link::core::settings::{
-    Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
-    Protocol, Settings, Theme, Transport, to_hex, valid_host,
-};
-use teams_ha_link::core::tls;
+use teams_ha_link::core::settings::{Settings, Theme, to_hex};
 use teams_ha_link::core::{APP_VERSION, arch_name};
-use teams_ha_link::ui::fields::{self, PasswordChange, PasswordEdit};
-use teams_ha_link::ui::theme::{self, Callout, Form, Icon, UNIT};
+use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
+use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
+use teams_ha_link::ui::theme::{self, Callout, UNIT};
 use teams_ha_link::ui::views::{self, Tab};
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::menu::MenuId;
@@ -50,22 +46,10 @@ enum Confirm {
     RemoveDataLeftovers,
 }
 
-enum SaveState {
-    Idle,
-    /// Connection fields were edited but are not applied yet (#28).
-    Pending,
-    Saved,
-    Invalid,
-    Error(String),
-}
-
 /// Auto-save delay for fields that do not affect the connection (theme, language, device
 /// id, ...). Connection fields (host, port, path, user, password, CA file) are applied only
 /// on Enter, when the field loses focus, or with Save, never halfway through typing (#28).
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
-
-/// Longest password the field accepts, in characters. Also caps pasted text (#30).
-const MAX_PASSWORD_CHARS: usize = 256;
 
 /// Room for the longest password up front (4 bytes per character at most), so typing or
 /// pasting never makes the `String` reallocate and leave unzeroed copies of earlier
@@ -142,12 +126,6 @@ fn path_list(paths: &[PathBuf]) -> String {
         .map(|p| format!("• {}", p.display()))
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-/// Inline validation message under a field.
-fn error_line(ui: &mut egui::Ui, text: &str) {
-    let p = theme::palette(ui);
-    ui.label(RichText::new(text).small().color(p.error));
 }
 
 impl GuiApp {
@@ -309,51 +287,6 @@ impl GuiApp {
         self.write_settings();
     }
 
-    /// The trusted fingerprint under "Allow self-signed", and the button to trust a changed
-    /// certificate. Returns true when the draft must be applied.
-    fn cert_pin_rows(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) -> bool {
-        let shown = |hex: &str| {
-            tls::parse_fingerprint(hex)
-                .map(|f| tls::fingerprint_display(&f))
-                .unwrap_or_default()
-        };
-        if self.draft.cert_pin.is_empty() {
-            theme::help(ui, T::CertNotPinnedYet.get(lang));
-        } else {
-            theme::help(
-                ui,
-                &format!(
-                    "{} {}",
-                    T::CertPinned.get(lang),
-                    shown(&self.draft.cert_pin)
-                ),
-            );
-        }
-        theme::help(ui, T::CertPinHelp.get(lang));
-        let changed = u.warnings.iter().find_map(|w| match w {
-            Warning::CertChanged(fp) => Some(fp.clone()),
-            _ => None,
-        });
-        if let Some(fp) = changed {
-            theme::callout(
-                ui,
-                Callout::Error,
-                &format!(
-                    "{}\n{} {}",
-                    T::CertChangedWarning.get(lang),
-                    T::CertNewFingerprint.get(lang),
-                    shown(&fp)
-                ),
-            );
-            if ui.button(T::CertTrustNew.get(lang)).clicked() {
-                tracing::info!("the user trusted a changed broker certificate");
-                self.draft.cert_pin = fp;
-                return true;
-            }
-        }
-        false
-    }
-
     /// Auto-save: validates the draft and, when valid, stores and applies it.
     fn try_save(&mut self) {
         self.edited_at = None;
@@ -390,16 +323,6 @@ impl GuiApp {
         let _ = self
             .cmd
             .send(EngineCmd::ApplySettings(Box::new(self.settings.clone())));
-    }
-
-    /// Bookkeeping for a connection text field: edits only mark it pending; Enter or focus
-    /// loss commits. Returns true to commit now.
-    fn conn_field(&mut self, r: &egui::Response) -> bool {
-        if r.changed() {
-            self.conn_pending = true;
-            self.save_state = SaveState::Pending;
-        }
-        fields::commits(r, self.conn_pending)
     }
 
     /// Applies pending connection edits (window hidden, tab switched, Save clicked).
@@ -506,487 +429,80 @@ impl GuiApp {
 
     // ---------------------------------------------------------------- tabs
 
-    fn field_errors(&self, ui: &mut egui::Ui, field: Field, lang: Lang) {
-        for e in self.draft.validate().iter().filter(|e| e.field == field) {
-            error_line(ui, &problem_text(&e.problem, lang));
-        }
-    }
-
-    /// The Settings tab, as cards. The Save button and the save state live in the bottom
-    /// bar (`action_bar`), so they stay visible while the content scrolls.
-    #[allow(clippy::too_many_lines)]
+    /// The Settings tab: the form itself lives in `ui::forms` (#31).
     fn settings_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let ctx = ui.ctx().clone();
-        let mut changed = false;
-        // Connection settings to apply right away (Enter, focus loss, a discrete choice).
-        let mut commit = false;
-        // One label column for every card, sized to the longest label.
-        let labels = [
-            T::Host.get(lang),
-            T::Transport.get(lang),
-            T::Port.get(lang),
-            T::WsPath.get(lang),
-            T::Protocol.get(lang),
-            T::Username.get(lang),
-            T::Password.get(lang),
-            T::CaFile.get(lang),
-            T::DiscoveryPrefix.get(lang),
-            T::DeviceId.get(lang),
-            T::Theme.get(lang),
-            T::Language.get(lang),
-        ];
-
-        theme::card(ui, T::BrokerSection.get(lang), |ui| {
-            theme::help(ui, T::ConnectionHelp.get(lang));
-            ui.add_space(UNIT / 2.0);
-            let form = Form::new(ui, &labels);
-            let w = form.input_width();
-
-            form.row(ui, T::Host.get(lang), |ui, label| {
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft.broker_host)
-                            .hint_text("homeassistant.local")
-                            .char_limit(MAX_HOST)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label);
-                commit |= self.conn_field(&r);
-                if self.draft.broker_host.is_empty() {
-                    theme::help(ui, T::HostHelp.get(lang));
-                } else {
-                    self.field_errors(ui, Field::Host, lang);
-                }
-            });
-
-            form.row(ui, T::Transport.get(lang), |ui, label| {
-                let before = self.draft.transport;
-                egui::ComboBox::from_id_salt("transport")
-                    .width(w)
-                    .selected_text(self.draft.transport.label())
-                    .show_ui(ui, |ui| {
-                        for t in Transport::ALL {
-                            commit |= ui
-                                .selectable_value(&mut self.draft.transport, t, t.label())
-                                .changed();
-                        }
-                    })
-                    .response
-                    .labelled_by(label);
-                if before != self.draft.transport && self.draft.broker_port == before.default_port()
-                {
-                    self.draft.broker_port = self.draft.transport.default_port();
-                }
-                theme::help(ui, T::TransportHelp.get(lang));
-            });
-
-            form.row(ui, T::Port.get(lang), |ui, label| {
-                // A plain text field (left-aligned like the others), digits only.
-                let port_id = ui.make_persistent_id("mqtt-port");
-                if !ui.memory(|m| m.has_focus(port_id)) {
-                    self.port_text = if self.draft.broker_port == 0 {
-                        String::new()
-                    } else {
-                        self.draft.broker_port.to_string()
-                    };
-                }
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.port_text)
-                            .id(port_id)
-                            .char_limit(5)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label);
-                if r.changed() {
-                    self.port_text.retain(|c| c.is_ascii_digit());
-                    self.draft.broker_port = self.port_text.parse().unwrap_or(0);
-                }
-                commit |= self.conn_field(&r);
-                self.field_errors(ui, Field::Port, lang);
-                theme::help(ui, T::PortHelp.get(lang));
-            });
-
-            if self.draft.transport.is_websocket() {
-                form.row(ui, T::WsPath.get(lang), |ui, label| {
-                    let r = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.draft.ws_path)
-                                .char_limit(MAX_PATH)
-                                .desired_width(w),
-                        )
-                        .labelled_by(label);
-                    commit |= self.conn_field(&r);
-                    self.field_errors(ui, Field::WsPath, lang);
-                });
-            }
-
-            form.row(ui, T::Protocol.get(lang), |ui, label| {
-                egui::ComboBox::from_id_salt("protocol")
-                    .width(w)
-                    .selected_text(match self.draft.protocol {
-                        Protocol::V311 => "3.1.1",
-                        Protocol::V5 => "5",
-                    })
-                    .show_ui(ui, |ui| {
-                        commit |= ui
-                            .selectable_value(&mut self.draft.protocol, Protocol::V5, "5")
-                            .changed();
-                        commit |= ui
-                            .selectable_value(&mut self.draft.protocol, Protocol::V311, "3.1.1")
-                            .changed();
-                    })
-                    .response
-                    .labelled_by(label);
-                theme::help(ui, T::ProtocolHelp.get(lang));
-            });
-
-            form.row(ui, T::Username.get(lang), |ui, label| {
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft.username)
-                            .char_limit(MAX_USER)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label);
-                commit |= self.conn_field(&r);
-                self.field_errors(ui, Field::Username, lang);
-            });
-
-            form.row(ui, T::Password.get(lang), |ui, label| {
-                let stored =
-                    !self.settings.password_protected.is_empty() && self.password.is_empty();
-                let pw: &mut String = &mut self.password;
-                let pw_id = ui.make_persistent_id("mqtt-password");
-                let mut edit = egui::TextEdit::singleline(pw)
-                    .id(pw_id)
-                    // Paste works (#30); egui never copies or cuts out of a password field.
-                    .password(true)
-                    .char_limit(MAX_PASSWORD_CHARS)
-                    .desired_width(w);
-                if self.password_edit.clear_pending() {
-                    edit = edit.hint_text(T::PasswordClearPending.get(lang));
-                } else if stored {
-                    edit = edit.hint_text(T::PasswordSavedHint.get(lang));
-                }
-                let pw_resp = ui.add(edit).labelled_by(label);
-                // egui keeps an undo history with copies of the text; never for a password.
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), pw_id) {
-                    state.clear_undoer();
-                    egui::TextEdit::store_state(ui.ctx(), pw_id, state);
-                }
-                if pw_resp.changed() {
-                    self.password_edit.edited();
-                }
-                commit |= self.conn_field(&pw_resp);
-                if stored
-                    && !self.password_edit.clear_pending()
-                    && ui.small_button(T::PasswordClear.get(lang)).clicked()
-                {
-                    self.password = empty_password();
-                    self.password_edit.clear_requested();
-                    commit = true;
-                }
-            });
-
-            if self.draft.transport.uses_tls() {
-                form.row(ui, "", |ui, _| {
-                    commit |= ui
-                        .checkbox(
-                            &mut self.draft.allow_self_signed,
-                            T::AllowSelfSigned.get(lang),
-                        )
-                        .changed();
-                    if self.draft.allow_self_signed {
-                        commit |= self.cert_pin_rows(ui, u, lang);
-                    }
-                });
-                form.row(ui, T::CaFile.get(lang), |ui, label| {
-                    let r = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.draft.ca_file)
-                                .hint_text(r"C:\Users\me\ca.pem")
-                                .char_limit(MAX_CA_PATH)
-                                .desired_width(w),
-                        )
-                        .labelled_by(label);
-                    commit |= self.conn_field(&r);
-                    self.field_errors(ui, Field::CaFile, lang);
-                    theme::help(ui, T::CaFileHelp.get(lang));
-                });
-            }
-
-            // Only for a host that is complete and valid: no warnings about a half-typed value.
-            if valid_host(self.draft.broker_host.trim()) {
-                let resolved_private =
-                    u.private_broker.as_deref() == Some(self.draft.broker_host.trim());
-                // TLS problems, rapid drops and certificate changes are shown on the Status tab.
-                let warnings = connection_warnings_for(&self.draft, resolved_private);
-                for (kind, text) in views::warning_callouts(&warnings, lang) {
-                    theme::callout(ui, kind, &text);
-                }
-            }
-        });
-
-        theme::card(ui, T::HaSection.get(lang), |ui| {
-            let form = Form::new(ui, &labels);
-            let w = form.input_width();
-            form.row(ui, T::DiscoveryPrefix.get(lang), |ui, label| {
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft.discovery_prefix)
-                            .char_limit(MAX_PREFIX)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label)
-                    .changed();
-                self.field_errors(ui, Field::DiscoveryPrefix, lang);
-                theme::help(ui, T::PrefixHelp.get(lang));
-            });
-            form.row(ui, T::DeviceId.get(lang), |ui, label| {
-                changed |= ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.draft.device_id)
-                            .hint_text(teams_ha_link::core::settings::sanitize_device_id(
-                                &self.machine_name,
-                            ))
-                            .char_limit(MAX_DEVICE_ID)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label)
-                    .changed();
-                self.field_errors(ui, Field::DeviceId, lang);
-                theme::help(ui, T::DeviceIdHelp.get(lang));
-            });
-        });
-
-        theme::card(ui, T::HomeSection.get(lang), |ui| {
-            theme::help(ui, T::HomeHelp.get(lang));
-            let mut remove = None;
-            for (i, m) in self.draft.home_gateway_macs.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.monospace(m);
-                    if ui.small_button(T::Remove.get(lang)).clicked() {
-                        remove = Some(i);
-                    }
-                });
-            }
-            if let Some(i) = remove {
-                self.draft.home_gateway_macs.remove(i);
-                changed = true;
-            }
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.mac_input)
-                        .hint_text("aa:bb:cc:dd:ee:ff")
-                        .char_limit(MAX_MAC_TEXT)
-                        .desired_width((UNIT * 22.0).min(ui.available_width())),
-                );
-                if theme::secondary_button(ui, T::AddMac.get(lang)).clicked()
-                    && let Some(m) = normalize_mac(&self.mac_input)
-                {
-                    if !self.draft.home_gateway_macs.contains(&m) {
-                        self.draft.home_gateway_macs.push(m);
-                        changed = true;
-                    }
-                    self.mac_input.clear();
-                }
-                if theme::secondary_button(ui, T::UseCurrentNetwork.get(lang)).clicked() {
-                    let _ = self.cmd.send(EngineCmd::RefreshNetwork);
-                    for g in &u.gateways {
-                        if !self.draft.home_gateway_macs.contains(g) {
-                            self.draft.home_gateway_macs.push(g.clone());
-                            changed = true;
-                        }
-                    }
-                }
-            });
-            if !self.mac_input.is_empty() && normalize_mac(&self.mac_input).is_none() {
-                error_line(ui, &format!("{} {}", T::ProbMac.get(lang), self.mac_input));
-            }
-            self.field_errors(ui, Field::GatewayMacs, lang);
-        });
-
-        theme::card(ui, T::GeneralSection.get(lang), |ui| {
-            let form = Form::new(ui, &labels);
-            let w = form.input_width();
-            form.row(ui, "", |ui, _| {
-                let mut auto = self.autostart;
-                if ui
-                    .checkbox(&mut auto, T::StartWithWindows.get(lang))
-                    .changed()
-                {
-                    self.toggle_autostart(auto);
-                }
-                if let Some(e) = &self.autostart_err {
-                    error_line(ui, e);
-                }
-            });
-            let theme_label = |t: Theme| match t {
-                Theme::System => T::ThemeSystem.get(lang),
-                Theme::Light => T::ThemeLight.get(lang),
-                Theme::Dark => T::ThemeDark.get(lang),
-            };
-            form.row(ui, T::Theme.get(lang), |ui, label| {
-                egui::ComboBox::from_id_salt("theme")
-                    .width(w)
-                    .selected_text(theme_label(self.draft.theme))
-                    .show_ui(ui, |ui| {
-                        for t in [Theme::System, Theme::Light, Theme::Dark] {
-                            changed |= ui
-                                .selectable_value(&mut self.draft.theme, t, theme_label(t))
-                                .changed();
-                        }
-                    })
-                    .response
-                    .labelled_by(label);
-            });
-            let lang_label = |p: LanguagePref| match p {
-                LanguagePref::System => T::LangSystem.get(lang),
-                LanguagePref::English => "English",
-                LanguagePref::Dutch => "Nederlands",
-            };
-            form.row(ui, T::Language.get(lang), |ui, label| {
-                egui::ComboBox::from_id_salt("language")
-                    .width(w)
-                    .selected_text(lang_label(self.draft.language))
-                    .show_ui(ui, |ui| {
-                        for p in [
-                            LanguagePref::System,
-                            LanguagePref::English,
-                            LanguagePref::Dutch,
-                        ] {
-                            changed |= ui
-                                .selectable_value(&mut self.draft.language, p, lang_label(p))
-                                .changed();
-                        }
-                    })
-                    .response
-                    .labelled_by(label);
-            });
-        });
-
-        theme::card(ui, T::DataSection.get(lang), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if theme::secondary_button(ui, T::ResetStats.get(lang)).clicked() {
-                    self.confirm = Some(Confirm::ResetStats);
-                }
-                let p = theme::palette(ui);
-                if theme::secondary_button_colored(ui, T::RemoveData.get(lang), p.error).clicked() {
-                    self.confirm = Some(Confirm::RemoveData);
-                }
-            });
-        });
-
-        if commit {
+        let mut form = forms::SettingsForm {
+            draft: &mut self.draft,
+            password_stored: !self.settings.password_protected.is_empty(),
+            password: &mut self.password,
+            password_edit: &mut self.password_edit,
+            port_text: &mut self.port_text,
+            mac_input: &mut self.mac_input,
+            conn_pending: &mut self.conn_pending,
+            autostart: self.autostart,
+            autostart_err: self.autostart_err.as_deref(),
+            machine_name: &self.machine_name,
+        };
+        let out = forms::settings_form(ui, &mut form, u, lang);
+        if out.pending {
+            self.save_state = SaveState::Pending;
+        }
+        if out.clear_password {
+            self.password = empty_password();
+            self.password_edit.clear_requested();
+        }
+        if let Some(on) = out.autostart {
+            self.toggle_autostart(on);
+        }
+        if out.refresh_network {
+            let _ = self.cmd.send(EngineCmd::RefreshNetwork);
+        }
+        if out.reset_stats {
+            self.confirm = Some(Confirm::ResetStats);
+        }
+        if out.remove_data {
+            self.confirm = Some(Confirm::RemoveData);
+        }
+        if out.commit {
             self.try_save();
-        } else if changed {
+        } else if out.changed {
             self.edited(&ctx);
         }
     }
 
-    /// Bottom bar of the Settings tab: save state on the left, the primary Save on the right.
+    /// Bottom bar of the Settings tab.
     fn action_bar(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        let p = theme::palette(ui);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::primary_button(ui, T::Save.get(lang)).clicked() {
-                    self.try_save();
-                }
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let (icon, text, color) = match &self.save_state {
-                        SaveState::Idle => (None, String::new(), p.weak),
-                        SaveState::Pending => (
-                            Some(Icon::Info),
-                            T::PendingApply.get(lang).to_owned(),
-                            p.warn,
-                        ),
-                        SaveState::Saved => (Some(Icon::Ok), T::Saved.get(lang).to_owned(), p.ok),
-                        SaveState::Invalid => {
-                            (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
-                        }
-                        SaveState::Error(e) => (Some(Icon::Error), e.clone(), p.error),
-                    };
-                    if let Some(i) = icon {
-                        theme::icon(ui, i, color);
-                    }
-                    ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
-                });
-            });
-        });
+        if forms::action_bar(ui, &self.save_state, lang) {
+            self.try_save();
+        }
     }
 
     fn about_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
-        let p = theme::palette(ui);
-        theme::card(ui, "Teams HA Link", |ui| {
-            ui.horizontal(|ui| {
-                if let Some(tex) = &self.logo {
-                    ui.add(
-                        egui::Image::new((tex.id(), egui::vec2(UNIT * 10.0, UNIT * 10.0)))
-                            .alt_text("Teams HA Link"),
-                    );
-                }
-                ui.vertical(|ui| {
-                    egui::Grid::new("about")
-                        .num_columns(2)
-                        .spacing([UNIT * 2.0, UNIT / 2.0])
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(T::Version.get(lang)).color(p.weak));
-                            ui.label(APP_VERSION);
-                            ui.end_row();
-                            ui.label(RichText::new(T::Architecture.get(lang)).color(p.weak));
-                            ui.label(arch_name());
-                            ui.end_row();
-                            ui.label(RichText::new(T::Licence.get(lang)).color(p.weak));
-                            ui.label("MIT © 2026 Martijn Hoogenbosch");
-                            ui.end_row();
-                        });
-                    ui.add_space(UNIT / 2.0);
-                    theme::callout(ui, Callout::Info, T::NoAdmin.get(lang));
-                });
-            });
-            ui.add_space(UNIT);
-            ui.horizontal_wrapped(|ui| {
-                if theme::secondary_button(ui, T::Manual.get(lang)).clicked() {
-                    shell::open_link(match lang {
-                        Lang::En => Link::ManualEn,
-                        Lang::Nl => Link::ManualNl,
-                    });
-                }
-                if theme::secondary_button(ui, T::Repository.get(lang)).clicked() {
-                    shell::open_link(Link::Repository);
-                }
-                if theme::secondary_button(ui, T::OpenLogFolder.get(lang)).clicked() {
-                    shell::open_folder(&super::paths::logs_dir(&self.data_dir));
-                }
-                if theme::secondary_button(ui, T::CopyDiagnostics.get(lang)).clicked() {
-                    ui.ctx().copy_text(self.diagnostics(u));
-                    self.copied_at = Some(Instant::now());
-                }
-                if !install::is_installed(&self.exe)
-                    && theme::secondary_button(ui, T::InstallButton.get(lang)).clicked()
-                {
-                    self.install_now(false);
-                }
-            });
-            if let Some(e) = &self.install_err {
-                theme::callout(
-                    ui,
-                    Callout::Error,
-                    &T::InstallFailed.get(lang).replace("{}", e),
-                );
-            }
-            if self
+        let view = forms::AboutView {
+            logo: self.logo.as_ref(),
+            installed: install::is_installed(&self.exe),
+            install_err: self.install_err.as_deref(),
+            copied: self
                 .copied_at
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
-            {
-                ui.horizontal(|ui| {
-                    theme::icon(ui, Icon::Ok, p.ok);
-                    ui.label(RichText::new(T::Copied.get(lang)).color(p.ok));
-                });
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(3)),
+        };
+        match forms::about_tab(ui, &view, lang) {
+            Some(AboutAction::Manual) => shell::open_link(match lang {
+                Lang::En => Link::ManualEn,
+                Lang::Nl => Link::ManualNl,
+            }),
+            Some(AboutAction::Repository) => shell::open_link(Link::Repository),
+            Some(AboutAction::OpenLogFolder) => {
+                shell::open_folder(&super::paths::logs_dir(&self.data_dir));
             }
-        });
-        theme::help(ui, T::Disclaimer.get(lang));
+            Some(AboutAction::CopyDiagnostics) => {
+                ui.ctx().copy_text(self.diagnostics(u));
+                self.copied_at = Some(Instant::now());
+            }
+            Some(AboutAction::Install) => self.install_now(false),
+            None => {}
+        }
     }
 
     fn confirm_dialog(&mut self, ctx: &egui::Context, lang: Lang) {
