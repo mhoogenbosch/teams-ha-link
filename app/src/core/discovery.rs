@@ -85,6 +85,8 @@ impl Topics {
             self.mic_mute_command(),
             self.toast_command(),
             self.ha_status(),
+            // Our own retained info: another PC with the same device id shows up here (#19).
+            self.info(),
         ]
     }
 }
@@ -255,17 +257,20 @@ pub const INFO_PROTOCOL: u32 = 1;
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
 /// lists the entity keys this version publishes.
-pub fn info_payload(t: &Topics, pc_name: &str) -> String {
+pub fn info_payload(t: &Topics, pc_name: &str, installation: Option<&str>) -> String {
     let features: Vec<&str> = ENTITIES.iter().map(|e| e.key).collect();
-    json!({
+    let mut v = json!({
         "protocol": INFO_PROTOCOL,
         "version": APP_VERSION,
         "arch": arch_name(),
         "device_id": t.device_id,
         "name": format!("Teams HA Link ({pc_name})"),
         "features": features,
-    })
-    .to_string()
+    });
+    if let Some(id) = installation {
+        v["installation"] = json!(id);
+    }
+    v.to_string()
 }
 
 /// Builds one discovery config.
@@ -356,7 +361,7 @@ mod tests {
     #[test]
     fn info_payload_layout() {
         assert_eq!(t().info(), "teamshalink/my_pc/info");
-        let v: Value = serde_json::from_str(&info_payload(&t(), "MY-PC")).unwrap();
+        let v: Value = serde_json::from_str(&info_payload(&t(), "MY-PC", Some("a1b2c3"))).unwrap();
         let obj = v.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -366,6 +371,7 @@ mod tests {
                 "arch",
                 "device_id",
                 "features",
+                "installation",
                 "name",
                 "protocol",
                 "version"
@@ -399,7 +405,7 @@ mod tests {
         );
         assert_eq!(t.unique_id("presence"), "teamshalink_my_pc_presence");
         assert_eq!(t.ha_status(), "homeassistant/status");
-        assert_eq!(t.subscriptions().len(), 3);
+        assert_eq!(t.subscriptions().len(), 4);
     }
 
     #[test]

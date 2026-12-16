@@ -223,6 +223,9 @@ pub enum Warning {
     /// connection is refused until the user trusts it (#15). Holds the new fingerprint as
     /// 64 lowercase hex digits.
     CertChanged(String),
+    /// Another PC publishes with the same device id: both overwrite each other's state, and
+    /// one PC's Last Will marks the other offline (#19).
+    DuplicateDeviceId,
 }
 
 /// A certificate fingerprint the engine learned on first use, for the GUI to store (#15).
@@ -1159,7 +1162,35 @@ impl<P: Platform> Engine<P> {
                 }
             }
             Ok(Inbound::HaStatus { online: false }) => {}
+            Ok(Inbound::Info { installation }) => self.on_peer_info(installation.as_deref()),
             Err(r) => self.log_ignored(now, r.as_str()),
+        }
+    }
+
+    /// Our retained info topic changed: another installation with the same device id (#19).
+    fn on_peer_info(&mut self, installation: Option<&str>) {
+        let Some(other) = installation else {
+            return;
+        };
+        if self
+            .settings
+            .installation_id()
+            .is_none_or(|own| own == other)
+        {
+            return;
+        }
+        let new = !self
+            .shared
+            .snapshot()
+            .warnings
+            .contains(&Warning::DuplicateDeviceId);
+        if new {
+            tracing::warn!(
+                device_id = %self.device_id(),
+                "another PC uses the same device id; give one of them a different device id in Settings"
+            );
+            self.shared
+                .update(|u| u.warnings.push(Warning::DuplicateDeviceId));
         }
     }
 
@@ -1331,7 +1362,11 @@ impl<P: Platform> Engine<P> {
                 tracing::warn!(error = %e, "discovery publish failed");
             }
         }
-        let info = discovery::info_payload(&conn.topics, &self.cfg.machine_name);
+        let info = discovery::info_payload(
+            &conn.topics,
+            &self.cfg.machine_name,
+            self.settings.installation_id(),
+        );
         if let Err(e) = conn
             .client
             .publish(&conn.topics.info(), info.as_bytes(), true)
@@ -1608,6 +1643,31 @@ mod tests {
                 .snapshot()
                 .warnings
                 .contains(&Warning::PlaintextPublic)
+        );
+    }
+
+    #[test]
+    fn duplicate_device_id_is_detected_from_info() {
+        let mut e = engine();
+        e.settings.client_id_suffix = "a1b2c3".into();
+        let t = e.topics();
+        // Our own echo and older versions without an id: nothing.
+        e.on_message(&t.info(), br#"{"installation":"a1b2c3"}"#, true);
+        e.on_message(&t.info(), br#"{"version":"0.1.0"}"#, true);
+        assert!(
+            !e.shared
+                .snapshot()
+                .warnings
+                .contains(&Warning::DuplicateDeviceId)
+        );
+        e.on_message(&t.info(), br#"{"installation":"ffeedd"}"#, true);
+        e.on_message(&t.info(), br#"{"installation":"ffeedd"}"#, false);
+        let w = e.shared.snapshot().warnings;
+        assert_eq!(
+            w.iter()
+                .filter(|w| **w == Warning::DuplicateDeviceId)
+                .count(),
+            1
         );
     }
 

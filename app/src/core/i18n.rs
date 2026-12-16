@@ -125,6 +125,7 @@ strings! {
     CertChangedWarning => "The broker presented a different certificate than the trusted one, so the app does not connect. If you replaced the broker certificate yourself, check the new fingerprint and trust it in Settings. Otherwise someone may be pretending to be your broker.", "De broker liet een ander certificaat zien dan het vertrouwde, dus de app verbindt niet. Heb je het brokercertificaat zelf vervangen, controleer dan de nieuwe vingerafdruk en vertrouw hem bij Instellingen. Zo niet, dan doet iemand zich misschien voor als jouw broker.";
     CertNewFingerprint => "New certificate (SHA-256):", "Nieuw certificaat (SHA-256):";
     CertTrustNew => "Trust the new certificate", "Nieuw certificaat vertrouwen";
+    DuplicateDeviceIdWarning => "Another PC uses the same device id. The two overwrite each other's state in Home Assistant and can mark each other offline. Give one of them a different device id in Settings.", "Een andere pc gebruikt hetzelfde apparaat-id. De twee overschrijven elkaars status in Home Assistant en kunnen elkaar offline melden. Geef een van beide een ander apparaat-id bij Instellingen.";
     PlaintextAlso => "Also:", "Verder:";
     PlaintextPublicShort => "the broker is not on a private network", "de broker staat niet op een privénetwerk";
     PlaintextCredentialsShort => "your username and password are sent readable", "je gebruikersnaam en wachtwoord gaan leesbaar over de lijn";
