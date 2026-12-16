@@ -99,6 +99,8 @@ grootte en SHA-256 voordat het de geïnstalleerde exe vervangt. Is de installati
 koppeling naar een andere plek, dan weigert de app. Na de overstap wordt niets meer vanuit
 de downloadmap gestart, en het gedownloade bestand wordt alleen verwijderd als jij dat vraagt
 en als het precies hetzelfde is als de geïnstalleerde app.
+Staat er al een geïnstalleerde kopie met een nieuwere versie dan de kopie waarmee je
+installeert, of is de versie niet te lezen? Dan vraagt de app eerst of je hem wilt vervangen.
 
 Bij elke start controleert de app ook **Starten met Windows**: wijst die naar een bestand
 dat niet meer bestaat, of draait de geïnstalleerde kopie terwijl de autostart een andere

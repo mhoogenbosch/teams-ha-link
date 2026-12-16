@@ -108,9 +108,63 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
     out
 }
 
+/// A program version as `major.minor.patch` (pre-release and build parts are ignored, as
+/// in the exe's version resource).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub u16, pub u16, pub u16);
+
+impl Version {
+    /// Parses `1.2.3`, `1.2.3-beta.1` or `1.2.3+build`; `None` when it is not a version.
+    pub fn parse(s: &str) -> Option<Self> {
+        let core = s.split(['-', '+']).next()?;
+        let mut it = core.split('.').map(|p| p.parse::<u16>().ok());
+        let v = Self(it.next()??, it.next()??, it.next()??);
+        it.next().is_none().then_some(v)
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// Whether installing this copy over an existing installed copy must be confirmed: when
+/// the installed version is newer, or unknown (unreadable). Same or older: no question.
+pub fn confirm_replace(running: Version, installed: Option<Version>) -> bool {
+    installed.is_none_or(|i| i > running)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_parsing() {
+        assert_eq!(Version::parse("0.1.1"), Some(Version(0, 1, 1)));
+        assert_eq!(Version::parse("1.20.3-beta.1"), Some(Version(1, 20, 3)));
+        assert_eq!(Version::parse("1.2.3+abc"), Some(Version(1, 2, 3)));
+        assert_eq!(Version::parse("1.2"), None);
+        assert_eq!(Version::parse("1.2.3.4"), None);
+        assert_eq!(Version::parse("a.b.c"), None);
+        assert_eq!(Version::parse(""), None);
+        assert_eq!(Version(0, 10, 2).to_string(), "0.10.2");
+    }
+
+    #[test]
+    fn replace_needs_confirmation_only_for_newer_or_unknown() {
+        let running = Version(0, 1, 1);
+        // Installed copy is newer: ask (minor and patch compared numerically, not as text).
+        assert!(confirm_replace(running, Some(Version(0, 1, 2))));
+        assert!(confirm_replace(running, Some(Version(0, 2, 0))));
+        assert!(confirm_replace(Version(0, 9, 0), Some(Version(0, 10, 0))));
+        // Unknown version: ask.
+        assert!(confirm_replace(running, None));
+        // Same or older: no question.
+        assert!(!confirm_replace(running, Some(Version(0, 1, 1))));
+        assert!(!confirm_replace(running, Some(Version(0, 1, 0))));
+        assert!(!confirm_replace(Version(1, 0, 0), Some(Version(0, 99, 99))));
+    }
 
     #[test]
     fn paths() {

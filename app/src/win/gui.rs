@@ -10,7 +10,7 @@ use eframe::egui::{self, RichText};
 use teams_ha_link::core::engine::{EngineCmd, Shared, UiState, Warning, connection_warnings_for};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T, problem_text};
-use teams_ha_link::core::install::{RunRepair, run_repair};
+use teams_ha_link::core::install::{RunRepair, Version, confirm_replace, run_repair};
 use teams_ha_link::core::netgate::{MAX_MAC_TEXT, normalize_mac};
 use teams_ha_link::core::settings::{
     Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
@@ -44,6 +44,8 @@ pub enum GuiMsg {
 enum Confirm {
     ResetStats,
     RemoveData,
+    /// Installing would replace a newer (or unknown) installed version (#38).
+    ReplaceInstalled,
 }
 
 enum SaveState {
@@ -103,6 +105,8 @@ pub struct GuiApp {
     /// The downloaded copy that installed us, offered for deletion (#38).
     installed_from: Option<PathBuf>,
     install_err: Option<String>,
+    /// Question text for [`Confirm::ReplaceInstalled`].
+    replace_text: String,
     /// The "Start with Windows" entry points to a missing or another copy (#38).
     run_repair: RunRepair,
 }
@@ -185,6 +189,7 @@ impl GuiApp {
             first_frame: true,
             installed_from,
             install_err: None,
+            replace_text: String::new(),
             run_repair,
         }
     }
@@ -933,7 +938,7 @@ impl GuiApp {
                 if !install::is_installed(&self.exe)
                     && theme::secondary_button(ui, T::InstallButton.get(lang)).clicked()
                 {
-                    self.install_now();
+                    self.install_now(false);
                 }
             });
             if let Some(e) = &self.install_err {
@@ -961,6 +966,11 @@ impl GuiApp {
         let text = match c {
             Confirm::ResetStats => T::ResetStatsConfirm.get(lang),
             Confirm::RemoveData => T::RemoveDataConfirm.get(lang),
+            Confirm::ReplaceInstalled => self.replace_text.as_str(),
+        };
+        let yes = match c {
+            Confirm::ReplaceInstalled => T::Replace.get(lang),
+            _ => T::Yes.get(lang),
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
@@ -968,7 +978,7 @@ impl GuiApp {
             ui.label(text);
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button(T::Yes.get(lang)).clicked() {
+                if ui.button(yes).clicked() {
                     answer = Some(true);
                 }
                 if ui.button(T::Cancel.get(lang)).clicked() {
@@ -984,6 +994,7 @@ impl GuiApp {
                         let _ = self.cmd.send(EngineCmd::ResetStats);
                     }
                     Confirm::RemoveData => self.remove_app_data(),
+                    Confirm::ReplaceInstalled => self.install_now(true),
                 }
             }
             Some(false) => self.confirm = None,
@@ -993,7 +1004,26 @@ impl GuiApp {
 
     /// Copies this exe to the per-user install folder, moves the shortcut and the Run entry
     /// there and hands over to the installed copy (#38). Returns only on failure.
-    fn install_now(&mut self) {
+    fn install_now(&mut self, confirmed: bool) {
+        // Replacing a newer or unreadable installed version needs a yes first.
+        if !confirmed
+            && let Some(copy) = install::installed_copy()
+            && let Some(running) = Version::parse(APP_VERSION)
+            && confirm_replace(running, copy.version)
+        {
+            let lang = self.lang();
+            self.replace_text = match copy.version {
+                Some(v) => T::ReplaceNewer
+                    .get(lang)
+                    .replacen("{}", &v.to_string(), 1)
+                    .replacen("{}", &running.to_string(), 1),
+                None => T::ReplaceUnknown
+                    .get(lang)
+                    .replacen("{}", &running.to_string(), 1),
+            };
+            self.confirm = Some(Confirm::ReplaceInstalled);
+            return;
+        }
         let installed = match install::install(&self.exe) {
             Ok(p) => p,
             Err(e) => {
@@ -1085,7 +1115,7 @@ impl GuiApp {
             );
             ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, T::InstallButton.get(lang)).clicked() {
-                    self.install_now();
+                    self.install_now(false);
                 }
                 if theme::secondary_button(ui, T::InstallDontAsk.get(lang)).clicked() {
                     self.settings.install_prompt = false;
