@@ -5,7 +5,9 @@
 use egui::{self, Color32, RichText};
 
 use super::theme::{self, Callout, UNIT};
-use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, Warning};
+use crate::core::engine::{
+    Feature, HomeState, LimitReason, MqttStatus, UiState, Warning, is_plaintext,
+};
 use crate::core::i18n::{Lang, T, presence_text};
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
@@ -92,33 +94,45 @@ pub fn header(
     });
 }
 
-/// The Status tab.
-pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
-    let pal = theme::palette(ui);
-    let d = &u.derived;
-    let word = |t: Tri, on: T, off: T| match t {
-        Tri::On => on.get(lang),
-        Tri::Off => off.get(lang),
-        Tri::Unknown => T::Unknown.get(lang),
-    };
-
-    for w in &u.warnings {
-        let (kind, text) = match w {
-            Warning::SelfSigned => (Callout::Warning, T::SelfSignedWarning.get(lang).to_owned()),
-            Warning::PlaintextPublic => {
-                (Callout::Warning, T::PlaintextWarning.get(lang).to_owned())
+/// Callouts for a list of warnings. The plaintext warnings become one callout: the most
+/// severe one in full, the others as a short list (#32).
+pub fn warning_callouts(warnings: &[Warning], lang: Lang) -> Vec<(Callout, String)> {
+    let mut out = Vec::new();
+    let mut plain: Vec<&Warning> = warnings.iter().filter(|w| is_plaintext(w)).collect();
+    // Most severe first.
+    plain.sort_by_key(|w| match w {
+        Warning::PlaintextPublic => 0,
+        Warning::PlaintextCredentials => 1,
+        _ => 2,
+    });
+    if let Some((first, rest)) = plain.split_first() {
+        let full = match first {
+            Warning::PlaintextPublic => T::PlaintextWarning,
+            Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
+            _ => T::PlaintextAnyNetworkWarning,
+        };
+        let mut text = full.get(lang).to_owned();
+        if !rest.is_empty() {
+            text.push('\n');
+            text.push_str(T::PlaintextAlso.get(lang));
+            for w in rest {
+                let short = match w {
+                    Warning::PlaintextPublic => T::PlaintextPublicShort,
+                    Warning::PlaintextCredentials => T::PlaintextCredentialsShort,
+                    _ => T::PlaintextAnyNetworkShort,
+                };
+                text.push_str("\n• ");
+                text.push_str(short.get(lang));
             }
+        }
+        out.push((Callout::Warning, text));
+    }
+    for w in warnings.iter().filter(|w| !is_plaintext(w)) {
+        out.push(match w {
+            Warning::SelfSigned => (Callout::Warning, T::SelfSignedWarning.get(lang).to_owned()),
             Warning::RapidDisconnects => (
                 Callout::Warning,
                 T::RapidDisconnectsWarning.get(lang).to_owned(),
-            ),
-            Warning::PlaintextCredentials => (
-                Callout::Warning,
-                T::PlaintextCredentialsWarning.get(lang).to_owned(),
-            ),
-            Warning::PlaintextAnyNetwork => (
-                Callout::Warning,
-                T::PlaintextAnyNetworkWarning.get(lang).to_owned(),
             ),
             Warning::TlsSetup(e) => (Callout::Error, format!("TLS: {e}")),
             Warning::CertChanged(fp) => (
@@ -132,7 +146,26 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
                         .unwrap_or_default()
                 ),
             ),
-        };
+            // Handled above.
+            Warning::PlaintextPublic
+            | Warning::PlaintextCredentials
+            | Warning::PlaintextAnyNetwork => continue,
+        });
+    }
+    out
+}
+
+/// The Status tab.
+pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+    let pal = theme::palette(ui);
+    let d = &u.derived;
+    let word = |t: Tri, on: T, off: T| match t {
+        Tri::On => on.get(lang),
+        Tri::Off => off.get(lang),
+        Tri::Unknown => T::Unknown.get(lang),
+    };
+
+    for (kind, text) in warning_callouts(&u.warnings, lang) {
         theme::callout(ui, kind, &text);
     }
     if let MqttStatus::Disconnected(reason) = &u.mqtt {
@@ -313,6 +346,26 @@ pub fn tri(t: Tri, on: Color32, off: Color32) -> Color32 {
 mod tests {
     use super::*;
     use crate::core::engine::PlatformError;
+
+    /// #32: the three plaintext warnings become one callout, most severe first.
+    #[test]
+    fn plaintext_warnings_are_combined() {
+        let w = [
+            Warning::PlaintextAnyNetwork,
+            Warning::RapidDisconnects,
+            Warning::PlaintextCredentials,
+            Warning::PlaintextPublic,
+        ];
+        let c = warning_callouts(&w, Lang::En);
+        assert_eq!(c.len(), 2);
+        assert!(c[0].1.starts_with(T::PlaintextWarning.get(Lang::En)));
+        assert!(c[0].1.contains(T::PlaintextCredentialsShort.get(Lang::En)));
+        assert!(c[0].1.contains(T::PlaintextAnyNetworkShort.get(Lang::En)));
+        assert_eq!(c[1].1, T::RapidDisconnectsWarning.get(Lang::En));
+        let single = warning_callouts(&[Warning::PlaintextCredentials], Lang::Nl);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].1, T::PlaintextCredentialsWarning.get(Lang::Nl));
+    }
 
     #[test]
     fn limitations_are_translated_without_raw_codes() {

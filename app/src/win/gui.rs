@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, RichText};
-use teams_ha_link::core::engine::{EngineCmd, Shared, UiState, Warning, connection_warnings};
+use teams_ha_link::core::engine::{EngineCmd, Shared, UiState, Warning, connection_warnings_for};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T, problem_text};
 use teams_ha_link::core::netgate::{MAX_MAC_TEXT, normalize_mac};
@@ -661,18 +661,12 @@ impl GuiApp {
 
             // Only for a host that is complete and valid: no warnings about a half-typed value.
             if valid_host(self.draft.broker_host.trim()) {
-                for w in connection_warnings(&self.draft) {
-                    let text = match w {
-                        Warning::SelfSigned => T::SelfSignedWarning,
-                        Warning::PlaintextPublic => T::PlaintextWarning,
-                        Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
-                        Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning,
-                        // Shown on the Status tab.
-                        Warning::TlsSetup(_)
-                        | Warning::RapidDisconnects
-                        | Warning::CertChanged(_) => continue,
-                    };
-                    theme::callout(ui, Callout::Warning, text.get(lang));
+                let resolved_private =
+                    u.private_broker.as_deref() == Some(self.draft.broker_host.trim());
+                // TLS problems, rapid drops and certificate changes are shown on the Status tab.
+                let warnings = connection_warnings_for(&self.draft, resolved_private);
+                for (kind, text) in views::warning_callouts(&warnings, lang) {
+                    theme::callout(ui, kind, &text);
                 }
             }
         });

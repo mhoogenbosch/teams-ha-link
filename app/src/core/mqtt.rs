@@ -111,6 +111,29 @@ pub enum MqttEvent {
     RapidDisconnects,
     /// The task ended after a clean disconnect.
     Closed,
+    /// Addresses of the broker name, for judging a plaintext connection (#32).
+    Resolved(Vec<std::net::IpAddr>),
+}
+
+/// How long the broker-name lookup for the plaintext warning may take.
+const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Looks up `host` in the background and reports its addresses as [`MqttEvent::Resolved`].
+/// A failed or slow lookup reports nothing, so the name heuristic stays in force.
+pub fn spawn_resolve(host: &str, port: u16, generation: u64, tx: MqttTx) {
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    tokio::spawn(async move {
+        let lookup = tokio::net::lookup_host((host.as_str(), port));
+        if let Ok(Ok(addrs)) = tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
+            let mut ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
+            ips.sort_unstable();
+            ips.dedup();
+            let _ = emit(&tx, generation, MqttEvent::Resolved(ips)).await;
+        }
+    });
 }
 
 /// A cheap, clonable handle for publishing.
@@ -412,6 +435,24 @@ mod tests {
     fn tls_without_config_is_error() {
         assert!(transport(&params(Transport::Tls, "h")).is_err());
         assert!(transport(&params(Transport::Tcp, "h")).is_ok());
+    }
+
+    #[test]
+    fn resolve_reports_addresses() {
+        let rt = crate::core::runtime::engine_runtime().unwrap();
+        rt.block_on(async {
+            let (tx, mut rx) = channel();
+            spawn_resolve("127.0.0.1", 1883, 9, tx);
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .unwrap();
+            match ev {
+                Some((9, MqttEvent::Resolved(ips))) => {
+                    assert_eq!(ips, vec!["127.0.0.1".parse::<std::net::IpAddr>().unwrap()]);
+                }
+                other => panic!("{other:?}"),
+            }
+        });
     }
 
     #[test]
