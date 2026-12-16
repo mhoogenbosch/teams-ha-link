@@ -15,6 +15,7 @@ use teams_ha_link::core::settings::{
     Field, LanguagePref, Protocol, Settings, Theme, Transport, to_hex, valid_host,
 };
 use teams_ha_link::core::{APP_VERSION, arch_name};
+use teams_ha_link::ui::fields;
 use teams_ha_link::ui::theme::{self, Callout, Form, Icon, UNIT};
 use teams_ha_link::ui::views::{self, Tab};
 use tokio::sync::mpsc::UnboundedSender;
@@ -260,13 +261,13 @@ impl GuiApp {
     }
 
     /// Bookkeeping for a connection text field: edits only mark it pending; Enter or focus
-    /// loss (or the end of a drag, for the port) commits. Returns true to commit now.
+    /// loss commits. Returns true to commit now.
     fn conn_field(&mut self, r: &egui::Response) -> bool {
         if r.changed() {
             self.conn_pending = true;
             self.save_state = SaveState::Pending;
         }
-        self.conn_pending && (r.lost_focus() || r.drag_stopped())
+        fields::commits(r, self.conn_pending)
     }
 
     /// Applies pending connection edits (window hidden, tab switched, Save clicked).
