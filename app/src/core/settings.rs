@@ -96,6 +96,9 @@ pub struct Settings {
     /// DPAPI-protected password, hex encoded. Empty = no password.
     pub password_protected: String,
     pub allow_self_signed: bool,
+    /// SHA-256 of the trusted broker certificate when self-signed certificates are allowed
+    /// (64 lowercase hex digits). Empty = trust the first certificate seen (#15).
+    pub cert_pin: String,
     pub ca_file: String,
     pub discovery_prefix: String,
     /// Empty = derived from the machine name.
@@ -120,6 +123,7 @@ impl Default for Settings {
             username: String::new(),
             password_protected: String::new(),
             allow_self_signed: false,
+            cert_pin: String::new(),
             ca_file: String::new(),
             discovery_prefix: "homeassistant".to_owned(),
             device_id: String::new(),
@@ -384,6 +388,23 @@ impl Settings {
         self.discovery_prefix = self.discovery_prefix.trim().to_owned();
         self.device_id = self.device_id.trim().to_owned();
         self.ca_file = self.ca_file.trim().to_owned();
+        self.cert_pin = if self.allow_self_signed && self.transport.uses_tls() {
+            super::tls::parse_fingerprint(self.cert_pin.trim())
+                .map(|fp| super::tls::fingerprint_hex(&fp))
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+    }
+
+    /// Forgets the pinned certificate when it belonged to another broker address (#15).
+    pub fn drop_pin_if_broker_changed(&mut self, old: &Settings) {
+        if self.broker_host != old.broker_host
+            || self.broker_port != old.broker_port
+            || self.transport != old.transport
+        {
+            self.cert_pin.clear();
+        }
     }
 }
 
@@ -568,6 +589,36 @@ mod tests {
         assert_eq!(s.client_id("my_pc"), "teamshalink-my_pc");
         assert!(s.ensure_client_id_suffix(0x00ab_cdef));
         assert_eq!(s.client_id_suffix, "abcdef");
+    }
+
+    #[test]
+    fn cert_pin_is_normalised_and_bound_to_the_broker() {
+        let fp = "AB:".repeat(31) + "AB";
+        let mut s = Settings {
+            broker_host: "mqtt.local".into(),
+            transport: Transport::Tls,
+            allow_self_signed: true,
+            cert_pin: fp,
+            ..Settings::default()
+        };
+        s.normalize();
+        assert_eq!(s.cert_pin, "ab".repeat(32));
+        let mut junk = s.clone();
+        junk.cert_pin = "not a fingerprint".into();
+        junk.normalize();
+        assert_eq!(junk.cert_pin, "");
+        let mut off = s.clone();
+        off.allow_self_signed = false;
+        off.normalize();
+        assert_eq!(off.cert_pin, "");
+        let mut same = s.clone();
+        same.discovery_prefix = "ha".into();
+        same.drop_pin_if_broker_changed(&s);
+        assert_eq!(same.cert_pin, s.cert_pin);
+        let mut moved = s.clone();
+        moved.broker_port = 8884;
+        moved.drop_pin_if_broker_changed(&s);
+        assert_eq!(moved.cert_pin, "");
     }
 
     #[test]

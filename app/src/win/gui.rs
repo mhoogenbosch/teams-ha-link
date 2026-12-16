@@ -15,6 +15,7 @@ use teams_ha_link::core::settings::{
     Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
     Protocol, Settings, Theme, Transport, to_hex, valid_host,
 };
+use teams_ha_link::core::tls;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{self, PasswordChange, PasswordEdit};
 use teams_ha_link::ui::theme::{self, Callout, Form, Icon, UNIT};
@@ -230,12 +231,79 @@ impl GuiApp {
         }
     }
 
+    /// Stores a certificate fingerprint the engine trusted on first use (#15), if it still
+    /// belongs to the configured broker and nothing is pinned yet.
+    fn adopt_learned_pin(&mut self, u: &UiState) {
+        let Some(lp) = &u.learned_pin else {
+            return;
+        };
+        let s = &self.settings;
+        if !s.allow_self_signed
+            || !s.cert_pin.is_empty()
+            || lp.broker_host != s.broker_host
+            || lp.broker_port != s.broker_port
+            || lp.transport != s.transport
+        {
+            return;
+        }
+        tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
+        self.settings.cert_pin.clone_from(&lp.fingerprint);
+        self.draft.cert_pin.clone_from(&lp.fingerprint);
+        self.write_settings();
+    }
+
+    /// The trusted fingerprint under "Allow self-signed", and the button to trust a changed
+    /// certificate. Returns true when the draft must be applied.
+    fn cert_pin_rows(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) -> bool {
+        let shown = |hex: &str| {
+            tls::parse_fingerprint(hex)
+                .map(|f| tls::fingerprint_display(&f))
+                .unwrap_or_default()
+        };
+        if self.draft.cert_pin.is_empty() {
+            theme::help(ui, T::CertNotPinnedYet.get(lang));
+        } else {
+            theme::help(
+                ui,
+                &format!(
+                    "{} {}",
+                    T::CertPinned.get(lang),
+                    shown(&self.draft.cert_pin)
+                ),
+            );
+        }
+        theme::help(ui, T::CertPinHelp.get(lang));
+        let changed = u.warnings.iter().find_map(|w| match w {
+            Warning::CertChanged(fp) => Some(fp.clone()),
+            _ => None,
+        });
+        if let Some(fp) = changed {
+            theme::callout(
+                ui,
+                Callout::Error,
+                &format!(
+                    "{}\n{} {}",
+                    T::CertChangedWarning.get(lang),
+                    T::CertNewFingerprint.get(lang),
+                    shown(&fp)
+                ),
+            );
+            if ui.button(T::CertTrustNew.get(lang)).clicked() {
+                tracing::info!("the user trusted a changed broker certificate");
+                self.draft.cert_pin = fp;
+                return true;
+            }
+        }
+        false
+    }
+
     /// Auto-save: validates the draft and, when valid, stores and applies it.
     fn try_save(&mut self) {
         self.edited_at = None;
         self.conn_pending = false;
         let mut draft = self.draft.clone();
         draft.normalize();
+        draft.drop_pin_if_broker_changed(&self.settings);
         if !draft.blocking_errors().is_empty() {
             self.save_state = SaveState::Invalid;
             return;
@@ -320,7 +388,7 @@ impl GuiApp {
         let _ = writeln!(out, "MQTT status: {:?}", u.mqtt);
         let _ = writeln!(
             out,
-            "Broker: {} port {} via {} (MQTT {:?}), self-signed allowed: {}, CA file set: {}, username set: {}, password set: {}",
+            "Broker: {} port {} via {} (MQTT {:?}), self-signed allowed: {}, certificate pinned: {}, CA file set: {}, username set: {}, password set: {}",
             if s.broker_host.is_empty() {
                 "(not set)"
             } else {
@@ -330,6 +398,7 @@ impl GuiApp {
             s.transport.label(),
             s.protocol,
             s.allow_self_signed,
+            !s.cert_pin.is_empty(),
             !s.ca_file.is_empty(),
             !s.username.is_empty(),
             !s.password_protected.is_empty()
@@ -571,6 +640,9 @@ impl GuiApp {
                             T::AllowSelfSigned.get(lang),
                         )
                         .changed();
+                    if self.draft.allow_self_signed {
+                        commit |= self.cert_pin_rows(ui, u, lang);
+                    }
                 });
                 form.row(ui, T::CaFile.get(lang), |ui, label| {
                     let r = ui
@@ -596,7 +668,9 @@ impl GuiApp {
                         Warning::PlaintextCredentials => T::PlaintextCredentialsWarning,
                         Warning::PlaintextAnyNetwork => T::PlaintextAnyNetworkWarning,
                         // Shown on the Status tab.
-                        Warning::TlsSetup(_) | Warning::RapidDisconnects => continue,
+                        Warning::TlsSetup(_)
+                        | Warning::RapidDisconnects
+                        | Warning::CertChanged(_) => continue,
                     };
                     theme::callout(ui, Callout::Warning, text.get(lang));
                 }
@@ -974,6 +1048,7 @@ impl eframe::App for GuiApp {
         }
         self.apply_theme(ctx);
         let u = self.shared.snapshot();
+        self.adopt_learned_pin(&u);
         let lang = self.lang();
         let wanted = self.settings.mqtt_enabled;
         let auto = self.autostart;

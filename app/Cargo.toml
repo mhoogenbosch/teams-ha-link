@@ -26,6 +26,8 @@ jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde
 # The window's theme and Status view live in the library (`ui`) so they are laid out and
 # rendered headlessly in tests on every platform. Same version eframe uses; no new crates.
 egui = { version = "=0.38.1", default-features = false, features = ["default_fonts"] }
+# SHA-256 of the broker certificate for trust on first use (#15). Already in the tree via rustls.
+ring = { version = "=0.17.14", default-features = false }
 rumqttc = { version = "=0.25.1", default-features = false, features = ["use-rustls-no-provider", "websocket"] }
 rustls = { version = "=0.23.49", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-native-certs = "=0.8.5"

@@ -26,7 +26,8 @@ not to be.
 - It never needs or asks for administrator rights.
 - The MQTT password is stored with Windows DPAPI (current user) and never logged.
 - TLS certificates are verified unless the user explicitly allows self-signed
-  certificates; it never falls back to plain text by itself.
+  certificates. Then the first certificate is pinned and a different one is refused until
+  the user trusts it. It never falls back to plain text by itself.
 - Everything that arrives over MQTT is treated as untrusted: strict size limits, exact
   command matching, and nothing received over MQTT is ever executed or opened.
 - It never stores or sends Teams log lines, message content or meeting titles.

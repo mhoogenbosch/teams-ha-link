@@ -1,0 +1,9 @@
+type = "security"
+
+[en]
+summary = "With Allow self-signed certificate on, the app now remembers the broker certificate and refuses a different one until you trust it."
+detail = "Settings shows the SHA-256 fingerprint so you can check it once. A changed certificate is reported on the Status tab with a button in Settings to trust it."
+
+[nl]
+summary = "Met Zelfondertekend certificaat toestaan onthoudt de app nu het certificaat van de broker en weigert hij een ander certificaat tot je dat vertrouwt."
+detail = "Bij Instellingen staat de SHA-256-vingerafdruk, zodat je die één keer kunt controleren. Een gewijzigd certificaat meldt de app op het tabblad Status, met een knop bij Instellingen om het te vertrouwen."

@@ -537,7 +537,7 @@ mod tests {
 
     fn trusted_test_ca() -> Arc<rustls::ClientConfig> {
         let ca = crate::core::tls::parse_ca_pem(TEST_CA).unwrap();
-        Arc::new(crate::core::tls::build_client_config(Vec::new(), ca, false).unwrap())
+        Arc::new(crate::core::tls::build_client_config(Vec::new(), ca, None).unwrap())
     }
 
     #[test]
@@ -577,7 +577,12 @@ mod tests {
                 }
             });
             let self_signed = Arc::new(
-                crate::core::tls::build_client_config(Vec::new(), Vec::new(), true).unwrap(),
+                crate::core::tls::build_client_config(
+                    Vec::new(),
+                    Vec::new(),
+                    Some(Arc::new(crate::core::tls::CertPin::default())),
+                )
+                .unwrap(),
             );
             let mut generation = 0;
             for host in ["127.0.0.1", "localhost", "LOCALHOST", "localhost."] {
@@ -624,9 +629,79 @@ mod tests {
         });
     }
 
+    fn self_signed_config(pin: &Arc<crate::core::tls::CertPin>) -> Arc<rustls::ClientConfig> {
+        Arc::new(
+            crate::core::tls::build_client_config(Vec::new(), Vec::new(), Some(pin.clone()))
+                .unwrap(),
+        )
+    }
+
+    fn test_server_fingerprint() -> crate::core::tls::Fingerprint {
+        let der = crate::core::tls::parse_ca_pem(TEST_SERVER_CERT).unwrap();
+        crate::core::tls::fingerprint(der[0].as_ref())
+    }
+
+    /// #15: without a stored pin the first certificate is trusted and learned.
     #[test]
-    fn end_to_end_tls_self_signed_allowed() {
-        let cfg = crate::core::tls::build_client_config(Vec::new(), Vec::new(), true).unwrap();
-        connect_end_to_end(Protocol::V5, Transport::Tls, Some(Arc::new(cfg)));
+    fn end_to_end_tls_self_signed_learns_pin() {
+        let pin = Arc::new(crate::core::tls::CertPin::new(None));
+        connect_end_to_end(Protocol::V5, Transport::Tls, Some(self_signed_config(&pin)));
+        assert_eq!(pin.learned(), Some(test_server_fingerprint()));
+    }
+
+    /// #15: the pinned certificate connects.
+    #[test]
+    fn end_to_end_tls_self_signed_pinned() {
+        let pin = Arc::new(crate::core::tls::CertPin::new(Some(
+            test_server_fingerprint(),
+        )));
+        connect_end_to_end(
+            Protocol::V311,
+            Transport::Tls,
+            Some(self_signed_config(&pin)),
+        );
+        assert_eq!(pin.learned(), None);
+    }
+
+    /// #15: a different certificate than the pinned one is refused.
+    #[test]
+    fn end_to_end_tls_changed_certificate_is_refused() {
+        let pin = Arc::new(crate::core::tls::CertPin::new(Some([7u8; 32])));
+        let cfg = self_signed_config(&pin);
+        let rt = crate::core::runtime::engine_runtime().unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let broker = tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    // The client aborts the handshake; that error is expected.
+                    let _ = tls_acceptor().accept(tcp).await;
+                }
+            });
+            let p = MqttParams {
+                host: "127.0.0.1".into(),
+                port,
+                transport: Transport::Tls,
+                ws_path: "/mqtt".into(),
+                username: String::new(),
+                password: Zeroizing::new(String::new()),
+                tls: Some(cfg),
+                client_id: "teamshalink-test-abcdef".into(),
+                protocol: Protocol::V5,
+                availability_topic: "teamshalink/test/availability".into(),
+            };
+            let (tx, mut rx) = channel();
+            let (_client, task) = spawn(&p, 3, tx).unwrap();
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                .await
+                .expect("no MQTT event within 10 s");
+            assert!(
+                matches!(ev, Some((3, MqttEvent::Disconnected(_)))),
+                "expected a refused connection, got {ev:?}"
+            );
+            assert_eq!(pin.seen(), Some(test_server_fingerprint()));
+            task.abort();
+            broker.abort();
+        });
     }
 }

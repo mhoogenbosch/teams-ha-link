@@ -161,6 +161,8 @@ The app runs on managed company laptops. Treat every input as hostile.
 2. **TLS**: certificate verification on by default against the Windows/webpki roots (plus
    optional user CA file). Never silently fall back to plaintext or to unverified TLS.
    "Allow self-signed" is an explicit opt-in shown with a warning in the UI and the log.
+   With it, the broker certificate is pinned by SHA-256 on first use; a changed certificate
+   is refused until the user trusts it (#15).
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or

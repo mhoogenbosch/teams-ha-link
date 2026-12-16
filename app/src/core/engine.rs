@@ -215,6 +215,20 @@ pub enum Warning {
     TlsSetup(String),
     /// The broker keeps dropping us right after connecting.
     RapidDisconnects,
+    /// The broker presented a different self-signed certificate than the trusted one; the
+    /// connection is refused until the user trusts it (#15). Holds the new fingerprint as
+    /// 64 lowercase hex digits.
+    CertChanged(String),
+}
+
+/// A certificate fingerprint the engine learned on first use, for the GUI to store (#15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnedPin {
+    pub broker_host: String,
+    pub broker_port: u16,
+    pub transport: super::settings::Transport,
+    /// 64 lowercase hex digits.
+    pub fingerprint: String,
 }
 
 /// State the GUI and tray read.
@@ -229,6 +243,8 @@ pub struct UiState {
     pub limitations: Vec<(Feature, LimitReason)>,
     pub device_id: String,
     pub teams_log_dir_found: bool,
+    /// Set when a self-signed certificate was trusted on first use; the GUI saves it.
+    pub learned_pin: Option<LearnedPin>,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -409,6 +425,8 @@ struct Connection {
     connected: bool,
     connected_since: Option<Instant>,
     topics: Topics,
+    /// Certificate pin used by this connection's verifier ("allow self-signed" only).
+    pin: Option<Arc<tls::CertPin>>,
 }
 
 /// The engine state.
@@ -779,6 +797,19 @@ impl<P: Platform> Engine<P> {
     fn connect(&mut self) {
         let s = &self.settings;
         let mut warnings = Vec::new();
+        let pin = (s.transport.uses_tls() && s.allow_self_signed).then(|| {
+            let pinned = if s.cert_pin.is_empty() {
+                None
+            } else {
+                // A damaged pin matches nothing (fail closed); the user can trust the
+                // certificate again from the window.
+                Some(tls::parse_fingerprint(&s.cert_pin).unwrap_or_else(|| {
+                    tracing::warn!("stored certificate fingerprint is damaged; not trusting any certificate until it is confirmed again");
+                    [0u8; 32]
+                }))
+            };
+            Arc::new(tls::CertPin::new(pinned))
+        });
         let tls_cfg = if s.transport.uses_tls() {
             let extra = if s.ca_file.is_empty() {
                 Ok(Vec::new())
@@ -787,7 +818,7 @@ impl<P: Platform> Engine<P> {
                     .and_then(|b| tls::parse_ca_pem(&b).map_err(|e| e.to_string()))
             };
             let built = extra.and_then(|extra| {
-                tls::build_client_config(tls::native_roots(), extra, s.allow_self_signed)
+                tls::build_client_config(tls::native_roots(), extra, pin.clone())
                     .map_err(|e| e.to_string())
             });
             match built {
@@ -809,7 +840,8 @@ impl<P: Platform> Engine<P> {
         for w in connection_warnings(s) {
             match w {
                 Warning::SelfSigned => tracing::warn!(
-                    "self-signed certificates allowed by the user: the broker identity is not verified"
+                    pinned = !s.cert_pin.is_empty(),
+                    "self-signed certificates allowed by the user: the broker certificate is pinned (trust on first use), not verified by a CA"
                 ),
                 Warning::PlaintextPublic => {
                     tracing::warn!("connecting without TLS to a non-private address");
@@ -820,7 +852,7 @@ impl<P: Platform> Engine<P> {
                 Warning::PlaintextAnyNetwork => tracing::warn!(
                     "connecting without TLS and without a home-network list: data is also sent unencrypted on other networks"
                 ),
-                Warning::TlsSetup(_) | Warning::RapidDisconnects => {}
+                Warning::TlsSetup(_) | Warning::RapidDisconnects | Warning::CertChanged(_) => {}
             }
             warnings.push(w);
         }
@@ -865,6 +897,7 @@ impl<P: Platform> Engine<P> {
                     connected: false,
                     connected_since: None,
                     topics,
+                    pin,
                 });
                 self.shared.update(|u| {
                     u.warnings = warnings;
@@ -931,12 +964,33 @@ impl<P: Platform> Engine<P> {
                 conn.connected = true;
                 conn.connected_since = Some(Instant::now());
                 tracing::info!("MQTT connected");
+                let learned = conn
+                    .pin
+                    .as_ref()
+                    .and_then(|p| p.learned())
+                    .map(|fp| tls::fingerprint_hex(&fp))
+                    .filter(|fp| *fp != self.settings.cert_pin);
                 for t in conn.topics.subscriptions() {
                     if let Err(e) = conn.client.subscribe(&t) {
                         tracing::warn!(error = %e, "subscribe failed");
                     }
                 }
-                self.shared.update(|u| u.mqtt = MqttStatus::Connected);
+                let learned = learned.map(|fingerprint| {
+                    self.settings.cert_pin.clone_from(&fingerprint);
+                    LearnedPin {
+                        broker_host: self.settings.broker_host.clone(),
+                        broker_port: self.settings.broker_port,
+                        transport: self.settings.transport,
+                        fingerprint,
+                    }
+                });
+                self.shared.update(|u| {
+                    u.mqtt = MqttStatus::Connected;
+                    u.warnings.retain(|w| !matches!(w, Warning::CertChanged(_)));
+                    if learned.is_some() {
+                        u.learned_pin = learned;
+                    }
+                });
                 self.publish_everything();
                 self.republish.note_run(Instant::now());
             }
@@ -948,8 +1002,23 @@ impl<P: Platform> Engine<P> {
                 }
                 conn.connected = false;
                 conn.connected_since = None;
-                self.shared
-                    .update(|u| u.mqtt = MqttStatus::Disconnected(reason));
+                // A refused certificate change: tell the user and offer to trust it.
+                let changed = conn
+                    .pin
+                    .as_ref()
+                    .and_then(|p| match (p.pinned(), p.seen()) {
+                        (Some(pinned), Some(seen)) if pinned != seen => {
+                            Some(tls::fingerprint_hex(&seen))
+                        }
+                        _ => None,
+                    });
+                self.shared.update(|u| {
+                    u.mqtt = MqttStatus::Disconnected(reason);
+                    if let Some(fp) = changed {
+                        u.warnings.retain(|w| !matches!(w, Warning::CertChanged(_)));
+                        u.warnings.push(Warning::CertChanged(fp));
+                    }
+                });
             }
             MqttEvent::RapidDisconnects => {
                 tracing::warn!(
@@ -1059,6 +1128,7 @@ impl<P: Platform> Engine<P> {
                     || old.username != self.settings.username
                     || old.password_protected != self.settings.password_protected
                     || old.allow_self_signed != self.settings.allow_self_signed
+                    || old.cert_pin != self.settings.cert_pin
                     || old.ca_file != self.settings.ca_file;
                 let old_topics = Topics::new(
                     &old.effective_device_id(&self.cfg.machine_name),
@@ -1080,6 +1150,10 @@ impl<P: Platform> Engine<P> {
                     }
                     let id = self.device_id();
                     self.shared.update(|u| u.device_id = id);
+                }
+                if reconnect {
+                    // A pin learned for the old connection settings is no longer news.
+                    self.shared.update(|u| u.learned_pin = None);
                 }
                 if reconnect || topics_changed {
                     self.go_offline(mqtt_rx).await;
