@@ -3102,8 +3102,10 @@ name = "teams-ha-link"
 version = "0.1.0"
 dependencies = [
  "eframe",
+ "egui",
  "embed-resource",
  "jiff",
+ "png",
  "rumqttc",
  "rustls",
  "rustls-native-certs",
