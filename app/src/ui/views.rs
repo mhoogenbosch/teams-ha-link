@@ -9,6 +9,7 @@ use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, 
 use crate::core::i18n::{Lang, T, presence_text};
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
+use crate::core::tls;
 
 /// The window's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -120,6 +121,17 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
                 T::PlaintextAnyNetworkWarning.get(lang).to_owned(),
             ),
             Warning::TlsSetup(e) => (Callout::Error, format!("TLS: {e}")),
+            Warning::CertChanged(fp) => (
+                Callout::Error,
+                format!(
+                    "{}\n{} {}",
+                    T::CertChangedWarning.get(lang),
+                    T::CertNewFingerprint.get(lang),
+                    tls::parse_fingerprint(fp)
+                        .map(|f| tls::fingerprint_display(&f))
+                        .unwrap_or_default()
+                ),
+            ),
         };
         theme::callout(ui, kind, &text);
     }

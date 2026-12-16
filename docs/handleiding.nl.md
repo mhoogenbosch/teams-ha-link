@@ -144,9 +144,14 @@ Over veiligheid:
 - Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
   certificaten die Windows vertrouwt. Heeft je broker een eigen certificaatautoriteit?
   Kies dan het CA-bestand bij **CA-certificaat**.
-- **Zelfondertekend certificaat toestaan** versleutelt de verbinding wel, maar controleert
-  niet met wie je praat. Zet het alleen aan als je dat risico snapt; de app waarschuwt je
-  ook.
+- **Zelfondertekend certificaat toestaan** versleutelt de verbinding zonder
+  certificaatautoriteit. De app vertrouwt het eerste certificaat dat de broker laat zien en
+  toont de SHA-256-vingerafdruk onder het vinkje; vergelijk die één keer met
+  `openssl x509 -noout -fingerprint -sha256 -in <brokercertificaat>`. Laat de broker later
+  een ander certificaat zien, dan verbindt de app niet en toont hij de nieuwe vingerafdruk.
+  Heb je het certificaat zelf vervangen? Controleer het en klik op **Nieuw certificaat
+  vertrouwen**. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
+  de app het vertrouwde certificaat.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
   je ook een waarschuwing. Gebruik in dat geval TLS.
 

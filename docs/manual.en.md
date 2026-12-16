@@ -141,8 +141,14 @@ About security:
 - With **TLS** or **WSS**, the broker's certificate is checked against the certificates
   Windows trusts. Does your broker use its own certificate authority? Choose its CA file
   under **CA certificate**.
-- **Allow self-signed certificate** encrypts the connection but does not check who you
-  are talking to. Only use it if you understand the risk; the app shows a warning.
+- **Allow self-signed certificate** encrypts the connection without a certificate
+  authority. The app trusts the first certificate the broker presents and shows its
+  SHA-256 fingerprint under the checkbox; compare it once with
+  `openssl x509 -noout -fingerprint -sha256 -in <broker certificate>`. If the broker later
+  presents a different certificate, the app does not connect and shows the new fingerprint.
+  Replaced the certificate yourself? Check it and click **Trust the new certificate**.
+  Changing the host, port or transport, or turning the option off, forgets the trusted
+  certificate.
 - If you connect without encryption to an address outside your own network, the app warns
   you too. Use TLS in that case.
 
