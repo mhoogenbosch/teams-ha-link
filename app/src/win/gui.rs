@@ -16,7 +16,7 @@ use teams_ha_link::core::settings::{
     Protocol, Settings, Theme, Transport, to_hex, valid_host,
 };
 use teams_ha_link::core::{APP_VERSION, arch_name};
-use teams_ha_link::ui::fields::{self, PasswordChange};
+use teams_ha_link::ui::fields::{self, PasswordChange, PasswordEdit};
 use teams_ha_link::ui::theme::{self, Callout, Form, Icon, UNIT};
 use teams_ha_link::ui::views::{self, Tab};
 use tokio::sync::mpsc::UnboundedSender;
@@ -78,9 +78,8 @@ pub struct GuiApp {
     settings: Settings,
     draft: Settings,
     password: Zeroizing<String>,
-    password_dirty: bool,
-    /// The "Remove password" button was used; the next save removes the stored password.
-    password_clear: bool,
+    /// Password-field edits since the last successful save (typed, or a pending clear).
+    password_edit: PasswordEdit,
     edited_at: Option<Instant>,
     /// A connection text field has edits that are not applied yet.
     conn_pending: bool,
@@ -146,8 +145,7 @@ impl GuiApp {
             draft: init.settings.clone(),
             settings: init.settings,
             password: empty_password(),
-            password_dirty: false,
-            password_clear: false,
+            password_edit: PasswordEdit::default(),
             edited_at: None,
             conn_pending: false,
             save_state: SaveState::Idle,
@@ -243,11 +241,7 @@ impl GuiApp {
             return;
         }
         // An emptied field leaves the stored password alone; only the button removes it.
-        match fields::password_change(
-            self.password_dirty,
-            self.password.is_empty(),
-            self.password_clear,
-        ) {
+        match self.password_edit.change(self.password.is_empty()) {
             PasswordChange::Keep => {}
             PasswordChange::Clear => draft.password_protected.clear(),
             PasswordChange::Set => match dpapi::protect(self.password.as_bytes()) {
@@ -260,8 +254,7 @@ impl GuiApp {
             },
         }
         self.password = empty_password();
-        self.password_dirty = false;
-        self.password_clear = false;
+        self.password_edit.saved();
         self.draft = draft.clone();
         self.settings = draft;
         self.save_state = SaveState::Idle;
@@ -545,7 +538,9 @@ impl GuiApp {
                     .password(true)
                     .char_limit(MAX_PASSWORD_CHARS)
                     .desired_width(w);
-                if stored {
+                if self.password_edit.clear_pending() {
+                    edit = edit.hint_text(T::PasswordClearPending.get(lang));
+                } else if stored {
                     edit = edit.hint_text(T::PasswordSavedHint.get(lang));
                 }
                 let pw_resp = ui.add(edit).labelled_by(label);
@@ -555,13 +550,15 @@ impl GuiApp {
                     egui::TextEdit::store_state(ui.ctx(), pw_id, state);
                 }
                 if pw_resp.changed() {
-                    self.password_dirty = true;
+                    self.password_edit.edited();
                 }
                 commit |= self.conn_field(&pw_resp);
-                if stored && ui.small_button(T::PasswordClear.get(lang)).clicked() {
+                if stored
+                    && !self.password_edit.clear_pending()
+                    && ui.small_button(T::PasswordClear.get(lang)).clicked()
+                {
                     self.password = empty_password();
-                    self.password_dirty = false;
-                    self.password_clear = true;
+                    self.password_edit.clear_requested();
                     commit = true;
                 }
             });
