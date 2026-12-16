@@ -1,9 +1,0 @@
-type = "fixed"
-
-[en]
-summary = "The window now fits on small screens such as 1280x800, and the Limited functions card explains itself in your language."
-detail = "The Yesterday tile now also shows the number of meetings."
-
-[nl]
-summary = "Het venster past nu op kleine schermen zoals 1280x800, en de kaart Beperkte functies legt in je eigen taal uit wat er speelt."
-detail = "De tegel Gisteren toont nu ook het aantal vergaderingen."

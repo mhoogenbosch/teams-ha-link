@@ -4,7 +4,7 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
-## v0.1.0 — 2026-12-15
+## v0.1.0 — 2026-12-16
 
 **In het kort:** Eerste versie: je Microsoft Teams-status in Home Assistant, via een kleine app in het systeemvak die geen beheerdersrechten nodig heeft.
 
@@ -14,7 +14,7 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 - Home Assistant ziet ook wanneer een app je microfoon of camera gebruikt en wanneer je scherm vergrendeld is.
 - Vanuit Home Assistant kun je de Windows-microfoon dempen en een melding op de pc laten verschijnen. De tekst van een melding verschijnt altijd als platte tekst, en niets wat via MQTT binnenkomt wordt ooit geopend of uitgevoerd.
 - Vergaderminuten en aantal vergaderingen voor vandaag, gisteren, deze week, vorige week en in totaal, geteld op de pc, ook als Home Assistant onbereikbaar is. De laatste 400 dagen blijven op de pc bewaard, en de klok verzetten of zomertijd verandert niets aan de getallen.
-- De app kan alleen op je thuisnetwerk verbinding maken, herkend aan je router.
+- Verbindt via MQTT 5 (of 3.1.1) over TCP, TLS of WebSockets, en kan alleen op je thuisnetwerk verbinding maken, herkend aan je router.
 - Een app in het systeemvak, in het Nederlands en Engels, met een statusvenster, instellingen die zichzelf opslaan (verbindingsgegevens zodra je ze bevestigt), licht en donker thema en starten met Windows. Eén los bestand voor x64 en één voor ARM64, en de app heeft nooit beheerdersrechten nodig.
 
 ### 🔒 Beveiliging

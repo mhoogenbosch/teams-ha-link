@@ -1,9 +1,0 @@
-type = "fixed"
-
-[en]
-summary = "Copy and paste now work in every text field, and Copy diagnostics really copies."
-detail = "You can paste into the password field, but text can never be copied out of it."
-
-[nl]
-summary = "Kopiëren en plakken werken nu in elk tekstveld, en Diagnose kopiëren kopieert echt."
-detail = "Je kunt in het wachtwoordveld plakken, maar er nooit tekst uit kopiëren."
