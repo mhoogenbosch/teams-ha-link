@@ -25,7 +25,7 @@ use windows::core::HSTRING;
 
 use super::gui::{GuiApp, GuiInit, GuiMsg};
 use super::platform::WinPlatform;
-use super::single::{Acquire, acquire, signal_existing};
+use super::single::{Acquire, acquire};
 use super::{AUMID, autostart, msgwin, network, paths, shortcut};
 
 fn windows_ui_is_dutch() -> bool {
@@ -214,10 +214,8 @@ pub fn main() -> ExitCode {
 
     let instance = match acquire() {
         Acquire::First(i) => i,
-        Acquire::AlreadyRunning => {
-            signal_existing();
-            return ExitCode::SUCCESS;
-        }
+        // The running instance answered and shows its window.
+        Acquire::AlreadyRunning => return ExitCode::SUCCESS,
     };
 
     let Some(data_dir) = paths::data_dir() else {
@@ -233,6 +231,11 @@ pub fn main() -> ExitCode {
         arch = arch_name(),
         "Teams HA Link starting"
     );
+    if instance.squatted() {
+        tracing::warn!(
+            "another process holds the single-instance lock but does not answer; starting anyway without the single-instance check"
+        );
+    }
 
     // SAFETY: COM apartment for the GUI thread (shell links); winit uses OLE on this thread
     // too, which is compatible with an STA.
