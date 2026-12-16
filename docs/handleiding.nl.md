@@ -204,9 +204,11 @@ Stopt de app, slaapt de pc of valt de verbinding weg, dan gaan alle entiteiten n
 beschikbaar**. Dat is bewust: Home Assistant moet geen oude "in vergadering" blijven tonen.
 
 Verder zet de app een klein, blijvend (retained) bericht op het topic
-`teamshalink/<apparaat-id>/info`, met de versie, de architectuur en de lijst met functies.
-Daar staan geen persoonlijke gegevens in. Het is bedoeld voor hulpmiddelen die de app
-willen vinden.
+`teamshalink/<apparaat-id>/info`, met de versie, de architectuur, de lijst met functies en
+een willekeurig installatie-id. Daar staan geen persoonlijke gegevens in. Het is bedoeld
+voor hulpmiddelen die de app willen vinden. De app leest het ook zelf terug: publiceert een
+andere pc daar met hetzelfde apparaat-id, dan waarschuwt het tabblad Status je om een van
+beide een ander **Apparaat-id** te geven.
 
 ## 8. Vergaderstatistieken
 

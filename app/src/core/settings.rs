@@ -300,6 +300,12 @@ impl Settings {
         true
     }
 
+    /// The random per-installation id (the client-id suffix), if valid. Published in the
+    /// retained `info` topic so two PCs with the same device id notice each other (#19).
+    pub fn installation_id(&self) -> Option<&str> {
+        valid_client_suffix(&self.client_id_suffix).then_some(self.client_id_suffix.as_str())
+    }
+
     /// MQTT client id: `teamshalink-<device_id>-<suffix>`.
     pub fn client_id(&self, device_id: &str) -> String {
         if valid_client_suffix(&self.client_id_suffix) {
@@ -408,7 +414,8 @@ impl Settings {
     }
 }
 
-fn valid_client_suffix(s: &str) -> bool {
+/// True for a well-formed client-id suffix (6 lowercase hex digits).
+pub fn valid_client_suffix(s: &str) -> bool {
     s.len() == 6
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))

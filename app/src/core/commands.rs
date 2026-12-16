@@ -23,7 +23,14 @@ const MAX_MESSAGE_CHARS: usize = 1000;
 pub enum Inbound {
     SetSystemMicMuted(bool),
     Toast(ToastContent),
-    HaStatus { online: bool },
+    HaStatus {
+        online: bool,
+    },
+    /// The retained `info` of this device id, possibly from another PC (#19). `None` when it
+    /// carries no (valid) installation id, e.g. an older version or a cleared topic.
+    Info {
+        installation: Option<String>,
+    },
 }
 
 /// Why a message was ignored. Contains no payload content.
@@ -110,6 +117,13 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
             _ => Err(Reject::BadPayload),
         };
     }
+    if topic == topics.info() {
+        let installation = serde_json::from_slice::<serde_json::Value>(payload)
+            .ok()
+            .and_then(|v| v.get("installation")?.as_str().map(str::to_owned))
+            .filter(|id| super::settings::valid_client_suffix(id));
+        return Ok(Inbound::Info { installation });
+    }
     if topic == topics.toast_command() {
         let text = std::str::from_utf8(payload).map_err(|_| Reject::NotUtf8)?;
         let trimmed = text.trim();
@@ -145,6 +159,28 @@ mod tests {
 
     fn t() -> Topics {
         Topics::new("pc", "homeassistant")
+    }
+
+    /// #19: the installation id is read from our own info topic, strictly.
+    #[test]
+    fn info_installation_id() {
+        let t = Topics::new("pc", "homeassistant");
+        let p = |b: &[u8]| parse_message(&t, &t.info(), b, true);
+        assert_eq!(
+            p(br#"{"installation":"a1b2c3","version":"0.1.1"}"#),
+            Ok(Inbound::Info {
+                installation: Some("a1b2c3".into())
+            })
+        );
+        assert_eq!(
+            p(br#"{"version":"0.1.0"}"#),
+            Ok(Inbound::Info { installation: None })
+        );
+        assert_eq!(p(b""), Ok(Inbound::Info { installation: None }));
+        assert_eq!(
+            p(br#"{"installation":"<script>"}"#),
+            Ok(Inbound::Info { installation: None })
+        );
     }
 
     #[test]

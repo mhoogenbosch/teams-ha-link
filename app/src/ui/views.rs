@@ -135,6 +135,10 @@ pub fn warning_callouts(warnings: &[Warning], lang: Lang) -> Vec<(Callout, Strin
                 T::RapidDisconnectsWarning.get(lang).to_owned(),
             ),
             Warning::TlsSetup(e) => (Callout::Error, format!("TLS: {e}")),
+            Warning::DuplicateDeviceId => (
+                Callout::Warning,
+                T::DuplicateDeviceIdWarning.get(lang).to_owned(),
+            ),
             Warning::CertChanged(fp) => (
                 Callout::Error,
                 format!(

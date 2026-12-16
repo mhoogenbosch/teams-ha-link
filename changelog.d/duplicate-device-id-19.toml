@@ -1,0 +1,9 @@
+type = "improved"
+
+[en]
+summary = "The app now warns when another PC uses the same device id."
+detail = "Each installation puts a random id in its info topic and notices when a different one shows up there."
+
+[nl]
+summary = "De app waarschuwt nu als een andere pc hetzelfde apparaat-id gebruikt."
+detail = "Elke installatie zet een willekeurig id in zijn info-topic en merkt het als daar een ander id verschijnt."

@@ -200,7 +200,10 @@ When the app stops, the PC sleeps or the connection drops, all entities become
 
 Good to know: the app also keeps a small retained message on the topic
 `teamshalink/<device id>/info`, with the app version, architecture and the list of
-functions. It contains no personal data. It is meant for tools that want to find the app.
+functions, plus a random installation id. It contains no personal data. It is meant for
+tools that want to find the app. The app also reads it back: when another PC publishes
+there with the same device id, the Status tab warns you to give one of them a different
+**Device id**.
 
 ## 8. Meeting statistics
 
