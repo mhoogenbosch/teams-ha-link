@@ -74,7 +74,7 @@ windows = { version = "=0.62.2", features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "=0.62.2"
+windows-core = "=0.101.0"
 
 [dev-dependencies]
 # Test-only: a local TLS broker for the end-to-end connect tests. Same versions as already
