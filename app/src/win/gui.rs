@@ -10,9 +10,10 @@ use eframe::egui::{self, RichText};
 use teams_ha_link::core::engine::{EngineCmd, Shared, UiState, Warning, connection_warnings};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T, problem_text};
-use teams_ha_link::core::netgate::normalize_mac;
+use teams_ha_link::core::netgate::{MAX_MAC_TEXT, normalize_mac};
 use teams_ha_link::core::settings::{
-    Field, LanguagePref, Protocol, Settings, Theme, Transport, to_hex, valid_host,
+    Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
+    Protocol, Settings, Theme, Transport, to_hex, valid_host,
 };
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{self, PasswordChange};
@@ -427,6 +428,7 @@ impl GuiApp {
                     .add(
                         egui::TextEdit::singleline(&mut self.draft.broker_host)
                             .hint_text("homeassistant.local")
+                            .char_limit(MAX_HOST)
                             .desired_width(w),
                     )
                     .labelled_by(label);
@@ -489,7 +491,11 @@ impl GuiApp {
             if self.draft.transport.is_websocket() {
                 form.row(ui, T::WsPath.get(lang), |ui, label| {
                     let r = ui
-                        .add(egui::TextEdit::singleline(&mut self.draft.ws_path).desired_width(w))
+                        .add(
+                            egui::TextEdit::singleline(&mut self.draft.ws_path)
+                                .char_limit(MAX_PATH)
+                                .desired_width(w),
+                        )
                         .labelled_by(label);
                     commit |= self.conn_field(&r);
                     self.field_errors(ui, Field::WsPath, lang);
@@ -518,7 +524,11 @@ impl GuiApp {
 
             form.row(ui, T::Username.get(lang), |ui, label| {
                 let r = ui
-                    .add(egui::TextEdit::singleline(&mut self.draft.username).desired_width(w))
+                    .add(
+                        egui::TextEdit::singleline(&mut self.draft.username)
+                            .char_limit(MAX_USER)
+                            .desired_width(w),
+                    )
                     .labelled_by(label);
                 commit |= self.conn_field(&r);
                 self.field_errors(ui, Field::Username, lang);
@@ -570,6 +580,7 @@ impl GuiApp {
                         .add(
                             egui::TextEdit::singleline(&mut self.draft.ca_file)
                                 .hint_text(r"C:\Users\me\ca.pem")
+                                .char_limit(MAX_CA_PATH)
                                 .desired_width(w),
                         )
                         .labelled_by(label);
@@ -602,6 +613,7 @@ impl GuiApp {
                 changed |= ui
                     .add(
                         egui::TextEdit::singleline(&mut self.draft.discovery_prefix)
+                            .char_limit(MAX_PREFIX)
                             .desired_width(w),
                     )
                     .labelled_by(label)
@@ -616,6 +628,7 @@ impl GuiApp {
                             .hint_text(teams_ha_link::core::settings::sanitize_device_id(
                                 &self.machine_name,
                             ))
+                            .char_limit(MAX_DEVICE_ID)
                             .desired_width(w),
                     )
                     .labelled_by(label)
@@ -644,6 +657,7 @@ impl GuiApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.mac_input)
                         .hint_text("aa:bb:cc:dd:ee:ff")
+                        .char_limit(MAX_MAC_TEXT)
                         .desired_width((UNIT * 22.0).min(ui.available_width())),
                 );
                 if theme::secondary_button(ui, T::AddMac.get(lang)).clicked()

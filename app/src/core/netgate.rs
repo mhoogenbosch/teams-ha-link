@@ -2,6 +2,10 @@
 
 use std::net::IpAddr;
 
+/// Longest MAC address text the window accepts: "aa-bb-cc-dd-ee-ff" (17 characters) plus
+/// room for whitespace around a pasted value, which `normalize_mac` trims.
+pub const MAX_MAC_TEXT: usize = 32;
+
 /// Normalises a MAC address to lowercase `aa:bb:cc:dd:ee:ff`. Accepts `:`/`-` separators or
 /// none. Rejects all-zero and broadcast addresses.
 pub fn normalize_mac(s: &str) -> Option<String> {

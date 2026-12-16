@@ -164,14 +164,15 @@ pub struct FieldError {
     pub problem: Problem,
 }
 
-/// Maximum sizes, to keep a corrupt or hostile settings file harmless.
-const MAX_HOST: usize = 253;
-const MAX_PATH: usize = 128;
-const MAX_USER: usize = 256;
-const MAX_PREFIX: usize = 64;
-const MAX_DEVICE_ID: usize = 64;
-const MAX_MACS: usize = 16;
-const MAX_CA_PATH: usize = 1024;
+/// Maximum sizes, to keep a corrupt or hostile settings file harmless. The text limits are
+/// in bytes; the window also caps its input fields at these numbers (in characters).
+pub const MAX_HOST: usize = 253;
+pub const MAX_PATH: usize = 128;
+pub const MAX_USER: usize = 256;
+pub const MAX_PREFIX: usize = 64;
+pub const MAX_DEVICE_ID: usize = 64;
+pub const MAX_MACS: usize = 16;
+pub const MAX_CA_PATH: usize = 1024;
 
 /// Checks a broker host name or IP literal (no scheme, no port, no path).
 pub fn valid_host(h: &str) -> bool {
