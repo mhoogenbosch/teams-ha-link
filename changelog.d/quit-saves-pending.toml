@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "Quitting from the tray menu or logging off now saves settings you had not applied yet."
+detail = "Settings that are not valid are still not saved."
+
+[nl]
+summary = "Afsluiten via het traymenu of afmelden slaat nu instellingen op die nog niet waren toegepast."
+detail = "Instellingen die niet geldig zijn, worden nog steeds niet opgeslagen."

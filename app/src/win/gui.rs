@@ -33,6 +33,8 @@ pub enum GuiMsg {
     Menu(MenuId),
     TrayLeftClick,
     Show,
+    /// Log-off or shutdown: save pending settings edits, then answer on the channel.
+    Flush(std::sync::mpsc::Sender<()>),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -209,7 +211,11 @@ impl GuiApp {
                 self.write_settings();
             }
             TrayAction::ToggleAutostart => self.toggle_autostart(!self.autostart),
-            TrayAction::Quit => self.quit(true),
+            TrayAction::Quit => {
+                // Save what was typed but not applied yet; an invalid draft is not saved.
+                self.flush_pending();
+                self.quit(true);
+            }
         }
     }
 
@@ -280,6 +286,14 @@ impl GuiApp {
     /// Applies pending connection edits (window hidden, tab switched, Save clicked).
     fn commit_pending(&mut self) {
         if self.conn_pending {
+            self.try_save();
+        }
+    }
+
+    /// Before the app ends (Quit, log-off): saves pending connection edits and any auto-save
+    /// that has not run yet. An invalid draft is not saved.
+    fn flush_pending(&mut self) {
+        if self.conn_pending || self.edited_at.is_some() {
             self.try_save();
         }
     }
@@ -922,6 +936,10 @@ impl eframe::App for GuiApp {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 GuiMsg::Show | GuiMsg::TrayLeftClick => Self::show_window(ctx),
+                GuiMsg::Flush(done) => {
+                    self.flush_pending();
+                    let _ = done.send(());
+                }
                 GuiMsg::Menu(id) => {
                     if let Some(a) = self.tray.as_ref().and_then(|t| t.action_for(&id)) {
                         self.handle_action(ctx, a);

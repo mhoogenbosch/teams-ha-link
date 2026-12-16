@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use eframe::egui;
@@ -218,9 +218,23 @@ pub fn main() -> ExitCode {
     let (plat_tx, plat_rx) = unbounded_channel();
     let (cmd_tx, cmd_rx) = unbounded_channel::<EngineCmd>();
 
-    // Log-off/shutdown: publish offline and save statistics before the process ends.
+    let (gui_tx, gui_rx) = std::sync::mpsc::channel::<GuiMsg>();
+    // Set once the window exists; lets the log-off handler wake the GUI thread.
+    let gui_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+
+    // Log-off/shutdown: save pending settings edits, publish offline and save statistics
+    // before the process ends.
     let end_cmd = cmd_tx.clone();
+    let (end_gui, end_ctx) = (gui_tx.clone(), gui_ctx.clone());
     let ready = msgwin::start(plat_tx.clone(), move || {
+        if let Some(ctx) = end_ctx.get() {
+            let (tx, rx) = std::sync::mpsc::channel();
+            if end_gui.send(GuiMsg::Flush(tx)).is_ok() {
+                ctx.request_repaint();
+                // Bounded: a busy or stuck GUI thread must not hold up the log-off.
+                let _ = rx.recv_timeout(Duration::from_secs(1));
+            }
+        }
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = end_cmd.send(EngineCmd::Shutdown {
             save: true,
@@ -255,7 +269,6 @@ pub fn main() -> ExitCode {
         session_events_ok,
     });
 
-    let (gui_tx, gui_rx) = std::sync::mpsc::channel::<GuiMsg>();
     let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Teams HA Link")
@@ -278,6 +291,7 @@ pub fn main() -> ExitCode {
         options,
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
+            let _ = gui_ctx.set(ctx.clone());
             // Repaint (and run `logic`) whenever the engine changed something, also while
             // the window is hidden, so the tray stays current.
             let c1 = ctx.clone();
