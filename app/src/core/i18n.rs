@@ -172,7 +172,19 @@ strings! {
     ResetStats => "Reset statistics", "Statistieken wissen";
     ResetStatsConfirm => "Really reset all meeting statistics? This cannot be undone.", "Echt alle vergaderstatistieken wissen? Dit kan niet ongedaan worden gemaakt.";
     RemoveData => "Remove app data", "App-gegevens verwijderen";
-    RemoveDataConfirm => "This removes your settings, statistics, logs, the autostart entry and the Start-menu shortcut, and then quits. Continue?", "Dit verwijdert je instellingen, statistieken, logbestanden, de autostart en de snelkoppeling in het Startmenu, en sluit daarna de app af. Doorgaan?";
+    RemoveDataConfirm => "This removes your settings, statistics, logs, the autostart entry, the Start-menu shortcut and the installed copy of the app, and then quits. A copy you started from another folder stays. Continue?", "Dit verwijdert je instellingen, statistieken, logbestanden, de autostart, de snelkoppeling in het Startmenu en de geïnstalleerde kopie van de app, en sluit daarna de app af. Een kopie die je vanuit een andere map startte, blijft staan. Doorgaan?";
+
+    InstallOffer => "This copy is not installed and runs from where it was saved, for example Downloads. Install it for this user in {} so the shortcut and autostart keep working? No administrator rights are needed.", "Deze kopie is niet geïnstalleerd en draait vanaf de plek waar hij is opgeslagen, bijvoorbeeld Downloads. Installeren voor deze gebruiker in {}, zodat de snelkoppeling en de autostart blijven werken? Je hebt geen beheerdersrechten nodig.";
+    InstallButton => "Install for this user", "Installeren voor deze gebruiker";
+    InstallDontAsk => "Don't ask again", "Niet meer vragen";
+    InstallFailed => "Installing did not work: {}", "Installeren is niet gelukt: {}";
+    DeleteDownloadOffer => "The app is installed. Delete the downloaded copy at {}?", "De app is geïnstalleerd. De gedownloade kopie in {} verwijderen?";
+    DeleteDownload => "Delete download", "Download verwijderen";
+    KeepDownload => "Keep it", "Bewaren";
+    RunRepairMissing => "Start with Windows points to a file that no longer exists: {}", "Starten met Windows verwijst naar een bestand dat niet meer bestaat: {}";
+    RunRepairOther => "Start with Windows starts another copy of the app: {}", "Starten met Windows start een andere kopie van de app: {}";
+    RunRepairFix => "Start this copy with Windows", "Deze kopie starten met Windows";
+    NotNow => "Not now", "Niet nu";
     Yes => "Yes", "Ja";
     Cancel => "Cancel", "Annuleren";
 

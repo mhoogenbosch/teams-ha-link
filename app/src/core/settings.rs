@@ -109,6 +109,8 @@ pub struct Settings {
     /// Random per-installation suffix for the MQTT client id (6 hex digits), so two PCs
     /// that end up with the same device id do not kick each other off the broker.
     pub client_id_suffix: String,
+    /// Offer "Install for this user" when the app runs from another folder (#38).
+    pub install_prompt: bool,
 }
 
 impl Default for Settings {
@@ -131,6 +133,7 @@ impl Default for Settings {
             theme: Theme::System,
             language: LanguagePref::System,
             client_id_suffix: String::new(),
+            install_prompt: true,
         }
     }
 }

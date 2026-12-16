@@ -213,6 +213,11 @@ fn restrict_dll_search() {
 pub fn main() -> ExitCode {
     restrict_dll_search();
     let start_hidden = std::env::args().any(|a| a == autostart::AUTOSTART_FLAG);
+    let launch = teams_ha_link::core::install::parse_args(std::env::args().skip(1));
+    // Started by the copy that just installed us: let it exit first (#38).
+    if let Some(pid) = launch.handover_pid {
+        super::install::wait_for_handover(pid);
+    }
 
     let instance = match acquire() {
         Acquire::First(i) => i,
@@ -246,7 +251,12 @@ pub fn main() -> ExitCode {
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(&HSTRING::from(AUMID)) };
 
     let exe: PathBuf = std::env::current_exe().unwrap_or_default();
-    if let Err(e) = shortcut::ensure(&exe) {
+    // When an installed copy exists and this is another copy (a download), the shortcut
+    // keeps pointing to the installed one; the AppUserModelID is the same either way (#38).
+    let shortcut_exe = super::install::target()
+        .filter(|t| t.is_file())
+        .unwrap_or_else(|| exe.clone());
+    if let Err(e) = shortcut::ensure(&shortcut_exe) {
         tracing::warn!(error = %e, "Start-menu shortcut could not be created; toasts may not appear");
     }
 
@@ -381,6 +391,7 @@ pub fn main() -> ExitCode {
                     settings,
                     windows_dutch,
                     start_hidden,
+                    installed_from: launch.installed_from,
                 },
             )))
         }),

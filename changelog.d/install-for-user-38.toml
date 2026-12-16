@@ -1,0 +1,9 @@
+type = "new"
+
+[en]
+summary = "The app can now install itself for the current user, without administrator rights."
+detail = "Install for this user copies the verified app to %LOCALAPPDATA%\\Programs\\TeamsHaLink, moves the shortcut and autostart there and offers to delete the download. Remove app data now also removes the installed copy, and a Start with Windows entry that points to a missing file can be repaired."
+
+[nl]
+summary = "De app kan zichzelf nu installeren voor de huidige gebruiker, zonder beheerdersrechten."
+detail = "Installeren voor deze gebruiker kopieert de gecontroleerde app naar %LOCALAPPDATA%\\Programs\\TeamsHaLink, verplaatst de snelkoppeling en de autostart daarheen en biedt aan de download te verwijderen. App-gegevens verwijderen ruimt nu ook de geïnstalleerde kopie op, en een autostart die naar een verdwenen bestand wijst, is te herstellen."

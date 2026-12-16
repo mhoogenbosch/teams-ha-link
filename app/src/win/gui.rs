@@ -10,6 +10,7 @@ use eframe::egui::{self, RichText};
 use teams_ha_link::core::engine::{EngineCmd, Shared, UiState, Warning, connection_warnings_for};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T, problem_text};
+use teams_ha_link::core::install::{RunRepair, run_repair};
 use teams_ha_link::core::netgate::{MAX_MAC_TEXT, normalize_mac};
 use teams_ha_link::core::settings::{
     Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
@@ -27,7 +28,7 @@ use zeroize::Zeroizing;
 use super::icons::APP_PNG_256;
 use super::shell::{self, Link};
 use super::tray::{Tray, TrayAction};
-use super::{autostart, dpapi, shortcut};
+use super::{autostart, dpapi, install, shortcut};
 
 /// Messages from the tray/single-instance threads to the GUI.
 #[derive(Debug)]
@@ -99,6 +100,11 @@ pub struct GuiApp {
     applied_theme: Option<Theme>,
     start_hidden: bool,
     first_frame: bool,
+    /// The downloaded copy that installed us, offered for deletion (#38).
+    installed_from: Option<PathBuf>,
+    install_err: Option<String>,
+    /// The "Start with Windows" entry points to a missing or another copy (#38).
+    run_repair: RunRepair,
 }
 
 pub struct GuiInit {
@@ -111,6 +117,7 @@ pub struct GuiInit {
     pub settings: Settings,
     pub windows_dutch: bool,
     pub start_hidden: bool,
+    pub installed_from: Option<PathBuf>,
 }
 
 /// Inline validation message under a field.
@@ -122,6 +129,20 @@ fn error_line(ui: &mut egui::Ui, text: &str) {
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, init: GuiInit) -> Self {
         let autostart = autostart::is_enabled(&init.exe);
+        let entry = autostart::entry_exe();
+        let run_repair = run_repair(
+            entry.as_deref(),
+            &init.exe,
+            install::is_installed(&init.exe),
+            entry.as_ref().is_some_and(|e| e.is_file()),
+        );
+        if run_repair != RunRepair::None {
+            tracing::warn!("the Start with Windows entry points to a missing or other copy");
+        }
+        // Only offer to delete a download that installed us while we are the installed copy.
+        let installed_from = init
+            .installed_from
+            .filter(|_| install::is_installed(&init.exe));
         let lang = Lang::resolve(init.settings.language, init.windows_dutch);
         let tray = Tray::new(lang, autostart, init.settings.mqtt_enabled);
         theme::install(&cc.egui_ctx);
@@ -162,6 +183,9 @@ impl GuiApp {
             applied_theme: None,
             start_hidden: init.start_hidden,
             first_frame: true,
+            installed_from,
+            install_err: None,
+            run_repair,
         }
     }
 
@@ -906,7 +930,19 @@ impl GuiApp {
                     ui.ctx().copy_text(self.diagnostics(u));
                     self.copied_at = Some(Instant::now());
                 }
+                if !install::is_installed(&self.exe)
+                    && theme::secondary_button(ui, T::InstallButton.get(lang)).clicked()
+                {
+                    self.install_now();
+                }
             });
+            if let Some(e) = &self.install_err {
+                theme::callout(
+                    ui,
+                    Callout::Error,
+                    &T::InstallFailed.get(lang).replace("{}", e),
+                );
+            }
             if self
                 .copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3))
@@ -955,10 +991,128 @@ impl GuiApp {
         }
     }
 
+    /// Copies this exe to the per-user install folder, moves the shortcut and the Run entry
+    /// there and hands over to the installed copy (#38). Returns only on failure.
+    fn install_now(&mut self) {
+        let installed = match install::install(&self.exe) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(error = %e, "install for this user failed");
+                self.install_err = Some(e);
+                return;
+            }
+        };
+        if let Err(e) = shortcut::ensure(&installed) {
+            tracing::warn!(error = %e, "could not point the Start-menu shortcut to the installed copy");
+        }
+        // Autostart was on (for this or another copy): it now starts the installed copy.
+        if (self.autostart || autostart::entry_exe().is_some())
+            && let Err(e) = autostart::set(&installed, true)
+        {
+            tracing::warn!(error = %e, "could not point autostart to the installed copy");
+        }
+        if let Err(e) = install::relaunch(&installed, &self.exe) {
+            tracing::warn!(error = %e, "could not start the installed copy");
+            self.install_err = Some(e);
+            return;
+        }
+        self.flush_pending();
+        self.quit(true);
+    }
+
+    /// Offers on the Status tab (#38): install for this user, delete the download that
+    /// installed us, and repair a "Start with Windows" entry that points elsewhere.
+    fn install_callouts(&mut self, ui: &mut egui::Ui, lang: Lang) {
+        let mut shown = false;
+        if let Some(from) = self.installed_from.clone() {
+            if from.is_file() {
+                theme::callout(
+                    ui,
+                    Callout::Info,
+                    &T::DeleteDownloadOffer
+                        .get(lang)
+                        .replace("{}", &from.display().to_string()),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary_button(ui, T::DeleteDownload.get(lang)).clicked() {
+                        match install::delete_download(&from, &self.exe) {
+                            Ok(()) => self.installed_from = None,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "could not delete the downloaded copy");
+                                self.install_err = Some(e);
+                                self.installed_from = None;
+                            }
+                        }
+                    }
+                    if theme::secondary_button(ui, T::KeepDownload.get(lang)).clicked() {
+                        self.installed_from = None;
+                    }
+                });
+                shown = true;
+            } else {
+                self.installed_from = None;
+            }
+        }
+        if self.run_repair != RunRepair::None {
+            let (key, path) = match &self.run_repair {
+                RunRepair::Missing(p) => (T::RunRepairMissing, p.display().to_string()),
+                RunRepair::OtherCopy(p) => (T::RunRepairOther, p.display().to_string()),
+                RunRepair::None => (T::RunRepairOther, String::new()),
+            };
+            let text = key.get(lang).replace("{}", &path);
+            theme::callout(ui, Callout::Warning, &text);
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, T::RunRepairFix.get(lang)).clicked() {
+                    self.toggle_autostart(true);
+                    if self.autostart {
+                        self.run_repair = RunRepair::None;
+                    }
+                }
+                if theme::secondary_button(ui, T::NotNow.get(lang)).clicked() {
+                    self.run_repair = RunRepair::None;
+                }
+            });
+            shown = true;
+        }
+        if !install::is_installed(&self.exe) && self.settings.install_prompt {
+            let dir = install::target()
+                .and_then(|t| t.parent().map(|d| d.display().to_string()))
+                .unwrap_or_default();
+            theme::callout(
+                ui,
+                Callout::Info,
+                &T::InstallOffer.get(lang).replace("{}", &dir),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, T::InstallButton.get(lang)).clicked() {
+                    self.install_now();
+                }
+                if theme::secondary_button(ui, T::InstallDontAsk.get(lang)).clicked() {
+                    self.settings.install_prompt = false;
+                    self.draft.install_prompt = false;
+                    self.write_settings();
+                }
+            });
+            shown = true;
+        }
+        if let Some(e) = &self.install_err {
+            theme::callout(
+                ui,
+                Callout::Error,
+                &T::InstallFailed.get(lang).replace("{}", e),
+            );
+            shown = true;
+        }
+        if shown {
+            ui.add_space(UNIT);
+        }
+    }
+
     fn remove_app_data(&mut self) -> ! {
         tracing::info!("removing app data at the user's request");
         let _ = autostart::set(&self.exe, false);
         shortcut::remove();
+        install::remove_installed_copy(&self.exe);
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = self.cmd.send(EngineCmd::Shutdown {
             save: false,
@@ -1091,7 +1245,10 @@ impl eframe::App for GuiApp {
                         // Never wider than the window (set_max_width can also widen).
                         ui.set_max_width(theme::content_width(ui));
                         match self.tab {
-                            Tab::Status => views::status_view(ui, &u, lang),
+                            Tab::Status => {
+                                self.install_callouts(ui, lang);
+                                views::status_view(ui, &u, lang);
+                            }
                             Tab::Settings => self.settings_tab(ui, &u, lang),
                             Tab::About => self.about_tab(ui, &u, lang),
                         }
