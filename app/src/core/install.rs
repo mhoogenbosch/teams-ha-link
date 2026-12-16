@@ -135,9 +135,160 @@ pub fn confirm_replace(running: Version, installed: Option<Version>) -> bool {
     installed.is_none_or(|i| i > running)
 }
 
+/// `ProductName` and `FileDescription` in our version resource (#44).
+pub const PRODUCT_NAME: &str = "Teams HA Link";
+
+/// Whether a file name in the install folder looks like another copy of the app:
+/// `teams-ha-link*.exe` (any case), but not the installed exe itself (#44).
+pub fn is_leftover_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("teams-ha-link")
+        && lower
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
+        && !lower.eq_ignore_ascii_case(INSTALLED_EXE)
+        && !lower.contains(['/', '\\', ':'])
+}
+
+/// The last path component, splitting on both `\\` and `/` (also in tests on Linux).
+fn file_name(p: &Path) -> Option<&str> {
+    p.to_str()?
+        .rsplit(['\\', '/'])
+        .next()
+        .filter(|n| !n.is_empty())
+}
+
+/// An exe found in the install folder, with what was read about it.
+#[derive(Clone, Debug, Default)]
+pub struct FoundExe {
+    pub path: PathBuf,
+    /// A regular file, not a link or folder.
+    pub plain_file: bool,
+    pub product_name: Option<String>,
+    pub file_description: Option<String>,
+    pub running: bool,
+}
+
+/// Whether `path` is the image of a running process. `known` are full image paths of
+/// running processes; `unknown_names` are exe names of processes whose path could not be
+/// read, which count as running for every file with that name.
+pub fn is_running(path: &Path, known: &[PathBuf], unknown_names: &[String]) -> bool {
+    known.iter().any(|k| same_path(k, path))
+        || file_name(path).is_some_and(|n| unknown_names.iter().any(|u| u.eq_ignore_ascii_case(n)))
+}
+
+/// Older copies of the app that may be offered for removal (#44): a plain
+/// `teams-ha-link*.exe` file (not the installed exe) whose version resource says
+/// Teams HA Link in both `ProductName` and `FileDescription`, that is not the running exe
+/// and is not running. Everything else is left alone.
+pub fn select_leftovers(found: &[FoundExe], current_exe: &Path) -> Vec<PathBuf> {
+    found
+        .iter()
+        .filter(|f| {
+            file_name(&f.path).is_some_and(is_leftover_name)
+                && f.plain_file
+                && f.product_name.as_deref() == Some(PRODUCT_NAME)
+                && f.file_description.as_deref() == Some(PRODUCT_NAME)
+                && !f.running
+                && !same_path(&f.path, current_exe)
+        })
+        .map(|f| f.path.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app_exe(path: &str) -> FoundExe {
+        FoundExe {
+            path: PathBuf::from(path),
+            plain_file: true,
+            product_name: Some(PRODUCT_NAME.into()),
+            file_description: Some(PRODUCT_NAME.into()),
+            running: false,
+        }
+    }
+
+    #[test]
+    fn leftover_names() {
+        assert!(is_leftover_name("teams-ha-link-x64.exe"));
+        assert!(is_leftover_name("Teams-HA-Link-arm64.EXE"));
+        assert!(is_leftover_name("teams-ha-link (1).exe"));
+        assert!(!is_leftover_name("teams-ha-link.exe"));
+        assert!(!is_leftover_name("TEAMS-HA-LINK.EXE"));
+        assert!(!is_leftover_name("teams-ha-link-x64.exe.tmp"));
+        assert!(!is_leftover_name("teams-ha-link-x64.dll"));
+        assert!(!is_leftover_name("other.exe"));
+        assert!(!is_leftover_name("my-teams-ha-link.exe"));
+    }
+
+    #[test]
+    fn leftover_selection() {
+        let dir = r"C:\L\Programs\TeamsHaLink\";
+        let current = PathBuf::from(format!("{dir}teams-ha-link.exe"));
+        let old = app_exe(&format!("{dir}teams-ha-link-x64.exe"));
+        let installed = app_exe(&format!("{dir}teams-ha-link.exe"));
+        let running = FoundExe {
+            running: true,
+            ..app_exe(&format!("{dir}teams-ha-link-arm64.exe"))
+        };
+        let foreign = FoundExe {
+            product_name: Some("Something Else".into()),
+            ..app_exe(&format!("{dir}teams-ha-link-tool.exe"))
+        };
+        let no_resource = FoundExe {
+            product_name: None,
+            file_description: None,
+            ..app_exe(&format!("{dir}teams-ha-link-old.exe"))
+        };
+        let half = FoundExe {
+            file_description: Some("Other".into()),
+            ..app_exe(&format!("{dir}teams-ha-link-half.exe"))
+        };
+        let link = FoundExe {
+            plain_file: false,
+            ..app_exe(&format!("{dir}teams-ha-link-link.exe"))
+        };
+        let other_name = app_exe(&format!("{dir}renamed.exe"));
+        let found = [
+            old.clone(),
+            installed,
+            running,
+            foreign,
+            no_resource,
+            half,
+            link,
+            other_name,
+        ];
+        assert_eq!(select_leftovers(&found, &current), vec![old.path.clone()]);
+        // The running exe itself is never offered, whatever its name.
+        assert_eq!(
+            select_leftovers(std::slice::from_ref(&old), &old.path),
+            Vec::<PathBuf>::new()
+        );
+        assert_eq!(select_leftovers(&[], &current), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn running_detection() {
+        let p = Path::new(r"C:\L\Programs\TeamsHaLink\teams-ha-link-x64.exe");
+        assert!(is_running(
+            p,
+            &[PathBuf::from(
+                r"c:/l/programs/teamshalink/TEAMS-HA-LINK-X64.EXE"
+            )],
+            &[]
+        ));
+        assert!(!is_running(
+            p,
+            &[PathBuf::from(r"C:\Other\teams-ha-link-x64.exe")],
+            &[]
+        ));
+        // A process with this exe name whose path could not be read counts as running.
+        assert!(is_running(p, &[], &["Teams-HA-Link-x64.exe".to_owned()]));
+        assert!(!is_running(p, &[], &["teams-ha-link.exe".to_owned()]));
+    }
 
     #[test]
     fn version_parsing() {
