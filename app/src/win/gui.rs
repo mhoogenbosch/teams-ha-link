@@ -15,7 +15,7 @@ use teams_ha_link::core::settings::{
     Field, LanguagePref, Protocol, Settings, Theme, Transport, to_hex, valid_host,
 };
 use teams_ha_link::core::{APP_VERSION, arch_name};
-use teams_ha_link::ui::fields;
+use teams_ha_link::ui::fields::{self, PasswordChange};
 use teams_ha_link::ui::theme::{self, Callout, Form, Icon, UNIT};
 use teams_ha_link::ui::views::{self, Tab};
 use tokio::sync::mpsc::UnboundedSender;
@@ -76,6 +76,8 @@ pub struct GuiApp {
     draft: Settings,
     password: Zeroizing<String>,
     password_dirty: bool,
+    /// The "Remove password" button was used; the next save removes the stored password.
+    password_clear: bool,
     edited_at: Option<Instant>,
     /// A connection text field has edits that are not applied yet.
     conn_pending: bool,
@@ -142,6 +144,7 @@ impl GuiApp {
             settings: init.settings,
             password: empty_password(),
             password_dirty: false,
+            password_clear: false,
             edited_at: None,
             conn_pending: false,
             save_state: SaveState::Idle,
@@ -232,22 +235,26 @@ impl GuiApp {
             self.save_state = SaveState::Invalid;
             return;
         }
-        if self.password_dirty {
-            if self.password.is_empty() {
-                draft.password_protected.clear();
-            } else {
-                match dpapi::protect(self.password.as_bytes()) {
-                    Ok(blob) => draft.password_protected = to_hex(&blob),
-                    Err(e) => {
-                        tracing::error!(error = %e, "password could not be encrypted");
-                        self.save_state = SaveState::Error(e.to_string());
-                        return;
-                    }
+        // An emptied field leaves the stored password alone; only the button removes it.
+        match fields::password_change(
+            self.password_dirty,
+            self.password.is_empty(),
+            self.password_clear,
+        ) {
+            PasswordChange::Keep => {}
+            PasswordChange::Clear => draft.password_protected.clear(),
+            PasswordChange::Set => match dpapi::protect(self.password.as_bytes()) {
+                Ok(blob) => draft.password_protected = to_hex(&blob),
+                Err(e) => {
+                    tracing::error!(error = %e, "password could not be encrypted");
+                    self.save_state = SaveState::Error(e.to_string());
+                    return;
                 }
-            }
-            self.password = empty_password();
-            self.password_dirty = false;
+            },
         }
+        self.password = empty_password();
+        self.password_dirty = false;
+        self.password_clear = false;
         self.draft = draft.clone();
         self.settings = draft;
         self.save_state = SaveState::Idle;
@@ -504,7 +511,8 @@ impl GuiApp {
             });
 
             form.row(ui, T::Password.get(lang), |ui, label| {
-                let stored = !self.settings.password_protected.is_empty() && !self.password_dirty;
+                let stored =
+                    !self.settings.password_protected.is_empty() && self.password.is_empty();
                 let pw: &mut String = &mut self.password;
                 let pw_id = ui.make_persistent_id("mqtt-password");
                 let mut edit = egui::TextEdit::singleline(pw)
@@ -528,7 +536,8 @@ impl GuiApp {
                 commit |= self.conn_field(&pw_resp);
                 if stored && ui.small_button(T::PasswordClear.get(lang)).clicked() {
                     self.password = empty_password();
-                    self.password_dirty = true;
+                    self.password_dirty = false;
+                    self.password_clear = true;
                     commit = true;
                 }
             });

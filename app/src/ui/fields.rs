@@ -12,10 +12,45 @@ pub fn commits(r: &Response, pending: bool) -> bool {
     pending && r.lost_focus()
 }
 
+/// What saving does with the stored (encrypted) broker password.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasswordChange {
+    /// Leave the stored password as it is.
+    Keep,
+    /// Encrypt and store the typed password.
+    Set,
+    /// Remove the stored password.
+    Clear,
+}
+
+/// Decides the password change on save. `typed`: the field was edited; `empty`: the field is
+/// empty now; `clear`: the explicit "Remove password" button was used. An emptied field
+/// means "unchanged": only the button removes a stored password.
+pub fn password_change(typed: bool, empty: bool, clear: bool) -> PasswordChange {
+    if clear {
+        PasswordChange::Clear
+    } else if typed && !empty {
+        PasswordChange::Set
+    } else {
+        PasswordChange::Keep
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Context, Event, Modifiers, PointerButton, Pos2, RawInput, Rect, Vec2, pos2};
+
+    #[test]
+    fn emptied_password_field_keeps_the_stored_password() {
+        use PasswordChange::{Clear, Keep, Set};
+        assert_eq!(password_change(false, true, false), Keep);
+        // Typed one character and deleted it again.
+        assert_eq!(password_change(true, true, false), Keep);
+        assert_eq!(password_change(true, false, false), Set);
+        assert_eq!(password_change(false, true, true), Clear);
+        assert_eq!(password_change(true, false, true), Clear);
+    }
 
     #[derive(Default)]
     struct Seen {
