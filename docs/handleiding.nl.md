@@ -142,7 +142,7 @@ Over veiligheid:
   Windows-account. Het komt nooit in een logbestand of in de diagnose.
 - Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
   certificaten die Windows vertrouwt. Heeft je broker een eigen certificaatautoriteit?
-  Kies dan het CA-bestand bij **Extra CA-certificaat**.
+  Kies dan het CA-bestand bij **CA-certificaat**.
 - **Zelfondertekend certificaat toestaan** versleutelt de verbinding wel, maar controleert
   niet met wie je praat. Zet het alleen aan als je dat risico snapt; de app waarschuwt je
   ook.

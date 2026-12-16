@@ -139,7 +139,7 @@ About security:
   never appears in logs or in the diagnostics.
 - With **TLS** or **WSS**, the broker's certificate is checked against the certificates
   Windows trusts. Does your broker use its own certificate authority? Choose its CA file
-  under **Extra CA certificate**.
+  under **CA certificate**.
 - **Allow self-signed certificate** encrypts the connection but does not check who you
   are talking to. Only use it if you understand the risk; the app shows a warning.
 - If you connect without encryption to an address outside your own network, the app warns

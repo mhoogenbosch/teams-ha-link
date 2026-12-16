@@ -2,8 +2,8 @@ type = "improved"
 
 [en]
 summary = "A cleaner window in the app's own colours, and MQTT 5 is now the default protocol."
-detail = "Settings are grouped in cards with help text, Save stays visible at the bottom, and the status pill in the header shows the connection at a glance; light and dark follow Windows. New installations use MQTT 5, while an existing setting of 3.1.1 is kept."
+detail = "Settings are grouped in cards with help text, Save stays visible at the bottom, the status pill in the header shows the connection at a glance, and the layout fits any window size; light and dark follow Windows. New installations use MQTT 5, while an existing setting of 3.1.1 is kept."
 
 [nl]
 summary = "Een rustiger venster in de eigen kleuren van de app, en MQTT 5 is nu het standaardprotocol."
-detail = "Instellingen staan gegroepeerd in kaarten met uitleg, Opslaan blijft onderaan zichtbaar en het statuslabel bovenin toont de verbinding in één oogopslag; licht en donker volgen Windows. Nieuwe installaties gebruiken MQTT 5, een bestaande instelling 3.1.1 blijft staan."
+detail = "Instellingen staan gegroepeerd in kaarten met uitleg, Opslaan blijft onderaan zichtbaar, het statuslabel bovenin toont de verbinding in één oogopslag en de indeling past bij elke venstergrootte; licht en donker volgen Windows. Nieuwe installaties gebruiken MQTT 5, een bestaande instelling 3.1.1 blijft staan."

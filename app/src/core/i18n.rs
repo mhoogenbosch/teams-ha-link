@@ -122,7 +122,7 @@ strings! {
     PlaintextCredentialsWarning => "Warning: your MQTT username and password are sent without encryption. Anyone on the same network can read them. Use TLS.", "Let op: je MQTT-gebruikersnaam en -wachtwoord gaan onversleuteld over het netwerk. Iedereen op hetzelfde netwerk kan ze lezen. Gebruik TLS.";
     PlaintextAnyNetworkWarning => "Warning: no TLS and no home network set. On other networks (office, hotel, train) your data is sent unencrypted too. Use TLS, or add your home network below.", "Let op: geen TLS en geen thuisnetwerk ingesteld. Ook op andere netwerken (kantoor, hotel, trein) gaan je gegevens dan onversleuteld over de lijn. Gebruik TLS, of voeg hieronder je thuisnetwerk toe.";
     RapidDisconnectsWarning => "The broker closes the connection right after connecting (possible causes: another device with the same device id, or an oversized retained message on a subscribed topic). Reconnecting slowly until this is solved; see the manual.", "De broker verbreekt de verbinding steeds direct na het verbinden (mogelijke oorzaken: een ander apparaat met hetzelfde apparaat-id, of een te groot retained bericht op een topic waar de app op geabonneerd is). Tot dat is opgelost, verbindt de app langzaam opnieuw; zie de handleiding.";
-    CaFile => "Extra CA certificate (PEM file, optional)", "Extra CA-certificaat (PEM-bestand, optioneel)";
+    CaFile => "CA certificate", "CA-certificaat";
     PlaintextWarning => "Warning: this connection is not encrypted and the broker is not on a private network. Your MQTT password and data travel in plain text. Use TLS.", "Let op: deze verbinding is niet versleuteld en de broker staat niet op een privénetwerk. Je MQTT-wachtwoord en gegevens gaan leesbaar over het internet. Gebruik TLS.";
     HaSection => "Home Assistant", "Home Assistant";
     DiscoveryPrefix => "Discovery prefix", "Discovery-prefix";
@@ -142,6 +142,9 @@ strings! {
     LangSystem => "System", "Systeem";
     Saved => "Saved.", "Opgeslagen.";
     Save => "Save", "Opslaan";
+    YesLower => "yes", "ja";
+    NoLower => "no", "nee";
+    PasswordSavedHint => "saved, type to replace", "opgeslagen, typ om te vervangen";
     NowSection => "Right now", "Nu";
     ConnectionHelp => "Connection changes apply when you press Enter, leave the field or click Save.", "Wijzigingen in de verbinding gaan in als je op Enter drukt, het veld verlaat of op Opslaan klikt.";
     HostHelp => "Name or IP address of your broker, without mqtt:// and without port.", "Naam of IP-adres van je broker, zonder mqtt:// en zonder poort.";
