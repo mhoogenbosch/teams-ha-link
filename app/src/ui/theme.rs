@@ -11,7 +11,7 @@
 use egui::text::LayoutJob;
 use egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
-    TextFormat, TextStyle,
+    TextFormat, TextStyle, Vec2,
 };
 
 use crate::core::brand::{self, Rgb};
@@ -44,6 +44,27 @@ pub const MAX_INPUT_WIDTH: f32 = 360.0;
 pub const MIN_INPUT_WIDTH: f32 = 200.0;
 /// Upper bound for the content column.
 pub const MAX_CONTENT_WIDTH: f32 = 760.0;
+/// Preferred inner window size, in points.
+pub const WINDOW_SIZE: Vec2 = Vec2::new(720.0, 680.0);
+/// Smallest inner window size, in points.
+pub const WINDOW_MIN_SIZE: Vec2 = Vec2::new(520.0, 440.0);
+/// Room around the window inside the work area: the frame on each side, plus the title bar
+/// at the top (inner sizes exclude both).
+const WINDOW_MARGIN: f32 = 24.0;
+const TITLE_BAR: f32 = 40.0;
+
+/// Initial inner window size for a monitor work area (screen minus taskbar), both in points:
+/// the preferred size, shrunk to fit with a margin, but never below the minimum.
+pub fn initial_window_size(work_area: Option<Vec2>) -> Vec2 {
+    let Some(area) = work_area else {
+        return WINDOW_SIZE;
+    };
+    let room = Vec2::new(
+        area.x - 2.0 * WINDOW_MARGIN,
+        area.y - 2.0 * WINDOW_MARGIN - TITLE_BAR,
+    );
+    WINDOW_SIZE.min(room).max(WINDOW_MIN_SIZE)
+}
 /// Narrowest stat tile before the tiles stack.
 const MIN_TILE_WIDTH: f32 = 140.0;
 

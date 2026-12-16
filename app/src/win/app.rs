@@ -14,6 +14,7 @@ use teams_ha_link::core::files::{Loaded, atomic_write, load_or_default};
 use teams_ha_link::core::settings::Settings;
 use teams_ha_link::core::stats::Stats;
 use teams_ha_link::core::{APP_VERSION, arch_name, logging};
+use teams_ha_link::ui::theme;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -31,6 +32,40 @@ fn windows_ui_is_dutch() -> bool {
     // SAFETY: plain query without arguments.
     let lang = unsafe { GetUserDefaultUILanguage() };
     (lang & 0x3ff) == 0x13 // LANG_DUTCH
+}
+
+/// Work area of the primary monitor (screen minus taskbar) in logical points, before any
+/// window exists. The manifest makes the process per-monitor DPI aware, so the rectangle is
+/// in physical pixels and is divided by the system DPI. Works for standard users.
+fn work_area_points() -> Option<egui::Vec2> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForSystem;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+    };
+    let mut r = RECT::default();
+    // SAFETY: SPI_GETWORKAREA writes one RECT into the buffer passed; it lives on the stack
+    // for the whole call.
+    unsafe {
+        SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some((&raw mut r).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .ok()?;
+    // SAFETY: plain query without arguments.
+    let dpi = unsafe { GetDpiForSystem() };
+    if dpi == 0 {
+        return None;
+    }
+    let scale = dpi as f32 / 96.0;
+    let size = egui::vec2(
+        (r.right - r.left) as f32 / scale,
+        (r.bottom - r.top) as f32 / scale,
+    );
+    (size.x > 0.0 && size.y > 0.0).then_some(size)
 }
 
 fn stamp() -> String {
@@ -272,9 +307,10 @@ pub fn main() -> ExitCode {
     let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Teams HA Link")
-        // Logical points (scaled by Windows DPI): room for the label column plus inputs.
-        .with_inner_size([720.0, 680.0])
-        .with_min_inner_size([520.0, 440.0])
+        // Logical points (scaled by Windows DPI): room for the label column plus inputs,
+        // shrunk to fit small screens such as 1280x800 (#34).
+        .with_inner_size(theme::initial_window_size(work_area_points()))
+        .with_min_inner_size(theme::WINDOW_MIN_SIZE)
         .with_visible(!start_hidden);
     if let Some(i) = icon {
         viewport = viewport.with_icon(Arc::new(i));
