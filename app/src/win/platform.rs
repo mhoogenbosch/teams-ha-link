@@ -154,17 +154,25 @@ impl Platform for WinPlatform {
                         self.ui_muted = None;
                         self.limit(Feature::UiAutomation, &e);
                     }
-                    ProbeStatus::TimedOut => {
+                    ProbeStatus::Stuck => {
                         if self.ui_muted.is_some() {
-                            tracing::info!("UI Automation probe is slow; Teams mute state unknown");
+                            tracing::info!(
+                                "UI Automation probe is stuck; Teams mute state unknown"
+                            );
                         }
                         self.ui_muted = None;
                     }
-                    ProbeStatus::Pending | ProbeStatus::Idle => {}
+                    // A slow answer keeps the previous value, so the state does not flap.
+                    ProbeStatus::TimedOut | ProbeStatus::Pending | ProbeStatus::Idle => {}
                 }
             }
         } else {
+            // No call: forget the value and any answer still on its way, so it cannot show
+            // up at the start of the next call (#18).
             self.ui_muted = None;
+            if let Some(u) = self.uia.as_ref() {
+                u.discard();
+            }
         }
         raw.teams_ui_muted = self.ui_muted;
         raw

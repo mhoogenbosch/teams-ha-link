@@ -28,7 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, BSTR};
 
 use teams_ha_link::core::engine::PlatformError;
-use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_TIMEOUT};
+use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_KEEP_ON_TIMEOUT, UIA_TIMEOUT};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use super::util::map_err;
@@ -168,7 +168,7 @@ impl UiaProbe {
     /// Starts the worker thread. Fails only when the thread cannot be created.
     pub fn start() -> Result<Self, PlatformError> {
         let (tx, rx) = sync_channel::<HashSet<u32>>(1);
-        let slot = Arc::new(Mutex::new(ProbeSlot::new(UIA_TIMEOUT)));
+        let slot = Arc::new(Mutex::new(ProbeSlot::new(UIA_TIMEOUT, UIA_KEEP_ON_TIMEOUT)));
         let worker_slot = Arc::clone(&slot);
         std::thread::Builder::new()
             .name("uia-probe".into())
@@ -205,6 +205,11 @@ impl UiaProbe {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => slot.cancel(),
         }
+    }
+
+    /// Drops any answer, also one still being worked on: no call is active (#18).
+    pub fn discard(&self) {
+        self.slot().discard();
     }
 
     /// Never blocks: the latest answer, or the fact that the probe is pending or stuck.
