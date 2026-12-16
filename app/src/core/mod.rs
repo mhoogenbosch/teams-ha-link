@@ -9,6 +9,7 @@ pub mod engine;
 pub mod files;
 pub mod i18n;
 pub mod ico;
+pub mod install;
 pub mod logging;
 pub mod logparse;
 pub mod logtail;

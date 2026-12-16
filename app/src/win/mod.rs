@@ -9,6 +9,7 @@ pub mod consent;
 pub mod dpapi;
 pub mod gui;
 pub mod icons;
+pub mod install;
 pub mod msgwin;
 pub mod network;
 pub mod paths;

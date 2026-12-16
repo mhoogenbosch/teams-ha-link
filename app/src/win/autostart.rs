@@ -42,6 +42,11 @@ fn read() -> Option<String> {
     (rc == ERROR_SUCCESS).then(|| from_wide(&buf))
 }
 
+/// The exe the "Start with Windows" entry points to, if there is an entry.
+pub fn entry_exe() -> Option<std::path::PathBuf> {
+    read().and_then(|v| teams_ha_link::core::install::run_entry_exe(&v))
+}
+
 /// Whether autostart is on for this exe.
 pub fn is_enabled(exe: &Path) -> bool {
     read().is_some_and(|v| v.eq_ignore_ascii_case(&command(exe)))

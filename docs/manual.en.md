@@ -79,15 +79,28 @@ There is no installer. The app is a single file.
 2. Optional but recommended: check the download. Next to each exe there is a `.sha256`
    file. In PowerShell: `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256` and
    compare the result with the content of the `.sha256` file.
-3. Put the exe in a folder of its own, for example `%LOCALAPPDATA%\Programs\TeamsHaLink\`
-   (type that in the Explorer address bar; create the folder if it does not exist).
-   Do not run it from your Downloads folder: a folder full of other downloaded files is
-   not a safe place to start programs from. The app already protects itself against
-   this, but its own folder is the safest choice.
-4. Double-click the exe. Windows may show a blue "Windows protected your PC" (SmartScreen)
+3. Double-click the exe. Windows may show a blue "Windows protected your PC" (SmartScreen)
    window, because the first versions are not yet code-signed. Click **More info → Run
    anyway**. On a company laptop, your IT department may block unsigned programs; in that
    case, ask them or wait for a signed release.
+4. The Status tab offers **Install for this user**. Click it: the app copies itself to
+   `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, points the Start-menu
+   shortcut (and **Start with Windows**, if it was on) there, and restarts from that
+   folder. No administrator rights are needed. The installed copy then offers to delete
+   the downloaded file. A folder full of other downloads is not a safe place to start
+   programs from, so it is best not to keep using the download. You can also install
+   later with the button on the About tab, or choose **Don't ask again**.
+
+How the copy is made safely: the app only copies its own running file, writes it to a new
+temporary file in the install folder, reads it back and compares size and SHA-256 before it
+replaces the installed exe. It refuses if the install folder is a link to somewhere else.
+After the switch nothing is started from the download folder, and the downloaded file is
+only deleted when you ask and when it is byte-for-byte the same as the installed app.
+
+On every start the app also checks **Start with Windows**: if it points to a file that no
+longer exists, or the installed copy runs while the entry starts another copy, the Status
+tab offers to repair it. A downloaded copy never takes autostart or the shortcut over from
+the installed copy.
 
 On the first start, the app places a shortcut called "Teams HA Link" in your Start menu.
 Windows needs that for notifications. The app icon appears in the system tray. If you do
@@ -387,14 +400,17 @@ automatically.
 ## 12. Removing the app
 
 1. In the window, go to **Settings → Remove app data** and confirm. This removes your
-   settings, statistics, logs, the autostart entry and the Start-menu shortcut, and quits
-   the app.
-2. Delete the exe.
+   settings, statistics, logs, the autostart entry, the Start-menu shortcut and the
+   installed copy in `%LOCALAPPDATA%\Programs\TeamsHaLink\`, and quits the app. While
+   it runs, the installed exe cannot be deleted, so it is moved to your temp folder,
+   which Windows cleans up later.
+2. If you also kept a downloaded copy, delete that exe.
 3. In Home Assistant, delete the device "Teams HA Link (PC name)" under the MQTT
    integration if it is still there.
 
-Doing it by hand: quit the app, untick **Start with Windows**, delete the exe and the
-folder `%LOCALAPPDATA%\TeamsHaLink\`.
+Doing it by hand: quit the app, untick **Start with Windows**, delete the exe, the folder
+`%LOCALAPPDATA%\Programs\TeamsHaLink\`, the folder `%LOCALAPPDATA%\TeamsHaLink\` and the
+Start-menu shortcut "Teams HA Link".
 
 ## 13. Privacy
 

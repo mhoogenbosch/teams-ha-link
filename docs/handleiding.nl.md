@@ -80,15 +80,30 @@ Er is geen installatieprogramma: de app is één bestand.
    een `.sha256`-bestand. In PowerShell:
    `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256`. De uitkomst moet gelijk zijn
    aan wat in het `.sha256`-bestand staat.
-3. Zet de exe in een eigen map, bijvoorbeeld `%LOCALAPPDATA%\Programs\TeamsHaLink\`
-   (typ dat in de adresbalk van Verkenner en maak de map aan als hij nog niet bestaat).
-   Start hem niet vanuit je map Downloads: tussen allerlei andere gedownloade bestanden
-   is geen veilige plek om programma's te starten. De app beschermt zich daar zelf al
-   tegen, maar een eigen map is het veiligst.
-4. Dubbelklik op de exe. Mogelijk toont Windows een blauw venster "Uw pc is beveiligd"
+3. Dubbelklik op de exe. Mogelijk toont Windows een blauw venster "Uw pc is beveiligd"
    (SmartScreen), omdat de eerste versies nog geen digitale handtekening hebben. Klik op
    **Meer informatie → Toch uitvoeren**. Op een laptop van de zaak kan IT niet-ondertekende
    programma's blokkeren. Vraag het dan na, of wacht op een ondertekende versie.
+4. Op het tabblad Status staat **Installeren voor deze gebruiker**. Klik erop: de app
+   kopieert zichzelf naar `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, laat
+   de snelkoppeling in het Startmenu (en **Starten met Windows**, als dat aan stond)
+   daarheen wijzen en start opnieuw vanuit die map. Beheerdersrechten zijn niet nodig. De
+   geïnstalleerde kopie biedt daarna aan het gedownloade bestand te verwijderen. Tussen
+   allerlei andere downloads is geen veilige plek om programma's te starten, dus gebruik
+   de download liever niet meer. Je kunt ook later installeren met de knop op het
+   tabblad Over, of kiezen voor **Niet meer vragen**.
+
+Zo gebeurt het kopiëren veilig: de app kopieert alleen zijn eigen draaiende bestand, schrijft
+het naar een nieuw tijdelijk bestand in de installatiemap, leest het terug en vergelijkt
+grootte en SHA-256 voordat het de geïnstalleerde exe vervangt. Is de installatiemap een
+koppeling naar een andere plek, dan weigert de app. Na de overstap wordt niets meer vanuit
+de downloadmap gestart, en het gedownloade bestand wordt alleen verwijderd als jij dat vraagt
+en als het precies hetzelfde is als de geïnstalleerde app.
+
+Bij elke start controleert de app ook **Starten met Windows**: wijst die naar een bestand
+dat niet meer bestaat, of draait de geïnstalleerde kopie terwijl de autostart een andere
+kopie start, dan biedt het tabblad Status aan dat te herstellen. Een gedownloade kopie neemt
+de autostart of de snelkoppeling nooit over van de geïnstalleerde kopie.
 
 Bij de eerste start zet de app een snelkoppeling "Teams HA Link" in je Startmenu. Die heeft
 Windows nodig voor de meldingen. Het pictogram verschijnt in het systeemvak; zie je het
@@ -392,14 +407,18 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
 ## 12. De app verwijderen
 
 1. Ga in het venster naar **Instellingen → App-gegevens verwijderen** en bevestig. Je
-   instellingen, statistieken, logbestanden, de autostart en de snelkoppeling in het
-   Startmenu verdwijnen, en de app sluit af.
-2. Verwijder de exe.
+   instellingen, statistieken, logbestanden, de autostart, de snelkoppeling in het
+   Startmenu en de geïnstalleerde kopie in `%LOCALAPPDATA%\Programs\TeamsHaLink\`
+   verdwijnen, en de app sluit af. Zolang de geïnstalleerde exe draait, kan hij niet
+   worden verwijderd. Hij gaat daarom naar je map voor tijdelijke bestanden, die Windows
+   later opruimt.
+2. Heb je ook een gedownloade kopie bewaard, verwijder die exe dan.
 3. Verwijder in Home Assistant het apparaat "Teams HA Link (pc-naam)" bij de
    MQTT-integratie, als het er nog staat.
 
-Liever met de hand? Sluit de app af, zet **Starten met Windows** uit, en verwijder de exe en
-de map `%LOCALAPPDATA%\TeamsHaLink\`.
+Liever met de hand? Sluit de app af, zet **Starten met Windows** uit, en verwijder de exe,
+de map `%LOCALAPPDATA%\Programs\TeamsHaLink\`, de map `%LOCALAPPDATA%\TeamsHaLink\` en de
+snelkoppeling "Teams HA Link" in het Startmenu.
 
 ## 13. Privacy
 
