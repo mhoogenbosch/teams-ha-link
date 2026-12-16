@@ -1,0 +1,9 @@
+type = "security"
+
+[en]
+summary = "Release downloads now come with signed build provenance, so you can check that an exe was built by this repository's release workflow."
+detail = "Check a download with gh attestation verify <file> -R mhoogenbosch/teams-ha-link. The exe also no longer contains a build time stamp, so the same source gives the same file."
+
+[nl]
+summary = "Downloads van een release hebben nu een ondertekende herkomstverklaring, zodat je kunt controleren dat een exe door de release-workflow van deze repository is gebouwd."
+detail = "Controleer een download met gh attestation verify <bestand> -R mhoogenbosch/teams-ha-link. De exe bevat ook geen bouwtijdstempel meer, zodat dezelfde broncode hetzelfde bestand oplevert."
