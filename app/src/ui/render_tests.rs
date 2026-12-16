@@ -2,7 +2,8 @@
 //!
 //! The window is built the same way as on Windows (header panel, bottom bar, scrolling
 //! content column) at the minimum window size, at a 1080 px wide window at 150 % scaling and
-//! at the start size on a 1280x800 screen, in light and dark. The tests fail when anything is drawn past the right edge.
+//! at the start size on a 1280x800 screen, and at the minimum width tall enough to show every
+//! card, in light and dark. The Status, Settings and About tabs are the real code (#31). The tests fail when anything is drawn past the right edge.
 //!
 //! Set `TEAMSHALINK_UI_PNG=<dir>` to also write PNG renders (a small software rasteriser of
 //! egui's own triangles) to look at the result without a Windows machine.
@@ -15,11 +16,14 @@ use std::collections::HashMap;
 use egui::epaint::{ClippedPrimitive, Primitive};
 use egui::{Context, Pos2, RawInput, Rect, TextStyle, TextureId, Vec2, ViewportId};
 
-use super::theme::{self, Callout, Form};
+use super::fields::PasswordEdit;
+use super::forms::{self, SaveState};
+use super::theme;
 use super::views::{self, Tab};
 use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, Warning};
 use crate::core::i18n::{Lang, T};
 use crate::core::presence::Presence;
+use crate::core::settings::{Settings, Transport};
 use crate::core::signals::Tri;
 
 /// A window size in logical points with its scale factor.
@@ -30,7 +34,7 @@ struct Screen {
     ppp: f32,
 }
 
-fn screens() -> [Screen; 3] {
+fn screens() -> [Screen; 4] {
     [
         Screen {
             name: "min-520x440",
@@ -46,6 +50,13 @@ fn screens() -> [Screen; 3] {
         Screen {
             name: "1280x800-100pct",
             points: theme::initial_window_size(Some(Vec2::new(1280.0, 752.0))),
+            ppp: 1.0,
+        },
+        // Minimum width but tall enough that nothing scrolls out of view: widgets outside
+        // the visible part are not painted, so only this one checks every card (#31).
+        Screen {
+            name: "min-width-tall",
+            points: Vec2::new(theme::WINDOW_MIN_SIZE.x, 2400.0),
             ppp: 1.0,
         },
     ]
@@ -88,7 +99,12 @@ fn busy_state() -> UiState {
     u.summary.meetings_yesterday = 5;
     u.summary.minutes_week = 12345;
     u.summary.meetings_week = 31;
-    u.warnings = vec![Warning::PlaintextCredentials, Warning::RapidDisconnects];
+    u.warnings = vec![
+        Warning::PlaintextCredentials,
+        Warning::RapidDisconnects,
+        Warning::CertChanged("cd".repeat(32)),
+    ];
+    u.gateways = vec!["aa:bb:cc:dd:ee:03".into()];
     u.limitations = vec![
         (
             Feature::UiAutomation,
@@ -102,78 +118,43 @@ fn busy_state() -> UiState {
     u
 }
 
-/// A Settings card built like the real one (same widgets, same `Form`).
-fn settings_mock(ui: &mut egui::Ui, lang: Lang, host: &mut String, pw: &mut String) {
-    let labels = [
-        T::Host.get(lang),
-        T::Transport.get(lang),
-        T::Port.get(lang),
-        T::Protocol.get(lang),
-        T::Username.get(lang),
-        T::Password.get(lang),
-        T::CaFile.get(lang),
-        T::DiscoveryPrefix.get(lang),
-        T::DeviceId.get(lang),
-        T::Theme.get(lang),
-        T::Language.get(lang),
-    ];
-    theme::card(ui, T::BrokerSection.get(lang), |ui| {
-        theme::help(ui, T::ConnectionHelp.get(lang));
-        let form = Form::new(ui, &labels);
-        let w = form.input_width();
-        form.row(ui, T::Host.get(lang), |ui, id| {
-            ui.add(egui::TextEdit::singleline(host).desired_width(w))
-                .labelled_by(id);
-        });
-        form.row(ui, T::Transport.get(lang), |ui, _| {
-            egui::ComboBox::from_id_salt("t")
-                .width(w)
-                .selected_text("TLS")
-                .show_ui(ui, |_| {});
-            theme::help(ui, T::TransportHelp.get(lang));
-        });
-        let mut port = "8883".to_owned();
-        form.row(ui, T::Port.get(lang), |ui, _| {
-            ui.add(egui::TextEdit::singleline(&mut port).desired_width(w));
-            theme::help(ui, T::PortHelp.get(lang));
-        });
-        form.row(ui, T::Protocol.get(lang), |ui, _| {
-            egui::ComboBox::from_id_salt("p")
-                .width(w)
-                .selected_text("5")
-                .show_ui(ui, |_| {});
-            theme::help(ui, T::ProtocolHelp.get(lang));
-        });
-        form.row(ui, T::Password.get(lang), |ui, _| {
-            ui.add(
-                egui::TextEdit::singleline(pw)
-                    .password(true)
-                    .hint_text(T::PasswordSavedHint.get(lang))
-                    .desired_width(w),
-            );
-            let _ = ui.small_button(T::PasswordClear.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            let mut b = false;
-            ui.checkbox(&mut b, T::AllowSelfSigned.get(lang));
-        });
-        theme::callout(
-            ui,
-            Callout::Warning,
-            T::PlaintextCredentialsWarning.get(lang),
-        );
-    });
+/// What the Settings form edits, kept between passes like the window keeps it.
+struct FormState {
+    draft: Settings,
+    password: String,
+    password_edit: PasswordEdit,
+    port_text: String,
+    mac_input: String,
+    conn_pending: bool,
 }
 
-/// Builds the whole window for one frame.
-fn window(
-    ui: &mut egui::Ui,
-    tab: Tab,
-    u: &UiState,
-    lang: Lang,
-    host: &mut String,
-    pw: &mut String,
-) {
+impl FormState {
+    /// Every optional row visible: WebSocket path, username, stored password, self-signed
+    /// with a pinned certificate, CA file, home network addresses (#31).
+    fn busy() -> Self {
+        let mut draft = Settings::default();
+        draft.broker_host = "mqtt.example.invalid".into();
+        draft.transport = Transport::Wss;
+        draft.broker_port = 443;
+        draft.username = "homeassistant-user".into();
+        draft.password_protected = "00".into();
+        draft.allow_self_signed = true;
+        draft.cert_pin = "ab".repeat(32);
+        draft.ca_file = r"C:\Users\someone\Documents\certificates\home-ca.pem".into();
+        draft.home_gateway_macs = vec!["aa:bb:cc:dd:ee:01".into(), "aa:bb:cc:dd:ee:02".into()];
+        Self {
+            port_text: draft.broker_port.to_string(),
+            draft,
+            password: String::new(),
+            password_edit: PasswordEdit::default(),
+            mac_input: "aa:bb".into(),
+            conn_pending: false,
+        }
+    }
+}
+
+/// Builds the whole window for one frame, with the real Status, Settings and About code.
+fn window(ui: &mut egui::Ui, tab: Tab, u: &UiState, lang: Lang, st: &mut FormState) {
     let p = theme::palette(ui);
     let mut t = tab;
     egui::Panel::top("header")
@@ -191,15 +172,8 @@ fn window(
                     .inner_margin(egui::Margin::symmetric(16, 10)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let _ = theme::primary_button(ui, T::Save.get(lang));
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            theme::icon(ui, theme::Icon::Ok, theme::palette(ui).ok);
-                            ui.label(T::Saved.get(lang));
-                        });
-                    });
-                });
+                // The longest save-state text.
+                let _ = forms::action_bar(ui, &SaveState::Pending, lang);
             });
     }
     egui::CentralPanel::default()
@@ -215,8 +189,30 @@ fn window(
                     ui.set_max_width(theme::content_width(ui));
                     match tab {
                         Tab::Status => views::status_view(ui, u, lang),
-                        Tab::Settings => settings_mock(ui, lang, host, pw),
-                        Tab::About => {}
+                        Tab::Settings => {
+                            let mut form = forms::SettingsForm {
+                                draft: &mut st.draft,
+                                password_stored: true,
+                                password: &mut st.password,
+                                password_edit: &mut st.password_edit,
+                                port_text: &mut st.port_text,
+                                mac_input: &mut st.mac_input,
+                                conn_pending: &mut st.conn_pending,
+                                autostart: true,
+                                autostart_err: Some("Access is denied. (0x80070005)"),
+                                machine_name: "DESKTOP-EXAMPLE01",
+                            };
+                            let _ = forms::settings_form(ui, &mut form, u, lang);
+                        }
+                        Tab::About => {
+                            let view = forms::AboutView {
+                                logo: None,
+                                installed: false,
+                                install_err: Some("create folder: Access is denied. (os error 5)"),
+                                copied: true,
+                            };
+                            let _ = forms::about_tab(ui, &view, lang);
+                        }
                     }
                 });
         });
@@ -238,8 +234,7 @@ fn render(screen: Screen, dark: bool, tab: Tab, lang: Lang) -> Rendered {
         egui::Theme::Light
     });
     let u = busy_state();
-    let mut host = "mqtt.example.invalid".to_owned();
-    let mut pw = String::new();
+    let mut st = FormState::busy();
     let mut textures: HashMap<TextureId, egui::ColorImage> = HashMap::new();
     let mut last = None;
     // A few passes: egui sizes some things from the previous pass.
@@ -253,7 +248,7 @@ fn render(screen: Screen, dark: bool, tab: Tab, lang: Lang) -> Rendered {
             .entry(ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(screen.ppp);
-        let mut out = ctx.run_ui(input, |ui| window(ui, tab, &u, lang, &mut host, &mut pw));
+        let mut out = ctx.run_ui(input, |ui| window(ui, tab, &u, lang, &mut st));
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
                 let egui::ImageData::Color(img) = &delta.image;
@@ -287,10 +282,15 @@ fn render(screen: Screen, dark: bool, tab: Tab, lang: Lang) -> Rendered {
     }
 }
 
-/// Nothing may be drawn past the right edge of the window.
+/// Nothing may be drawn past the right edge of the window. A shape inside a narrower clip
+/// (the text of a text field that scrolls sideways) only counts as far as that clip; a
+/// shape clipped by the window alone counts in full, so real overflow still fails.
 fn assert_fits(r: &Rendered, screen: Screen, what: &str) {
     for s in &r.shapes {
-        let b = s.shape.visual_bounding_rect();
+        let mut b = s.shape.visual_bounding_rect();
+        if s.clip_rect.max.x < screen.points.x - 0.5 {
+            b = b.intersect(s.clip_rect);
+        }
         if !b.is_finite() || b.is_negative() {
             continue;
         }
@@ -309,7 +309,7 @@ fn window_fits_at_minimum_and_large_sizes() {
     for screen in screens() {
         for dark in [false, true] {
             for lang in [Lang::En, Lang::Nl] {
-                for tab in [Tab::Status, Tab::Settings] {
+                for tab in [Tab::Status, Tab::Settings, Tab::About] {
                     let r = render(screen, dark, tab, lang);
                     let what = format!("{} {tab:?} {lang:?} dark={dark}", screen.name);
                     assert_fits(&r, screen, &what);

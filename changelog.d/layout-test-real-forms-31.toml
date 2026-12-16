@@ -1,0 +1,9 @@
+type = "improved"
+
+[en]
+summary = "The automatic layout check now draws the real Settings form and About tab instead of a copy."
+detail = "Every card, the optional connection rows and the longest save message are checked at the smallest window size, so a layout change that pushes text off the window is caught before a release."
+
+[nl]
+summary = "De automatische lay-outcontrole tekent nu het echte instellingenformulier en het tabblad Over, in plaats van een kopie."
+detail = "Elke kaart, de optionele verbindingsregels en de langste opslagmelding worden gecontroleerd bij het kleinste venster, zodat een lay-outwijziging die tekst buiten het venster duwt vóór een release opvalt."
