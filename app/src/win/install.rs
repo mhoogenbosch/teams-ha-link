@@ -102,24 +102,23 @@ fn exe_version(path: &Path) -> Option<Version> {
     if !ok.as_bool() || ptr.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
         return None;
     }
-    let start = buf.as_ptr() as usize;
-    let at = ptr as usize;
-    if at < start || at + size_of::<VS_FIXEDFILEINFO>() > start + buf.len() {
+    // Read the fields from `buf` by offset instead of through the returned pointer: the
+    // pointer only tells where in `buf` the block starts, and is checked to lie inside it.
+    let off = (ptr as usize).checked_sub(buf.as_ptr() as usize)?;
+    let block = buf.get(off..off.checked_add(size_of::<VS_FIXEDFILEINFO>())?)?;
+    let field = |i: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(
+            block.get(i * 4..i * 4 + 4)?.try_into().ok()?,
+        ))
+    };
+    // VS_FIXEDFILEINFO: dwSignature, dwStrucVersion, dwFileVersionMS, dwFileVersionLS, ...
+    if field(0)? != VS_FFI_SIGNATURE {
         return None;
     }
-    // SAFETY: bounds checked above against `buf`, which is still alive; the block need not
-    // be aligned, so it is read unaligned.
-    let ffi = unsafe { std::ptr::read_unaligned(ptr.cast::<VS_FIXEDFILEINFO>()) };
-    if ffi.dwSignature != VS_FFI_SIGNATURE {
-        return None;
-    }
+    let (ms, ls) = (field(2)?, field(3)?);
     let hi = |v: u32| (v >> 16) as u16;
     let lo = |v: u32| (v & 0xffff) as u16;
-    Some(Version(
-        hi(ffi.dwFileVersionMS),
-        lo(ffi.dwFileVersionMS),
-        hi(ffi.dwFileVersionLS),
-    ))
+    Some(Version(hi(ms), lo(ms), hi(ls)))
 }
 
 /// Copies our own running image to the install folder and returns the installed path.
