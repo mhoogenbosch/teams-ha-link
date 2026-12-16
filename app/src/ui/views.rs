@@ -8,6 +8,7 @@ use super::theme::{self, Callout, UNIT};
 use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, Warning};
 use crate::core::i18n::{Lang, T, presence_text};
 use crate::core::signals::Tri;
+use crate::core::stats::Summary;
 
 /// The window's tabs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,26 +206,7 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
     let min = T::MinutesShort.get(lang);
     let mt = T::MeetingsWord.get(lang);
     theme::card(ui, T::Totals.get(lang), |ui| {
-        theme::stat_tiles(
-            ui,
-            &[
-                (
-                    T::Today.get(lang),
-                    format!("{} {min}", sum.minutes_today),
-                    format!("{} {mt}", sum.meetings_today),
-                ),
-                (
-                    T::Yesterday.get(lang),
-                    format!("{} {min}", sum.minutes_yesterday),
-                    String::new(),
-                ),
-                (
-                    T::ThisWeek.get(lang),
-                    format!("{} {min}", sum.minutes_week),
-                    format!("{} {mt}", sum.meetings_week),
-                ),
-            ],
-        );
+        theme::stat_tiles(ui, &stat_tiles(sum, lang));
         ui.add_space(UNIT);
         egui::Grid::new("totals")
             .num_columns(3)
@@ -253,6 +235,24 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
             }
         });
     }
+}
+
+/// The Today, Yesterday and This week tiles: caption, minutes and number of meetings.
+pub fn stat_tiles(sum: &Summary, lang: Lang) -> [(&'static str, String, String); 3] {
+    let min = T::MinutesShort.get(lang);
+    let mt = T::MeetingsWord.get(lang);
+    [
+        (T::Today, sum.minutes_today, sum.meetings_today),
+        (T::Yesterday, sum.minutes_yesterday, sum.meetings_yesterday),
+        (T::ThisWeek, sum.minutes_week, sum.meetings_week),
+    ]
+    .map(|(caption, minutes, meetings)| {
+        (
+            caption.get(lang),
+            format!("{minutes} {min}"),
+            format!("{meetings} {mt}"),
+        )
+    })
 }
 
 /// Translated name of a feature.
@@ -341,5 +341,27 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn every_stat_tile_shows_minutes_and_meetings() {
+        let sum = Summary {
+            minutes_today: 30,
+            meetings_today: 2,
+            minutes_yesterday: 45,
+            meetings_yesterday: 3,
+            minutes_week: 120,
+            meetings_week: 7,
+            ..Summary::default()
+        };
+        let tiles = stat_tiles(&sum, Lang::Nl);
+        assert_eq!(
+            tiles.map(|(c, m, n)| format!("{c}|{m}|{n}")),
+            [
+                "Vandaag|30 min|2 vergaderingen",
+                "Gisteren|45 min|3 vergaderingen",
+                "Deze week|120 min|7 vergaderingen",
+            ]
+        );
     }
 }
