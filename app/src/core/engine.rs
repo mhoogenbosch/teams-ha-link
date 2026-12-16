@@ -41,6 +41,10 @@ pub const RESUME_GAP: Duration = Duration::from_secs(30);
 pub const DISCONNECT_WAIT: Duration = Duration::from_millis(1500);
 /// Retry period when a connection cannot even be set up (bad CA file etc.).
 const SETUP_RETRY: Duration = Duration::from_secs(60);
+/// After the network changed, a connection that is not up is restarted at once (so a long
+/// back-off, e.g. 5 minutes after repeated quick drops, does not delay it), but at most this
+/// often, so a flapping network cannot cause a reconnect storm (#20).
+pub const NETWORK_RESTART_MIN: Duration = Duration::from_secs(30);
 
 /// Features that can be degraded on a locked-down machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -459,6 +463,21 @@ pub struct Engine<P: Platform> {
     last_sample: Instant,
     last_full: Instant,
     last_network: Instant,
+    /// Default gateways seen at the last network check.
+    gateways: Vec<String>,
+    last_network_restart: Option<Instant>,
+}
+
+/// Whether a network change should restart a connection that is not up (#20).
+fn restart_after_network_change(
+    gateways_changed: bool,
+    connected: bool,
+    last_restart: Option<Instant>,
+    now: Instant,
+) -> bool {
+    gateways_changed
+        && !connected
+        && last_restart.is_none_or(|t| now.saturating_duration_since(t) >= NETWORK_RESTART_MIN)
 }
 
 impl<P: Platform> Engine<P> {
@@ -503,6 +522,8 @@ impl<P: Platform> Engine<P> {
             last_sample: long_ago,
             last_full: long_ago,
             last_network: long_ago,
+            gateways: Vec::new(),
+            last_network_restart: None,
         };
         (e, mqtt_rx)
     }
@@ -724,6 +745,11 @@ impl<P: Platform> Engine<P> {
         let list = self.settings.home_gateway_macs.clone();
         match self.platform.gateway_macs() {
             Ok(gws) => {
+                let changed = gws != self.gateways;
+                self.gateways.clone_from(&gws);
+                if changed {
+                    self.restart_waiting_connection();
+                }
                 self.home = if list.is_empty() {
                     HomeState::AnyNetwork
                 } else if netgate::is_home(&gws, &list) {
@@ -749,6 +775,22 @@ impl<P: Platform> Engine<P> {
                 let home = self.home;
                 self.shared.update(|u| u.home = home);
             }
+        }
+    }
+
+    /// The network changed: a connection that is still waiting to reconnect starts over now
+    /// instead of sitting out its back-off.
+    fn restart_waiting_connection(&mut self) {
+        let now = Instant::now();
+        let connected = self.conn.as_ref().is_none_or(|c| c.connected);
+        if !restart_after_network_change(true, connected, self.last_network_restart, now) {
+            return;
+        }
+        if let Some(conn) = self.conn.take() {
+            tracing::info!("network changed while not connected: reconnecting now");
+            conn.task.abort();
+            self.last_network_restart = Some(now);
+            self.next_setup_try = now;
         }
     }
 
@@ -1470,6 +1512,20 @@ mod tests {
         assert_eq!(e.desired_status(), MqttStatus::Connecting);
         e.settings.mqtt_enabled = false;
         assert_eq!(e.desired_status(), MqttStatus::Disabled);
+    }
+
+    /// #20: a network change cuts a long back-off short, but not more than once per
+    /// [`NETWORK_RESTART_MIN`], and never touches a working connection.
+    #[test]
+    fn network_change_restarts_a_waiting_connection_with_a_limit() {
+        let now = Instant::now();
+        assert!(restart_after_network_change(true, false, None, now));
+        assert!(!restart_after_network_change(false, false, None, now));
+        assert!(!restart_after_network_change(true, true, None, now));
+        let recent = now.checked_sub(Duration::from_secs(5));
+        assert!(!restart_after_network_change(true, false, recent, now));
+        let old = now.checked_sub(NETWORK_RESTART_MIN);
+        assert!(restart_after_network_change(true, false, old, now));
     }
 
     #[test]

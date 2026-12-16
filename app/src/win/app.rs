@@ -10,7 +10,9 @@ use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::engine::{
     Engine, EngineCmd, EngineConfig, Feature, PlatformEvent, Shared,
 };
-use teams_ha_link::core::files::{Loaded, atomic_write, load_or_default};
+use teams_ha_link::core::files::{
+    Loaded, STALE_TMP_AGE, atomic_write, load_or_default, remove_stale_tmp,
+};
 use teams_ha_link::core::settings::Settings;
 use teams_ha_link::core::stats::Stats;
 use teams_ha_link::core::{APP_VERSION, arch_name, logging};
@@ -248,6 +250,13 @@ pub fn main() -> ExitCode {
         tracing::warn!(error = %e, "Start-menu shortcut could not be created; toasts may not appear");
     }
 
+    let stale = remove_stale_tmp(&data_dir, &["settings.toml", "stats.json"], STALE_TMP_AGE);
+    if stale > 0 {
+        tracing::info!(
+            count = stale,
+            "removed temporary files left behind by an interrupted save"
+        );
+    }
     let settings = load_settings(&data_dir);
     let stats = load_stats(&data_dir);
     let machine_name = paths::machine_name();

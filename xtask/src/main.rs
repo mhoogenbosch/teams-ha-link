@@ -4,8 +4,12 @@
 //! `changelog.d/_release.toml` with a short summary. The tool validates the fragments, renders
 //! them into `CHANGELOG.md` (English) and `CHANGELOG.nl.md` (Dutch) and
 //! `target/release-notes.md` (English, Dutch in a `<details>` block), then deletes them.
+//!
+//! `cargo xtask advisories --check` runs `cargo deny` and checks that every ignored advisory
+//! only matches the `crate@version` its reason names (#20).
 #![deny(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -280,6 +284,26 @@ fn insert_into_changelog(existing: Option<String>, lang: Lang, section: &str) ->
     }
 }
 
+/// The author Dependabot commits carry. Checked as name and e-mail together; the name alone
+/// is easy to copy (#20).
+const DEPENDABOT_AUTHOR: (&str, &str) = (
+    "dependabot[bot]",
+    "49699333+dependabot[bot]@users.noreply.github.com",
+);
+
+/// A Dependabot subject that is safe to list: from Dependabot, a "Bump ..." title, short,
+/// and without characters that would turn into HTML or links in the changelog.
+fn dependabot_subject(name: &str, email: &str, subject: &str) -> Option<String> {
+    let s = subject.trim();
+    let ok = (name, email) == DEPENDABOT_AUTHOR
+        && s.starts_with("Bump ")
+        && s.chars().count() <= 200
+        && !s
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '<' | '>' | '[' | ']' | '`'));
+    ok.then(|| s.to_owned())
+}
+
 /// Dependabot PR titles since the previous tag (squash-merged commit subjects).
 fn dependency_updates(root: &Path) -> Vec<String> {
     let prev = Command::new("git")
@@ -291,7 +315,7 @@ fn dependency_updates(root: &Path) -> Vec<String> {
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned());
     let range = prev.map_or_else(|| "HEAD".to_owned(), |t| format!("{t}..HEAD"));
     let out = Command::new("git")
-        .args(["log", &range, "--format=%an%x09%s"])
+        .args(["log", &range, "--format=%an%x09%ae%x09%s"])
         .current_dir(root)
         .output();
     let Ok(out) = out else {
@@ -302,10 +326,155 @@ fn dependency_updates(root: &Path) -> Vec<String> {
     }
     String::from_utf8_lossy(&out.stdout)
         .lines()
-        .filter_map(|l| l.split_once('\t'))
-        .filter(|(author, _)| author.starts_with("dependabot"))
-        .map(|(_, subject)| subject.trim().to_owned())
+        .filter_map(|l| {
+            let mut parts = l.splitn(3, '\t');
+            dependabot_subject(parts.next()?, parts.next()?, parts.next()?)
+        })
         .collect()
+}
+
+#[derive(Deserialize)]
+struct DenyConfig {
+    advisories: DenyAdvisories,
+}
+
+#[derive(Deserialize)]
+struct DenyAdvisories {
+    #[serde(default)]
+    ignore: Vec<DenyIgnore>,
+}
+
+#[derive(Deserialize)]
+struct DenyIgnore {
+    id: String,
+    reason: String,
+}
+
+#[derive(Deserialize)]
+struct AuditConfig {
+    advisories: AuditAdvisories,
+}
+
+#[derive(Deserialize)]
+struct AuditAdvisories {
+    #[serde(default)]
+    ignore: Vec<String>,
+}
+
+/// `crate@version` at the start of an ignore reason.
+fn reason_scope(reason: &str) -> Option<(String, String)> {
+    let first = reason.split_whitespace().next()?;
+    let (krate, version) = first.split_once('@')?;
+    let version = version.trim_end_matches([':', ',', ';']);
+    (!krate.is_empty() && valid_version(version)).then(|| (krate.to_owned(), version.to_owned()))
+}
+
+/// `(advisory id, crate, version)` for every "advisory ignored" note in cargo-deny's JSON
+/// lines output.
+fn ignored_hits(json_lines: &str) -> BTreeSet<(String, String, String)> {
+    let mut hits = BTreeSet::new();
+    for line in json_lines.lines() {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let f = &v["fields"];
+        if v["type"] != "diagnostic" || f["code"] != "advisory-ignored" {
+            continue;
+        }
+        let Some(id) = f["labels"][0]["span"].as_str() else {
+            continue;
+        };
+        for g in f["graphs"].as_array().into_iter().flatten() {
+            if let (Some(n), Some(ver)) =
+                (g["Krate"]["name"].as_str(), g["Krate"]["version"].as_str())
+            {
+                hits.insert((id.to_owned(), n.to_owned(), ver.to_owned()));
+            }
+        }
+    }
+    hits
+}
+
+/// Compares the ignore lists of `deny.toml` and `.cargo/audit.toml` with what cargo-deny
+/// reports as ignored.
+fn check_advisory_scope(
+    deny: &DenyConfig,
+    audit: &AuditConfig,
+    hits: &BTreeSet<(String, String, String)>,
+) -> Result<usize, Vec<String>> {
+    let mut errs = Vec::new();
+    let mut scopes = BTreeMap::new();
+    for i in &deny.advisories.ignore {
+        match reason_scope(&i.reason) {
+            Some(s) => {
+                scopes.insert(i.id.clone(), s);
+            }
+            None => errs.push(format!(
+                "deny.toml: the reason for {} must start with the reviewed crate@version",
+                i.id
+            )),
+        }
+    }
+    let deny_ids: BTreeSet<&String> = deny.advisories.ignore.iter().map(|i| &i.id).collect();
+    let audit_ids: BTreeSet<&String> = audit.advisories.ignore.iter().collect();
+    for id in deny_ids.symmetric_difference(&audit_ids) {
+        errs.push(format!(
+            "{id} is ignored in only one of deny.toml and .cargo/audit.toml"
+        ));
+    }
+    for (id, krate, version) in hits {
+        match scopes.get(id) {
+            Some((k, v)) if k == krate && v == version => {}
+            Some((k, v)) => errs.push(format!(
+                "{id} also matches {krate}@{version}, but was only reviewed for {k}@{v}"
+            )),
+            None => errs.push(format!("{id} is ignored without a reviewed crate@version")),
+        }
+    }
+    for (id, (k, v)) in &scopes {
+        if !hits.iter().any(|(h, _, _)| h == id) {
+            errs.push(format!(
+                "{id} ({k}@{v}) no longer matches anything: remove the ignore"
+            ));
+        }
+    }
+    if errs.is_empty() {
+        Ok(scopes.len())
+    } else {
+        Err(errs)
+    }
+}
+
+fn advisories_check(root: &Path) -> Result<(), Vec<String>> {
+    let read = |p: &str| fs::read_to_string(root.join(p)).map_err(|e| vec![format!("{p}: {e}")]);
+    let deny: DenyConfig =
+        toml::from_str(&read("deny.toml")?).map_err(|e| vec![format!("deny.toml: {e}")])?;
+    let audit: AuditConfig = toml::from_str(&read(".cargo/audit.toml")?)
+        .map_err(|e| vec![format!(".cargo/audit.toml: {e}")])?;
+    let out = Command::new("cargo")
+        .args([
+            "deny",
+            "--log-level",
+            "info",
+            "--format",
+            "json",
+            "check",
+            "advisories",
+        ])
+        .current_dir(root)
+        .output()
+        .map_err(|e| vec![format!("could not run cargo deny: {e}")])?;
+    // cargo-deny writes its diagnostics to stderr.
+    let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
+    text.push_str(&String::from_utf8_lossy(&out.stdout));
+    if !text.contains("\"type\":\"summary\"") {
+        return Err(vec![
+            "cargo deny produced no result (is cargo-deny installed?)".into(),
+        ]);
+    }
+    let n = check_advisory_scope(&deny, &audit, &ignored_hits(&text))?;
+    println!("advisory ignores: {n} checked, each matches only its reviewed crate@version");
+    Ok(())
 }
 
 fn workspace_root() -> PathBuf {
@@ -354,6 +523,7 @@ fn run(args: &[String]) -> Result<(), Vec<String>> {
     let root = workspace_root();
     let dir = root.join("changelog.d");
     match args {
+        [cmd, flag] if cmd == "advisories" && flag == "--check" => advisories_check(&root),
         [cmd, flag] if cmd == "changelog" && flag == "--check" => {
             let l = load(&dir)?;
             println!(
@@ -405,7 +575,7 @@ fn run(args: &[String]) -> Result<(), Vec<String>> {
             Ok(())
         }
         _ => Err(vec![
-            "usage: cargo xtask changelog <version> [--date YYYY-MM-DD] | cargo xtask changelog --check"
+            "usage: cargo xtask changelog <version> [--date YYYY-MM-DD] | cargo xtask changelog --check | cargo xtask advisories --check"
                 .into(),
         ]),
     }
@@ -441,6 +611,86 @@ summary = "Het tray-icoon knippert niet meer."
     fn release() -> Release {
         toml::from_str("[en]\ntldr = \"First release.\"\n[nl]\ntldr = \"Eerste versie.\"\n")
             .unwrap()
+    }
+
+    #[test]
+    fn dependabot_subjects_need_the_real_author() {
+        let (n, e) = DEPENDABOT_AUTHOR;
+        assert_eq!(
+            dependabot_subject(n, e, "Bump serde from 1.0.1 to 1.0.2 (#50)").as_deref(),
+            Some("Bump serde from 1.0.1 to 1.0.2 (#50)")
+        );
+        assert!(dependabot_subject("dependabot", "x@example.com", "Bump a").is_none());
+        assert!(dependabot_subject(n, "x@example.com", "Bump a").is_none());
+        assert!(dependabot_subject(n, e, "Add a feature").is_none());
+        assert!(dependabot_subject(n, e, "Bump <img src=x>").is_none());
+        assert!(dependabot_subject(n, e, "Bump [x](https://example.com)").is_none());
+    }
+
+    fn deny_cfg(entries: &[(&str, &str)]) -> DenyConfig {
+        DenyConfig {
+            advisories: DenyAdvisories {
+                ignore: entries
+                    .iter()
+                    .map(|(id, reason)| DenyIgnore {
+                        id: (*id).into(),
+                        reason: (*reason).into(),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    fn audit_cfg(ids: &[&str]) -> AuditConfig {
+        AuditConfig {
+            advisories: AuditAdvisories {
+                ignore: ids.iter().map(|s| (*s).to_owned()).collect(),
+            },
+        }
+    }
+
+    fn hit(id: &str, k: &str, v: &str) -> (String, String, String) {
+        (id.into(), k.into(), v.into())
+    }
+
+    #[test]
+    fn advisory_ignores_are_scoped_to_one_crate_version() {
+        let deny = deny_cfg(&[("RUSTSEC-1", "webpki@0.102.8 via rumqttc: unused")]);
+        let audit = audit_cfg(&["RUSTSEC-1"]);
+        let ok: BTreeSet<_> = [hit("RUSTSEC-1", "webpki", "0.102.8")].into();
+        assert_eq!(check_advisory_scope(&deny, &audit, &ok), Ok(1));
+        // The same advisory also hits another version: not reviewed.
+        let more: BTreeSet<_> = [
+            hit("RUSTSEC-1", "webpki", "0.102.8"),
+            hit("RUSTSEC-1", "webpki", "0.103.1"),
+        ]
+        .into();
+        assert!(check_advisory_scope(&deny, &audit, &more).is_err());
+        // Stale ignore.
+        assert!(check_advisory_scope(&deny, &audit, &BTreeSet::new()).is_err());
+        // Lists out of sync, or a reason without a scope.
+        assert!(check_advisory_scope(&deny, &audit_cfg(&[]), &ok).is_err());
+        let vague = deny_cfg(&[("RUSTSEC-1", "webpki via rumqttc")]);
+        assert!(check_advisory_scope(&vague, &audit, &ok).is_err());
+    }
+
+    #[test]
+    fn reads_ignored_hits_from_cargo_deny_json() {
+        let json = concat!(
+            r#"{"fields":{"level":"INFO","message":"x"},"type":"log"}"#,
+            "\n",
+            r#"{"fields":{"code":"advisory-ignored","graphs":[{"Krate":{"name":"webpki","version":"0.102.8"},"parents":[]}],"labels":[{"span":"RUSTSEC-1"}],"severity":"note"},"type":"diagnostic"}"#,
+            "\n",
+            r#"{"fields":{"advisories":{"errors":0}},"type":"summary"}"#,
+        );
+        let hits = ignored_hits(json);
+        assert_eq!(hits.len(), 1);
+        assert!(hits.contains(&hit("RUSTSEC-1", "webpki", "0.102.8")));
+        assert_eq!(
+            reason_scope("webpki@0.102.8: why"),
+            Some(("webpki".into(), "0.102.8".into()))
+        );
+        assert_eq!(reason_scope("webpki 0.102"), None);
     }
 
     #[test]

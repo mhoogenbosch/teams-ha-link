@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "After a network change the app reconnects right away, even while it was waiting minutes after repeated drops."
+detail = "Temporary files left behind by an interrupted save are now cleaned up at start. A 25-hour day at the end of daylight saving time is no longer trimmed to 24 hours when the statistics are loaded."
+
+[nl]
+summary = "Na een netwerkwissel verbindt de app meteen opnieuw, ook als hij na herhaalde verbrekingen minutenlang aan het wachten was."
+detail = "Tijdelijke bestanden van een onderbroken opslag ruimt de app nu bij het starten op. Een dag van 25 uur aan het eind van de zomertijd wordt bij het laden van de statistieken niet meer ingekort tot 24 uur."

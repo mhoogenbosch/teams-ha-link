@@ -10,6 +10,13 @@
 //! would send the same retained message again after every reconnect. So the packet limit is
 //! generous and our own (much smaller) payload limit is applied here: an oversized message is
 //! ignored, never a reason to disconnect.
+//!
+//! Over WebSocket, the WebSocket layer (tungstenite, default limits: 64 MiB per message,
+//! 16 MiB per frame) reassembles a message before rumqttc sees the MQTT packet. rumqttc
+//! 0.25 offers no way to lower those limits, so a broker can make the app buffer up to
+//! 64 MiB once per message before our limits apply. Accepted (#20): it is bounded, needs
+//! control of the broker or, without TLS, of the network, and rumqttc then rejects the
+//! oversized packet.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
