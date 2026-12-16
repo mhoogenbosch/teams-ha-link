@@ -1,8 +1,8 @@
 //! Headless layout tests for the window, plus an optional PNG render.
 //!
 //! The window is built the same way as on Windows (header panel, bottom bar, scrolling
-//! content column) at the minimum window size and at a 1080 px wide window at 150 % scaling,
-//! in light and dark. The tests fail when anything is drawn past the right edge.
+//! content column) at the minimum window size, at a 1080 px wide window at 150 % scaling and
+//! at the start size on a 1280x800 screen, in light and dark. The tests fail when anything is drawn past the right edge.
 //!
 //! Set `TEAMSHALINK_UI_PNG=<dir>` to also write PNG renders (a small software rasteriser of
 //! egui's own triangles) to look at the result without a Windows machine.
@@ -30,18 +30,44 @@ struct Screen {
     ppp: f32,
 }
 
-const SCREENS: [Screen; 2] = [
-    Screen {
-        name: "min-520x440",
-        points: Vec2::new(520.0, 440.0),
-        ppp: 1.0,
-    },
-    Screen {
-        name: "1080px-150pct",
-        points: Vec2::new(720.0, 667.0),
-        ppp: 1.5,
-    },
-];
+fn screens() -> [Screen; 3] {
+    [
+        Screen {
+            name: "min-520x440",
+            points: theme::WINDOW_MIN_SIZE,
+            ppp: 1.0,
+        },
+        Screen {
+            name: "1080px-150pct",
+            points: Vec2::new(720.0, 667.0),
+            ppp: 1.5,
+        },
+        // 1280x800 at 100 % with a 48 px taskbar: the start size the app picks there (#34).
+        Screen {
+            name: "1280x800-100pct",
+            points: theme::initial_window_size(Some(Vec2::new(1280.0, 752.0))),
+            ppp: 1.0,
+        },
+    ]
+}
+
+#[test]
+fn start_size_fits_the_work_area() {
+    // 1280x800 at 100 %, taskbar 48: the window plus title bar and frame fit.
+    let s = theme::initial_window_size(Some(Vec2::new(1280.0, 752.0)));
+    assert!(s.y + 40.0 + 2.0 * 24.0 <= 752.0, "{s:?}");
+    assert!(s.x <= theme::WINDOW_SIZE.x && s.y >= theme::WINDOW_MIN_SIZE.y);
+    // Large screens get the preferred size; tiny ones the minimum; unknown the preferred.
+    assert_eq!(
+        theme::initial_window_size(Some(Vec2::new(1920.0, 1032.0))),
+        theme::WINDOW_SIZE
+    );
+    assert_eq!(
+        theme::initial_window_size(Some(Vec2::new(400.0, 300.0))),
+        theme::WINDOW_MIN_SIZE
+    );
+    assert_eq!(theme::initial_window_size(None), theme::WINDOW_SIZE);
+}
 
 fn busy_state() -> UiState {
     let mut u = UiState::default();
@@ -280,7 +306,7 @@ fn assert_fits(r: &Rendered, screen: Screen, what: &str) {
 
 #[test]
 fn window_fits_at_minimum_and_large_sizes() {
-    for screen in SCREENS {
+    for screen in screens() {
         for dark in [false, true] {
             for lang in [Lang::En, Lang::Nl] {
                 for tab in [Tab::Status, Tab::Settings] {
@@ -307,7 +333,7 @@ fn window_fits_at_minimum_and_large_sizes() {
 /// Every UI string must have a glyph in the bundled fonts (no tofu boxes).
 #[test]
 fn all_texts_and_icons_have_glyphs() {
-    let r = render(SCREENS[0], true, Tab::Status, Lang::En);
+    let r = render(screens()[0], true, Tab::Status, Lang::En);
     let font = r.ctx.style_of(egui::Theme::Dark).text_styles[&TextStyle::Body].clone();
     r.ctx.fonts_mut(|f| {
         for t in T::ALL {
