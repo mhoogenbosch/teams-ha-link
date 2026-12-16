@@ -99,6 +99,11 @@ only deleted when you ask and when it is byte-for-byte the same as the installed
 If an installed copy already exists and its version is newer than the one you start the
 install from, or its version cannot be read, the app asks before it replaces it.
 
+Did you place an older version in the install folder by hand, for example as
+`teams-ha-link-x64.exe`? After installing, the app lists such older copies and offers to
+remove them. It only lists `teams-ha-link*.exe` files whose version information says
+"Teams HA Link" and that are not running; it never touches other files.
+
 On every start the app also checks **Start with Windows**: if it points to a file that no
 longer exists, or the installed copy runs while the entry starts another copy, the Status
 tab offers to repair it. A downloaded copy never takes autostart or the shortcut over from
@@ -405,7 +410,8 @@ automatically.
    settings, statistics, logs, the autostart entry, the Start-menu shortcut and the
    installed copy in `%LOCALAPPDATA%\Programs\TeamsHaLink\`, and quits the app. While
    it runs, the installed exe cannot be deleted, so it is moved to your temp folder,
-   which Windows cleans up later.
+   which Windows cleans up later. If older copies of the app are still in that folder (see
+   section 3), the app lists them and asks whether to remove them too.
 2. If you also kept a downloaded copy, delete that exe.
 3. In Home Assistant, delete the device "Teams HA Link (PC name)" under the MQTT
    integration if it is still there.

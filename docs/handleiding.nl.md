@@ -102,6 +102,11 @@ en als het precies hetzelfde is als de geïnstalleerde app.
 Staat er al een geïnstalleerde kopie met een nieuwere versie dan de kopie waarmee je
 installeert, of is de versie niet te lezen? Dan vraagt de app eerst of je hem wilt vervangen.
 
+Heb je eerder zelf een oudere versie in de installatiemap gezet, bijvoorbeeld als
+`teams-ha-link-x64.exe`? Na het installeren toont de app zulke oudere kopieën en biedt hij
+aan ze te verwijderen. Hij toont alleen `teams-ha-link*.exe`-bestanden waarvan de
+versie-informatie "Teams HA Link" zegt en die niet draaien; andere bestanden laat hij met rust.
+
 Bij elke start controleert de app ook **Starten met Windows**: wijst die naar een bestand
 dat niet meer bestaat, of draait de geïnstalleerde kopie terwijl de autostart een andere
 kopie start, dan biedt het tabblad Status aan dat te herstellen. Een gedownloade kopie neemt
@@ -413,7 +418,8 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
    Startmenu en de geïnstalleerde kopie in `%LOCALAPPDATA%\Programs\TeamsHaLink\`
    verdwijnen, en de app sluit af. Zolang de geïnstalleerde exe draait, kan hij niet
    worden verwijderd. Hij gaat daarom naar je map voor tijdelijke bestanden, die Windows
-   later opruimt.
+   later opruimt. Staan er nog oudere kopieën van de app in die map (zie hoofdstuk 3), dan
+   toont de app die en vraagt hij of ze ook weg mogen.
 2. Heb je ook een gedownloade kopie bewaard, verwijder die exe dan.
 3. Verwijder in Home Assistant het apparaat "Teams HA Link (pc-naam)" bij de
    MQTT-integratie, als het er nog staat.

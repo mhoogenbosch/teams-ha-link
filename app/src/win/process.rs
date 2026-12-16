@@ -75,3 +75,58 @@ pub fn scan() -> Result<TeamsProcesses, PlatformError> {
     }
     Ok(out)
 }
+
+/// Running processes whose exe name matches `wanted`: full image paths where they could be
+/// read, and the exe names of those whose path could not be read (#44).
+pub fn running_images(wanted: impl Fn(&str) -> bool) -> (Vec<std::path::PathBuf>, Vec<String>) {
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    let mut known = Vec::new();
+    let mut unknown = Vec::new();
+    // SAFETY: snapshot and process handles are checked and closed; PROCESSENTRY32W is
+    // initialised with its size; the path buffer length is passed in characters.
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return (known, unknown);
+        };
+        let mut pe = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        if Process32FirstW(snap, &mut pe).is_ok() {
+            loop {
+                let name = super::util::from_wide(&pe.szExeFile);
+                if wanted(&name) {
+                    let path =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pe.th32ProcessID)
+                            .ok()
+                            .and_then(|h| {
+                                let mut buf = [0u16; 1024];
+                                let mut len = buf.len() as u32;
+                                let r = QueryFullProcessImageNameW(
+                                    h,
+                                    PROCESS_NAME_WIN32,
+                                    windows::core::PWSTR(buf.as_mut_ptr()),
+                                    &mut len,
+                                );
+                                let _ = CloseHandle(h);
+                                r.ok().map(|()| {
+                                    String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())])
+                                })
+                            });
+                    match path {
+                        Some(p) => known.push(std::path::PathBuf::from(p)),
+                        None => unknown.push(name),
+                    }
+                }
+                if Process32NextW(snap, &mut pe).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+    (known, unknown)
+}

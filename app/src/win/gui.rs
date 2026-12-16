@@ -46,6 +46,8 @@ enum Confirm {
     RemoveData,
     /// Installing would replace a newer (or unknown) installed version (#38).
     ReplaceInstalled,
+    /// Remove app data found older copies in the install folder (#44).
+    RemoveDataLeftovers,
 }
 
 enum SaveState {
@@ -105,8 +107,12 @@ pub struct GuiApp {
     /// The downloaded copy that installed us, offered for deletion (#38).
     installed_from: Option<PathBuf>,
     install_err: Option<String>,
-    /// Question text for [`Confirm::ReplaceInstalled`].
+    /// Question text for [`Confirm::ReplaceInstalled`] and [`Confirm::RemoveDataLeftovers`].
     replace_text: String,
+    /// Older copies in the install folder, offered for removal after installing (#44).
+    leftovers: Vec<PathBuf>,
+    /// Older copies the user chose to remove, but could not be removed.
+    leftovers_failed: Vec<PathBuf>,
     /// The "Start with Windows" entry points to a missing or another copy (#38).
     run_repair: RunRepair,
 }
@@ -122,6 +128,20 @@ pub struct GuiInit {
     pub windows_dutch: bool,
     pub start_hidden: bool,
     pub installed_from: Option<PathBuf>,
+}
+
+/// A question or message followed by a list of files (#44).
+fn with_list(text: &str, paths: &[PathBuf]) -> String {
+    format!("{text}\n{}", path_list(paths))
+}
+
+/// One file per line, for questions that list files (#44).
+fn path_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("• {}", p.display()))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Inline validation message under a field.
@@ -147,6 +167,12 @@ impl GuiApp {
         let installed_from = init
             .installed_from
             .filter(|_| install::is_installed(&init.exe));
+        // Just installed: offer to remove older copies placed in the install folder (#44).
+        let leftovers = if installed_from.is_some() {
+            install::find_leftovers(&init.exe)
+        } else {
+            Vec::new()
+        };
         let lang = Lang::resolve(init.settings.language, init.windows_dutch);
         let tray = Tray::new(lang, autostart, init.settings.mqtt_enabled);
         theme::install(&cc.egui_ctx);
@@ -190,6 +216,8 @@ impl GuiApp {
             installed_from,
             install_err: None,
             replace_text: String::new(),
+            leftovers,
+            leftovers_failed: Vec::new(),
             run_repair,
         }
     }
@@ -966,11 +994,12 @@ impl GuiApp {
         let text = match c {
             Confirm::ResetStats => T::ResetStatsConfirm.get(lang),
             Confirm::RemoveData => T::RemoveDataConfirm.get(lang),
-            Confirm::ReplaceInstalled => self.replace_text.as_str(),
+            Confirm::ReplaceInstalled | Confirm::RemoveDataLeftovers => self.replace_text.as_str(),
         };
-        let yes = match c {
-            Confirm::ReplaceInstalled => T::Replace.get(lang),
-            _ => T::Yes.get(lang),
+        let (yes, no) = match c {
+            Confirm::ReplaceInstalled => (T::Replace.get(lang), T::Cancel.get(lang)),
+            Confirm::RemoveDataLeftovers => (T::Remove.get(lang), T::Keep.get(lang)),
+            Confirm::ResetStats | Confirm::RemoveData => (T::Yes.get(lang), T::Cancel.get(lang)),
         };
         let mut answer = None;
         egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
@@ -981,7 +1010,7 @@ impl GuiApp {
                 if ui.button(yes).clicked() {
                     answer = Some(true);
                 }
-                if ui.button(T::Cancel.get(lang)).clicked() {
+                if ui.button(no).clicked() {
                     answer = Some(false);
                 }
             });
@@ -993,10 +1022,26 @@ impl GuiApp {
                     Confirm::ResetStats => {
                         let _ = self.cmd.send(EngineCmd::ResetStats);
                     }
-                    Confirm::RemoveData => self.remove_app_data(),
+                    Confirm::RemoveData => {
+                        // Older copies in the install folder get their own question (#44).
+                        let found = install::find_leftovers(&self.exe);
+                        if found.is_empty() {
+                            self.remove_app_data();
+                        }
+                        self.replace_text = with_list(T::LeftoversOffer.get(lang), &found);
+                        self.leftovers = found;
+                        self.confirm = Some(Confirm::RemoveDataLeftovers);
+                    }
+                    Confirm::RemoveDataLeftovers => {
+                        let found = std::mem::take(&mut self.leftovers);
+                        let _ = install::remove_leftovers(&found, &self.exe);
+                        self.remove_app_data();
+                    }
                     Confirm::ReplaceInstalled => self.install_now(true),
                 }
             }
+            // Keeping the older copies still removes the app data.
+            Some(false) if c == Confirm::RemoveDataLeftovers => self.remove_app_data(),
             Some(false) => self.confirm = None,
             None => {}
         }
@@ -1082,6 +1127,31 @@ impl GuiApp {
             } else {
                 self.installed_from = None;
             }
+        }
+        if !self.leftovers.is_empty() {
+            theme::callout(
+                ui,
+                Callout::Info,
+                &with_list(T::LeftoversOffer.get(lang), &self.leftovers),
+            );
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, T::Remove.get(lang)).clicked() {
+                    let found = std::mem::take(&mut self.leftovers);
+                    self.leftovers_failed = install::remove_leftovers(&found, &self.exe);
+                }
+                if theme::secondary_button(ui, T::Keep.get(lang)).clicked() {
+                    self.leftovers.clear();
+                }
+            });
+            shown = true;
+        }
+        if !self.leftovers_failed.is_empty() {
+            theme::callout(
+                ui,
+                Callout::Error,
+                &with_list(T::LeftoversFailed.get(lang), &self.leftovers_failed),
+            );
+            shown = true;
         }
         if self.run_repair != RunRepair::None {
             let (key, path) = match &self.run_repair {

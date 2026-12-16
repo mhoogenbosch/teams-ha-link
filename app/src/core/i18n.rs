@@ -188,6 +188,9 @@ strings! {
     ReplaceNewer => "The installed version ({}) is newer than this one ({}). Replace it with the older version?", "De geïnstalleerde versie ({}) is nieuwer dan deze ({}). Vervangen door de oudere versie?";
     ReplaceUnknown => "The version of the installed copy could not be read. Replace it with this version ({})?", "De versie van de geïnstalleerde kopie is niet te lezen. Vervangen door deze versie ({})?";
     Replace => "Replace", "Vervangen";
+    LeftoversOffer => "These older copies of Teams HA Link are in the install folder and are not running. Remove them?", "Deze oudere kopieën van Teams HA Link staan in de installatiemap en draaien niet. Verwijderen?";
+    LeftoversFailed => "These older copies could not be removed:", "Deze oudere kopieën konden niet worden verwijderd:";
+    Keep => "Keep", "Bewaren";
     Yes => "Yes", "Ja";
     Cancel => "Cancel", "Annuleren";
 

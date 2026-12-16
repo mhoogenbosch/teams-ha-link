@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
-    HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir, installed_exe,
-    same_path,
+    FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir,
+    installed_exe, is_leftover_name, is_running, same_path, select_leftovers,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -80,12 +80,10 @@ pub fn installed_copy() -> Option<InstalledCopy> {
     })
 }
 
-/// The file version from an exe's version resource (`major.minor.patch`).
-fn exe_version(path: &Path) -> Option<Version> {
-    use windows::Win32::Storage::FileSystem::{
-        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
-    };
-    use windows::core::{HSTRING, w};
+/// An exe's version resource, read as data (nothing is loaded or run).
+fn version_block(path: &Path) -> Option<Vec<u8>> {
+    use windows::Win32::Storage::FileSystem::{GetFileVersionInfoSizeW, GetFileVersionInfoW};
+    use windows::core::HSTRING;
     let name = HSTRING::from(path.as_os_str());
     // SAFETY: NUL-terminated file name; the handle argument is optional.
     let size = unsafe { GetFileVersionInfoSizeW(&name, None) };
@@ -95,17 +93,33 @@ fn exe_version(path: &Path) -> Option<Version> {
     let mut buf = vec![0u8; size as usize];
     // SAFETY: the buffer is exactly `size` bytes, as the call requires.
     unsafe { GetFileVersionInfoW(&name, None, size, buf.as_mut_ptr().cast()) }.ok()?;
+    Some(buf)
+}
+
+/// Looks up `sub` in a version block and returns the bytes of the value, taken from `buf`
+/// by offset: the pointer Windows returns only tells where in `buf` the value starts, and
+/// is checked to lie inside it.
+fn query<'a>(buf: &'a [u8], sub: &str, unit: usize) -> Option<&'a [u8]> {
+    use windows::Win32::Storage::FileSystem::VerQueryValueW;
+    use windows::core::HSTRING;
     let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
     let mut len = 0u32;
-    // SAFETY: `buf` holds the version block filled above; on success `ptr` points inside it.
-    let ok = unsafe { VerQueryValueW(buf.as_ptr().cast(), w!("\\"), &mut ptr, &mut len) };
-    if !ok.as_bool() || ptr.is_null() || (len as usize) < size_of::<VS_FIXEDFILEINFO>() {
+    // SAFETY: `buf` holds a version block from GetFileVersionInfoW; the sub-block name is
+    // NUL-terminated.
+    let ok =
+        unsafe { VerQueryValueW(buf.as_ptr().cast(), &HSTRING::from(sub), &mut ptr, &mut len) };
+    if !ok.as_bool() || ptr.is_null() {
         return None;
     }
-    // Read the fields from `buf` by offset instead of through the returned pointer: the
-    // pointer only tells where in `buf` the block starts, and is checked to lie inside it.
     let off = (ptr as usize).checked_sub(buf.as_ptr() as usize)?;
-    let block = buf.get(off..off.checked_add(size_of::<VS_FIXEDFILEINFO>())?)?;
+    buf.get(off..off.checked_add((len as usize).checked_mul(unit)?)?)
+}
+
+/// The file version from a version block (`major.minor.patch`).
+fn fixed_version(buf: &[u8]) -> Option<Version> {
+    use windows::Win32::Storage::FileSystem::VS_FIXEDFILEINFO;
+    let block = query(buf, "\\", 1)?;
+    let block = block.get(..size_of::<VS_FIXEDFILEINFO>())?;
     let field = |i: usize| -> Option<u32> {
         Some(u32::from_le_bytes(
             block.get(i * 4..i * 4 + 4)?.try_into().ok()?,
@@ -119,6 +133,94 @@ fn exe_version(path: &Path) -> Option<Version> {
     let hi = |v: u32| (v >> 16) as u16;
     let lo = |v: u32| (v & 0xffff) as u16;
     Some(Version(hi(ms), lo(ms), hi(ls)))
+}
+
+/// A string from the en-US / Unicode block we build with (`040904B0`).
+fn version_string(buf: &[u8], key: &str) -> Option<String> {
+    let bytes = query(buf, &format!("\\StringFileInfo\\040904B0\\{key}"), 2)?;
+    let wide: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .take_while(|&c| c != 0)
+        .collect();
+    String::from_utf16(&wide).ok()
+}
+
+/// The file version from an exe's version resource.
+fn exe_version(path: &Path) -> Option<Version> {
+    fixed_version(&version_block(path)?)
+}
+
+/// Older copies of the app in the install folder that may be offered for removal (#44).
+/// Only `teams-ha-link*.exe` files whose version resource says Teams HA Link, that are not
+/// the running exe and not running; see `core::install::select_leftovers`.
+pub fn find_leftovers(current_exe: &Path) -> Vec<PathBuf> {
+    let Some(dir) = target().and_then(|t| t.parent().map(Path::to_path_buf)) else {
+        return Vec::new();
+    };
+    if is_reparse_point(&dir) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let names: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|e| e.file_name().to_str().is_some_and(is_leftover_name))
+        .map(|e| e.path())
+        .collect();
+    if names.is_empty() {
+        return Vec::new();
+    }
+    let (known, unknown) = super::process::running_images(is_leftover_name);
+    let found: Vec<FoundExe> = names
+        .into_iter()
+        .take(32)
+        .map(|path| {
+            let plain_file = fs::symlink_metadata(&path).is_ok_and(|m| {
+                m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+            });
+            let block = if plain_file {
+                version_block(&path)
+            } else {
+                None
+            };
+            FoundExe {
+                product_name: block
+                    .as_deref()
+                    .and_then(|b| version_string(b, "ProductName")),
+                file_description: block
+                    .as_deref()
+                    .and_then(|b| version_string(b, "FileDescription")),
+                running: is_running(&path, &known, &unknown),
+                plain_file,
+                path,
+            }
+        })
+        .collect();
+    select_leftovers(&found, current_exe)
+}
+
+/// Removes the older copies the user agreed to, checking each again right before. Returns
+/// the files that could not be removed.
+pub fn remove_leftovers(paths: &[PathBuf], current_exe: &Path) -> Vec<PathBuf> {
+    let still = find_leftovers(current_exe);
+    let mut failed = Vec::new();
+    for p in paths {
+        if !still.iter().any(|s| same_path(s, p)) {
+            continue;
+        }
+        match fs::remove_file(p) {
+            Ok(()) => tracing::info!("removed an older copy from the install folder"),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not remove an older copy");
+                failed.push(p.clone());
+            }
+        }
+    }
+    failed
 }
 
 /// Copies our own running image to the install folder and returns the installed path.
