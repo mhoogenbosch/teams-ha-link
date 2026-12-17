@@ -196,6 +196,21 @@ pub fn select_leftovers(found: &[FoundExe], current_exe: &Path) -> Vec<PathBuf> 
         .collect()
 }
 
+/// Smallest valid version block: the `VS_VERSIONINFO` header (`wLength`, `wValueLength`,
+/// `wType`) plus the key `VS_VERSION_INFO` with its terminating NUL, in UTF-16.
+pub const VERSION_HEADER_LEN: usize = 6 + 16 * 2;
+
+/// Whether a version block read from a file is safe to hand to `VerQueryValueW`: its root
+/// length (`wLength`, the first 16-bit value) lies between the header size and the size of
+/// the buffer (review L4).
+pub fn version_block_ok(buf: &[u8]) -> bool {
+    let [lo, hi, ..] = *buf else {
+        return false;
+    };
+    let len = usize::from(u16::from_le_bytes([lo, hi]));
+    (VERSION_HEADER_LEN..=buf.len()).contains(&len)
+}
+
 /// Name for a running installed copy that is moved aside inside the install folder when it
 /// cannot be moved to the temp folder (another volume). It matches `teams-ha-link*.exe`, so
 /// the next install offers it as an older copy to remove (#44, review L3).
@@ -213,6 +228,24 @@ pub fn transient_delete_error(code: Option<i32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn version_block_root_length_is_checked() {
+        let block = |len: u16, size: usize| {
+            let mut b = vec![0u8; size];
+            b[..2].copy_from_slice(&len.to_le_bytes());
+            b
+        };
+        assert!(version_block_ok(&block(100, 100)));
+        assert!(version_block_ok(&block(100, 200)));
+        assert!(version_block_ok(&block(38, 38)));
+        // Longer than the buffer, or shorter than the header: refused.
+        assert!(!version_block_ok(&block(101, 100)));
+        assert!(!version_block_ok(&block(37, 100)));
+        assert!(!version_block_ok(&block(0, 100)));
+        assert!(!version_block_ok(&[]));
+        assert!(!version_block_ok(&[1]));
+    }
 
     #[test]
     fn moved_aside_copy_is_offered_later() {
