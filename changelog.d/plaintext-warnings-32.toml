@@ -1,9 +1,0 @@
-type = "improved"
-
-[en]
-summary = "Without TLS the app now shows one warning instead of up to three, with the most serious reason first."
-detail = "A broker name that resolves to private addresses only, such as a local name for your home server, no longer counts as being on the internet."
-
-[nl]
-summary = "Zonder TLS toont de app nu één waarschuwing in plaats van maximaal drie, met de ernstigste reden bovenaan."
-detail = "Een brokernaam die alleen naar privéadressen verwijst, zoals een lokale naam voor je thuisserver, telt niet meer als een broker op internet."

@@ -1,9 +1,0 @@
-type = "heads-up"
-
-[en]
-summary = "To update, quit the running app from the tray icon first, then start the new exe and click Install for this user."
-detail = "A new version started while the old one still runs only brings the old window to the front. The manual has a new Updating section with these steps, and says where the Install button is after Don't ask again: on the About tab."
-
-[nl]
-summary = "Om bij te werken sluit je eerst de draaiende app af via het pictogram in het systeemvak, start je de nieuwe exe en klik je op Installeren voor deze gebruiker."
-detail = "Een nieuwe versie die je start terwijl de oude nog draait, haalt alleen het oude venster naar voren. De handleiding heeft een nieuw onderdeel Bijwerken met deze stappen, en zegt waar de installatieknop staat na Niet meer vragen: op het tabblad Over."

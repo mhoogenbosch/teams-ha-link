@@ -4,6 +4,36 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.1.1 — 2026-12-17
+
+**In short:** Install for this user, a remembered broker certificate and a hardened release build, plus fixes from an independent security review.
+
+### ⚠️ Heads-up
+
+- To update, quit the running app from the tray icon first, then start the new exe and click Install for this user. A new version started while the old one still runs only brings the old window to the front. The manual has a new Updating section with these steps, and says where the Install button is after Don't ask again: on the About tab.
+
+### ✨ New
+
+- The app can now install itself for the current user, without administrator rights. Install for this user copies the verified app to %LOCALAPPDATA%\Programs\TeamsHaLink, moves the shortcut and autostart there and offers to delete the download. Remove app data now also removes the installed copy, and a Start with Windows entry that points to a missing file can be repaired.
+
+### 👍 Improved
+
+- The app now warns when another PC uses the same device id. Each installation puts a random id in its info topic and notices when a different one shows up there after its own; a leftover from a reinstall on the same PC does not count. Remove app data now also clears the info topic and the discovery configs on the broker, so Home Assistant drops the device.
+- After installing, and on Remove app data, the app offers to remove older copies of itself from the install folder. Only teams-ha-link*.exe files whose version information says Teams HA Link and that are not running are listed; other files are never touched.
+- The automatic layout check now draws the real Settings form and About tab instead of a copy. Every card, the optional connection rows and the longest save message are checked at the smallest window size, so a layout change that pushes text off the window is caught before a release.
+- Without TLS the app now shows one warning instead of up to three, with the most serious reason first. A broker name that resolves to private addresses only, such as a local name for your home server, no longer counts as being on the internet.
+
+### 🐛 Fixed
+
+- After a network change the app reconnects right away, even while it was waiting minutes after repeated drops. Temporary files left behind by an interrupted save are now cleaned up at start. A 25-hour day at the end of daylight saving time is no longer trimmed to 24 hours when the statistics are loaded.
+- The Teams microphone state no longer flickers when Teams answers slowly, and no longer starts a new call with the value from the previous one. A slow answer keeps the last known state for up to 30 seconds. An answer that arrives after a call ended is thrown away.
+
+### 🔒 Security
+
+- Release downloads now come with signed build provenance, so you can check that an exe was built by this repository's release workflow. Check a download with gh attestation verify <file> -R mhoogenbosch/teams-ha-link. The exe no longer contains a build time stamp or the build machine's folder names, which brings a rebuild from the same source closer to the same file; another runner image or MSVC or Windows SDK version can still change it.
+- Another program that holds the single-instance lock can now in most cases no longer stop the app from starting. A second launch now gives way only when the running app answers; otherwise the app starts and logs a warning. For compatibility with v0.1.0 one case still counts as a running app, and that case will be removed in a later version.
+- With Allow self-signed certificate on, the app now remembers the broker certificate and refuses a different one until you trust it. Settings shows the SHA-256 fingerprint so you can check it once; a certificate that passes the normal CA check is remembered as well, so a self-signed one that shows up later is refused. A changed certificate is reported on the Status tab with a button in Settings to trust it.
+
 ## v0.1.0 — 2026-12-16
 
 **In short:** First release: your Microsoft Teams status in Home Assistant, from a small tray app that needs no admin rights.

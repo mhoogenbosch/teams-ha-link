@@ -1,9 +1,0 @@
-type = "improved"
-
-[en]
-summary = "After installing, and on Remove app data, the app offers to remove older copies of itself from the install folder."
-detail = "Only teams-ha-link*.exe files whose version information says Teams HA Link and that are not running are listed; other files are never touched."
-
-[nl]
-summary = "Na het installeren, en bij App-gegevens verwijderen, biedt de app aan oudere kopieën van zichzelf uit de installatiemap te verwijderen."
-detail = "Alleen teams-ha-link*.exe-bestanden waarvan de versie-informatie Teams HA Link zegt en die niet draaien, staan in de lijst; andere bestanden blijven altijd staan."
