@@ -600,19 +600,21 @@ impl GuiApp {
                 return;
             }
         };
-        if let Err(e) = shortcut::ensure(&installed) {
-            tracing::warn!(error = %e, "could not point the Start-menu shortcut to the installed copy");
-        }
-        // Autostart was on (for this or another copy): it now starts the installed copy.
-        if (self.autostart || autostart::entry_exe().is_some())
-            && let Err(e) = autostart::set(&installed, true)
-        {
-            tracing::warn!(error = %e, "could not point autostart to the installed copy");
-        }
+        // Start the installed copy first (it waits until we have exited); the shortcut and
+        // the Run entry move only once it runs, so a failed start leaves them as they were
+        // (review L2).
+        let autostart_on = self.autostart || autostart::entry_exe().is_some();
         if let Err(e) = install::relaunch(&installed, &self.exe) {
             tracing::warn!(error = %e, "could not start the installed copy");
             self.install_err = Some(e);
             return;
+        }
+        if let Err(e) = shortcut::ensure(&installed) {
+            tracing::warn!(error = %e, "could not point the Start-menu shortcut to the installed copy");
+        }
+        // Autostart was on (for this or another copy): it now starts the installed copy.
+        if autostart_on && let Err(e) = autostart::set(&installed, true) {
+            tracing::warn!(error = %e, "could not point autostart to the installed copy");
         }
         self.flush_pending();
         self.quit(true);
