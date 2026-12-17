@@ -977,31 +977,29 @@ impl<P: Platform> Engine<P> {
             return;
         };
         if conn.connected {
-            if forget {
-                // Another PC with the same device id shares these topics: clearing them would
-                // remove its device from Home Assistant too (review, #49).
-                let peer = self
+            // Another PC with the same device id shares these topics: clearing them would
+            // remove its device from Home Assistant too (review, #49).
+            let peer = forget
+                && self
                     .shared
                     .snapshot()
                     .warnings
                     .contains(&Warning::DuplicateDeviceId);
-                // Empty retained payloads delete the retained messages on the broker.
-                for topic in forget_topics(&conn.topics, &self.cfg.machine_name, peer) {
-                    if let Err(e) = conn.client.publish(&topic, b"", true) {
-                        tracing::warn!(error = %e, "could not clear a retained topic");
-                    }
+            for (topic, payload) in
+                offline_publishes(&conn.topics, &self.cfg.machine_name, forget, peer)
+            {
+                if let Err(e) = conn.client.publish(&topic, payload, true) {
+                    tracing::warn!(error = %e, "could not publish a retained topic");
                 }
-                if peer {
-                    tracing::warn!(
-                        "another PC uses this device id: its retained topics on the broker are left alone"
-                    );
-                } else {
-                    tracing::info!("cleared the retained info topic and discovery configs");
-                }
-            } else {
-                let _ = conn
-                    .client
-                    .publish(&conn.topics.availability(), b"offline", true);
+            }
+            if peer {
+                tracing::warn!(
+                    "another PC uses this device id: the shared retained topics on the broker are not cleared, only marked offline"
+                );
+            } else if forget {
+                tracing::info!(
+                    "cleared the retained info topic, discovery configs and entity states"
+                );
             }
             let _ = conn.client.disconnect();
             let deadline = tokio::time::Instant::now() + DISCONNECT_WAIT;
@@ -1454,12 +1452,8 @@ pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
 }
 
 /// The retained topics Remove app data clears: every discovery config, every entity's state
-/// and attributes, the info topic and availability (review M2, #49). Nothing when another PC with the same device id was seen: the
-/// topics are shared with it (#49).
-fn forget_topics(t: &Topics, pc_name: &str, shared_with_peer: bool) -> Vec<String> {
-    if shared_with_peer {
-        return Vec::new();
-    }
+/// and attributes, the info topic and availability (review M2, #49).
+fn forget_topics(t: &Topics, pc_name: &str) -> Vec<String> {
     let mut v: Vec<String> = discovery::all_configs(t, pc_name)
         .into_iter()
         .map(|(topic, _)| topic)
@@ -1476,6 +1470,26 @@ fn forget_topics(t: &Topics, pc_name: &str, shared_with_peer: bool) -> Vec<Strin
     v.push(t.info());
     v.push(t.availability());
     v
+}
+
+/// What to publish (retained) before a clean disconnect, which sends no last will. A normal
+/// quit, or Remove app data while another PC shares the device id, marks availability
+/// `offline`; otherwise Remove app data clears our retained topics (review F2).
+fn offline_publishes(
+    t: &Topics,
+    pc_name: &str,
+    forget: bool,
+    shared_with_peer: bool,
+) -> Vec<(String, &'static [u8])> {
+    if forget && !shared_with_peer {
+        // Empty retained payloads delete the retained messages on the broker.
+        forget_topics(t, pc_name)
+            .into_iter()
+            .map(|topic| (topic, &b""[..]))
+            .collect()
+    } else {
+        vec![(t.availability(), &b"offline"[..])]
+    }
 }
 
 /// Whether two gateway lists hold the same addresses, in any order.
@@ -1839,7 +1853,7 @@ mod tests {
     fn remove_app_data_clears_configs_info_and_availability() {
         let e = engine();
         let t = e.topics();
-        let topics = forget_topics(&t, "PC", false);
+        let topics = forget_topics(&t, "PC");
         assert!(topics.contains(&t.info()));
         assert!(topics.contains(&t.availability()));
         // Every config, and the state and attributes of every entity that has a state.
@@ -1865,11 +1879,18 @@ mod tests {
     }
 
     #[test]
-    fn remove_app_data_leaves_topics_shared_with_another_pc() {
+    fn remove_app_data_with_another_pc_only_marks_offline() {
         let e = engine();
         let t = e.topics();
-        // Another PC with the same device id was seen: its device must stay in HA.
-        assert_eq!(forget_topics(&t, "PC", true), Vec::<String>::new());
+        let offline = vec![(t.availability(), &b"offline"[..])];
+        // A normal quit: offline, since a clean disconnect sends no last will.
+        assert_eq!(offline_publishes(&t, "PC", false, false), offline);
+        // Another PC shares the device id: its device stays, but ours goes offline.
+        assert_eq!(offline_publishes(&t, "PC", true, true), offline);
+        // Remove app data alone: every retained topic is cleared.
+        let cleared = offline_publishes(&t, "PC", true, false);
+        assert_eq!(cleared.len(), forget_topics(&t, "PC").len());
+        assert!(cleared.iter().all(|(_, p)| p.is_empty()));
     }
 
     #[test]

@@ -2,8 +2,8 @@ type = "fixed"
 
 [en]
 summary = "Remove app data no longer removes the device of another PC that uses the same device id from Home Assistant."
-detail = "When the app has seen another PC with the same device id, it leaves the shared topics on the broker alone and logs why."
+detail = "When the app has seen another PC with the same device id, it leaves the shared topics on the broker in place, only marks the device offline as on a normal quit, and logs why."
 
 [nl]
 summary = "App-gegevens verwijderen haalt het apparaat van een andere pc met hetzelfde apparaat-id niet meer weg uit Home Assistant."
-detail = "Heeft de app een andere pc met hetzelfde apparaat-id gezien, dan laat hij de gedeelde topics op de broker staan en zet hij de reden in het logboek."
+detail = "Heeft de app een andere pc met hetzelfde apparaat-id gezien, dan laat hij de gedeelde topics op de broker staan, meldt hij het apparaat alleen offline zoals bij gewoon afsluiten, en zet hij de reden in het logboek."
