@@ -240,6 +240,19 @@ pub fn version_block_ok(buf: &[u8]) -> bool {
     (VERSION_HEADER_LEN..=buf.len()).contains(&len)
 }
 
+/// Whether `name` is a temporary copy written by an install: `teams-ha-link.exe.<hex>.tmp`.
+/// One is left behind when the app quits during the copy step (review L2).
+pub fn is_install_tmp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower
+        .strip_prefix(INSTALLED_EXE)
+        .and_then(|r| r.strip_prefix('.'))
+        .and_then(|r| r.strip_suffix(".tmp"))
+        .is_some_and(|hex| {
+            (1..=16).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+}
+
 /// Name for a running installed copy that is moved aside inside the install folder when it
 /// cannot be moved to the temp folder (another volume). It matches `teams-ha-link*.exe`, so
 /// the next install offers it as an older copy to remove (#44, review L3).
@@ -398,6 +411,24 @@ mod tests {
         assert!(transient_delete_error(Some(33)));
         assert!(!transient_delete_error(Some(2)));
         assert!(!transient_delete_error(None));
+    }
+
+    #[test]
+    fn install_tmp_names() {
+        assert!(is_install_tmp_name("teams-ha-link.exe.0a1b2c3d.tmp"));
+        assert!(is_install_tmp_name("TEAMS-HA-LINK.EXE.0A1B2C3D.TMP"));
+        assert!(is_install_tmp_name("teams-ha-link.exe.f.tmp"));
+        // Not ours, or not a temporary copy: never touched.
+        assert!(!is_install_tmp_name("teams-ha-link.exe"));
+        assert!(!is_install_tmp_name("teams-ha-link.exe.tmp"));
+        assert!(!is_install_tmp_name("teams-ha-link.exe..tmp"));
+        assert!(!is_install_tmp_name("teams-ha-link.exe.xyz.tmp"));
+        assert!(!is_install_tmp_name("teams-ha-link.exe.0a1b2c3d.tmp.exe"));
+        assert!(!is_install_tmp_name(
+            "teams-ha-link.exe.0a1b2c3d0a1b2c3d0.tmp"
+        ));
+        assert!(!is_install_tmp_name("other.exe.0a1b2c3d.tmp"));
+        assert!(!is_install_tmp_name("teams-ha-link-x64.exe.0a1b2c3d.tmp"));
     }
 
     #[test]
