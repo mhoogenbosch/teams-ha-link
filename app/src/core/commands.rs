@@ -121,7 +121,7 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
         let installation = serde_json::from_slice::<serde_json::Value>(payload)
             .ok()
             .and_then(|v| v.get("installation")?.as_str().map(str::to_owned))
-            .filter(|id| super::settings::valid_client_suffix(id));
+            .filter(|id| super::settings::valid_installation_id(id));
         return Ok(Inbound::Info { installation });
     }
     if topic == topics.toast_command() {
@@ -167,9 +167,9 @@ mod tests {
         let t = Topics::new("pc", "homeassistant");
         let p = |b: &[u8]| parse_message(&t, &t.info(), b, true);
         assert_eq!(
-            p(br#"{"installation":"a1b2c3","version":"0.1.1"}"#),
+            p(br#"{"installation":"0123456789abcdef","version":"0.1.1"}"#),
             Ok(Inbound::Info {
-                installation: Some("a1b2c3".into())
+                installation: Some("0123456789abcdef".into())
             })
         );
         assert_eq!(

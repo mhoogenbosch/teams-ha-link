@@ -1201,7 +1201,7 @@ impl<P: Platform> Engine<P> {
         let Some(other) = installation else {
             return;
         };
-        let Some(own) = self.settings.installation_id() else {
+        let Some(own) = self.settings.installation() else {
             return;
         };
         if own == other {
@@ -1400,7 +1400,7 @@ impl<P: Platform> Engine<P> {
         let info = discovery::info_payload(
             &conn.topics,
             &self.cfg.machine_name,
-            self.settings.installation_id(),
+            self.settings.installation(),
         );
         if let Err(e) = conn
             .client
@@ -1720,12 +1720,12 @@ mod tests {
     #[test]
     fn reinstall_leftover_info_is_not_a_duplicate() {
         let mut e = engine();
-        e.settings.client_id_suffix = "a1b2c3".into();
+        e.settings.installation_id = "a1b2c3a1b2c3a1b2".into();
         let t = e.topics();
         // On subscribe the broker sends the retained info of the previous installation of
         // this PC (another id), before our own publish comes back: not a duplicate.
-        e.on_message(&t.info(), br#"{"installation":"0bd1d0"}"#, true);
-        e.on_message(&t.info(), br#"{"installation":"a1b2c3"}"#, false);
+        e.on_message(&t.info(), br#"{"installation":"0bd1d00bd1d00bd1"}"#, true);
+        e.on_message(&t.info(), br#"{"installation":"a1b2c3a1b2c3a1b2"}"#, false);
         assert!(
             !e.shared
                 .snapshot()
@@ -1733,7 +1733,7 @@ mod tests {
                 .contains(&Warning::DuplicateDeviceId)
         );
         // After our own echo, a different id is another PC.
-        e.on_message(&t.info(), br#"{"installation":"ffeedd"}"#, false);
+        e.on_message(&t.info(), br#"{"installation":"ffeeddffeeddffee"}"#, false);
         assert!(
             e.shared
                 .snapshot()
@@ -1755,10 +1755,10 @@ mod tests {
     #[test]
     fn duplicate_device_id_is_detected_from_info() {
         let mut e = engine();
-        e.settings.client_id_suffix = "a1b2c3".into();
+        e.settings.installation_id = "a1b2c3a1b2c3a1b2".into();
         let t = e.topics();
         // Our own echo and older versions without an id: nothing.
-        e.on_message(&t.info(), br#"{"installation":"a1b2c3"}"#, true);
+        e.on_message(&t.info(), br#"{"installation":"a1b2c3a1b2c3a1b2"}"#, true);
         e.on_message(&t.info(), br#"{"version":"0.1.0"}"#, true);
         assert!(
             !e.shared
@@ -1766,8 +1766,8 @@ mod tests {
                 .warnings
                 .contains(&Warning::DuplicateDeviceId)
         );
-        e.on_message(&t.info(), br#"{"installation":"ffeedd"}"#, true);
-        e.on_message(&t.info(), br#"{"installation":"ffeedd"}"#, false);
+        e.on_message(&t.info(), br#"{"installation":"ffeeddffeeddffee"}"#, true);
+        e.on_message(&t.info(), br#"{"installation":"ffeeddffeeddffee"}"#, false);
         let w = e.shared.snapshot().warnings;
         assert_eq!(
             w.iter()

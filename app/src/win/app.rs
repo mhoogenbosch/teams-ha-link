@@ -78,11 +78,13 @@ fn stamp() -> String {
 
 fn load_settings(data: &Path) -> Settings {
     let mut s = read_settings(data);
-    if s.ensure_client_id_suffix(random_u64()) {
+    let new_suffix = s.ensure_client_id_suffix(random_u64());
+    let new_installation = s.ensure_installation_id(random_u64());
+    if new_suffix || new_installation {
         match s.to_toml() {
             Ok(t) => {
                 if let Err(e) = atomic_write(&data.join("settings.toml"), t.as_bytes()) {
-                    tracing::warn!(error = %e, "could not save the new MQTT client id");
+                    tracing::warn!(error = %e, "could not save the new MQTT client id or installation id");
                 }
             }
             Err(e) => tracing::warn!(error = %e, "could not serialise settings"),
