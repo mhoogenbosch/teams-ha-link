@@ -109,6 +109,10 @@ pub struct Settings {
     /// Random per-installation suffix for the MQTT client id (6 hex digits), so two PCs
     /// that end up with the same device id do not kick each other off the broker.
     pub client_id_suffix: String,
+    /// Random id of this installation (16 hex digits), published in the retained info topic
+    /// so two PCs with the same device id notice each other (#19). Separate from the
+    /// client-id suffix, which the broker and its logs see.
+    pub installation_id: String,
     /// Offer "Install for this user" when the app runs from another folder (#38).
     pub install_prompt: bool,
 }
@@ -133,6 +137,7 @@ impl Default for Settings {
             theme: Theme::System,
             language: LanguagePref::System,
             client_id_suffix: String::new(),
+            installation_id: String::new(),
             install_prompt: true,
         }
     }
@@ -303,10 +308,19 @@ impl Settings {
         true
     }
 
-    /// The random per-installation id (the client-id suffix), if valid. Published in the
-    /// retained `info` topic so two PCs with the same device id notice each other (#19).
-    pub fn installation_id(&self) -> Option<&str> {
-        valid_client_suffix(&self.client_id_suffix).then_some(self.client_id_suffix.as_str())
+    /// Makes sure a valid installation id exists. Returns `true` when one was created (the
+    /// caller then saves the settings).
+    pub fn ensure_installation_id(&mut self, rnd: u64) -> bool {
+        if valid_installation_id(&self.installation_id) {
+            return false;
+        }
+        self.installation_id = format!("{rnd:016x}");
+        true
+    }
+
+    /// The random per-installation id, if valid (#19).
+    pub fn installation(&self) -> Option<&str> {
+        valid_installation_id(&self.installation_id).then_some(self.installation_id.as_str())
     }
 
     /// MQTT client id: `teamshalink-<device_id>-<suffix>`.
@@ -415,6 +429,13 @@ impl Settings {
             self.cert_pin.clear();
         }
     }
+}
+
+/// True for a well-formed installation id (16 lowercase hex digits).
+pub fn valid_installation_id(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// True for a well-formed client-id suffix (6 lowercase hex digits).
@@ -582,6 +603,23 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.home_gateway_macs, vec!["aa:bb:cc:dd:ee:ff".to_owned()]);
+    }
+
+    #[test]
+    fn installation_id_is_its_own_random_id() {
+        let mut s = Settings::default();
+        assert_eq!(s.installation(), None);
+        assert!(s.ensure_client_id_suffix(0x1234_5678_9abc));
+        assert!(s.ensure_installation_id(0x0123_4567_89ab_cdef));
+        assert_eq!(s.installation(), Some("0123456789abcdef"));
+        assert_ne!(s.installation(), Some(s.client_id_suffix.as_str()));
+        assert!(!s.ensure_installation_id(5));
+        let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+        assert_eq!(back.installation(), Some("0123456789abcdef"));
+        s.installation_id = "0123456789ABCDEF".into();
+        assert_eq!(s.installation(), None);
+        assert!(s.ensure_installation_id(1));
+        assert_eq!(s.installation(), Some("0000000000000001"));
     }
 
     #[test]
