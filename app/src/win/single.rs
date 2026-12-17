@@ -293,7 +293,13 @@ fn own_integrity_rid() -> Option<u32> {
     got.ok()?;
     // The first field is the pointer to the SID, which lies inside `buf`. Read it by value
     // rather than casting the buffer.
-    let sid = PSID(usize::try_from(buf[0]).ok()? as *mut _);
+    let addr = usize::try_from(buf[0]).ok()?;
+    let start = buf.as_ptr() as usize;
+    debug_assert!(
+        (start..start + size_of_val(&buf)).contains(&addr),
+        "the label SID lies inside the token buffer"
+    );
+    let sid = PSID(addr as *mut _);
     let mut text = PWSTR::null();
     // SAFETY: `sid` points into `buf`, which is still alive; the string is freed below.
     let rid = unsafe { ConvertSidToStringSidW(sid, &raw mut text) }
