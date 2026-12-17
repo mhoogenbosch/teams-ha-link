@@ -14,7 +14,7 @@ This manual takes you through it step by step. You do not need to be a developer
 
 1. [What you need](#1-what-you-need)
 2. [No administrator rights needed](#2-no-administrator-rights-needed)
-3. [Installing](#3-installing)
+3. [Installing](#3-installing) (also [Updating](#updating))
 4. [Preparing Home Assistant](#4-preparing-home-assistant)
 5. [First connection](#5-first-connection)
 6. [Only at home: the home network](#6-only-at-home-the-home-network)
@@ -112,6 +112,19 @@ the installed copy.
 On the first start, the app places a shortcut called "Teams HA Link" in your Start menu.
 Windows needs that for notifications. The app icon appears in the system tray. If you do
 not see it, click the small arrow next to the clock.
+
+### Updating
+
+There is no automatic update yet. To install a new version:
+
+1. Quit the running app: right-click the tray icon and choose **Quit**. Closing the window
+   is not enough, because the app keeps running in the tray, and a new version started
+   next to it only brings the old window to the front.
+2. Download the new exe (see step 1 above) and start it.
+3. On the Status tab, click **Install for this user**. The new version replaces the
+   installed copy, keeps your settings and statistics, and offers to delete the download.
+
+If the installed copy is newer than the one you start, the app asks before it replaces it.
 
 ## 4. Preparing Home Assistant
 
