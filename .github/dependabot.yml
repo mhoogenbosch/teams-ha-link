@@ -13,8 +13,9 @@ updates:
       # unused one. These crates move together, in one PR.
       egui-stack:
         patterns: ["egui*", "eframe", "epaint*", "emath", "ecolor", "wgpu*", "naga"]
-      # windows and windows-core must share a version (tray-icon/winit
-      # still use 0.62; see #27).
+      # windows and windows-core must share a version, and should follow
+      # egui-wgpu, accesskit_windows and wgpu-hal, which still use 0.62
+      # (tray-icon, muda, winit and arboard only use windows-sys); see #27.
       windows-rs:
         patterns: ["windows", "windows-*"]
       cargo-minor-patch:
