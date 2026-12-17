@@ -68,12 +68,10 @@ jobs:
     name: Build ${{ matrix.arch }}
     needs: [verify, deny, audit]
     runs-on: windows-latest
+    # No id-token or attestation rights here: provenance is made by the attest job, from
+    # the uploaded artifact (review L8).
     permissions:
       contents: read
-      # Build provenance (#17).
-      id-token: write
-      attestations: write
-      artifact-metadata: write
     strategy:
       matrix:
         include:
@@ -116,15 +114,36 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/teams-ha-link.exe" "dist/teams-ha-link-${{ matrix.arch }}.exe"
-      - name: Build provenance
-        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
-        with:
-          subject-path: dist/teams-ha-link-${{ matrix.arch }}.exe
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: exe-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
+
+  attest:
+    name: Build provenance
+    needs: build
+    runs-on: ubuntu-latest
+    # The only job that can sign: it works on the downloaded artifacts and runs no build
+    # code (#17, review L8).
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: exe-*
+          path: dist
+          merge-multiple: true
+      - name: Both exes are there
+        run: ls dist/teams-ha-link-x64.exe dist/teams-ha-link-arm64.exe
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/teams-ha-link-x64.exe
+            dist/teams-ha-link-arm64.exe
 
   checksums:
     name: Checksums
@@ -153,7 +172,7 @@ jobs:
 
   publish:
     name: Publish draft release
-    needs: [build, checksums]
+    needs: [build, attest, checksums]
     runs-on: ubuntu-latest
     permissions:
       contents: write
