@@ -291,17 +291,68 @@ const DEPENDABOT_AUTHOR: (&str, &str) = (
     "49699333+dependabot[bot]@users.noreply.github.com",
 );
 
-/// A Dependabot subject that is safe to list: from Dependabot, a "Bump ..." title, short,
-/// and without characters that would turn into HTML or links in the changelog.
+/// A Dependabot subject that is safe to list: from Dependabot, short, and in one of the
+/// exact shapes Dependabot uses (review, #49), so nothing else can end up in the changelog:
+///
+/// - `Bump <crate or action> from <version> to <version>`
+/// - `Bump the <group> group [across <n> directory|directories] with <n> update[s]`
+///
+/// each optionally followed by the squash-merge suffix ` (#<n>)`.
 fn dependabot_subject(name: &str, email: &str, subject: &str) -> Option<String> {
     let s = subject.trim();
-    let ok = (name, email) == DEPENDABOT_AUTHOR
-        && s.starts_with("Bump ")
-        && s.chars().count() <= 200
-        && !s
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '<' | '>' | '[' | ']' | '`'));
+    let ok = (name, email) == DEPENDABOT_AUTHOR && s.chars().count() <= 200 && dependabot_shape(s);
     ok.then(|| s.to_owned())
+}
+
+/// Whether `s` has one of the subject shapes listed at [`dependabot_subject`].
+fn dependabot_shape(s: &str) -> bool {
+    let words: Vec<&str> = s.split(' ').collect();
+    let words = match words.split_last() {
+        Some((last, rest)) if pr_suffix(last) => rest,
+        _ => &words[..],
+    };
+    match words {
+        ["Bump", "the", group, "group", rest @ ..] => {
+            let tail = match rest {
+                ["across", n, "directory" | "directories", tail @ ..] if number(n) => tail,
+                tail => tail,
+            };
+            plain_name(group) && matches!(tail, ["with", n, "update" | "updates"] if number(n))
+        }
+        ["Bump", dep, "from", old, "to", new] => {
+            plain_name(dep) && version_text(old) && version_text(new)
+        }
+        _ => false,
+    }
+}
+
+/// `(#123)`: the pull request number GitHub appends on a squash merge.
+fn pr_suffix(w: &str) -> bool {
+    w.strip_prefix("(#")
+        .and_then(|r| r.strip_suffix(')'))
+        .is_some_and(number)
+}
+
+fn number(w: &str) -> bool {
+    !w.is_empty() && w.len() <= 6 && w.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A crate, action or group name: letters, digits and `-_./@`.
+fn plain_name(w: &str) -> bool {
+    !w.is_empty()
+        && w.len() <= 100
+        && w.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/' | b'@'))
+}
+
+/// A version or git revision: starts with a digit or `v`, then letters, digits and `.-+`.
+fn version_text(w: &str) -> bool {
+    w.len() <= 64
+        && w.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_digit() || b == b'v')
+        && w.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
 }
 
 /// Dependabot PR titles since the previous tag (squash-merged commit subjects).
@@ -625,6 +676,35 @@ summary = "Het tray-icoon knippert niet meer."
         assert!(dependabot_subject(n, e, "Add a feature").is_none());
         assert!(dependabot_subject(n, e, "Bump <img src=x>").is_none());
         assert!(dependabot_subject(n, e, "Bump [x](https://example.com)").is_none());
+    }
+
+    #[test]
+    fn dependabot_subjects_must_have_an_exact_shape() {
+        let (n, e) = DEPENDABOT_AUTHOR;
+        let ok = |s: &str| dependabot_subject(n, e, s).is_some();
+        // The shapes Dependabot uses, with and without the squash-merge suffix.
+        assert!(ok("Bump serde from 1.0.1 to 1.0.2"));
+        assert!(ok("Bump actions/checkout from 4.1.0 to 5.0.0 (#61)"));
+        assert!(ok("Bump github/codeql-action from v3 to v4"));
+        assert!(ok("Bump windows from 0.62.2 to 0.101.0-rc.1 (#7)"));
+        assert!(ok("Bump the egui-stack group with 4 updates (#52)"));
+        assert!(ok("Bump the cargo-minor-patch group with 1 update"));
+        assert!(ok(
+            "Bump the actions-minor-patch group across 1 directory with 3 updates (#9)"
+        ));
+        // Anything else is not listed, even from the real author.
+        assert!(!ok("Bump"));
+        assert!(!ok("Bump serde"));
+        assert!(!ok("Bump serde from 1.0.1 to 1.0.2 and more"));
+        assert!(!ok("Bump serde from 1.0.1 to https://example.com"));
+        assert!(!ok("Bump se*rde from 1.0.1 to 1.0.2"));
+        assert!(!ok("Bump serde from 1.0.1 to 1.0.2 (#abc)"));
+        assert!(!ok("Bump serde from 1.0.1 to 1.0.2  (#5)"));
+        assert!(!ok("Bump the x group with many updates"));
+        assert!(!ok("Bump the x group across 1 folder with 2 updates"));
+        assert!(!ok(
+            "Bump the x group with 2 updates, see https://example.com"
+        ));
     }
 
     fn deny_cfg(entries: &[(&str, &str)]) -> DenyConfig {
