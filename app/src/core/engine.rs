@@ -1453,8 +1453,8 @@ pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
     connection_warnings_for(s, false)
 }
 
-/// The retained topics Remove app data clears: every discovery config, the info topic and
-/// availability (review M2). Nothing when another PC with the same device id was seen: the
+/// The retained topics Remove app data clears: every discovery config, every entity's state
+/// and attributes, the info topic and availability (review M2, #49). Nothing when another PC with the same device id was seen: the
 /// topics are shared with it (#49).
 fn forget_topics(t: &Topics, pc_name: &str, shared_with_peer: bool) -> Vec<String> {
     if shared_with_peer {
@@ -1464,6 +1464,15 @@ fn forget_topics(t: &Topics, pc_name: &str, shared_with_peer: bool) -> Vec<Strin
         .into_iter()
         .map(|(topic, _)| topic)
         .collect();
+    // The retained state and attributes of every entity: without their configs nothing
+    // reads them any more, so they would linger on the broker (review, #49). Clearing a
+    // topic that holds nothing is harmless.
+    for e in discovery::ENTITIES {
+        if e.component != discovery::Component::Notify {
+            v.push(t.state(e.key));
+            v.push(t.attributes(e.key));
+        }
+    }
     v.push(t.info());
     v.push(t.availability());
     v
@@ -1833,7 +1842,26 @@ mod tests {
         let topics = forget_topics(&t, "PC", false);
         assert!(topics.contains(&t.info()));
         assert!(topics.contains(&t.availability()));
-        assert_eq!(topics.len(), discovery::all_configs(&t, "PC").len() + 2);
+        // Every config, and the state and attributes of every entity that has a state.
+        let stateful: Vec<_> = discovery::ENTITIES
+            .iter()
+            .filter(|e| e.component != discovery::Component::Notify)
+            .collect();
+        for e in &stateful {
+            assert!(topics.contains(&t.state(e.key)), "{}", e.key);
+            assert!(topics.contains(&t.attributes(e.key)), "{}", e.key);
+        }
+        assert!(topics.contains(&t.state("meeting_minutes_today")));
+        assert_eq!(
+            topics.len(),
+            discovery::all_configs(&t, "PC").len() + 2 * stateful.len() + 2
+        );
+        // Only our own topics.
+        assert!(
+            topics
+                .iter()
+                .all(|x| x.starts_with(&t.base()) || x.starts_with("homeassistant/"))
+        );
     }
 
     #[test]
