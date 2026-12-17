@@ -294,7 +294,7 @@ const DEPENDABOT_AUTHOR: (&str, &str) = (
 /// A Dependabot subject that is safe to list: from Dependabot, short, and in one of the
 /// exact shapes Dependabot uses (review, #49), so nothing else can end up in the changelog:
 ///
-/// - `Bump <crate or action> from <version> to <version>`
+/// - `Bump <crate or action> from <version> to <version> [in the <group> group [across <n> directory|directories]]`
 /// - `Bump the <group> group [across <n> directory|directories] with <n> update[s]`
 ///
 /// each optionally followed by the squash-merge suffix ` (#<n>)`.
@@ -319,8 +319,25 @@ fn dependabot_shape(s: &str) -> bool {
             };
             plain_name(group) && matches!(tail, ["with", n, "update" | "updates"] if number(n))
         }
-        ["Bump", dep, "from", old, "to", new] => {
-            plain_name(dep) && version_text(old) && version_text(new)
+        ["Bump", dep, "from", old, "to", new, tail @ ..] => {
+            plain_name(dep) && version_text(old) && version_text(new) && group_tail(tail)
+        }
+        _ => false,
+    }
+}
+
+/// What may follow `Bump <name> from <v> to <v>`: nothing, or `in the <group> group`,
+/// optionally followed by `across <n> directory|directories` (review L4).
+fn group_tail(tail: &[&str]) -> bool {
+    match tail {
+        [] => true,
+        ["in", "the", group, "group", rest @ ..] => {
+            let across = match rest {
+                [] => true,
+                ["across", n, "directory" | "directories"] => number(n),
+                _ => false,
+            };
+            plain_name(group) && across
         }
         _ => false,
     }
@@ -689,6 +706,16 @@ summary = "Het tray-icoon knippert niet meer."
         assert!(ok("Bump windows from 0.62.2 to 0.101.0-rc.1 (#7)"));
         assert!(ok("Bump the egui-stack group with 4 updates (#52)"));
         assert!(ok("Bump the cargo-minor-patch group with 1 update"));
+        // A single update inside a group (review L4).
+        assert!(ok(
+            "Bump windows from 0.62.2 to 0.101.0 in the windows-rs group"
+        ));
+        assert!(ok(
+            "Bump windows from 0.62.2 to 0.101.0 in the windows-rs group (#57)"
+        ));
+        assert!(ok(
+            "Bump serde from 1.0.1 to 1.0.2 in the cargo-minor-patch group across 1 directory (#8)"
+        ));
         assert!(ok(
             "Bump the actions-minor-patch group across 1 directory with 3 updates (#9)"
         ));
@@ -705,6 +732,15 @@ summary = "Het tray-icoon knippert niet meer."
         assert!(!ok(
             "Bump the x group with 2 updates, see https://example.com"
         ));
+        assert!(!ok("Bump windows from 0.62.2 to 0.101.0 in the windows-rs"));
+        assert!(!ok(
+            "Bump windows from 0.62.2 to 0.101.0 in the windows-rs group extra"
+        ));
+        assert!(!ok("Bump windows from 0.62.2 to 0.101.0 in the w<b> group"));
+        assert!(!ok(
+            "Bump windows from 0.62.2 to 0.101.0 in the windows-rs group across many directories"
+        ));
+        assert!(!ok("Bump windows from 0.62.2 to 0.101.0 in /app"));
     }
 
     fn deny_cfg(entries: &[(&str, &str)]) -> DenyConfig {
