@@ -204,6 +204,7 @@ fn window(ui: &mut egui::Ui, tab: Tab, u: &UiState, lang: Lang, st: &mut FormSta
                                 autostart: true,
                                 autostart_err: Some("Access is denied. (0x80070005)"),
                                 machine_name: "DESKTOP-EXAMPLE01",
+                                installing: false,
                             };
                             let _ = forms::settings_form(ui, &mut form, u, lang);
                         }

@@ -472,6 +472,7 @@ impl GuiApp {
             autostart: self.autostart,
             autostart_err: self.autostart_err.as_deref(),
             machine_name: &self.machine_name,
+            installing: self.installing.is_some(),
         };
         let out = forms::settings_form(ui, &mut form, u, lang);
         if out.pending {
@@ -567,6 +568,13 @@ impl GuiApp {
                 }
             });
         });
+        // Remove app data cannot run while an install is still moving things (review L1).
+        let blocked = self.installing.is_some()
+            && matches!(c, Confirm::RemoveData | Confirm::RemoveDataLeftovers);
+        if blocked && answer.is_some() {
+            self.confirm = None;
+            return;
+        }
         match answer {
             Some(true) => {
                 self.confirm = None;
