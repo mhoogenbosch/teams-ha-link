@@ -447,7 +447,12 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
 2. Heb je ook een gedownloade kopie bewaard, verwijder die exe dan.
 3. Was de app met de broker verbonden, dan wist hij daar ook zijn blijvende berichten, zodat
    Home Assistant het apparaat "Teams HA Link (pc-naam)" verwijdert. Was hij niet verbonden,
-   verwijder dat apparaat dan zelf bij de MQTT-integratie.
+   verwijder dat apparaat dan zelf bij de MQTT-integratie. Heeft de app gewaarschuwd dat een
+   andere pc hetzelfde apparaat-id gebruikt, dan laat hij die berichten staan en meldt hij
+   het apparaat alleen offline. Dat weet hij alleen door die waarschuwing: zag deze pc de
+   gegevens van de andere pc alleen als bewaard bericht van eerder (nog geen waarschuwing),
+   dan worden de berichten voor dat apparaat-id gewist, net als na een herinstallatie. De
+   andere pc stuurt ze opnieuw zodra hij weer verbinding maakt.
 
 Liever met de hand? Sluit de app af, zet **Starten met Windows** uit, en verwijder de exe,
 de map `%LOCALAPPDATA%\Programs\TeamsHaLink\`, de map `%LOCALAPPDATA%\TeamsHaLink\` en de

@@ -436,7 +436,12 @@ automatically.
 2. If you also kept a downloaded copy, delete that exe.
 3. If the app was connected to the broker, it also clears its retained messages there, so
    Home Assistant removes the device "Teams HA Link (PC name)". If it was not connected,
-   delete that device under the MQTT integration yourself.
+   delete that device under the MQTT integration yourself. If the app has warned that
+   another PC uses the same device id, it leaves those messages in place and only marks the
+   device offline. It can only know that from the warning: if this PC saw the other PC's
+   information only as a stored message from earlier (no warning yet), the messages for
+   that device id are cleared, just as after a reinstall. The other PC sends them again the
+   next time it connects.
 
 Doing it by hand: quit the app, untick **Start with Windows**, delete the exe, the folder
 `%LOCALAPPDATA%\Programs\TeamsHaLink\`, the folder `%LOCALAPPDATA%\TeamsHaLink\` and the
