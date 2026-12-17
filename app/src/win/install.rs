@@ -281,13 +281,19 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
     if is_reparse_point(&dir) {
         return Err("the install folder is a link; not installing".into());
     }
+    // Each part is timed: a slow one shows in the log (#54). Writing a new exe and reading
+    // it back are where a virus scanner usually scans it.
+    let ms = |t: std::time::Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let t = std::time::Instant::now();
     let image = read_exe(current_exe).map_err(|e| format!("read own exe: {e}"))?;
     let hash = sha256(&image);
+    let read_ms = ms(t);
     let target = dir.join(INSTALLED_EXE);
     let tmp = dir.join(format!(
         "{INSTALLED_EXE}.{:08x}.tmp",
         random_u64() & 0xffff_ffff
     ));
+    let t = std::time::Instant::now();
     let written = (|| {
         let mut f = fs::OpenOptions::new()
             .write(true)
@@ -296,6 +302,8 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
         f.write_all(&image)?;
         f.sync_all()
     })();
+    let write_ms = ms(t);
+    let t = std::time::Instant::now();
     let verified = written
         .map_err(|e| format!("write copy: {e}"))
         .and_then(|()| {
@@ -306,15 +314,24 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
                 Err("the copy does not match the running exe".into())
             }
         });
+    let verify_ms = ms(t);
     if let Err(e) = verified {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
+    let t = std::time::Instant::now();
     fs::rename(&tmp, &target).map_err(|e| {
         let _ = fs::remove_file(&tmp);
         format!("replace installed exe: {e}")
     })?;
-    tracing::info!("installed for this user");
+    tracing::info!(
+        bytes = image.len(),
+        read_ms,
+        write_ms,
+        verify_ms,
+        rename_ms = ms(t),
+        "installed for this user"
+    );
     Ok(target)
 }
 

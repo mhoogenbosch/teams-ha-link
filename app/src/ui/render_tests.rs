@@ -126,6 +126,8 @@ struct FormState {
     port_text: String,
     mac_input: String,
     conn_pending: bool,
+    /// Draw the About tab with an install running (#54).
+    installing: bool,
 }
 
 impl FormState {
@@ -149,6 +151,7 @@ impl FormState {
             password_edit: PasswordEdit::default(),
             mac_input: "aa:bb".into(),
             conn_pending: false,
+            installing: false,
         }
     }
 }
@@ -205,10 +208,21 @@ fn window(ui: &mut egui::Ui, tab: Tab, u: &UiState, lang: Lang, st: &mut FormSta
                             let _ = forms::settings_form(ui, &mut form, u, lang);
                         }
                         Tab::About => {
+                            // The longest step text, as it shows during an install (#54).
+                            let step = T::InstallProgress
+                                .get(lang)
+                                .replacen("{}", "3", 1)
+                                .replacen("{}", "4", 1)
+                                .replacen("{}", T::InstallStepShortcut.get(lang), 1);
                             let view = forms::AboutView {
                                 logo: None,
                                 installed: false,
-                                install_err: Some("create folder: Access is denied. (os error 5)"),
+                                install_err: (!st.installing)
+                                    .then_some("create folder: Access is denied. (os error 5)"),
+                                installing: st.installing.then_some(forms::InstallProgressView {
+                                    fraction: 0.5,
+                                    text: &step,
+                                }),
                                 copied: true,
                             };
                             let _ = forms::about_tab(ui, &view, lang);
@@ -226,6 +240,10 @@ struct Rendered {
 }
 
 fn render(screen: Screen, dark: bool, tab: Tab, lang: Lang) -> Rendered {
+    render_with(screen, dark, tab, lang, false)
+}
+
+fn render_with(screen: Screen, dark: bool, tab: Tab, lang: Lang, installing: bool) -> Rendered {
     let ctx = Context::default();
     theme::install(&ctx);
     ctx.set_theme(if dark {
@@ -235,6 +253,7 @@ fn render(screen: Screen, dark: bool, tab: Tab, lang: Lang) -> Rendered {
     });
     let u = busy_state();
     let mut st = FormState::busy();
+    st.installing = installing;
     let mut textures: HashMap<TextureId, egui::ColorImage> = HashMap::new();
     let mut last = None;
     // A few passes: egui sizes some things from the previous pass.
@@ -309,15 +328,24 @@ fn window_fits_at_minimum_and_large_sizes() {
     for screen in screens() {
         for dark in [false, true] {
             for lang in [Lang::En, Lang::Nl] {
-                for tab in [Tab::Status, Tab::Settings, Tab::About] {
-                    let r = render(screen, dark, tab, lang);
-                    let what = format!("{} {tab:?} {lang:?} dark={dark}", screen.name);
+                for (tab, installing) in [
+                    (Tab::Status, false),
+                    (Tab::Settings, false),
+                    (Tab::About, false),
+                    (Tab::About, true),
+                ] {
+                    let r = render_with(screen, dark, tab, lang, installing);
+                    let what = format!(
+                        "{} {tab:?} {lang:?} dark={dark} installing={installing}",
+                        screen.name
+                    );
                     assert_fits(&r, screen, &what);
                     if let Some(dir) = std::env::var_os("TEAMSHALINK_UI_PNG") {
                         let name = format!(
-                            "{}-{:?}-{:?}-{}.png",
+                            "{}-{:?}{}-{:?}-{}.png",
                             screen.name,
                             tab,
+                            if installing { "-installing" } else { "" },
                             lang,
                             if dark { "dark" } else { "light" }
                         )
