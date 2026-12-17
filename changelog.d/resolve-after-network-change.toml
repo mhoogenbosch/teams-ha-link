@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "After a network change, the app looks up the broker name again right away, so the warning about a public network is correct for the new network."
+detail = "Before, the result was only renewed at the next reconnect, so the warning could stay on (or stay away) after you moved between networks."
+
+[nl]
+summary = "Na een netwerkwissel zoekt de app de brokernaam meteen opnieuw op, zodat de waarschuwing over een openbaar netwerk klopt voor het nieuwe netwerk."
+detail = "Eerder werd de uitkomst pas bij de volgende herverbinding vernieuwd, waardoor de waarschuwing na een wissel van netwerk kon blijven staan (of wegblijven)."
