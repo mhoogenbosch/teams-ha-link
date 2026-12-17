@@ -119,7 +119,8 @@ pub enum MqttEvent {
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Looks up `host` in the background and reports its addresses as [`MqttEvent::Resolved`].
-/// A failed or slow lookup reports nothing, so the name heuristic stays in force.
+/// A failed or slow lookup reports no addresses, which drops an earlier "private" result so
+/// the name heuristic is in force again.
 pub fn spawn_resolve(host: &str, port: u16, generation: u64, tx: MqttTx) {
     let host = host
         .trim_start_matches('[')
@@ -127,12 +128,14 @@ pub fn spawn_resolve(host: &str, port: u16, generation: u64, tx: MqttTx) {
         .to_owned();
     tokio::spawn(async move {
         let lookup = tokio::net::lookup_host((host.as_str(), port));
-        if let Ok(Ok(addrs)) = tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
-            let mut ips: Vec<std::net::IpAddr> = addrs.map(|a| a.ip()).collect();
-            ips.sort_unstable();
-            ips.dedup();
-            let _ = emit(&tx, generation, MqttEvent::Resolved(ips)).await;
-        }
+        let mut ips: Vec<std::net::IpAddr> =
+            match tokio::time::timeout(RESOLVE_TIMEOUT, lookup).await {
+                Ok(Ok(addrs)) => addrs.map(|a| a.ip()).collect(),
+                _ => Vec::new(),
+            };
+        ips.sort_unstable();
+        ips.dedup();
+        let _ = emit(&tx, generation, MqttEvent::Resolved(ips)).await;
     });
 }
 
