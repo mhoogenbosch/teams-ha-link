@@ -978,13 +978,26 @@ impl<P: Platform> Engine<P> {
         };
         if conn.connected {
             if forget {
+                // Another PC with the same device id shares these topics: clearing them would
+                // remove its device from Home Assistant too (review, #49).
+                let peer = self
+                    .shared
+                    .snapshot()
+                    .warnings
+                    .contains(&Warning::DuplicateDeviceId);
                 // Empty retained payloads delete the retained messages on the broker.
-                for topic in forget_topics(&conn.topics, &self.cfg.machine_name) {
+                for topic in forget_topics(&conn.topics, &self.cfg.machine_name, peer) {
                     if let Err(e) = conn.client.publish(&topic, b"", true) {
                         tracing::warn!(error = %e, "could not clear a retained topic");
                     }
                 }
-                tracing::info!("cleared the retained info topic and discovery configs");
+                if peer {
+                    tracing::warn!(
+                        "another PC uses this device id: its retained topics on the broker are left alone"
+                    );
+                } else {
+                    tracing::info!("cleared the retained info topic and discovery configs");
+                }
             } else {
                 let _ = conn
                     .client
@@ -1437,8 +1450,12 @@ pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
 }
 
 /// The retained topics Remove app data clears: every discovery config, the info topic and
-/// availability (review M2).
-fn forget_topics(t: &Topics, pc_name: &str) -> Vec<String> {
+/// availability (review M2). Nothing when another PC with the same device id was seen: the
+/// topics are shared with it (#49).
+fn forget_topics(t: &Topics, pc_name: &str, shared_with_peer: bool) -> Vec<String> {
+    if shared_with_peer {
+        return Vec::new();
+    }
     let mut v: Vec<String> = discovery::all_configs(t, pc_name)
         .into_iter()
         .map(|(topic, _)| topic)
@@ -1809,10 +1826,18 @@ mod tests {
     fn remove_app_data_clears_configs_info_and_availability() {
         let e = engine();
         let t = e.topics();
-        let topics = forget_topics(&t, "PC");
+        let topics = forget_topics(&t, "PC", false);
         assert!(topics.contains(&t.info()));
         assert!(topics.contains(&t.availability()));
         assert_eq!(topics.len(), discovery::all_configs(&t, "PC").len() + 2);
+    }
+
+    #[test]
+    fn remove_app_data_leaves_topics_shared_with_another_pc() {
+        let e = engine();
+        let t = e.topics();
+        // Another PC with the same device id was seen: its device must stay in HA.
+        assert_eq!(forget_topics(&t, "PC", true), Vec::<String>::new());
     }
 
     #[test]
