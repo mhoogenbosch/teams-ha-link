@@ -4,7 +4,9 @@
 //!
 //! The mutex alone can be squatted: any process in the same session can create it first
 //! (#16). So a second launch only gives way when the running instance really answers. When
-//! nothing answers, the app logs a warning and starts anyway. A process of the same user
+//! nothing answers, the app logs a warning and starts anyway. One gap stays for
+//! compatibility with v0.1.0, which has no `ShowAck`: a show event without an answer event
+//! still counts as a running instance (to be removed, #47). A process of the same user
 //! can still fake the answer too; that is inside the trust boundary (it could just as well
 //! end or debug the app), see `SECURITY.md`.
 
@@ -156,6 +158,8 @@ fn ask_owner() -> Owner {
     };
     let owner = match open_event(ACK_NAME, SYNCHRONIZATION_SYNCHRONIZE, Instant::now()) {
         // An older version without `ShowAck` owns the mutex and the show event.
+        // TODO(#47): drop this v0.1.0 path in v0.1.2. Until then a process that creates the
+        // mutex and the show event, but not `ShowAck`, can still make a launch give way.
         None => {
             // SAFETY: signals the opened event.
             unsafe {
