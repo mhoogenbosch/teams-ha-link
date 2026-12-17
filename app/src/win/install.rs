@@ -44,7 +44,41 @@ pub fn target() -> Option<PathBuf> {
 
 /// True when `exe` is the installed copy.
 pub fn is_installed(exe: &Path) -> bool {
-    target().is_some_and(|t| same_path(&t, exe))
+    target().is_some_and(|t| same_file(&t, exe))
+}
+
+/// Whether two paths name the same file. By file identity (volume serial number and file
+/// index) when both can be opened, so a short 8.3 name, a `\\?\` prefix or a hard link is
+/// recognised; otherwise by text (review, #49).
+pub fn same_file(a: &Path, b: &Path) -> bool {
+    match (file_id(a), file_id(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => same_path(a, b),
+    }
+}
+
+/// The identity of a file: its volume serial number and file index.
+fn file_id(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle,
+    };
+    // No access rights: enough to read metadata, and it never blocks other programs.
+    let f = fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: a valid handle owned by `f` and a writable information struct.
+    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &raw mut info) }.ok()?;
+    Some((
+        info.dwVolumeSerialNumber,
+        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    ))
 }
 
 fn read_exe(path: &Path) -> Result<Vec<u8>, String> {
@@ -367,7 +401,7 @@ enum DeleteFailure {
 /// checks afterwards that the name is really gone; every failure is returned, never
 /// swallowed.
 pub fn delete_download(path: &Path, current_exe: &Path) -> Result<DownloadDeletion, String> {
-    if is_installed(path) || same_path(path, current_exe) {
+    if is_installed(path) || same_file(path, current_exe) {
         return Err("that is the installed copy".into());
     }
     let ours = read_exe(current_exe)?;
@@ -521,7 +555,7 @@ pub fn remove_installed_copy(current_exe: &Path) -> Removal {
         return Removal::Done;
     }
     let mut result = Removal::Done;
-    if same_path(&target, current_exe) {
+    if same_file(&target, current_exe) {
         let away = std::env::temp_dir().join(format!(
             "teams-ha-link-removed-{:08x}.exe",
             random_u64() & 0xffff_ffff
@@ -551,4 +585,36 @@ pub fn remove_installed_copy(current_exe: &Path) -> Removal {
     }
     let _ = fs::remove_dir(&dir);
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_file_goes_by_identity_not_text() {
+        let dir = std::env::temp_dir().join(format!("thl-same-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.exe");
+        let b = dir.join("b.exe");
+        let link = dir.join("link.exe");
+        fs::write(&a, b"a").unwrap();
+        fs::write(&b, b"b").unwrap();
+        fs::hard_link(&a, &link).unwrap();
+        // Another spelling of the same file.
+        let upper = PathBuf::from(a.to_string_lossy().to_uppercase());
+        let verbatim = PathBuf::from(format!(r"\\?\{}", a.display()));
+        assert!(same_file(&a, &upper));
+        assert!(same_file(&a, &verbatim));
+        // A hard link is the same file under another name; text comparison misses it.
+        assert!(!same_path(&a, &link));
+        assert!(same_file(&a, &link));
+        // A different file is not, and a missing one falls back to text.
+        assert!(!same_file(&a, &b));
+        let missing = dir.join("missing.exe");
+        assert!(same_file(&missing, &dir.join("MISSING.exe")));
+        assert!(!same_file(&missing, &a));
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
