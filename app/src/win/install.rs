@@ -19,12 +19,15 @@ use std::path::{Path, PathBuf};
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version,
-    download_retry_outcome, install_dir, installed_exe, is_leftover_name, is_running,
-    posix_delete_unsupported, removed_name, same_path, select_leftovers, transient_delete_error,
-    version_block_ok,
+    download_retry_outcome, handover_process_plausible, install_dir, installed_exe,
+    is_leftover_name, is_running, posix_delete_unsupported, removed_name, same_path,
+    select_leftovers, transient_delete_error, version_block_ok,
 };
-use windows::Win32::Foundation::CloseHandle;
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::System::Threading::{
+    GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, WaitForSingleObject,
+};
 
 use super::paths;
 
@@ -290,16 +293,54 @@ pub fn relaunch(installed: &Path, from: &Path) -> Result<(), String> {
 }
 
 /// Waits (bounded) until the process that installed us has exited, so the single-instance
-/// check sees it gone.
+/// check sees it gone. A PID can be reused once its process has exited, so a process that
+/// was created after us is not waited for (review, #49).
 pub fn wait_for_handover(pid: u32) {
-    // SAFETY: opens a process handle with SYNCHRONIZE only, waits on it with a timeout and
-    // closes it.
+    // SAFETY: opens a process handle with SYNCHRONIZE and limited query rights only, reads
+    // its times, waits on it with a timeout and closes it.
     unsafe {
-        if let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+        let Ok(h) = OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            pid,
+        ) else {
+            return;
+        };
+        let plausible = match (creation_time(h), creation_time(GetCurrentProcess())) {
+            (Some(its), Some(ours)) => handover_process_plausible(its, ours),
+            // Cannot tell: the wait is bounded, so waiting is the safe side.
+            _ => true,
+        };
+        if plausible {
             let _ = WaitForSingleObject(h, HANDOVER_WAIT_MS);
-            let _ = CloseHandle(h);
+        } else {
+            tracing::info!("the handover PID belongs to a newer process; not waiting");
         }
+        let _ = CloseHandle(h);
     }
+}
+
+/// A process's creation time as a FILETIME value.
+fn creation_time(process: HANDLE) -> Option<u64> {
+    let (mut created, mut exited, mut kernel, mut user) = (
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+        FILETIME::default(),
+    );
+    // SAFETY: a process handle with query rights (or the current-process pseudo handle)
+    // and four writable FILETIMEs.
+    unsafe {
+        GetProcessTimes(
+            process,
+            &raw mut created,
+            &raw mut exited,
+            &raw mut kernel,
+            &raw mut user,
+        )
+    }
+    .ok()?;
+    Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
 }
 
 /// How often, and how far apart, deleting the download is tried while the file is in use
@@ -359,7 +400,6 @@ pub fn delete_download(path: &Path, current_exe: &Path) -> Result<DownloadDeleti
 fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), DeleteFailure> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
-    use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
         FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
