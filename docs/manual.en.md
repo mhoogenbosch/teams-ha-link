@@ -123,6 +123,8 @@ There is no automatic update yet. To install a new version:
 2. Download the new exe (see step 1 above) and start it.
 3. On the Status tab, click **Install for this user**. The new version replaces the
    installed copy, keeps your settings and statistics, and offers to delete the download.
+   If you chose **Don't ask again** earlier, the Status tab no longer shows this; the
+   **Install for this user** button is then on the About tab.
 
 If the installed copy is newer than the one you start, the app asks before it replaces it.
 

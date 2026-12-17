@@ -127,7 +127,9 @@ Automatisch bijwerken kan nog niet. Zo installeer je een nieuwe versie:
 2. Download de nieuwe exe (zie stap 1 hierboven) en start hem.
 3. Klik op het tabblad Status op **Installeren voor deze gebruiker**. De nieuwe versie
    vervangt de geïnstalleerde kopie, houdt je instellingen en statistieken, en biedt aan de
-   download te verwijderen.
+   download te verwijderen. Koos je eerder **Niet meer vragen**, dan staat dit niet meer op
+   het tabblad Status; de knop **Installeren voor deze gebruiker** staat dan op het tabblad
+   Over.
 
 Is de geïnstalleerde kopie nieuwer dan de kopie die je start, dan vraagt de app eerst of je
 hem wilt vervangen.
