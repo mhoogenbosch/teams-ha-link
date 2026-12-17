@@ -243,6 +243,14 @@ pub fn transient_delete_error(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32 | 33))
 }
 
+/// Whether the process found under the handover PID can be the copy that started us: it
+/// must have been created before us. A later process got the PID after the installer had
+/// already exited, so there is nothing to wait for (review, #49). Times are Windows
+/// FILETIME values (100 ns since 1601).
+pub fn handover_process_plausible(its_creation: u64, our_creation: u64) -> bool {
+    its_creation <= our_creation
+}
+
 /// How deleting the download ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadDeletion {
@@ -321,6 +329,15 @@ mod tests {
         assert!(transient_delete_error(Some(33)));
         assert!(!transient_delete_error(Some(2)));
         assert!(!transient_delete_error(None));
+    }
+
+    #[test]
+    fn a_reused_handover_pid_is_not_waited_for() {
+        // The installer started before us: wait for it.
+        assert!(handover_process_plausible(100, 200));
+        assert!(handover_process_plausible(200, 200));
+        // Created after us: the PID was reused by another process.
+        assert!(!handover_process_plausible(201, 200));
     }
 
     #[test]
