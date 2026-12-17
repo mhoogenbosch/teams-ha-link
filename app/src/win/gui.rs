@@ -156,7 +156,7 @@ impl GuiApp {
         });
         // Just installed: offer to remove older copies placed in the install folder (#44).
         let leftovers = if installed_from.is_some() {
-            install::find_leftovers(&init.exe)
+            install::find_leftovers(&init.exe, Version::parse(APP_VERSION))
         } else {
             Vec::new()
         };
@@ -555,7 +555,8 @@ impl GuiApp {
                     }
                     Confirm::RemoveData => {
                         // Older copies in the install folder get their own question (#44).
-                        let found = install::find_leftovers(&self.exe);
+                        // Removing the app: every copy, whatever its version.
+                        let found = install::find_leftovers(&self.exe, None);
                         if found.is_empty() {
                             self.remove_app_data();
                         }
@@ -565,7 +566,7 @@ impl GuiApp {
                     }
                     Confirm::RemoveDataLeftovers => {
                         let found = std::mem::take(&mut self.leftovers);
-                        let _ = install::remove_leftovers(&found, &self.exe);
+                        let _ = install::remove_leftovers(&found, &self.exe, None);
                         self.remove_app_data();
                     }
                     Confirm::ReplaceInstalled => self.install_now(true),
@@ -686,7 +687,8 @@ impl GuiApp {
             ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, T::Remove.get(lang)).clicked() {
                     let found = std::mem::take(&mut self.leftovers);
-                    self.leftovers_failed = install::remove_leftovers(&found, &self.exe);
+                    self.leftovers_failed =
+                        install::remove_leftovers(&found, &self.exe, Version::parse(APP_VERSION));
                 }
                 if theme::secondary_button(ui, T::Keep.get(lang)).clicked() {
                     self.leftovers.clear();
