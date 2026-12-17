@@ -4,6 +4,36 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.1.1 — 2026-12-17
+
+**In het kort:** Installeren voor deze gebruiker, een onthouden brokercertificaat en een verharde release-build, plus verbeteringen uit een onafhankelijke beveiligingsreview.
+
+### ⚠️ Let op
+
+- Om bij te werken sluit je eerst de draaiende app af via het pictogram in het systeemvak, start je de nieuwe exe en klik je op Installeren voor deze gebruiker. Een nieuwe versie die je start terwijl de oude nog draait, haalt alleen het oude venster naar voren. De handleiding heeft een nieuw onderdeel Bijwerken met deze stappen, en zegt waar de installatieknop staat na Niet meer vragen: op het tabblad Over.
+
+### ✨ Nieuw
+
+- De app kan zichzelf nu installeren voor de huidige gebruiker, zonder beheerdersrechten. Installeren voor deze gebruiker kopieert de gecontroleerde app naar %LOCALAPPDATA%\Programs\TeamsHaLink, verplaatst de snelkoppeling en de autostart daarheen en biedt aan de download te verwijderen. App-gegevens verwijderen ruimt nu ook de geïnstalleerde kopie op, en een autostart die naar een verdwenen bestand wijst, is te herstellen.
+
+### 👍 Verbeterd
+
+- De app waarschuwt nu als een andere pc hetzelfde apparaat-id gebruikt. Elke installatie zet een willekeurig id in zijn info-topic en merkt het als daar na zijn eigen id een ander id verschijnt; een restant van opnieuw installeren op dezelfde pc telt niet. App-gegevens verwijderen wist nu ook het info-topic en de discovery-configuraties op de broker, zodat Home Assistant het apparaat verwijdert.
+- Na het installeren, en bij App-gegevens verwijderen, biedt de app aan oudere kopieën van zichzelf uit de installatiemap te verwijderen. Alleen teams-ha-link*.exe-bestanden waarvan de versie-informatie Teams HA Link zegt en die niet draaien, staan in de lijst; andere bestanden blijven altijd staan.
+- De automatische lay-outcontrole tekent nu het echte instellingenformulier en het tabblad Over, in plaats van een kopie. Elke kaart, de optionele verbindingsregels en de langste opslagmelding worden gecontroleerd bij het kleinste venster, zodat een lay-outwijziging die tekst buiten het venster duwt vóór een release opvalt.
+- Zonder TLS toont de app nu één waarschuwing in plaats van maximaal drie, met de ernstigste reden bovenaan. Een brokernaam die alleen naar privéadressen verwijst, zoals een lokale naam voor je thuisserver, telt niet meer als een broker op internet.
+
+### 🐛 Opgelost
+
+- Na een netwerkwissel verbindt de app meteen opnieuw, ook als hij na herhaalde verbrekingen minutenlang aan het wachten was. Tijdelijke bestanden van een onderbroken opslag ruimt de app nu bij het starten op. Een dag van 25 uur aan het eind van de zomertijd wordt bij het laden van de statistieken niet meer ingekort tot 24 uur.
+- De status van de Teams-microfoon knippert niet meer als Teams traag antwoordt, en begint een nieuw gesprek niet meer met de waarde van het vorige. Bij een traag antwoord blijft de laatst bekende status tot 30 seconden staan. Een antwoord dat pas na het einde van een gesprek binnenkomt, wordt weggegooid.
+
+### 🔒 Beveiliging
+
+- Downloads van een release hebben nu een ondertekende herkomstverklaring, zodat je kunt controleren dat een exe door de release-workflow van deze repository is gebouwd. Controleer een download met gh attestation verify <bestand> -R mhoogenbosch/teams-ha-link. De exe bevat geen bouwtijdstempel en geen mapnamen van de bouwmachine meer, waardoor een nieuwe build van dezelfde broncode dichter bij hetzelfde bestand komt; een ander runner-image of een andere versie van MSVC of de Windows SDK kan het nog veranderen.
+- Een ander programma dat de vergrendeling voor één exemplaar vasthoudt, kan het starten van de app nu in de meeste gevallen niet meer blokkeren. Een tweede start wijkt nu alleen als de draaiende app antwoordt; anders start de app gewoon en schrijft hij een waarschuwing in het logboek. Voor de compatibiliteit met v0.1.0 telt één geval nog als draaiende app; dat geval verdwijnt in een latere versie.
+- Met Zelfondertekend certificaat toestaan onthoudt de app nu het certificaat van de broker en weigert hij een ander certificaat tot je dat vertrouwt. Bij Instellingen staat de SHA-256-vingerafdruk, zodat je die één keer kunt controleren; een certificaat dat de gewone CA-controle doorstaat, onthoudt de app ook, zodat een zelfondertekend certificaat dat later opduikt wordt geweigerd. Een gewijzigd certificaat meldt de app op het tabblad Status, met een knop bij Instellingen om het te vertrouwen.
+
 ## v0.1.0 — 2026-12-16
 
 **In het kort:** Eerste versie: je Microsoft Teams-status in Home Assistant, via een kleine app in het systeemvak die geen beheerdersrechten nodig heeft.
