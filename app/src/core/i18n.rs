@@ -178,6 +178,12 @@ strings! {
     InstallButton => "Install for this user", "Installeren voor deze gebruiker";
     InstallDontAsk => "Don't ask again", "Niet meer vragen";
     InstallFailed => "Installing did not work: {}", "Installeren is niet gelukt: {}";
+    InstallProgress => "Installing, step {} of {}: {}", "Installeren, stap {} van {}: {}";
+    InstallStepCopy => "copying the app to the install folder", "de app naar de installatiemap kopiëren";
+    InstallStepStart => "starting the installed copy", "de geïnstalleerde kopie starten";
+    InstallStepShortcut => "updating the Start-menu shortcut", "de snelkoppeling in het Startmenu bijwerken";
+    InstallStepAutostart => "updating Start with Windows", "Starten met Windows bijwerken";
+    InstallDone => "Installed. This copy closes now and the installed copy takes over.", "Geïnstalleerd. Deze kopie sluit nu en de geïnstalleerde kopie neemt het over.";
     DeleteDownloadOffer => "The app is installed. Delete the downloaded copy at {}?", "De app is geïnstalleerd. De gedownloade kopie in {} verwijderen?";
     DeleteDownload => "Delete download", "Download verwijderen";
     KeepDownload => "Keep it", "Bewaren";

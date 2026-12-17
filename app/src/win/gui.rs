@@ -11,7 +11,8 @@ use teams_ha_link::core::engine::{EngineCmd, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T};
 use teams_ha_link::core::install::{
-    DownloadDeletion, RunRepair, Version, confirm_replace, run_repair,
+    DownloadDeletion, InstallEvent, InstallStep, RunRepair, Version, confirm_replace,
+    install_progress, install_steps, run_repair,
 };
 use teams_ha_link::core::settings::{Settings, Theme, to_hex};
 use teams_ha_link::core::{APP_VERSION, arch_name};
@@ -97,6 +98,10 @@ pub struct GuiApp {
     /// Deleting the download failed; the offer stays so it can be tried again.
     download_err: Option<String>,
     install_err: Option<String>,
+    /// An install running on its worker thread (#54).
+    installing: Option<Installing>,
+    /// For the install worker to wake the window when a step starts.
+    ctx: egui::Context,
     /// Question text for [`Confirm::ReplaceInstalled`] and [`Confirm::RemoveDataLeftovers`].
     replace_text: String,
     /// Older copies in the install folder, offered for removal after installing (#44).
@@ -105,6 +110,13 @@ pub struct GuiApp {
     leftovers_failed: Vec<PathBuf>,
     /// The "Start with Windows" entry points to a missing or another copy (#38).
     run_repair: RunRepair,
+}
+
+/// A running "Install for this user" (#54).
+struct Installing {
+    rx: Receiver<InstallEvent>,
+    steps: Vec<InstallStep>,
+    current: InstallStep,
 }
 
 pub struct GuiInit {
@@ -204,6 +216,8 @@ impl GuiApp {
             is_installed,
             download_err: None,
             install_err: None,
+            installing: None,
+            ctx: cc.egui_ctx.clone(),
             replace_text: String::new(),
             leftovers,
             leftovers_failed: Vec::new(),
@@ -494,10 +508,17 @@ impl GuiApp {
     }
 
     fn about_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+        let progress = self.install_progress_text(lang);
         let view = forms::AboutView {
             logo: self.logo.as_ref(),
             installed: self.is_installed,
             install_err: self.install_err.as_deref(),
+            installing: progress
+                .as_ref()
+                .map(|(fraction, text)| forms::InstallProgressView {
+                    fraction: *fraction,
+                    text,
+                }),
             copied: self
                 .copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3)),
@@ -601,32 +622,69 @@ impl GuiApp {
             self.confirm = Some(Confirm::ReplaceInstalled);
             return;
         }
-        let installed = match install::install(&self.exe) {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::warn!(error = %e, "install for this user failed");
-                self.install_err = Some(e);
-                return;
-            }
-        };
-        // Start the installed copy first (it waits until we have exited); the shortcut and
-        // the Run entry move only once it runs, so a failed start leaves them as they were
-        // (review L2).
-        let autostart_on = self.autostart || autostart::entry_exe().is_some();
-        if let Err(e) = install::relaunch(&installed, &self.exe) {
-            tracing::warn!(error = %e, "could not start the installed copy");
-            self.install_err = Some(e);
+        if self.installing.is_some() {
             return;
         }
-        if let Err(e) = shortcut::ensure(&installed) {
-            tracing::warn!(error = %e, "could not point the Start-menu shortcut to the installed copy");
+        // Autostart was on (for this or another copy): it then starts the installed copy.
+        let autostart_on = self.autostart || autostart::entry_exe().is_some();
+        let steps = install_steps(autostart_on);
+        self.install_err = None;
+        self.installing = Some(Installing {
+            rx: spawn_install(self.exe.clone(), autostart_on, self.ctx.clone()),
+            steps,
+            current: InstallStep::Copy,
+        });
+    }
+
+    /// Takes the install worker's news (#54): the next step, a failure (shown, and the
+    /// buttons come back), or done, after which this copy quits for the installed one.
+    fn poll_install(&mut self) {
+        let Some(job) = self.installing.as_mut() else {
+            return;
+        };
+        let mut done = false;
+        loop {
+            match job.rx.try_recv() {
+                Ok(InstallEvent::Step(step)) => {
+                    job.current = step;
+                    done = step == InstallStep::Done;
+                }
+                Ok(InstallEvent::Failed(e)) => {
+                    self.install_err = Some(e);
+                    self.installing = None;
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    if !done {
+                        self.install_err = Some("the install stopped unexpectedly".into());
+                        self.installing = None;
+                        return;
+                    }
+                    break;
+                }
+            }
         }
-        // Autostart was on (for this or another copy): it now starts the installed copy.
-        if autostart_on && let Err(e) = autostart::set(&installed, true) {
-            tracing::warn!(error = %e, "could not point autostart to the installed copy");
+        if done {
+            self.flush_pending();
+            self.quit(true);
         }
-        self.flush_pending();
-        self.quit(true);
+    }
+
+    /// The progress of a running install, for the Status and About tabs.
+    fn install_progress_text(&self, lang: Lang) -> Option<(f32, String)> {
+        let job = self.installing.as_ref()?;
+        let (n, total, fraction) = install_progress(&job.steps, job.current);
+        let text = if job.current == InstallStep::Done {
+            T::InstallDone.get(lang).to_owned()
+        } else {
+            T::InstallProgress
+                .get(lang)
+                .replacen("{}", &n.to_string(), 1)
+                .replacen("{}", &total.to_string(), 1)
+                .replacen("{}", job.current.label().get(lang), 1)
+        };
+        Some((fraction, text))
     }
 
     /// Offers on the Status tab (#38): install for this user, delete the download that
@@ -734,16 +792,26 @@ impl GuiApp {
                 Callout::Info,
                 &T::InstallOffer.get(lang).replace("{}", &dir),
             );
-            ui.horizontal_wrapped(|ui| {
-                if theme::primary_button(ui, T::InstallButton.get(lang)).clicked() {
-                    self.install_now(false);
-                }
-                if theme::secondary_button(ui, T::InstallDontAsk.get(lang)).clicked() {
-                    self.settings.install_prompt = false;
-                    self.draft.install_prompt = false;
-                    self.write_settings();
-                }
-            });
+            if let Some((fraction, text)) = self.install_progress_text(lang) {
+                forms::install_progress(
+                    ui,
+                    &forms::InstallProgressView {
+                        fraction,
+                        text: &text,
+                    },
+                );
+            } else {
+                ui.horizontal_wrapped(|ui| {
+                    if theme::primary_button(ui, T::InstallButton.get(lang)).clicked() {
+                        self.install_now(false);
+                    }
+                    if theme::secondary_button(ui, T::InstallDontAsk.get(lang)).clicked() {
+                        self.settings.install_prompt = false;
+                        self.draft.install_prompt = false;
+                        self.write_settings();
+                    }
+                });
+            }
             shown = true;
         }
         if let Some(e) = &self.install_err {
@@ -830,6 +898,89 @@ fn windows_version() -> String {
     )
 }
 
+/// Runs "Install for this user" on its own thread so the window keeps drawing (#54). Each
+/// step is reported before it starts and logged with its duration, so a slow step shows in
+/// the log. Copying and starting the installed copy must work; the shortcut and autostart
+/// are best effort, as before.
+fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiver<InstallEvent> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("install".into())
+        .spawn(move || {
+            // SAFETY: initialises COM for this thread only (the shortcut uses IShellLink),
+            // apartment-threaded like the window thread.
+            let _ = unsafe {
+                windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+                )
+            };
+            let send = |ev: InstallEvent| {
+                let _ = tx.send(ev);
+                ctx.request_repaint();
+            };
+            let all = Instant::now();
+            let timed = |step: InstallStep, started: Instant| {
+                tracing::info!(
+                    step = ?step,
+                    ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                    "install step finished"
+                );
+            };
+
+            send(InstallEvent::Step(InstallStep::Copy));
+            let t = Instant::now();
+            let installed = match install::install(&exe) {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::warn!(error = %e, "install for this user failed");
+                    send(InstallEvent::Failed(e));
+                    return;
+                }
+            };
+            timed(InstallStep::Copy, t);
+
+            // Start the installed copy first (it waits until we have exited); the shortcut
+            // and the Run entry move only once it runs, so a failed start leaves them as
+            // they were (review L2).
+            send(InstallEvent::Step(InstallStep::Start));
+            let t = Instant::now();
+            if let Err(e) = install::relaunch(&installed, &exe) {
+                tracing::warn!(error = %e, "could not start the installed copy");
+                send(InstallEvent::Failed(e));
+                return;
+            }
+            timed(InstallStep::Start, t);
+
+            send(InstallEvent::Step(InstallStep::Shortcut));
+            let t = Instant::now();
+            if let Err(e) = shortcut::ensure(&installed) {
+                tracing::warn!(error = %e, "could not point the Start-menu shortcut to the installed copy");
+            }
+            timed(InstallStep::Shortcut, t);
+
+            if autostart_on {
+                send(InstallEvent::Step(InstallStep::Autostart));
+                let t = Instant::now();
+                if let Err(e) = autostart::set(&installed, true) {
+                    tracing::warn!(error = %e, "could not point autostart to the installed copy");
+                }
+                timed(InstallStep::Autostart, t);
+            }
+            tracing::info!(
+                ms = u64::try_from(all.elapsed().as_millis()).unwrap_or(u64::MAX),
+                "install for this user finished"
+            );
+            send(InstallEvent::Step(InstallStep::Done));
+        });
+    if let Err(e) = spawned {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = tx.send(InstallEvent::Failed(format!("start the install: {e}")));
+        return rx;
+    }
+    rx
+}
+
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if self.first_frame {
@@ -858,6 +1009,7 @@ impl eframe::App for GuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.commit_pending();
         }
+        self.poll_install();
         // A fingerprint learned on first use goes into the settings and the draft before an
         // auto-save, so that save cannot apply a draft without it (review L6).
         let u = self.shared.snapshot();

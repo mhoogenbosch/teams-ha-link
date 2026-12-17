@@ -546,8 +546,30 @@ pub struct AboutView<'a> {
     /// This copy is the installed one (no install button).
     pub installed: bool,
     pub install_err: Option<&'a str>,
+    /// An install is running (#54): its progress replaces the install button.
+    pub installing: Option<InstallProgressView<'a>>,
     /// "Copied" confirmation after Copy diagnostics.
     pub copied: bool,
+}
+
+/// A running install, as shown in the window (#54).
+#[derive(Clone, Copy, Debug)]
+pub struct InstallProgressView<'a> {
+    /// Part done, 0.0 to 1.0.
+    pub fraction: f32,
+    /// The current step, already in the right language.
+    pub text: &'a str,
+}
+
+/// The install progress: a bar with the current step under it. No buttons; the install
+/// cannot be cancelled halfway.
+pub fn install_progress(ui: &mut egui::Ui, v: &InstallProgressView<'_>) {
+    ui.add(
+        egui::ProgressBar::new(v.fraction.clamp(0.0, 1.0))
+            .desired_width(ui.available_width())
+            .animate(v.fraction < 1.0),
+    );
+    ui.add(egui::Label::new(v.text).wrap());
 }
 
 /// A button clicked on the About tab.
@@ -603,10 +625,17 @@ pub fn about_tab(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<Abo
                     action = Some(a);
                 }
             }
-            if !v.installed && theme::secondary_button(ui, T::InstallButton.get(lang)).clicked() {
+            if !v.installed
+                && v.installing.is_none()
+                && theme::secondary_button(ui, T::InstallButton.get(lang)).clicked()
+            {
                 action = Some(AboutAction::Install);
             }
         });
+        if let Some(progress) = &v.installing {
+            ui.add_space(UNIT / 2.0);
+            install_progress(ui, progress);
+        }
         if let Some(e) = v.install_err {
             theme::callout(
                 ui,

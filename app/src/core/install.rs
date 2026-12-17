@@ -262,6 +262,64 @@ pub fn handover_process_plausible(its_creation: u64, our_creation: u64) -> bool 
     its_creation <= our_creation
 }
 
+/// One step of "Install for this user" (#54), in the order they run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InstallStep {
+    /// Copy our image to the install folder, write it to disk and read it back.
+    Copy,
+    /// Start the installed copy (it waits until this copy has exited).
+    Start,
+    /// Point the Start-menu shortcut to the installed copy.
+    Shortcut,
+    /// Point "Start with Windows" to the installed copy (only when it was on).
+    Autostart,
+    /// Everything ran; this copy quits.
+    Done,
+}
+
+impl InstallStep {
+    /// The text shown for this step.
+    pub fn label(self) -> super::i18n::T {
+        use super::i18n::T;
+        match self {
+            Self::Copy => T::InstallStepCopy,
+            Self::Start => T::InstallStepStart,
+            Self::Shortcut => T::InstallStepShortcut,
+            Self::Autostart => T::InstallStepAutostart,
+            Self::Done => T::InstallDone,
+        }
+    }
+}
+
+/// What the install worker reports to the window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallEvent {
+    /// This step starts now ([`InstallStep::Done`]: everything ran).
+    Step(InstallStep),
+    /// The install stopped; the message is shown.
+    Failed(String),
+}
+
+/// The steps that run, in order (without [`InstallStep::Done`]).
+pub fn install_steps(autostart_on: bool) -> Vec<InstallStep> {
+    let mut v = vec![InstallStep::Copy, InstallStep::Start, InstallStep::Shortcut];
+    if autostart_on {
+        v.push(InstallStep::Autostart);
+    }
+    v
+}
+
+/// For the progress bar: the 1-based number of `current`, the number of steps, and the
+/// part already done when `current` starts. [`InstallStep::Done`] (or a step not in the
+/// list) counts as all done.
+pub fn install_progress(steps: &[InstallStep], current: InstallStep) -> (usize, usize, f32) {
+    let total = steps.len();
+    match steps.iter().position(|s| *s == current) {
+        Some(i) if total > 0 => (i + 1, total, i as f32 / total as f32),
+        _ => (total, total, 1.0),
+    }
+}
+
 /// How deleting the download ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DownloadDeletion {
@@ -340,6 +398,32 @@ mod tests {
         assert!(transient_delete_error(Some(33)));
         assert!(!transient_delete_error(Some(2)));
         assert!(!transient_delete_error(None));
+    }
+
+    #[test]
+    fn install_steps_and_progress() {
+        use InstallStep::{Autostart, Copy, Done, Shortcut, Start};
+        assert_eq!(install_steps(false), vec![Copy, Start, Shortcut]);
+        assert_eq!(install_steps(true), vec![Copy, Start, Shortcut, Autostart]);
+        let steps = install_steps(true);
+        assert_eq!(install_progress(&steps, Copy), (1, 4, 0.0));
+        assert_eq!(install_progress(&steps, Shortcut), (3, 4, 0.5));
+        assert_eq!(install_progress(&steps, Autostart), (4, 4, 0.75));
+        assert_eq!(install_progress(&steps, Done), (4, 4, 1.0));
+        // Autostart was off: that step is not in the list, and never shows.
+        assert_eq!(
+            install_progress(&install_steps(false), Autostart),
+            (3, 3, 1.0)
+        );
+        assert_eq!(install_progress(&[], Copy), (0, 0, 1.0));
+        // Every step has its own text.
+        let labels: Vec<_> = [Copy, Start, Shortcut, Autostart, Done]
+            .iter()
+            .map(|s| s.label())
+            .collect();
+        for (i, a) in labels.iter().enumerate() {
+            assert!(!labels[i + 1..].contains(a));
+        }
     }
 
     #[test]
