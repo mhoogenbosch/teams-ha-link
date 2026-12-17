@@ -767,6 +767,9 @@ impl<P: Platform> Engine<P> {
                     // Another network: the broker name may resolve differently here (L5).
                     self.forget_private_broker();
                     self.restart_waiting_connection();
+                    // ...and look it up again, or the public-network warning stays on until
+                    // the next reconnect (review N3).
+                    self.resolve_broker();
                 }
                 self.home = if list.is_empty() {
                     HomeState::AnyNetwork
@@ -945,14 +948,6 @@ impl<P: Platform> Engine<P> {
         match mqtt::spawn(&params, self.generation, self.mqtt_tx.clone()) {
             Ok((client, task)) => {
                 tracing::info!(host = %params.host, port = params.port, transport = ?params.transport, "connecting to MQTT");
-                if !params.transport.uses_tls() && !netgate::is_private_host(&params.host) {
-                    mqtt::spawn_resolve(
-                        &params.host,
-                        params.port,
-                        self.generation,
-                        self.mqtt_tx.clone(),
-                    );
-                }
                 self.conn = Some(Connection {
                     client,
                     task,
@@ -962,6 +957,7 @@ impl<P: Platform> Engine<P> {
                     topics,
                     pin,
                 });
+                self.resolve_broker();
                 self.shared.update(|u| {
                     u.warnings = warnings;
                     u.mqtt = MqttStatus::Connecting;
@@ -1135,6 +1131,25 @@ impl<P: Platform> Engine<P> {
             );
             self.forget_private_broker();
         }
+    }
+
+    /// Looks the broker name up in the background for the current connection, so "private"
+    /// is judged by its addresses on this network (#32). Not needed with TLS or for a name
+    /// that is private by itself.
+    fn resolve_broker(&self) {
+        let Some(conn) = &self.conn else {
+            return;
+        };
+        let s = &self.settings;
+        if s.transport.uses_tls() || netgate::is_private_host(&s.broker_host) {
+            return;
+        }
+        mqtt::spawn_resolve(
+            &s.broker_host,
+            s.broker_port,
+            conn.generation,
+            self.mqtt_tx.clone(),
+        );
     }
 
     /// Drops the "resolves to private addresses" result (a failed lookup, another network)
@@ -1677,6 +1692,54 @@ mod tests {
         assert!(!restart_after_network_change(true, false, recent, now));
         let old = now.checked_sub(NETWORK_RESTART_MIN);
         assert!(restart_after_network_change(true, false, old, now));
+    }
+
+    /// A connection that never connects, for tests that only need `self.conn` set.
+    fn idle_connection(e: &Engine<Fake>, generation: u64) -> Connection {
+        let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
+        let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
+        Connection {
+            client: MqttClient::V4(client),
+            task: tokio::spawn(async {}),
+            generation,
+            connected: true,
+            connected_since: None,
+            topics: e.topics(),
+            pin: None,
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn gateway_change_looks_the_broker_up_again() {
+        let (mut e, mut rx) = Engine::new(
+            EngineConfig {
+                data_dir: std::env::temp_dir().join("thl-engine-n3"),
+                machine_name: "TEST-PC".into(),
+                teams_log_dir: None,
+            },
+            Fake::default(),
+            Arc::new(Shared::default()),
+            Settings {
+                broker_host: "broker.invalid".into(),
+                ..Settings::default()
+            },
+            Stats::default(),
+        );
+        e.conn = Some(idle_connection(&e, 7));
+        // The first check sees new gateways: the name is looked up for this connection.
+        e.check_network();
+        let got = tokio::time::timeout(Duration::from_secs(15), rx.recv()).await;
+        assert!(matches!(got, Ok(Some((7, MqttEvent::Resolved(_))))));
+        // Same gateways again: no new lookup.
+        e.check_network();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rx.try_recv().is_err());
+        // With TLS no lookup is needed at all.
+        e.gateways.clear();
+        e.settings.transport = crate::core::settings::Transport::Tls;
+        e.check_network();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
