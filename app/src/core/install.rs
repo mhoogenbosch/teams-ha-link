@@ -243,6 +243,26 @@ pub fn transient_delete_error(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32 | 33))
 }
 
+/// How deleting the download ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DownloadDeletion {
+    /// The name is gone.
+    Deleted,
+    /// Marked for deletion, but another program still has the file open: Windows removes
+    /// it when that program closes it. Not "in use" in the sense of "try again".
+    Pending,
+}
+
+/// The result after the last try: a file that was marked for deletion is pending, not
+/// still in use (review, #49).
+pub fn download_retry_outcome(marked: bool, last: &str) -> Result<DownloadDeletion, String> {
+    if marked {
+        Ok(DownloadDeletion::Pending)
+    } else {
+        Err(format!("the file is still in use ({last})"))
+    }
+}
+
 /// Whether a Windows error from the POSIX-semantics delete means the file system does not
 /// offer it (FAT32, exFAT, many network drives): invalid parameter or not supported. Then
 /// the plain delete-on-close disposition is tried on the same handle.
@@ -301,6 +321,18 @@ mod tests {
         assert!(transient_delete_error(Some(33)));
         assert!(!transient_delete_error(Some(2)));
         assert!(!transient_delete_error(None));
+    }
+
+    #[test]
+    fn a_file_marked_for_deletion_is_pending_not_in_use() {
+        assert_eq!(
+            download_retry_outcome(true, "x"),
+            Ok(DownloadDeletion::Pending)
+        );
+        assert_eq!(
+            download_retry_outcome(false, "sharing violation"),
+            Err("the file is still in use (sharing violation)".into())
+        );
     }
 
     #[test]

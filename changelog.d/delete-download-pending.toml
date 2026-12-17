@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "Delete download no longer says the file is still in use when it was already marked for deletion."
+detail = "If another program, such as a virus scanner, still has the download open, Windows removes it as soon as that program closes it. The offer now simply disappears instead of showing an error."
+
+[nl]
+summary = "Download verwijderen meldt niet meer dat het bestand nog in gebruik is als het al gemarkeerd is om te verwijderen."
+detail = "Houdt een ander programma, zoals een virusscanner, de download nog open, dan verwijdert Windows hem zodra dat programma hem sluit. Het aanbod verdwijnt nu gewoon in plaats van een foutmelding te tonen."

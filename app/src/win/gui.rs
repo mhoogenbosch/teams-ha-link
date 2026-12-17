@@ -10,7 +10,9 @@ use eframe::egui;
 use teams_ha_link::core::engine::{EngineCmd, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T};
-use teams_ha_link::core::install::{RunRepair, Version, confirm_replace, run_repair};
+use teams_ha_link::core::install::{
+    DownloadDeletion, RunRepair, Version, confirm_replace, run_repair,
+};
 use teams_ha_link::core::settings::{Settings, Theme, to_hex};
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
@@ -650,7 +652,14 @@ impl GuiApp {
             ui.horizontal_wrapped(|ui| {
                 if theme::primary_button(ui, T::DeleteDownload.get(lang)).clicked() {
                     match install::delete_download(&from, &self.exe) {
-                        Ok(()) => {
+                        Ok(done) => {
+                            if done == DownloadDeletion::Pending {
+                                // Windows removes it once the program that has it open
+                                // closes it; nothing left for the user to do.
+                                tracing::info!(
+                                    "the downloaded copy is marked for deletion; it goes once the program that has it open closes it"
+                                );
+                            }
                             self.installed_from = None;
                             self.download_err = None;
                         }
