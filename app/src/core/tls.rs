@@ -176,6 +176,28 @@ impl CertPin {
             true
         })
     }
+
+    /// A certificate that passed the normal chain check: nothing to verify, but with no pin
+    /// yet its fingerprint is learned, so a later self-signed certificate (a possible
+    /// man-in-the-middle) is not taken as the first use. A pinned broker that renews its
+    /// CA-signed certificate keeps working, because the chain check comes first.
+    fn chain_verified(&self, fp: Fingerprint) {
+        self.with(|s| {
+            if s.pinned.is_none() {
+                s.pinned = Some(fp);
+                s.learned = true;
+            }
+        });
+    }
+
+    /// The decision of the "allow self-signed" verifier for one certificate.
+    fn accept(&self, fp: Fingerprint, chain_ok: bool) -> bool {
+        if chain_ok {
+            self.chain_verified(fp);
+            return true;
+        }
+        self.check(fp)
+    }
 }
 
 /// Builds the client configuration. `self_signed` = the user allowed self-signed
@@ -238,15 +260,23 @@ impl ServerCertVerifier for SelfSignedAllowed {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        if let Some(v) = &self.inner
-            && v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+        let chain_ok = self.inner.as_ref().is_some_and(|v| {
+            v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
                 .is_ok()
-        {
-            return Ok(ServerCertVerified::assertion());
-        }
+        });
         let fp = fingerprint(end_entity.as_ref());
         let first_use = self.pin.pinned().is_none();
-        if !self.pin.check(fp) {
+        if chain_ok {
+            if first_use {
+                tracing::info!(
+                    fingerprint = %fingerprint_display(&fp),
+                    "broker certificate passed the normal check; remembering it in case a self-signed one shows up later"
+                );
+            }
+            self.pin.accept(fp, true);
+            return Ok(ServerCertVerified::assertion());
+        }
+        if !self.pin.accept(fp, false) {
             tracing::error!(
                 fingerprint = %fingerprint_display(&fp),
                 "broker certificate CHANGED since it was trusted; refusing the connection until the user trusts the new one"
@@ -336,6 +366,28 @@ mod tests {
         assert!(pinned.check(a));
         assert!(!pinned.check(b));
         assert_eq!(pinned.seen(), Some(b));
+        assert_eq!(pinned.learned(), None);
+    }
+
+    #[test]
+    fn ca_valid_certificate_is_learned_so_a_later_self_signed_one_is_refused() {
+        let ca_signed = fingerprint(b"ca-signed");
+        let self_signed = fingerprint(b"self-signed");
+        let renewed = fingerprint(b"ca-signed-renewed");
+        let pin = CertPin::new(None);
+        // The normal chain check passes: accepted, and remembered.
+        assert!(pin.accept(ca_signed, true));
+        assert_eq!(pin.learned(), Some(ca_signed));
+        // A self-signed certificate later is not "first use" any more.
+        assert!(!pin.accept(self_signed, false));
+        assert_eq!(pin.seen(), Some(self_signed));
+        // A renewed CA-signed certificate passes the chain check and keeps working.
+        assert!(pin.accept(renewed, true));
+        assert_eq!(pin.pinned(), Some(ca_signed));
+        // A pinned broker is not re-pinned by a chain-valid certificate.
+        let pinned = CertPin::new(Some(self_signed));
+        assert!(pinned.accept(ca_signed, true));
+        assert_eq!(pinned.pinned(), Some(self_signed));
         assert_eq!(pinned.learned(), None);
     }
 }
