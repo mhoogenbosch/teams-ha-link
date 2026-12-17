@@ -2,8 +2,8 @@ type = "improved"
 
 [en]
 summary = "The app now warns when another PC uses the same device id."
-detail = "Each installation puts a random id in its info topic and notices when a different one shows up there."
+detail = "Each installation puts a random id in its info topic and notices when a different one shows up there after its own; a leftover from a reinstall on the same PC does not count. Remove app data now also clears the info topic and the discovery configs on the broker, so Home Assistant drops the device."
 
 [nl]
 summary = "De app waarschuwt nu als een andere pc hetzelfde apparaat-id gebruikt."
-detail = "Elke installatie zet een willekeurig id in zijn info-topic en merkt het als daar een ander id verschijnt."
+detail = "Elke installatie zet een willekeurig id in zijn info-topic en merkt het als daar na zijn eigen id een ander id verschijnt; een restant van opnieuw installeren op dezelfde pc telt niet. App-gegevens verwijderen wist nu ook het info-topic en de discovery-configuraties op de broker, zodat Home Assistant het apparaat verwijdert."

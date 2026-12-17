@@ -177,6 +177,9 @@ pub enum EngineCmd {
     /// is about to be removed.
     Shutdown {
         save: bool,
+        /// Remove app data: also clear our retained info topic and discovery configs, so
+        /// Home Assistant drops the device and a reinstall starts clean (review M2).
+        forget: bool,
         done: std::sync::mpsc::Sender<()>,
     },
 }
@@ -473,6 +476,10 @@ pub struct Engine<P: Platform> {
     last_network_restart: Option<Instant>,
     /// Broker host name whose addresses were all private at the last lookup (#32).
     private_broker: Option<String>,
+    /// Our own info message came back on the current connection. Before that, a different
+    /// installation id in the retained info topic is a leftover from before a reinstall of
+    /// this PC, not another PC (review M2).
+    own_info_seen: bool,
 }
 
 /// Whether a network change should restart a connection that is not up (#20).
@@ -532,6 +539,7 @@ impl<P: Platform> Engine<P> {
             gateways: Vec::new(),
             last_network_restart: None,
             private_broker: None,
+            own_info_seen: false,
         };
         (e, mqtt_rx)
     }
@@ -562,8 +570,8 @@ impl<P: Platform> Engine<P> {
             tokio::select! {
                 _ = tick.tick() => self.on_tick(&mut mqtt_rx).await,
                 cmd = cmd_rx.recv() => match cmd {
-                    Some(EngineCmd::Shutdown { save, done }) => {
-                        self.go_offline(&mut mqtt_rx).await;
+                    Some(EngineCmd::Shutdown { save, forget, done }) => {
+                        self.go_offline(&mut mqtt_rx, forget).await;
                         if save {
                             self.save_stats();
                         }
@@ -572,7 +580,7 @@ impl<P: Platform> Engine<P> {
                     }
                     Some(c) => self.on_cmd(c, &mut mqtt_rx).await,
                     None => {
-                        self.go_offline(&mut mqtt_rx).await;
+                        self.go_offline(&mut mqtt_rx, false).await;
                         self.save_stats();
                         break;
                     }
@@ -828,7 +836,7 @@ impl<P: Platform> Engine<P> {
                 if want == MqttStatus::Away {
                     tracing::info!("left the home network: disconnecting");
                 }
-                self.go_offline(mqtt_rx).await;
+                self.go_offline(mqtt_rx, false).await;
                 self.shared.update(|u| u.mqtt = want);
             }
             (None, true) => {
@@ -968,14 +976,24 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Publishes `offline`, disconnects cleanly and waits briefly for the task to finish.
-    async fn go_offline(&mut self, mqtt_rx: &mut MqttRx) {
+    async fn go_offline(&mut self, mqtt_rx: &mut MqttRx, forget: bool) {
         let Some(conn) = self.conn.take() else {
             return;
         };
         if conn.connected {
-            let _ = conn
-                .client
-                .publish(&conn.topics.availability(), b"offline", true);
+            if forget {
+                // Empty retained payloads delete the retained messages on the broker.
+                for topic in forget_topics(&conn.topics, &self.cfg.machine_name) {
+                    if let Err(e) = conn.client.publish(&topic, b"", true) {
+                        tracing::warn!(error = %e, "could not clear a retained topic");
+                    }
+                }
+                tracing::info!("cleared the retained info topic and discovery configs");
+            } else {
+                let _ = conn
+                    .client
+                    .publish(&conn.topics.availability(), b"offline", true);
+            }
             let _ = conn.client.disconnect();
             let deadline = tokio::time::Instant::now() + DISCONNECT_WAIT;
             loop {
@@ -1017,6 +1035,7 @@ impl<P: Platform> Engine<P> {
         match ev {
             MqttEvent::Connected => {
                 conn.connected = true;
+                self.own_info_seen = false;
                 conn.connected_since = Some(Instant::now());
                 tracing::info!("MQTT connected");
                 let learned = conn
@@ -1182,11 +1201,17 @@ impl<P: Platform> Engine<P> {
         let Some(other) = installation else {
             return;
         };
-        if self
-            .settings
-            .installation_id()
-            .is_none_or(|own| own == other)
-        {
+        let Some(own) = self.settings.installation_id() else {
+            return;
+        };
+        if own == other {
+            self.own_info_seen = true;
+            return;
+        }
+        // The retained message from before our own publish: a leftover of an earlier
+        // installation of this PC (a reinstall), which our publish replaces.
+        if !self.own_info_seen {
+            tracing::info!("replacing info left by an earlier installation with this device id");
             return;
         }
         let new = !self
@@ -1226,7 +1251,7 @@ impl<P: Platform> Engine<P> {
             PlatformEvent::Suspend => {
                 tracing::info!("system is going to sleep");
                 self.save_stats();
-                self.go_offline(mqtt_rx).await;
+                self.go_offline(mqtt_rx, false).await;
             }
             PlatformEvent::Resume => {
                 tracing::info!("system resumed");
@@ -1276,7 +1301,7 @@ impl<P: Platform> Engine<P> {
                     self.shared.update(|u| u.learned_pin = None);
                 }
                 if reconnect || topics_changed {
-                    self.go_offline(mqtt_rx).await;
+                    self.go_offline(mqtt_rx, false).await;
                     self.next_setup_try = Instant::now();
                 }
                 if old.home_gateway_macs != self.settings.home_gateway_macs {
@@ -1394,6 +1419,18 @@ impl<P: Platform> Engine<P> {
 /// Warnings that follow from the connection settings alone (also shown live in Settings).
 pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
     connection_warnings_for(s, false)
+}
+
+/// The retained topics Remove app data clears: every discovery config, the info topic and
+/// availability (review M2).
+fn forget_topics(t: &Topics, pc_name: &str) -> Vec<String> {
+    let mut v: Vec<String> = discovery::all_configs(t, pc_name)
+        .into_iter()
+        .map(|(topic, _)| topic)
+        .collect();
+    v.push(t.info());
+    v.push(t.availability());
+    v
 }
 
 /// Whether two gateway lists hold the same addresses, in any order.
@@ -1678,6 +1715,41 @@ mod tests {
         assert!(same_gateways(&a, &b));
         assert!(!same_gateways(&a, &["aa".to_owned()]));
         assert!(same_gateways(&[], &[]));
+    }
+
+    #[test]
+    fn reinstall_leftover_info_is_not_a_duplicate() {
+        let mut e = engine();
+        e.settings.client_id_suffix = "a1b2c3".into();
+        let t = e.topics();
+        // On subscribe the broker sends the retained info of the previous installation of
+        // this PC (another id), before our own publish comes back: not a duplicate.
+        e.on_message(&t.info(), br#"{"installation":"0bd1d0"}"#, true);
+        e.on_message(&t.info(), br#"{"installation":"a1b2c3"}"#, false);
+        assert!(
+            !e.shared
+                .snapshot()
+                .warnings
+                .contains(&Warning::DuplicateDeviceId)
+        );
+        // After our own echo, a different id is another PC.
+        e.on_message(&t.info(), br#"{"installation":"ffeedd"}"#, false);
+        assert!(
+            e.shared
+                .snapshot()
+                .warnings
+                .contains(&Warning::DuplicateDeviceId)
+        );
+    }
+
+    #[test]
+    fn remove_app_data_clears_configs_info_and_availability() {
+        let e = engine();
+        let t = e.topics();
+        let topics = forget_topics(&t, "PC");
+        assert!(topics.contains(&t.info()));
+        assert!(topics.contains(&t.availability()));
+        assert_eq!(topics.len(), discovery::all_configs(&t, "PC").len() + 2);
     }
 
     #[test]
