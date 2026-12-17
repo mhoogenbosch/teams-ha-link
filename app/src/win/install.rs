@@ -20,7 +20,7 @@ use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir,
     installed_exe, is_leftover_name, is_running, removed_name, same_path, select_leftovers,
-    transient_delete_error,
+    transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -94,7 +94,9 @@ fn version_block(path: &Path) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; size as usize];
     // SAFETY: the buffer is exactly `size` bytes, as the call requires.
     unsafe { GetFileVersionInfoW(&name, None, size, buf.as_mut_ptr().cast()) }.ok()?;
-    Some(buf)
+    // VerQueryValueW walks the block by its own lengths: refuse a block whose root length
+    // does not fit the buffer (review L4).
+    version_block_ok(&buf).then_some(buf)
 }
 
 /// Looks up `sub` in a version block and returns the bytes of the value, taken from `buf`
