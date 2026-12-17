@@ -1057,16 +1057,14 @@ impl<P: Platform> Engine<P> {
                 }
                 conn.connected = false;
                 conn.connected_since = None;
-                // A refused certificate change: tell the user and offer to trust it.
+                // A refused certificate change: tell the user and offer to trust it. Only
+                // for a pin from the saved settings; one learned on this connection and held
+                // only in memory has nothing stored to replace (review L7).
                 let changed = conn
                     .pin
                     .as_ref()
-                    .and_then(|p| match (p.pinned(), p.seen()) {
-                        (Some(pinned), Some(seen)) if pinned != seen => {
-                            Some(tls::fingerprint_hex(&seen))
-                        }
-                        _ => None,
-                    });
+                    .and_then(|p| p.refused_change())
+                    .map(|fp| tls::fingerprint_hex(&fp));
                 self.shared.update(|u| {
                     u.mqtt = MqttStatus::Disconnected(reason);
                     if let Some(fp) = changed {

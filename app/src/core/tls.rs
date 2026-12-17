@@ -190,6 +190,17 @@ impl CertPin {
         });
     }
 
+    /// A refused certificate change to report to the user: the last certificate seen when
+    /// it differs from a pin that came from the saved settings. A pin learned on this
+    /// connection and held only in memory is not reported: there is nothing stored to
+    /// replace (review L7).
+    pub fn refused_change(&self) -> Option<Fingerprint> {
+        self.with(|s| match (s.pinned, s.seen) {
+            (Some(pinned), Some(seen)) if pinned != seen && !s.learned => Some(seen),
+            _ => None,
+        })
+    }
+
     /// The decision of the "allow self-signed" verifier for one certificate.
     fn accept(&self, fp: Fingerprint, chain_ok: bool) -> bool {
         if chain_ok {
@@ -389,5 +400,21 @@ mod tests {
         assert!(pinned.accept(ca_signed, true));
         assert_eq!(pinned.pinned(), Some(self_signed));
         assert_eq!(pinned.learned(), None);
+    }
+
+    #[test]
+    fn only_a_saved_pin_reports_a_change() {
+        let a = fingerprint(b"a");
+        let b = fingerprint(b"b");
+        let saved = CertPin::new(Some(a));
+        assert_eq!(saved.refused_change(), None);
+        assert!(!saved.check(b));
+        assert_eq!(saved.refused_change(), Some(b));
+        // Learned in memory on this connection, then a different certificate: refused, but
+        // not offered as a change to trust.
+        let learned = CertPin::new(None);
+        assert!(learned.check(a));
+        assert!(!learned.check(b));
+        assert_eq!(learned.refused_change(), None);
     }
 }
