@@ -1,9 +1,9 @@
 type = "security"
 
 [en]
-summary = "Another program can no longer stop the app from starting by holding its single-instance lock."
-detail = "A second launch now only gives way when the running app really answers; otherwise the app starts and logs a warning."
+summary = "Another program that holds the single-instance lock can now in most cases no longer stop the app from starting."
+detail = "A second launch now gives way only when the running app answers; otherwise the app starts and logs a warning. For compatibility with v0.1.0 one case still counts as a running app, and that case will be removed in a later version."
 
 [nl]
-summary = "Een ander programma kan het starten van de app niet meer blokkeren door de vergrendeling voor één exemplaar vast te houden."
-detail = "Een tweede start wijkt nu alleen als de draaiende app echt antwoordt; anders start de app gewoon en schrijft hij een waarschuwing in het logboek."
+summary = "Een ander programma dat de vergrendeling voor één exemplaar vasthoudt, kan het starten van de app nu in de meeste gevallen niet meer blokkeren."
+detail = "Een tweede start wijkt nu alleen als de draaiende app antwoordt; anders start de app gewoon en schrijft hij een waarschuwing in het logboek. Voor de compatibiliteit met v0.1.0 telt één geval nog als draaiende app; dat geval verdwijnt in een latere versie."
