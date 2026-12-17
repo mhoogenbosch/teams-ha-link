@@ -18,9 +18,10 @@ use std::path::{Path, PathBuf};
 
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
-    FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir,
-    installed_exe, is_leftover_name, is_running, posix_delete_unsupported, removed_name, same_path,
-    select_leftovers, transient_delete_error, version_block_ok,
+    DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version,
+    download_retry_outcome, install_dir, installed_exe, is_leftover_name, is_running,
+    posix_delete_unsupported, removed_name, same_path, select_leftovers, transient_delete_error,
+    version_block_ok,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -307,8 +308,11 @@ const DELETE_TRIES: u32 = 8;
 const DELETE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 enum DeleteFailure {
-    /// In use or delete pending: worth another try.
+    /// In use: worth another try.
     Busy(String),
+    /// Marked for deletion, but the name is still there because another program has the
+    /// file open. Opening it again would only fail with "access denied".
+    Pending,
     Refused(String),
 }
 
@@ -316,27 +320,37 @@ enum DeleteFailure {
 /// exe and its content is exactly our own image. Retries while the file is in use and
 /// checks afterwards that the name is really gone; every failure is returned, never
 /// swallowed.
-pub fn delete_download(path: &Path, current_exe: &Path) -> Result<(), String> {
+pub fn delete_download(path: &Path, current_exe: &Path) -> Result<DownloadDeletion, String> {
     if is_installed(path) || same_path(path, current_exe) {
         return Err("that is the installed copy".into());
     }
     let ours = read_exe(current_exe)?;
     let our_hash = sha256(&ours);
     let mut last = String::new();
+    let mut marked = false;
     for attempt in 0..DELETE_TRIES {
         if attempt > 0 {
             std::thread::sleep(DELETE_RETRY);
         }
+        if marked {
+            // Already marked: only wait for the other program to let go.
+            if fs::symlink_metadata(path).is_err() {
+                tracing::info!(attempt, "deleted the downloaded copy");
+                return Ok(DownloadDeletion::Deleted);
+            }
+            continue;
+        }
         match delete_if_same(path, ours.len(), &our_hash) {
             Ok(()) => {
                 tracing::info!(attempt, "deleted the downloaded copy");
-                return Ok(());
+                return Ok(DownloadDeletion::Deleted);
             }
             Err(DeleteFailure::Refused(e)) => return Err(e),
             Err(DeleteFailure::Busy(e)) => last = e,
+            Err(DeleteFailure::Pending) => marked = true,
         }
     }
-    Err(format!("the file is still in use ({last})"))
+    download_retry_outcome(marked, &last)
 }
 
 /// One attempt: opens the file without following links, with sharing that keeps others
@@ -431,7 +445,7 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
     }
     // Check that the name is really gone, not merely "delete pending".
     if fs::symlink_metadata(path).is_ok() {
-        return Err(DeleteFailure::Busy("the file is still there".into()));
+        return Err(DeleteFailure::Pending);
     }
     Ok(())
 }
