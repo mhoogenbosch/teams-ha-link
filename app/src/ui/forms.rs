@@ -54,6 +54,9 @@ pub struct SettingsForm<'a> {
     pub autostart: bool,
     pub autostart_err: Option<&'a str>,
     pub machine_name: &'a str,
+    /// An install is running: Remove app data is off, because the install still moves the
+    /// shortcut and autostart (review L1).
+    pub installing: bool,
 }
 
 /// What happened in the Settings form during one frame.
@@ -73,6 +76,19 @@ pub struct SettingsOutcome {
     pub refresh_network: bool,
     pub reset_stats: bool,
     pub remove_data: bool,
+}
+
+impl SettingsOutcome {
+    /// Drops the actions that conflict with a running install: Remove app data (the
+    /// install would put the shortcut and autostart back afterwards, and the installed copy
+    /// could not be removed while it starts). Review L1.
+    #[must_use]
+    pub fn without_install_conflicts(mut self, installing: bool) -> Self {
+        if installing {
+            self.remove_data = false;
+        }
+        self
+    }
 }
 
 impl SettingsForm<'_> {
@@ -499,13 +515,16 @@ pub fn settings_form(
                 out.reset_stats = true;
             }
             let p = theme::palette(ui);
-            if theme::secondary_button_colored(ui, T::RemoveData.get(lang), p.error).clicked() {
-                out.remove_data = true;
-            }
+            let installing = st.installing;
+            ui.add_enabled_ui(!installing, |ui| {
+                if theme::secondary_button_colored(ui, T::RemoveData.get(lang), p.error).clicked() {
+                    out.remove_data = true;
+                }
+            });
         });
     });
 
-    out
+    out.without_install_conflicts(st.installing)
 }
 
 /// Bottom bar of the Settings tab: save state on the left, the primary Save on the right.
@@ -652,4 +671,25 @@ pub fn about_tab(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<Abo
     });
     theme::help(ui, T::Disclaimer.get(lang));
     action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_running_install_blocks_remove_data() {
+        let clicked = || SettingsOutcome {
+            remove_data: true,
+            reset_stats: true,
+            commit: true,
+            ..SettingsOutcome::default()
+        };
+        let out = clicked().without_install_conflicts(true);
+        assert!(!out.remove_data);
+        // Other actions are not touched.
+        assert!(out.reset_stats && out.commit);
+        let out = clicked().without_install_conflicts(false);
+        assert!(out.remove_data);
+    }
 }
