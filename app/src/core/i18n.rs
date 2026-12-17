@@ -181,6 +181,7 @@ strings! {
     DeleteDownloadOffer => "The app is installed. Delete the downloaded copy at {}?", "De app is geïnstalleerd. De gedownloade kopie in {} verwijderen?";
     DeleteDownload => "Delete download", "Download verwijderen";
     KeepDownload => "Keep it", "Bewaren";
+    DeleteDownloadFailed => "The download could not be deleted: {}. Close any program that has it open and try again, or delete it yourself.", "De download kon niet worden verwijderd: {}. Sluit programma's die het bestand openhouden en probeer het opnieuw, of verwijder het zelf.";
     RunRepairMissing => "Start with Windows points to a file that no longer exists: {}", "Starten met Windows verwijst naar een bestand dat niet meer bestaat: {}";
     RunRepairOther => "Start with Windows starts another copy of the app: {}", "Starten met Windows start een andere kopie van de app: {}";
     RunRepairFix => "Start this copy with Windows", "Deze kopie starten met Windows";

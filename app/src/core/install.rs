@@ -196,9 +196,25 @@ pub fn select_leftovers(found: &[FoundExe], current_exe: &Path) -> Vec<PathBuf> 
         .collect()
 }
 
+/// Whether a Windows error from deleting the downloaded copy is worth another try: access
+/// denied (an image that is still running, a delete still pending) or a sharing or lock
+/// violation (a scanner has it open). Everything else is reported at once.
+pub fn transient_delete_error(code: Option<i32>) -> bool {
+    matches!(code, Some(5 | 32 | 33))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_errors_worth_retrying() {
+        assert!(transient_delete_error(Some(5)));
+        assert!(transient_delete_error(Some(32)));
+        assert!(transient_delete_error(Some(33)));
+        assert!(!transient_delete_error(Some(2)));
+        assert!(!transient_delete_error(None));
+    }
 
     fn app_exe(path: &str) -> FoundExe {
         FoundExe {

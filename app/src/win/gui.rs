@@ -90,6 +90,8 @@ pub struct GuiApp {
     first_frame: bool,
     /// The downloaded copy that installed us, offered for deletion (#38).
     installed_from: Option<PathBuf>,
+    /// Deleting the download failed; the offer stays so it can be tried again.
+    download_err: Option<String>,
     install_err: Option<String>,
     /// Question text for [`Confirm::ReplaceInstalled`] and [`Confirm::RemoveDataLeftovers`].
     replace_text: String,
@@ -192,6 +194,7 @@ impl GuiApp {
             start_hidden: init.start_hidden,
             first_frame: true,
             installed_from,
+            download_err: None,
             install_err: None,
             replace_text: String::new(),
             leftovers,
@@ -628,19 +631,30 @@ impl GuiApp {
                         .get(lang)
                         .replace("{}", &from.display().to_string()),
                 );
+                if let Some(e) = &self.download_err {
+                    theme::callout(
+                        ui,
+                        Callout::Error,
+                        &T::DeleteDownloadFailed.get(lang).replace("{}", e),
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
                     if theme::primary_button(ui, T::DeleteDownload.get(lang)).clicked() {
                         match install::delete_download(&from, &self.exe) {
-                            Ok(()) => self.installed_from = None,
-                            Err(e) => {
-                                tracing::warn!(error = %e, "could not delete the downloaded copy");
-                                self.install_err = Some(e);
+                            Ok(()) => {
                                 self.installed_from = None;
+                                self.download_err = None;
+                            }
+                            Err(e) => {
+                                // Shown, and the offer stays so it can be tried again.
+                                tracing::warn!(error = %e, "could not delete the downloaded copy");
+                                self.download_err = Some(e);
                             }
                         }
                     }
                     if theme::secondary_button(ui, T::KeepDownload.get(lang)).clicked() {
                         self.installed_from = None;
+                        self.download_err = None;
                     }
                 });
                 shown = true;
