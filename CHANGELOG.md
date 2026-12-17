@@ -4,6 +4,30 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.1.2 — 2026-12-17
+
+**In short:** Install for this user no longer freezes the window, the single-instance check can no longer be fooled by a sandboxed program, and Remove app data cleans up the broker more completely without touching another PC's device.
+
+### ⚠️ Heads-up
+
+- If you come from v0.1.0, quit it from the tray icon before you start v0.1.2. v0.1.2 no longer recognises a running v0.1.0 and would start next to it.
+
+### 👍 Improved
+
+- Remove app data now also clears the last known state of every entity on the broker. Before, only the discovery configs, the info topic and availability were cleared, so the retained state messages stayed on the broker without anything reading them.
+
+### 🐛 Fixed
+
+- Delete download no longer says the file is still in use when it was already marked for deletion. If another program, such as a virus scanner, still has the download open, Windows removes it as soon as that program closes it. The offer now simply disappears instead of showing an error.
+- Install for this user no longer freezes the window: it runs in the background and shows a progress bar with the current step. While it runs, the install buttons are hidden and Remove app data and Start with Windows are unavailable, and an error still shows as a message. Each step is logged with how long it took, and a temporary copy left by an interrupted install is removed by the next install.
+- After installing, the offer to remove older copies now only lists copies that really are older (or the same version). A newer copy, or one whose version cannot be read, is no longer offered. Remove app data still removes every copy.
+- Remove app data no longer removes the device of another PC that uses the same device id from Home Assistant. When the app has seen another PC with the same device id, it leaves the shared topics on the broker in place, only marks the device offline as on a normal quit, and logs why.
+- After a network change, the app looks up the broker name again right away, so the warning about a public network is correct for the new network. Before, the result was only renewed at the next reconnect, so the warning could stay on (or stay away) after you moved between networks.
+
+### 🔒 Security
+
+- Another program can no longer stop the app from starting by pretending to be a running copy, unless it runs as the same user at the same integrity level. A second launch now gives way only when the running app really answers, and an answer from a program at a lower integrity level, such as a sandboxed process, is ignored. If you come from v0.1.0, which cannot answer, quit it from the tray first: v0.1.2 no longer recognises a running v0.1.0 and would start next to it.
+
 ## v0.1.1 — 2026-12-17
 
 **In short:** Install for this user, a remembered broker certificate and a hardened release build, plus fixes from an independent security review.

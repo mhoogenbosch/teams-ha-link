@@ -4,6 +4,30 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.1.2 — 2026-12-17
+
+**In het kort:** Installeren voor deze gebruiker laat het venster niet meer vastlopen, de controle op één draaiend exemplaar is niet meer te misleiden door een programma in een sandbox, en App-gegevens verwijderen ruimt de broker vollediger op zonder het apparaat van een andere pc te raken.
+
+### ⚠️ Let op
+
+- Kom je van v0.1.0, sluit die dan af via het systeemvak voordat je v0.1.2 start. v0.1.2 herkent een draaiende v0.1.0 niet meer en zou ernaast starten.
+
+### 👍 Verbeterd
+
+- App-gegevens verwijderen wist nu ook de laatst bekende status van elke entiteit op de broker. Eerder werden alleen de discovery-configuraties, het info-topic en de beschikbaarheid gewist, waardoor de bewaarde statusberichten op de broker bleven staan zonder dat iets ze nog las.
+
+### 🐛 Opgelost
+
+- Download verwijderen meldt niet meer dat het bestand nog in gebruik is als het al gemarkeerd is om te verwijderen. Houdt een ander programma, zoals een virusscanner, de download nog open, dan verwijdert Windows hem zodra dat programma hem sluit. Het aanbod verdwijnt nu gewoon in plaats van een foutmelding te tonen.
+- Installeren voor deze gebruiker laat het venster niet meer vastlopen: het draait op de achtergrond en toont een voortgangsbalk met de huidige stap. Zolang het loopt, zijn de installatieknoppen verborgen en zijn App-gegevens verwijderen en Starten met Windows niet beschikbaar, en een fout verschijnt nog steeds als melding. Elke stap komt met zijn duur in het logboek, en een tijdelijke kopie van een onderbroken installatie ruimt de volgende installatie op.
+- Na het installeren toont het aanbod om oudere kopieën te verwijderen alleen nog kopieën die echt ouder zijn (of dezelfde versie hebben). Een nieuwere kopie, of een kopie waarvan de versie niet te lezen is, wordt niet meer aangeboden. App-gegevens verwijderen haalt nog steeds alle kopieën weg.
+- App-gegevens verwijderen haalt het apparaat van een andere pc met hetzelfde apparaat-id niet meer weg uit Home Assistant. Heeft de app een andere pc met hetzelfde apparaat-id gezien, dan laat hij de gedeelde topics op de broker staan, meldt hij het apparaat alleen offline zoals bij gewoon afsluiten, en zet hij de reden in het logboek.
+- Na een netwerkwissel zoekt de app de brokernaam meteen opnieuw op, zodat de waarschuwing over een openbaar netwerk klopt voor het nieuwe netwerk. Eerder werd de uitkomst pas bij de volgende herverbinding vernieuwd, waardoor de waarschuwing na een wissel van netwerk kon blijven staan (of wegblijven).
+
+### 🔒 Beveiliging
+
+- Een ander programma kan het starten van de app niet meer tegenhouden door te doen alsof het een draaiende kopie is, tenzij het als dezelfde gebruiker op hetzelfde integriteitsniveau draait. Een tweede start wijkt nu alleen als de draaiende app echt antwoordt, en een antwoord van een programma op een lager integriteitsniveau, zoals een programma in een sandbox, telt niet mee. Kom je van v0.1.0, die niet kan antwoorden, sluit die dan eerst af via het systeemvak: v0.1.2 herkent een draaiende v0.1.0 niet meer en zou ernaast starten.
+
 ## v0.1.1 — 2026-12-17
 
 **In het kort:** Installeren voor deze gebruiker, een onthouden brokercertificaat en een verharde release-build, plus verbeteringen uit een onafhankelijke beveiligingsreview.

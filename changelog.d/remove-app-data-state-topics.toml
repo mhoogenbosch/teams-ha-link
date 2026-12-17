@@ -1,9 +1,0 @@
-type = "improved"
-
-[en]
-summary = "Remove app data now also clears the last known state of every entity on the broker."
-detail = "Before, only the discovery configs, the info topic and availability were cleared, so the retained state messages stayed on the broker without anything reading them."
-
-[nl]
-summary = "App-gegevens verwijderen wist nu ook de laatst bekende status van elke entiteit op de broker."
-detail = "Eerder werden alleen de discovery-configuraties, het info-topic en de beschikbaarheid gewist, waardoor de bewaarde statusberichten op de broker bleven staan zonder dat iets ze nog las."
