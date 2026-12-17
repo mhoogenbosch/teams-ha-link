@@ -419,8 +419,11 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
    instellingen, statistieken, logbestanden, de autostart, de snelkoppeling in het
    Startmenu en de geïnstalleerde kopie in `%LOCALAPPDATA%\Programs\TeamsHaLink\`
    verdwijnen, en de app sluit af. Zolang de geïnstalleerde exe draait, kan hij niet
-   worden verwijderd. Hij gaat daarom naar je map voor tijdelijke bestanden, die Windows
-   later opruimt. Staan er nog oudere kopieën van de app in die map (zie hoofdstuk 3), dan
+   worden verwijderd. Hij gaat daarom als `teams-ha-link-removed-….exe` naar je map voor
+   tijdelijke bestanden (`%TEMP%`). Windows maakt die map niet altijd vanzelf leeg:
+   verwijder het bestand daar, of laat Schijfopruiming of Opslaginzicht het doen. Lukt
+   het verplaatsen niet, dan wordt de exe in zijn eigen map hernoemd en vertelt de app
+   welk bestand je moet verwijderen. Staan er nog oudere kopieën van de app in die map (zie hoofdstuk 3), dan
    toont de app die en vraagt hij of ze ook weg mogen.
 2. Heb je ook een gedownloade kopie bewaard, verwijder die exe dan.
 3. Was de app met de broker verbonden, dan wist hij daar ook zijn blijvende berichten, zodat

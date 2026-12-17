@@ -48,3 +48,17 @@ pub fn open_folder(dir: &Path) {
         );
     }
 }
+
+/// A plain information message box (used when the window is about to close).
+pub fn message_box(title: &str, text: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
+    // SAFETY: owned, NUL-terminated strings; no owner window.
+    unsafe {
+        let _ = MessageBoxW(
+            None,
+            &HSTRING::from(text),
+            &HSTRING::from(title),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}

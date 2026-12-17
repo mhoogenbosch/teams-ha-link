@@ -410,8 +410,11 @@ automatically.
 1. In the window, go to **Settings → Remove app data** and confirm. This removes your
    settings, statistics, logs, the autostart entry, the Start-menu shortcut and the
    installed copy in `%LOCALAPPDATA%\Programs\TeamsHaLink\`, and quits the app. While
-   it runs, the installed exe cannot be deleted, so it is moved to your temp folder,
-   which Windows cleans up later. If older copies of the app are still in that folder (see
+   it runs, the installed exe cannot be deleted, so it is moved to your temp folder
+   (`%TEMP%`) as `teams-ha-link-removed-….exe`. Windows does not always empty that folder
+   by itself: delete the file there, or let Disk Cleanup or Storage Sense do it. If the
+   move is not possible, the exe is renamed in its own folder and the app tells you which
+   file to delete. If older copies of the app are still in that folder (see
    section 3), the app lists them and asks whether to remove them too.
 2. If you also kept a downloaded copy, delete that exe.
 3. If the app was connected to the broker, it also clears its retained messages there, so
