@@ -1236,10 +1236,14 @@ impl<P: Platform> Engine<P> {
             self.own_info_seen = true;
             return;
         }
-        // The retained message from before our own publish: a leftover of an earlier
-        // installation of this PC (a reinstall), which our publish replaces.
+        // The retained message from before our own publish: usually a leftover of an earlier
+        // installation of this PC (a reinstall), which our publish replaces. It can also be a
+        // real second PC that published last; that one shows up again after our own info and
+        // is warned about then. So the log line does not claim either (review, #49).
         if !self.own_info_seen {
-            tracing::info!("replacing info left by an earlier installation with this device id");
+            tracing::info!(
+                "the retained info topic holds another installation id (an earlier installation of this PC, or another PC with the same device id); replacing it"
+            );
             return;
         }
         let new = !self
