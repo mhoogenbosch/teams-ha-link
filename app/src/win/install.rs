@@ -20,6 +20,7 @@ use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir,
     installed_exe, is_leftover_name, is_running, same_path, select_leftovers,
+    transient_delete_error,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -298,23 +299,120 @@ pub fn wait_for_handover(pid: u32) {
     }
 }
 
+/// How often, and how far apart, deleting the download is tried while the file is in use
+/// (the copy that installed us may still be exiting, or a virus scanner has it open).
+const DELETE_TRIES: u32 = 8;
+const DELETE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
+
+enum DeleteFailure {
+    /// In use or delete pending: worth another try.
+    Busy(String),
+    Refused(String),
+}
+
 /// Deletes the downloaded copy that installed us, but only when it is not the installed
-/// exe and its content is exactly our own image.
+/// exe and its content is exactly our own image. Retries while the file is in use and
+/// checks afterwards that the name is really gone; every failure is returned, never
+/// swallowed.
 pub fn delete_download(path: &Path, current_exe: &Path) -> Result<(), String> {
     if is_installed(path) || same_path(path, current_exe) {
         return Err("that is the installed copy".into());
     }
-    let meta = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err("not a plain file".into());
-    }
-    let theirs = read_exe(path)?;
     let ours = read_exe(current_exe)?;
-    if theirs.len() != ours.len() || sha256(&theirs) != sha256(&ours) {
-        return Err("the file differs from the installed app; not deleting it".into());
+    let our_hash = sha256(&ours);
+    let mut last = String::new();
+    for attempt in 0..DELETE_TRIES {
+        if attempt > 0 {
+            std::thread::sleep(DELETE_RETRY);
+        }
+        match delete_if_same(path, ours.len(), &our_hash) {
+            Ok(()) => {
+                tracing::info!(attempt, "deleted the downloaded copy");
+                return Ok(());
+            }
+            Err(DeleteFailure::Refused(e)) => return Err(e),
+            Err(DeleteFailure::Busy(e)) => last = e,
+        }
     }
-    fs::remove_file(path).map_err(|e| e.to_string())?;
-    tracing::info!("deleted the downloaded copy");
+    Err(format!("the file is still in use ({last})"))
+}
+
+/// One attempt: opens the file without following links, with sharing that keeps others
+/// from writing to it, compares its content through that same handle and marks it for
+/// deletion on the handle, so the file that was checked is the file that is deleted.
+fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), DeleteFailure> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FileDispositionInfoEx, SetFileInformationByHandle,
+    };
+    const GENERIC_READ: u32 = 0x8000_0000;
+    let busy_or_refused = |e: &std::io::Error, what: &str| {
+        if transient_delete_error(e.raw_os_error()) {
+            DeleteFailure::Busy(format!("{what}: {e}"))
+        } else {
+            DeleteFailure::Refused(format!("{what}: {e}"))
+        }
+    };
+    let file = match fs::OpenOptions::new()
+        .read(true)
+        .access_mode(GENERIC_READ | DELETE.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)
+    {
+        Ok(f) => f,
+        // Already gone (deleted by hand, or a pending delete finished): nothing to do.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(busy_or_refused(&e, "open")),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| DeleteFailure::Refused(e.to_string()))?;
+    if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(DeleteFailure::Refused("not a plain file".into()));
+    }
+    let mut theirs = Vec::new();
+    (&file)
+        .take(MAX_EXE + 1)
+        .read_to_end(&mut theirs)
+        .map_err(|e| DeleteFailure::Refused(e.to_string()))?;
+    if theirs.len() != len || &sha256(&theirs) != hash {
+        return Err(DeleteFailure::Refused(
+            "the file differs from the installed app; not deleting it".into(),
+        ));
+    }
+    let info = FILE_DISPOSITION_INFO_EX {
+        Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
+            FILE_DISPOSITION_FLAG_DELETE.0
+                | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS.0
+                | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE.0,
+        ),
+    };
+    // SAFETY: a valid handle owned by `file` (opened with DELETE access) and a correctly
+    // sized FILE_DISPOSITION_INFO_EX. POSIX semantics remove the name right away, even
+    // while another program (a scanner, Explorer) still has the file open.
+    let set = unsafe {
+        SetFileInformationByHandle(
+            HANDLE(file.as_raw_handle()),
+            FileDispositionInfoEx,
+            std::ptr::from_ref(&info).cast(),
+            size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
+        )
+    };
+    drop(file);
+    if let Err(e) = set {
+        let io = std::io::Error::from_raw_os_error(e.code().0 & 0xffff);
+        return Err(busy_or_refused(&io, "delete"));
+    }
+    // Check that the name is really gone, not merely "delete pending".
+    if fs::symlink_metadata(path).is_ok() {
+        return Err(DeleteFailure::Busy("the file is still there".into()));
+    }
     Ok(())
 }
 
