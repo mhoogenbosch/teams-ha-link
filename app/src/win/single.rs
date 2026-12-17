@@ -3,26 +3,43 @@
 //! answers on `ShowAck`.
 //!
 //! The mutex alone can be squatted: any process in the same session can create it first
-//! (#16). So a second launch only gives way when the running instance really answers. When
-//! nothing answers, the app logs a warning and starts anyway. One gap stays for
-//! compatibility with v0.1.0, which has no `ShowAck`: a show event without an answer event
-//! still counts as a running instance (to be removed, #47). A process of the same user
-//! can still fake the answer too; that is inside the trust boundary (it could just as well
-//! end or debug the app), see `SECURITY.md`.
+//! (#16). So a second launch only gives way when the running instance really answers on
+//! `ShowAck`; when nothing answers, the app logs a warning and starts anyway. Since v0.1.2
+//! there is no exception for older versions without `ShowAck` any more (#47).
+//!
+//! The answer is only believed when the `ShowAck` event has at least the launch's own
+//! integrity level (capped at medium, see `core::instance`). A process at a lower level, for
+//! example a sandboxed one at Low, labels the events it creates with its own level and can
+//! no longer make the app give way. It also cannot signal our own events: Windows does not
+//! let a lower level write to them. A process of the same user at the same level can still
+//! fake the answer; that is inside the trust boundary (it could just as well end or debug
+//! the app), see `SECURITY.md`.
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
+use teams_ha_link::core::instance::{answer_trusted, object_integrity_rid, sid_integrity_rid};
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree,
+    WAIT_OBJECT_0,
 };
+use windows::Win32::Security::Authorization::{
+    ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_KERNEL_OBJECT,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY,
+    TokenIntegrityLevel,
+};
+use windows::Win32::Storage::FileSystem::READ_CONTROL;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW,
-    SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, GetCurrentProcess, INFINITE, OpenEventW,
+    OpenProcessToken, SYNCHRONIZATION_ACCESS_RIGHTS, SYNCHRONIZATION_SYNCHRONIZE, SetEvent,
+    WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 
 use super::util::wide;
 
@@ -57,9 +74,9 @@ pub enum Acquire {
 
 /// What a second launch found.
 enum Owner {
-    /// The running instance answered (or is an older version without `ShowAck`).
+    /// The running instance answered on a `ShowAck` event at a trusted integrity level.
     Answered,
-    /// The mutex exists but nothing answers: squatted, or the owner hangs.
+    /// The mutex exists but nothing (trusted) answers: squatted, or the owner hangs.
     Silent,
 }
 
@@ -156,20 +173,20 @@ fn ask_owner() -> Owner {
     let Some(show) = open_event(EVENT_NAME, EVENT_MODIFY_STATE, deadline) else {
         return Owner::Silent;
     };
-    let owner = match open_event(ACK_NAME, SYNCHRONIZATION_SYNCHRONIZE, Instant::now()) {
-        // An older version without `ShowAck` owns the mutex and the show event.
-        // TODO(#47): drop this v0.1.0 path in v0.1.2. Until then a process that creates the
-        // mutex and the show event, but not `ShowAck`, can still make a launch give way.
-        None => {
-            // SAFETY: signals the opened event.
-            unsafe {
-                let _ = SetEvent(show);
-            }
-            Owner::Answered
-        }
+    // Only a real `ShowAck` answer counts; the v0.1.0 path without it is gone (#47). The
+    // event is opened right after `Show`: the running instance creates `ShowAck` first.
+    let access = SYNCHRONIZATION_ACCESS_RIGHTS(SYNCHRONIZATION_SYNCHRONIZE.0 | READ_CONTROL.0);
+    let owner = match open_event(ACK_NAME, access, Instant::now()) {
+        None => Owner::Silent,
         Some(ack) => {
+            let trusted = event_trusted(ack);
+            if !trusted {
+                tracing::warn!(
+                    "the single-instance answer event has a lower integrity level; ignored"
+                );
+            }
             let mut answered = false;
-            while !answered {
+            while trusted && !answered {
                 let left = deadline.saturating_duration_since(Instant::now());
                 if left.is_zero() {
                     break;
@@ -197,6 +214,98 @@ fn ask_owner() -> Owner {
         let _ = CloseHandle(show);
     }
     owner
+}
+
+/// Whether the answer event may be believed: its integrity label is at least this process's
+/// own level (capped at medium). A label that cannot be read is not trusted.
+fn event_trusted(event: HANDLE) -> bool {
+    label_sddl(event)
+        .is_some_and(|sddl| answer_trusted(object_integrity_rid(&sddl), own_integrity_rid()))
+}
+
+/// The label part of a kernel object's security descriptor, as SDDL.
+fn label_sddl(handle: HANDLE) -> Option<String> {
+    let mut sd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `handle` is an open event with READ_CONTROL access; the descriptor is
+    // allocated by the system and freed with LocalFree below.
+    let err = unsafe {
+        GetSecurityInfo(
+            handle,
+            SE_KERNEL_OBJECT,
+            LABEL_SECURITY_INFORMATION,
+            None,
+            None,
+            None,
+            None,
+            Some(&raw mut sd),
+        )
+    };
+    if err != ERROR_SUCCESS || sd.0.is_null() {
+        return None;
+    }
+    let mut text = PWSTR::null();
+    // SAFETY: `sd` is the valid descriptor from above; the string is allocated by the
+    // system and freed with LocalFree.
+    let converted = unsafe {
+        ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            sd,
+            SDDL_REVISION_1,
+            LABEL_SECURITY_INFORMATION,
+            &raw mut text,
+            None,
+        )
+    };
+    // SAFETY: `text`, when set, is a NUL-terminated string from the call above.
+    let sddl = converted
+        .ok()
+        .and_then(|()| unsafe { text.to_string().ok() });
+    // SAFETY: both were allocated by the system with LocalAlloc; null is accepted.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+        let _ = LocalFree(Some(HLOCAL(sd.0)));
+    }
+    sddl
+}
+
+/// This process's integrity level RID, from its token.
+fn own_integrity_rid() -> Option<u32> {
+    let mut token = HANDLE::default();
+    // SAFETY: opens our own process token for query; closed below.
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token) }.ok()?;
+    // TOKEN_MANDATORY_LABEL: a SID pointer, its attributes, then the SID itself. A u64
+    // buffer keeps the pointer field aligned (the app only targets 64-bit Windows).
+    let mut buf = [0u64; 8];
+    let mut len = 0u32;
+    // SAFETY: a valid token handle and a writable buffer of the given size.
+    let got = unsafe {
+        GetTokenInformation(
+            token,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            u32::try_from(size_of_val(&buf)).unwrap_or(0),
+            &raw mut len,
+        )
+    };
+    // SAFETY: closes the token opened above.
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    got.ok()?;
+    // The first field is the pointer to the SID, which lies inside `buf`. Read it by value
+    // rather than casting the buffer.
+    let sid = PSID(usize::try_from(buf[0]).ok()? as *mut _);
+    let mut text = PWSTR::null();
+    // SAFETY: `sid` points into `buf`, which is still alive; the string is freed below.
+    let rid = unsafe { ConvertSidToStringSidW(sid, &raw mut text) }
+        .ok()
+        // SAFETY: a NUL-terminated string from the call above.
+        .and_then(|()| unsafe { text.to_string().ok() })
+        .and_then(|s| sid_integrity_rid(&s));
+    // SAFETY: allocated by the system with LocalAlloc; null is accepted.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(text.0.cast())));
+    }
+    rid
 }
 
 impl Instance {

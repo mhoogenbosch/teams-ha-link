@@ -1,0 +1,9 @@
+type = "security"
+
+[en]
+summary = "Another program can no longer stop the app from starting by pretending to be a running copy, unless it runs as the same user at the same integrity level."
+detail = "The exception for v0.1.0, which could not answer the single-instance check, is gone: a second launch now gives way only when the running app really answers. An answer from a program at a lower integrity level, such as a sandboxed process, is ignored."
+
+[nl]
+summary = "Een ander programma kan het starten van de app niet meer tegenhouden door te doen alsof het een draaiende kopie is, tenzij het als dezelfde gebruiker op hetzelfde integriteitsniveau draait."
+detail = "De uitzondering voor v0.1.0, die de controle op een enkel exemplaar niet kon beantwoorden, is weg: een tweede start wijkt nu alleen als de draaiende app echt antwoordt. Een antwoord van een programma op een lager integriteitsniveau, zoals een programma in een sandbox, telt niet mee."
