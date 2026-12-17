@@ -913,6 +913,18 @@ fn windows_version() -> String {
     )
 }
 
+/// Calls `CoUninitialize` on drop when COM was initialised on this thread.
+struct ComGuard(bool);
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            // SAFETY: pairs with the successful CoInitializeEx on this same thread.
+            unsafe { windows::Win32::System::Com::CoUninitialize() };
+        }
+    }
+}
+
 /// Runs "Install for this user" on its own thread so the window keeps drawing (#54). Each
 /// step is reported before it starts and logged with its duration, so a slow step shows in
 /// the log. Copying and starting the installed copy must work; the shortcut and autostart
@@ -924,12 +936,18 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiv
         .spawn(move || {
             // SAFETY: initialises COM for this thread only (the shortcut uses IShellLink),
             // apartment-threaded like the window thread.
-            let _ = unsafe {
+            let init = unsafe {
                 windows::Win32::System::Com::CoInitializeEx(
                     None,
                     windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
                 )
             };
+            if init.is_err() {
+                tracing::warn!(error = %init, "COM could not be initialised for the install");
+            }
+            // Balances a successful CoInitializeEx (S_OK or S_FALSE) when the thread ends,
+            // on every path out of this closure (review N1).
+            let _com = ComGuard(init.is_ok());
             let send = |ev: InstallEvent| {
                 let _ = tx.send(ev);
                 ctx.request_repaint();
