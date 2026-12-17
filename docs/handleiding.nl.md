@@ -87,8 +87,10 @@ Er is geen installatieprogramma: de app is één bestand.
 4. Op het tabblad Status staat **Installeren voor deze gebruiker**. Klik erop: de app
    kopieert zichzelf naar `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, laat
    de snelkoppeling in het Startmenu (en **Starten met Windows**, als dat aan stond)
-   daarheen wijzen en start opnieuw vanuit die map. Beheerdersrechten zijn niet nodig. De
-   geïnstalleerde kopie biedt daarna aan het gedownloade bestand te verwijderen. Tussen
+   daarheen wijzen en start opnieuw vanuit die map. Beheerdersrechten zijn niet nodig.
+   Tijdens het werk toont een voortgangsbalk de huidige stap; kopiëren kan even duren,
+   omdat Windows de nieuwe exe controleert. Gaat er iets mis, dan zie je de reden en komt
+   de knop terug. De geïnstalleerde kopie biedt daarna aan het gedownloade bestand te verwijderen. Tussen
    allerlei andere downloads is geen veilige plek om programma's te starten, dus gebruik
    de download liever niet meer. Je kunt ook later installeren met de knop op het
    tabblad Over, of kiezen voor **Niet meer vragen**.

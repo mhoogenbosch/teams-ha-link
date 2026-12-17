@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "Install for this user no longer freezes the window: it runs in the background and shows a progress bar with the current step."
+detail = "The install buttons are hidden while it runs, and an error still shows as a message. Each step is logged with how long it took, so a slow step can be found in the log."
+
+[nl]
+summary = "Installeren voor deze gebruiker laat het venster niet meer vastlopen: het draait op de achtergrond en toont een voortgangsbalk met de huidige stap."
+detail = "De installatieknoppen zijn verborgen zolang het loopt, en een fout verschijnt nog steeds als melding. Elke stap komt met zijn duur in het logboek, zodat een trage stap daar te vinden is."
