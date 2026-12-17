@@ -20,8 +20,8 @@ use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version,
     download_retry_outcome, handover_process_plausible, install_dir, installed_exe,
-    is_leftover_name, is_running, posix_delete_unsupported, removed_name, same_path,
-    select_leftovers, transient_delete_error, version_block_ok,
+    is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported, removed_name,
+    same_path, select_leftovers, transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
 use windows::Win32::System::Threading::{
@@ -281,6 +281,7 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
     if is_reparse_point(&dir) {
         return Err("the install folder is a link; not installing".into());
     }
+    remove_stale_tmps(&dir);
     // Each part is timed: a slow one shows in the log (#54). Writing a new exe and reading
     // it back are where a virus scanner usually scans it.
     let ms = |t: std::time::Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -333,6 +334,32 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
         "installed for this user"
     );
     Ok(target)
+}
+
+/// Removes temporary copies an interrupted install left in the install folder (review L2):
+/// only plain files named `teams-ha-link.exe.<hex>.tmp`, never links or folders, and
+/// without following any link.
+fn remove_stale_tmps(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let name = e.file_name();
+        if !name.to_str().is_some_and(is_install_tmp_name) {
+            continue;
+        }
+        let path = e.path();
+        let plain = fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+        if plain {
+            match fs::remove_file(&path) {
+                Ok(()) => tracing::info!("removed a temporary copy left by an earlier install"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not remove a temporary copy left by an earlier install");
+                }
+            }
+        }
+    }
 }
 
 /// Starts the installed copy, which waits for this process to exit before it starts.
@@ -591,15 +618,7 @@ pub fn remove_installed_copy(current_exe: &Path) -> Removal {
         result = Removal::Failed(target.clone(), e.to_string());
     }
     // Leftover temporary copies from an interrupted install, then the folder if empty.
-    if let Ok(entries) = fs::read_dir(&dir) {
-        for e in entries.flatten() {
-            let name = e.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with(INSTALLED_EXE) && name.ends_with(".tmp") {
-                let _ = fs::remove_file(e.path());
-            }
-        }
-    }
+    remove_stale_tmps(&dir);
     let _ = fs::remove_dir(&dir);
     result
 }
