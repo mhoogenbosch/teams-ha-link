@@ -196,6 +196,13 @@ pub fn select_leftovers(found: &[FoundExe], current_exe: &Path) -> Vec<PathBuf> 
         .collect()
 }
 
+/// Name for a running installed copy that is moved aside inside the install folder when it
+/// cannot be moved to the temp folder (another volume). It matches `teams-ha-link*.exe`, so
+/// the next install offers it as an older copy to remove (#44, review L3).
+pub fn removed_name(rnd: u64) -> String {
+    format!("teams-ha-link.removed-{:08x}.exe", rnd & 0xffff_ffff)
+}
+
 /// Whether a Windows error from deleting the downloaded copy is worth another try: access
 /// denied (an image that is still running, a delete still pending) or a sharing or lock
 /// violation (a scanner has it open). Everything else is reported at once.
@@ -206,6 +213,13 @@ pub fn transient_delete_error(code: Option<i32>) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_aside_copy_is_offered_later() {
+        let n = removed_name(0x1234_5678_9abc);
+        assert_eq!(n, "teams-ha-link.removed-56789abc.exe");
+        assert!(is_leftover_name(&n));
+    }
 
     #[test]
     fn delete_errors_worth_retrying() {

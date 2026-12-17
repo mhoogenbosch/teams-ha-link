@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir,
-    installed_exe, is_leftover_name, is_running, same_path, select_leftovers,
+    installed_exe, is_leftover_name, is_running, removed_name, same_path, select_leftovers,
     transient_delete_error,
 };
 use windows::Win32::Foundation::CloseHandle;
@@ -416,27 +416,49 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
     Ok(())
 }
 
+/// What happened to the installed copy on "Remove app data".
+pub enum Removal {
+    /// Removed, moved to the temp folder, or there was none.
+    Done,
+    /// The running copy could only be moved aside inside the install folder; the user has
+    /// to delete it after the app has closed.
+    LeftBehind(PathBuf),
+    /// It could not be removed or moved at all.
+    Failed(PathBuf, String),
+}
+
 /// For "Remove app data": removes the installed copy. A running exe cannot be deleted but
-/// can be renamed, so when we are the installed copy we move ourselves to the temp folder
-/// (cleaned up by Windows later) and then remove the empty install folder.
-pub fn remove_installed_copy(current_exe: &Path) {
-    let Some(target) = target() else { return };
+/// can be renamed, so when we are the installed copy we move ourselves to the temp folder.
+/// When that fails (the temp folder is on another volume, where a rename is not possible)
+/// we rename ourselves inside the install folder instead and report it (review L3).
+pub fn remove_installed_copy(current_exe: &Path) -> Removal {
+    let Some(target) = target() else {
+        return Removal::Done;
+    };
     let Some(dir) = target.parent().map(Path::to_path_buf) else {
-        return;
+        return Removal::Done;
     };
     if is_reparse_point(&dir) {
-        return;
+        return Removal::Done;
     }
+    let mut result = Removal::Done;
     if same_path(&target, current_exe) {
         let away = std::env::temp_dir().join(format!(
             "teams-ha-link-removed-{:08x}.exe",
             random_u64() & 0xffff_ffff
         ));
         if let Err(e) = fs::rename(&target, &away) {
-            tracing::warn!(error = %e, "could not move the running installed copy away");
+            tracing::warn!(error = %e, "could not move the running installed copy to the temp folder");
+            let aside = dir.join(removed_name(random_u64()));
+            result = match fs::rename(&target, &aside) {
+                Ok(()) => Removal::LeftBehind(aside),
+                Err(e2) => Removal::Failed(target.clone(), e2.to_string()),
+            };
         }
-    } else {
-        let _ = fs::remove_file(&target);
+    } else if target.exists()
+        && let Err(e) = fs::remove_file(&target)
+    {
+        result = Removal::Failed(target.clone(), e.to_string());
     }
     // Leftover temporary copies from an interrupted install, then the folder if empty.
     if let Ok(entries) = fs::read_dir(&dir) {
@@ -449,4 +471,5 @@ pub fn remove_installed_copy(current_exe: &Path) {
         }
     }
     let _ = fs::remove_dir(&dir);
+    result
 }

@@ -748,7 +748,7 @@ impl GuiApp {
         tracing::info!("removing app data at the user's request");
         let _ = autostart::set(&self.exe, false);
         shortcut::remove();
-        install::remove_installed_copy(&self.exe);
+        let removal = install::remove_installed_copy(&self.exe);
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = self.cmd.send(EngineCmd::Shutdown {
             save: false,
@@ -760,6 +760,26 @@ impl GuiApp {
         // Only our own fixed folder under %LOCALAPPDATA% is removed.
         if self.data_dir.ends_with("TeamsHaLink") {
             let _ = std::fs::remove_dir_all(&self.data_dir);
+        }
+        // The app quits right after this, and the logs are gone: tell the user directly
+        // about a copy that is left behind (review L3).
+        let lang = self.lang();
+        let left = match removal {
+            install::Removal::Done => None,
+            install::Removal::LeftBehind(p) => Some(
+                T::RemovedLeftBehind
+                    .get(lang)
+                    .replace("{}", &p.display().to_string()),
+            ),
+            install::Removal::Failed(p, e) => Some(
+                T::RemovedFailed
+                    .get(lang)
+                    .replacen("{}", &p.display().to_string(), 1)
+                    .replacen("{}", &e, 1),
+            ),
+        };
+        if let Some(text) = left {
+            super::shell::message_box("Teams HA Link", &text);
         }
         std::process::exit(0);
     }

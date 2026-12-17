@@ -181,6 +181,8 @@ strings! {
     DeleteDownloadOffer => "The app is installed. Delete the downloaded copy at {}?", "De app is geïnstalleerd. De gedownloade kopie in {} verwijderen?";
     DeleteDownload => "Delete download", "Download verwijderen";
     KeepDownload => "Keep it", "Bewaren";
+    RemovedLeftBehind => "The running app could not be moved to the temp folder, so it was renamed in its folder. Delete this file yourself once the app has closed: {}", "De draaiende app kon niet naar de map voor tijdelijke bestanden, dus hij is in zijn eigen map hernoemd. Verwijder dit bestand zelf zodra de app is afgesloten: {}";
+    RemovedFailed => "The installed app could not be removed: {} ({}). Delete it yourself once the app has closed.", "De geïnstalleerde app kon niet worden verwijderd: {} ({}). Verwijder hem zelf zodra de app is afgesloten.";
     DeleteDownloadFailed => "The download could not be deleted: {}. Close any program that has it open and try again, or delete it yourself.", "De download kon niet worden verwijderd: {}. Sluit programma's die het bestand openhouden en probeer het opnieuw, of verwijder het zelf.";
     RunRepairMissing => "Start with Windows points to a file that no longer exists: {}", "Starten met Windows verwijst naar een bestand dat niet meer bestaat: {}";
     RunRepairOther => "Start with Windows starts another copy of the app: {}", "Starten met Windows start een andere kopie van de app: {}";
