@@ -119,7 +119,9 @@ There is no automatic update yet. To install a new version:
 
 1. Quit the running app: right-click the tray icon and choose **Quit**. Closing the window
    is not enough, because the app keeps running in the tray, and a new version started
-   next to it only brings the old window to the front.
+   next to it only brings the old window to the front. If you come from v0.1.0, quit it
+   from the tray first: v0.1.2 no longer recognises a running v0.1.0 and would start next
+   to it.
 2. Download the new exe (see step 1 above) and start it.
 3. On the Status tab, click **Install for this user**. The new version replaces the
    installed copy, keeps your settings and statistics, and offers to delete the download.

@@ -123,7 +123,8 @@ Automatisch bijwerken kan nog niet. Zo installeer je een nieuwe versie:
 1. Sluit de draaiende app af: klik met de rechtermuisknop op het pictogram in het systeemvak
    en kies **Afsluiten**. Het venster sluiten is niet genoeg: de app blijft dan in het
    systeemvak draaien, en een nieuwe versie die je ernaast start, haalt alleen het oude
-   venster naar voren.
+   venster naar voren. Kom je van v0.1.0, sluit die dan eerst af via het systeemvak: v0.1.2
+   herkent een draaiende v0.1.0 niet meer en zou ernaast starten.
 2. Download de nieuwe exe (zie stap 1 hierboven) en start hem.
 3. Klik op het tabblad Status op **Installeren voor deze gebruiker**. De nieuwe versie
    vervangt de geïnstalleerde kopie, houdt je instellingen en statistieken, en biedt aan de
