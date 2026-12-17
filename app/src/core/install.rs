@@ -184,6 +184,8 @@ pub struct FoundExe {
     pub plain_file: bool,
     pub product_name: Option<String>,
     pub file_description: Option<String>,
+    /// The file version from the version resource, when readable.
+    pub version: Option<Version>,
     pub running: bool,
 }
 
@@ -199,7 +201,15 @@ pub fn is_running(path: &Path, known: &[PathBuf], unknown_names: &[String]) -> b
 /// `teams-ha-link*.exe` file (not the installed exe) whose version resource says
 /// Teams HA Link in both `ProductName` and `FileDescription`, that is not the running exe
 /// and is not running. Everything else is left alone.
-pub fn select_leftovers(found: &[FoundExe], current_exe: &Path) -> Vec<PathBuf> {
+///
+/// `newest`: after an install only copies at most this version count as older; a newer copy
+/// or one without a readable version is not offered (review, #49). `None` (Remove app data)
+/// takes every copy, whatever its version.
+pub fn select_leftovers(
+    found: &[FoundExe],
+    current_exe: &Path,
+    newest: Option<Version>,
+) -> Vec<PathBuf> {
     found
         .iter()
         .filter(|f| {
@@ -209,6 +219,7 @@ pub fn select_leftovers(found: &[FoundExe], current_exe: &Path) -> Vec<PathBuf> 
                 && f.file_description.as_deref() == Some(PRODUCT_NAME)
                 && !f.running
                 && !same_path(&f.path, current_exe)
+                && newest.is_none_or(|max| f.version.is_some_and(|v| v <= max))
         })
         .map(|f| f.path.clone())
         .collect()
@@ -373,6 +384,7 @@ mod tests {
             plain_file: true,
             product_name: Some(PRODUCT_NAME.into()),
             file_description: Some(PRODUCT_NAME.into()),
+            version: Some(Version(0, 1, 0)),
             running: false,
         }
     }
@@ -428,13 +440,46 @@ mod tests {
             link,
             other_name,
         ];
-        assert_eq!(select_leftovers(&found, &current), vec![old.path.clone()]);
+        assert_eq!(
+            select_leftovers(&found, &current, None),
+            vec![old.path.clone()]
+        );
         // The running exe itself is never offered, whatever its name.
         assert_eq!(
-            select_leftovers(std::slice::from_ref(&old), &old.path),
+            select_leftovers(std::slice::from_ref(&old), &old.path, None),
             Vec::<PathBuf>::new()
         );
-        assert_eq!(select_leftovers(&[], &current), Vec::<PathBuf>::new());
+        assert_eq!(select_leftovers(&[], &current, None), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn after_an_install_only_older_copies_are_offered() {
+        let dir = r"C:\Users\a\AppData\Local\Programs\TeamsHaLink\";
+        let current = PathBuf::from(format!("{dir}{INSTALLED_EXE}"));
+        let ours = Version(0, 1, 2);
+        let older = app_exe(&format!("{dir}teams-ha-link-old.exe"));
+        let same = FoundExe {
+            version: Some(ours),
+            ..app_exe(&format!("{dir}teams-ha-link-same.exe"))
+        };
+        let newer = FoundExe {
+            version: Some(Version(0, 2, 0)),
+            ..app_exe(&format!("{dir}teams-ha-link-new.exe"))
+        };
+        let unknown = FoundExe {
+            version: None,
+            ..app_exe(&format!("{dir}teams-ha-link-unknown.exe"))
+        };
+        let found = [older.clone(), same.clone(), newer.clone(), unknown.clone()];
+        assert_eq!(
+            select_leftovers(&found, &current, Some(ours)),
+            vec![older.path.clone(), same.path.clone()]
+        );
+        // Remove app data takes every copy.
+        assert_eq!(
+            select_leftovers(&found, &current, None),
+            vec![older.path, same.path, newer.path, unknown.path]
+        );
     }
 
     #[test]

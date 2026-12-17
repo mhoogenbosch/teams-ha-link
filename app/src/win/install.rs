@@ -162,8 +162,8 @@ fn exe_version(path: &Path) -> Option<Version> {
 
 /// Older copies of the app in the install folder that may be offered for removal (#44).
 /// Only `teams-ha-link*.exe` files whose version resource says Teams HA Link, that are not
-/// the running exe and not running; see `core::install::select_leftovers`.
-pub fn find_leftovers(current_exe: &Path) -> Vec<PathBuf> {
+/// the running exe and not running; see `core::install::select_leftovers` for `newest`.
+pub fn find_leftovers(current_exe: &Path, newest: Option<Version>) -> Vec<PathBuf> {
     let Some(dir) = target().and_then(|t| t.parent().map(Path::to_path_buf)) else {
         return Vec::new();
     };
@@ -201,19 +201,24 @@ pub fn find_leftovers(current_exe: &Path) -> Vec<PathBuf> {
                 file_description: block
                     .as_deref()
                     .and_then(|b| version_string(b, "FileDescription")),
+                version: block.as_deref().and_then(fixed_version),
                 running: is_running(&path, &known, &unknown),
                 plain_file,
                 path,
             }
         })
         .collect();
-    select_leftovers(&found, current_exe)
+    select_leftovers(&found, current_exe, newest)
 }
 
 /// Removes the older copies the user agreed to, checking each again right before. Returns
 /// the files that could not be removed.
-pub fn remove_leftovers(paths: &[PathBuf], current_exe: &Path) -> Vec<PathBuf> {
-    let still = find_leftovers(current_exe);
+pub fn remove_leftovers(
+    paths: &[PathBuf],
+    current_exe: &Path,
+    newest: Option<Version>,
+) -> Vec<PathBuf> {
+    let still = find_leftovers(current_exe, newest);
     let mut failed = Vec::new();
     for p in paths {
         if !still.iter().any(|s| same_path(s, p)) {

@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "After installing, the offer to remove older copies now only lists copies that really are older (or the same version)."
+detail = "A newer copy, or one whose version cannot be read, is no longer offered. Remove app data still removes every copy."
+
+[nl]
+summary = "Na het installeren toont het aanbod om oudere kopieën te verwijderen alleen nog kopieën die echt ouder zijn (of dezelfde versie hebben)."
+detail = "Een nieuwere kopie, of een kopie waarvan de versie niet te lezen is, wordt niet meer aangeboden. App-gegevens verwijderen haalt nog steeds alle kopieën weg."
