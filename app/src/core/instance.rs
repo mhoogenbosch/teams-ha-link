@@ -1,0 +1,114 @@
+//! Single-instance helpers that do not need Windows: judging the integrity label of the
+//! running instance's answer event (#47).
+//!
+//! Windows gives every process and kernel object an integrity level. An object without a
+//! label counts as medium; a process below medium (for example a sandboxed one at Low)
+//! labels the objects it creates with its own, lower level. A second launch only believes
+//! an answer from an event at least at its own level, capped at medium: an elevated launch
+//! still trusts a normal instance, whose objects carry no label.
+
+/// Integrity level RIDs (the last part of an `S-1-16-…` SID).
+pub const UNTRUSTED_RID: u32 = 0x0000;
+/// Low integrity, for example a sandboxed process.
+pub const LOW_RID: u32 = 0x1000;
+/// Medium integrity: a normal process, and every object without a label.
+pub const MEDIUM_RID: u32 = 0x2000;
+/// Medium-plus integrity.
+pub const MEDIUM_PLUS_RID: u32 = 0x2100;
+/// High integrity: an elevated process.
+pub const HIGH_RID: u32 = 0x3000;
+/// System integrity.
+pub const SYSTEM_RID: u32 = 0x4000;
+
+/// The integrity RID of a SID in string form: `S-1-16-<rid>` or one of the SDDL aliases.
+/// Anything else is `None`.
+pub fn sid_integrity_rid(sid: &str) -> Option<u32> {
+    match sid {
+        "LW" => Some(LOW_RID),
+        "ME" => Some(MEDIUM_RID),
+        "MP" => Some(MEDIUM_PLUS_RID),
+        "HI" => Some(HIGH_RID),
+        "SI" => Some(SYSTEM_RID),
+        _ => {
+            let rid = sid.strip_prefix("S-1-16-")?;
+            if rid.is_empty() || !rid.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            rid.parse().ok()
+        }
+    }
+}
+
+/// The integrity level of an object, from the label part (`S:…`) of its security
+/// descriptor in SDDL. No mandatory-label ACE means medium. A label that cannot be read
+/// counts as untrusted, so a strange label never earns trust.
+pub fn object_integrity_rid(sddl: &str) -> u32 {
+    let Some(start) = sddl.find("(ML;") else {
+        return MEDIUM_RID;
+    };
+    let ace = &sddl[start + 1..];
+    let Some(end) = ace.find(')') else {
+        return UNTRUSTED_RID;
+    };
+    // type;flags;rights;object guid;inherited object guid;account sid
+    let fields: Vec<&str> = ace[..end].split(';').collect();
+    match fields.as_slice() {
+        [_, _, _, _, _, sid] => sid_integrity_rid(sid).unwrap_or(UNTRUSTED_RID),
+        _ => UNTRUSTED_RID,
+    }
+}
+
+/// Whether an answer event at `object_rid` may be believed by a launch at `own_rid`
+/// (`None` when the own level cannot be read: then medium is assumed).
+pub fn answer_trusted(object_rid: u32, own_rid: Option<u32>) -> bool {
+    object_rid >= own_rid.unwrap_or(MEDIUM_RID).min(MEDIUM_RID)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sid_strings() {
+        assert_eq!(sid_integrity_rid("S-1-16-8192"), Some(MEDIUM_RID));
+        assert_eq!(sid_integrity_rid("S-1-16-4096"), Some(LOW_RID));
+        assert_eq!(sid_integrity_rid("S-1-16-0"), Some(UNTRUSTED_RID));
+        assert_eq!(sid_integrity_rid("LW"), Some(LOW_RID));
+        assert_eq!(sid_integrity_rid("HI"), Some(HIGH_RID));
+        assert_eq!(sid_integrity_rid("S-1-5-32-544"), None);
+        assert_eq!(sid_integrity_rid("S-1-16-"), None);
+        assert_eq!(sid_integrity_rid("S-1-16--1"), None);
+        assert_eq!(sid_integrity_rid("S-1-16-99999999999"), None);
+    }
+
+    #[test]
+    fn object_labels() {
+        assert_eq!(object_integrity_rid(""), MEDIUM_RID);
+        assert_eq!(object_integrity_rid("S:"), MEDIUM_RID);
+        assert_eq!(object_integrity_rid("S:(ML;;NW;;;LW)"), LOW_RID);
+        assert_eq!(object_integrity_rid("S:(ML;;NW;;;S-1-16-4096)"), LOW_RID);
+        assert_eq!(object_integrity_rid("S:(ML;;NWNR;;;HI)"), HIGH_RID);
+        assert_eq!(object_integrity_rid("S:(ML;;NW;;;S-1-16-0)"), UNTRUSTED_RID);
+        // Unreadable labels are not trusted.
+        assert_eq!(object_integrity_rid("S:(ML;;NW;;;XX)"), UNTRUSTED_RID);
+        assert_eq!(object_integrity_rid("S:(ML;;NW;;LW)"), UNTRUSTED_RID);
+        assert_eq!(object_integrity_rid("S:(ML;;NW;;;LW"), UNTRUSTED_RID);
+    }
+
+    #[test]
+    fn only_answers_at_the_launch_level_count() {
+        // A normal launch: a normal instance yes, a sandboxed squatter no.
+        assert!(answer_trusted(MEDIUM_RID, Some(MEDIUM_RID)));
+        assert!(!answer_trusted(LOW_RID, Some(MEDIUM_RID)));
+        assert!(!answer_trusted(UNTRUSTED_RID, Some(MEDIUM_RID)));
+        // An elevated launch still trusts a normal instance (unlabelled objects).
+        assert!(answer_trusted(MEDIUM_RID, Some(HIGH_RID)));
+        assert!(!answer_trusted(LOW_RID, Some(HIGH_RID)));
+        // A low launch trusts low and up.
+        assert!(answer_trusted(LOW_RID, Some(LOW_RID)));
+        assert!(!answer_trusted(UNTRUSTED_RID, Some(LOW_RID)));
+        // Own level unknown: medium is assumed.
+        assert!(answer_trusted(MEDIUM_RID, None));
+        assert!(!answer_trusted(LOW_RID, None));
+    }
+}
