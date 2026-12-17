@@ -86,7 +86,10 @@ There is no installer. The app is a single file.
 4. The Status tab offers **Install for this user**. Click it: the app copies itself to
    `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, points the Start-menu
    shortcut (and **Start with Windows**, if it was on) there, and restarts from that
-   folder. No administrator rights are needed. The installed copy then offers to delete
+   folder. No administrator rights are needed. While it works, a progress bar shows the
+   current step; copying can take a little while, because Windows checks the new exe. If
+   something goes wrong, the reason is shown and the button comes back. The installed copy
+   then offers to delete
    the downloaded file. A folder full of other downloads is not a safe place to start
    programs from, so it is best not to keep using the download. You can also install
    later with the button on the About tab, or choose **Don't ask again**.
