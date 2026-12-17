@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version, install_dir,
-    installed_exe, is_leftover_name, is_running, removed_name, same_path, select_leftovers,
-    transient_delete_error, version_block_ok,
+    installed_exe, is_leftover_name, is_running, posix_delete_unsupported, removed_name, same_path,
+    select_leftovers, transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -348,9 +348,9 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::Storage::FileSystem::{
         DELETE, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
-        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO_EX,
+        FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX,
         FILE_DISPOSITION_INFO_EX_FLAGS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FileDispositionInfoEx, SetFileInformationByHandle,
+        FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
     };
     const GENERIC_READ: u32 = 0x8000_0000;
     let busy_or_refused = |e: &std::io::Error, what: &str| {
@@ -405,6 +405,24 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
             std::ptr::from_ref(&info).cast(),
             size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
         )
+    };
+    let set = match set {
+        Err(e) if posix_delete_unsupported(Some(e.code().0 & 0xffff)) => {
+            // FAT32, exFAT and many network drives do not offer POSIX semantics (review
+            // N2): fall back to the plain delete-on-close disposition on the same handle.
+            let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
+            // SAFETY: the same valid handle with DELETE access and a correctly sized
+            // FILE_DISPOSITION_INFO. The name goes when the last handle closes.
+            unsafe {
+                SetFileInformationByHandle(
+                    HANDLE(file.as_raw_handle()),
+                    FileDispositionInfo,
+                    std::ptr::from_ref(&plain).cast(),
+                    size_of::<FILE_DISPOSITION_INFO>() as u32,
+                )
+            }
+        }
+        other => other,
     };
     drop(file);
     if let Err(e) = set {

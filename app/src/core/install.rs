@@ -243,6 +243,13 @@ pub fn transient_delete_error(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32 | 33))
 }
 
+/// Whether a Windows error from the POSIX-semantics delete means the file system does not
+/// offer it (FAT32, exFAT, many network drives): invalid parameter or not supported. Then
+/// the plain delete-on-close disposition is tried on the same handle.
+pub fn posix_delete_unsupported(code: Option<i32>) -> bool {
+    matches!(code, Some(50 | 87))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,6 +301,21 @@ mod tests {
         assert!(transient_delete_error(Some(33)));
         assert!(!transient_delete_error(Some(2)));
         assert!(!transient_delete_error(None));
+    }
+
+    #[test]
+    fn posix_delete_falls_back_only_when_unsupported() {
+        assert!(posix_delete_unsupported(Some(50)));
+        assert!(posix_delete_unsupported(Some(87)));
+        // A busy or refused file is not a reason to try the other disposition.
+        assert!(!posix_delete_unsupported(Some(5)));
+        assert!(!posix_delete_unsupported(Some(32)));
+        assert!(!posix_delete_unsupported(Some(2)));
+        assert!(!posix_delete_unsupported(None));
+        // The two classifications never overlap.
+        for c in 0..2000 {
+            assert!(!(posix_delete_unsupported(Some(c)) && transient_delete_error(Some(c))));
+        }
     }
 
     fn app_exe(path: &str) -> FoundExe {
