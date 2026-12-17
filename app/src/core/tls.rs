@@ -183,6 +183,9 @@ impl CertPin {
     /// CA-signed certificate keeps working, because the chain check comes first.
     fn chain_verified(&self, fp: Fingerprint) {
         self.with(|s| {
+            // The last certificate seen passed the normal check: an earlier refused one is
+            // no longer the reason for a disconnect, so it is not offered again (review N1).
+            s.seen = None;
             if s.pinned.is_none() {
                 s.pinned = Some(fp);
                 s.learned = true;
@@ -400,6 +403,21 @@ mod tests {
         assert!(pinned.accept(ca_signed, true));
         assert_eq!(pinned.pinned(), Some(self_signed));
         assert_eq!(pinned.learned(), None);
+    }
+
+    #[test]
+    fn a_chain_valid_connect_clears_an_earlier_refused_certificate() {
+        let a = fingerprint(b"a");
+        let b = fingerprint(b"b");
+        let ca = fingerprint(b"ca-signed");
+        let pin = CertPin::new(Some(a));
+        // B is refused and offered as a change.
+        assert!(!pin.accept(b, false));
+        assert_eq!(pin.refused_change(), Some(b));
+        // Then a CA-valid connection; a normal disconnect afterwards offers nothing.
+        assert!(pin.accept(ca, true));
+        assert_eq!(pin.refused_change(), None);
+        assert_eq!(pin.pinned(), Some(a));
     }
 
     #[test]
