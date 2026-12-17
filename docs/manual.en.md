@@ -441,7 +441,9 @@ automatically.
    Home Assistant removes the device "Teams HA Link (PC name)". If it was not connected,
    delete that device under the MQTT integration yourself. If the app has warned that
    another PC uses the same device id, it leaves those messages in place and only marks the
-   device offline. It can only know that from the warning: if this PC saw the other PC's
+   device offline. Because both PCs share that device, the other PC's entities then also
+   show as unavailable until it publishes again, the same as after a normal quit. It can
+   only know that from the warning: if this PC saw the other PC's
    information only as a stored message from earlier (no warning yet), the messages for
    that device id are cleared, just as after a reinstall. The other PC sends them again the
    next time it connects.

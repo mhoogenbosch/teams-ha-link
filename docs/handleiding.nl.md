@@ -451,7 +451,9 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
    Home Assistant het apparaat "Teams HA Link (pc-naam)" verwijdert. Was hij niet verbonden,
    verwijder dat apparaat dan zelf bij de MQTT-integratie. Heeft de app gewaarschuwd dat een
    andere pc hetzelfde apparaat-id gebruikt, dan laat hij die berichten staan en meldt hij
-   het apparaat alleen offline. Dat weet hij alleen door die waarschuwing: zag deze pc de
+   het apparaat alleen offline. Omdat beide pc's dat apparaat delen, staan de entiteiten
+   van de andere pc dan ook op niet beschikbaar tot die weer iets publiceert, net als na
+   gewoon afsluiten. Dat weet hij alleen door die waarschuwing: zag deze pc de
    gegevens van de andere pc alleen als bewaard bericht van eerder (nog geen waarschuwing),
    dan worden de berichten voor dat apparaat-id gewist, net als na een herinstallatie. De
    andere pc stuurt ze opnieuw zodra hij weer verbinding maakt.
