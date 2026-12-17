@@ -250,6 +250,10 @@ impl GuiApp {
     }
 
     fn toggle_autostart(&mut self, on: bool) {
+        // Also covers the "Start with Windows" repair button (review L5).
+        if self.installing.is_some() {
+            return;
+        }
         match autostart::set(&self.exe, on) {
             Ok(()) => {
                 self.autostart = on;
@@ -274,6 +278,9 @@ impl GuiApp {
                     .send(EngineCmd::SetMqttEnabled(self.settings.mqtt_enabled));
                 self.write_settings();
             }
+            // A running install sets autostart itself, from the state when it started
+            // (review L5); the tray item is greyed out meanwhile.
+            TrayAction::ToggleAutostart if self.installing.is_some() => {}
             TrayAction::ToggleAutostart => self.toggle_autostart(!self.autostart),
             TrayAction::Quit => {
                 // Save what was typed but not applied yet; an invalid draft is not saved.
@@ -1034,8 +1041,9 @@ impl eframe::App for GuiApp {
         let lang = self.lang();
         let wanted = self.settings.mqtt_enabled;
         let auto = self.autostart;
+        let installing = self.installing.is_some();
         if let Some(t) = self.tray.as_mut() {
-            t.update(&u, lang, wanted, auto);
+            t.update(&u, lang, wanted, auto, !installing);
         }
     }
 

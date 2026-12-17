@@ -54,8 +54,8 @@ pub struct SettingsForm<'a> {
     pub autostart: bool,
     pub autostart_err: Option<&'a str>,
     pub machine_name: &'a str,
-    /// An install is running: Remove app data is off, because the install still moves the
-    /// shortcut and autostart (review L1).
+    /// An install is running: Remove app data and the autostart checkbox are off, because
+    /// the install still moves the shortcut and autostart (review L1, L5).
     pub installing: bool,
 }
 
@@ -81,11 +81,13 @@ pub struct SettingsOutcome {
 impl SettingsOutcome {
     /// Drops the actions that conflict with a running install: Remove app data (the
     /// install would put the shortcut and autostart back afterwards, and the installed copy
-    /// could not be removed while it starts). Review L1.
+    /// could not be removed while it starts) and an autostart change (the install sets
+    /// autostart from the state when it was started). Review L1, L5.
     #[must_use]
     pub fn without_install_conflicts(mut self, installing: bool) -> Self {
         if installing {
             self.remove_data = false;
+            self.autostart = None;
         }
         self
     }
@@ -456,7 +458,10 @@ pub fn settings_form(
         form.row(ui, "", |ui, _| {
             let mut auto = st.autostart;
             if ui
-                .checkbox(&mut auto, T::StartWithWindows.get(lang))
+                .add_enabled(
+                    !st.installing,
+                    egui::Checkbox::new(&mut auto, T::StartWithWindows.get(lang)),
+                )
                 .changed()
             {
                 out.autostart = Some(auto);
@@ -678,18 +683,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_running_install_blocks_remove_data() {
+    fn a_running_install_blocks_remove_data_and_autostart() {
         let clicked = || SettingsOutcome {
             remove_data: true,
+            autostart: Some(false),
             reset_stats: true,
             commit: true,
             ..SettingsOutcome::default()
         };
         let out = clicked().without_install_conflicts(true);
         assert!(!out.remove_data);
+        assert_eq!(out.autostart, None);
         // Other actions are not touched.
         assert!(out.reset_stats && out.commit);
         let out = clicked().without_install_conflicts(false);
         assert!(out.remove_data);
+        assert_eq!(out.autostart, Some(false));
     }
 }
