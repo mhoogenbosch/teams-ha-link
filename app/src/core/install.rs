@@ -84,6 +84,24 @@ pub fn run_repair(
     RunRepair::None
 }
 
+/// Whether an `--installed-from` path may be offered for deletion: a local absolute path
+/// with a drive letter (`C:\...`), no network or device path, no `..`, and an `.exe` name.
+/// Checked once at start (review nit).
+pub fn valid_installed_from(p: &Path) -> bool {
+    let Some(s) = p.to_str() else {
+        return false;
+    };
+    let b = s.as_bytes();
+    let drive =
+        b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    drive
+        && !s.split(['\\', '/']).any(|c| c == "..")
+        && file_name(p).is_some_and(|n| {
+            n.rsplit_once('.')
+                .is_some_and(|(stem, ext)| !stem.is_empty() && ext.eq_ignore_ascii_case("exe"))
+        })
+}
+
 /// Values taken from the command line.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LaunchArgs {
@@ -252,6 +270,21 @@ mod tests {
         let n = removed_name(0x1234_5678_9abc);
         assert_eq!(n, "teams-ha-link.removed-56789abc.exe");
         assert!(is_leftover_name(&n));
+    }
+
+    #[test]
+    fn installed_from_must_be_a_local_absolute_exe_path() {
+        let ok = |s: &str| valid_installed_from(Path::new(s));
+        assert!(ok(r"C:\Users\a\Downloads\teams-ha-link-x64.exe"));
+        assert!(ok(r"d:/tools/Teams-HA-Link.EXE"));
+        assert!(!ok(r"\\server\share\teams-ha-link.exe"));
+        assert!(!ok(r"\\?\C:\x\teams-ha-link.exe"));
+        assert!(!ok(r"Downloads\teams-ha-link.exe"));
+        assert!(!ok(r"C:teams-ha-link.exe"));
+        assert!(!ok(r"C:\Users\a\..\b\teams-ha-link.exe"));
+        assert!(!ok(r"C:\Users\a\Downloads\notes.txt"));
+        assert!(!ok(r"C:\Users\a\Downloads\.exe"));
+        assert!(!ok(""));
     }
 
     #[test]

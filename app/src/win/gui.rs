@@ -90,6 +90,8 @@ pub struct GuiApp {
     first_frame: bool,
     /// The downloaded copy that installed us, offered for deletion (#38).
     installed_from: Option<PathBuf>,
+    /// This exe is the installed copy (checked once at start).
+    is_installed: bool,
     /// Deleting the download failed; the offer stays so it can be tried again.
     download_err: Option<String>,
     install_err: Option<String>,
@@ -133,20 +135,23 @@ fn path_list(paths: &[PathBuf]) -> String {
 impl GuiApp {
     pub fn new(cc: &eframe::CreationContext<'_>, init: GuiInit) -> Self {
         let autostart = autostart::is_enabled(&init.exe);
+        let is_installed = install::is_installed(&init.exe);
         let entry = autostart::entry_exe();
         let run_repair = run_repair(
             entry.as_deref(),
             &init.exe,
-            install::is_installed(&init.exe),
+            is_installed,
             entry.as_ref().is_some_and(|e| e.is_file()),
         );
         if run_repair != RunRepair::None {
             tracing::warn!("the Start with Windows entry points to a missing or other copy");
         }
         // Only offer to delete a download that installed us while we are the installed copy.
-        let installed_from = init
-            .installed_from
-            .filter(|_| install::is_installed(&init.exe));
+        // Checked once here, not per frame: only a local absolute .exe path that exists, and
+        // only while we are the installed copy.
+        let installed_from = init.installed_from.filter(|p| {
+            is_installed && teams_ha_link::core::install::valid_installed_from(p) && p.is_file()
+        });
         // Just installed: offer to remove older copies placed in the install folder (#44).
         let leftovers = if installed_from.is_some() {
             install::find_leftovers(&init.exe)
@@ -194,6 +199,7 @@ impl GuiApp {
             start_hidden: init.start_hidden,
             first_frame: true,
             installed_from,
+            is_installed,
             download_err: None,
             install_err: None,
             replace_text: String::new(),
@@ -488,7 +494,7 @@ impl GuiApp {
     fn about_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let view = forms::AboutView {
             logo: self.logo.as_ref(),
-            installed: install::is_installed(&self.exe),
+            installed: self.is_installed,
             install_err: self.install_err.as_deref(),
             copied: self
                 .copied_at
@@ -624,45 +630,43 @@ impl GuiApp {
     /// installed us, and repair a "Start with Windows" entry that points elsewhere.
     fn install_callouts(&mut self, ui: &mut egui::Ui, lang: Lang) {
         let mut shown = false;
+        // Whether the file still exists was checked once at start; a file deleted by hand
+        // in the meantime counts as deleted when the button is clicked.
         if let Some(from) = self.installed_from.clone() {
-            if from.is_file() {
+            theme::callout(
+                ui,
+                Callout::Info,
+                &T::DeleteDownloadOffer
+                    .get(lang)
+                    .replace("{}", &from.display().to_string()),
+            );
+            if let Some(e) = &self.download_err {
                 theme::callout(
                     ui,
-                    Callout::Info,
-                    &T::DeleteDownloadOffer
-                        .get(lang)
-                        .replace("{}", &from.display().to_string()),
+                    Callout::Error,
+                    &T::DeleteDownloadFailed.get(lang).replace("{}", e),
                 );
-                if let Some(e) = &self.download_err {
-                    theme::callout(
-                        ui,
-                        Callout::Error,
-                        &T::DeleteDownloadFailed.get(lang).replace("{}", e),
-                    );
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if theme::primary_button(ui, T::DeleteDownload.get(lang)).clicked() {
-                        match install::delete_download(&from, &self.exe) {
-                            Ok(()) => {
-                                self.installed_from = None;
-                                self.download_err = None;
-                            }
-                            Err(e) => {
-                                // Shown, and the offer stays so it can be tried again.
-                                tracing::warn!(error = %e, "could not delete the downloaded copy");
-                                self.download_err = Some(e);
-                            }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if theme::primary_button(ui, T::DeleteDownload.get(lang)).clicked() {
+                    match install::delete_download(&from, &self.exe) {
+                        Ok(()) => {
+                            self.installed_from = None;
+                            self.download_err = None;
+                        }
+                        Err(e) => {
+                            // Shown, and the offer stays so it can be tried again.
+                            tracing::warn!(error = %e, "could not delete the downloaded copy");
+                            self.download_err = Some(e);
                         }
                     }
-                    if theme::secondary_button(ui, T::KeepDownload.get(lang)).clicked() {
-                        self.installed_from = None;
-                        self.download_err = None;
-                    }
-                });
-                shown = true;
-            } else {
-                self.installed_from = None;
-            }
+                }
+                if theme::secondary_button(ui, T::KeepDownload.get(lang)).clicked() {
+                    self.installed_from = None;
+                    self.download_err = None;
+                }
+            });
+            shown = true;
         }
         if !self.leftovers.is_empty() {
             theme::callout(
@@ -710,7 +714,7 @@ impl GuiApp {
             });
             shown = true;
         }
-        if !install::is_installed(&self.exe) && self.settings.install_prompt {
+        if !self.is_installed && self.settings.install_prompt {
             let dir = install::target()
                 .and_then(|t| t.parent().map(|d| d.display().to_string()))
                 .unwrap_or_default();
