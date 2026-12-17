@@ -11,7 +11,9 @@ xtask = "run --quiet --package xtask --"
 #   exe sits in (e.g. Downloads). The app also calls SetDefaultDllDirectories at start.
 # - reproducible output: /Brepro replaces the link time stamp with a hash of the content, and
 #   /DEBUG:NONE drops the PDB (symbols are stripped anyway) whose build-specific content
-#   would otherwise change that hash (#17).
+#   would otherwise change that hash (#17). The release workflow also remaps the runner's
+#   folder names (--remap-path-prefix, passed with --config so it adds to these flags). The
+#   output still depends on the runner image and the MSVC/Windows SDK versions.
 # The release workflow must not set RUSTFLAGS: that would replace these flags.
 [target.x86_64-pc-windows-msvc]
 rustflags = [

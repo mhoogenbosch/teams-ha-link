@@ -93,7 +93,19 @@ jobs:
         run: |
           # RUSTFLAGS would replace the hardening flags (CFG, CET, /DEPENDENTLOADFLAG:0x800).
           if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS) { throw "RUSTFLAGS must not be set" }
-      - run: cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }}
+      - name: Build
+        shell: pwsh
+        run: |
+          # Strip the runner's folder names from the exe (panic locations), so they do not
+          # differ between machines. Passed with --config, which adds to the rustflags from
+          # .cargo/config.toml instead of replacing them (the next step checks that the
+          # hardening is still in the exe).
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $registry = Join-Path $cargoHome 'registry\src'
+          $workspace = $env:GITHUB_WORKSPACE
+          $remap = "target.${{ matrix.target }}.rustflags=['--remap-path-prefix=$workspace=/build', '--remap-path-prefix=$registry=/cargo-registry']"
+          cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }} --config $remap
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
       - name: Check the hardening in the built exe
         shell: pwsh
         run: |
