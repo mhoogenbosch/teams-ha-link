@@ -137,7 +137,15 @@ impl Tray {
     }
 
     /// Updates icon, tooltip and menu texts when something changed.
-    pub fn update(&mut self, u: &UiState, lang: Lang, connect_wanted: bool, autostart: bool) {
+    /// `autostart_enabled`: false while an install runs, which sets autostart itself.
+    pub fn update(
+        &mut self,
+        u: &UiState,
+        lang: Lang,
+        connect_wanted: bool,
+        autostart: bool,
+        autostart_enabled: bool,
+    ) {
         let st = tray_state(u);
         if self.state != Some(st) {
             if let Some(i) = tray_icon(st) {
@@ -163,6 +171,9 @@ impl Tray {
         });
         if self.autostart.is_checked() != autostart {
             self.autostart.set_checked(autostart);
+        }
+        if self.autostart.is_enabled() != autostart_enabled {
+            self.autostart.set_enabled(autostart_enabled);
         }
     }
 }
