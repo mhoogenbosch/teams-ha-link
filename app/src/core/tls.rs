@@ -165,15 +165,26 @@ impl CertPin {
     }
 
     /// Whether `fp` is acceptable; records it as seen and pins it on first use.
+    #[cfg(test)]
     fn check(&self, fp: Fingerprint) -> bool {
+        self.pin_check(fp).accepted()
+    }
+
+    /// Like [`Self::check`], and says whether this was the first use. Reading and pinning
+    /// happen under one lock, so two handshakes at once cannot both see "first use"
+    /// (review, #49).
+    fn pin_check(&self, fp: Fingerprint) -> PinDecision {
         self.with(|s| {
             s.seen = Some(fp);
-            if let Some(p) = s.pinned {
-                return p == fp;
+            match s.pinned {
+                Some(p) if p == fp => PinDecision::Matched,
+                Some(_) => PinDecision::Refused,
+                None => {
+                    s.pinned = Some(fp);
+                    s.learned = true;
+                    PinDecision::Learned
+                }
             }
-            s.pinned = Some(fp);
-            s.learned = true;
-            true
         })
     }
 
@@ -181,7 +192,7 @@ impl CertPin {
     /// yet its fingerprint is learned, so a later self-signed certificate (a possible
     /// man-in-the-middle) is not taken as the first use. A pinned broker that renews its
     /// CA-signed certificate keeps working, because the chain check comes first.
-    fn chain_verified(&self, fp: Fingerprint) {
+    fn chain_verified(&self, fp: Fingerprint) -> PinDecision {
         self.with(|s| {
             // The last certificate seen passed the normal check: an earlier refused one is
             // no longer the reason for a disconnect, so it is not offered again (review N1).
@@ -189,8 +200,11 @@ impl CertPin {
             if s.pinned.is_none() {
                 s.pinned = Some(fp);
                 s.learned = true;
+                PinDecision::ChainLearned
+            } else {
+                PinDecision::Chain
             }
-        });
+        })
     }
 
     /// A refused certificate change to report to the user: the last certificate seen when
@@ -205,12 +219,40 @@ impl CertPin {
     }
 
     /// The decision of the "allow self-signed" verifier for one certificate.
+    #[cfg(test)]
     fn accept(&self, fp: Fingerprint, chain_ok: bool) -> bool {
+        self.decide(fp, chain_ok).accepted()
+    }
+
+    /// The decision of the "allow self-signed" verifier, with what it learned.
+    fn decide(&self, fp: Fingerprint, chain_ok: bool) -> PinDecision {
         if chain_ok {
-            self.chain_verified(fp);
-            return true;
+            self.chain_verified(fp)
+        } else {
+            self.pin_check(fp)
         }
-        self.check(fp)
+    }
+}
+
+/// What the pin made of one certificate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PinDecision {
+    /// Passed the normal check; no pin yet, so its fingerprint was learned.
+    ChainLearned,
+    /// Passed the normal check; a pin already existed.
+    Chain,
+    /// Not chain-verified; no pin yet, so it is trusted from now on (first use).
+    Learned,
+    /// Not chain-verified, but it is the pinned certificate.
+    Matched,
+    /// Not chain-verified and different from the pin.
+    Refused,
+}
+
+#[cfg(test)]
+impl PinDecision {
+    fn accepted(self) -> bool {
+        self != PinDecision::Refused
     }
 }
 
@@ -279,31 +321,25 @@ impl ServerCertVerifier for SelfSignedAllowed {
                 .is_ok()
         });
         let fp = fingerprint(end_entity.as_ref());
-        let first_use = self.pin.pinned().is_none();
-        if chain_ok {
-            if first_use {
-                tracing::info!(
-                    fingerprint = %fingerprint_display(&fp),
-                    "broker certificate passed the normal check; remembering it in case a self-signed one shows up later"
-                );
-            }
-            self.pin.accept(fp, true);
-            return Ok(ServerCertVerified::assertion());
-        }
-        if !self.pin.accept(fp, false) {
-            tracing::error!(
+        match self.pin.decide(fp, chain_ok) {
+            PinDecision::ChainLearned => tracing::info!(
                 fingerprint = %fingerprint_display(&fp),
-                "broker certificate CHANGED since it was trusted; refusing the connection until the user trusts the new one"
-            );
-            return Err(rustls::Error::InvalidCertificate(
-                CertificateError::ApplicationVerificationFailure,
-            ));
-        }
-        if first_use {
-            tracing::warn!(
+                "broker certificate passed the normal check; remembering it in case a self-signed one shows up later"
+            ),
+            PinDecision::Learned => tracing::warn!(
                 fingerprint = %fingerprint_display(&fp),
                 "self-signed broker certificate seen for the first time: trusting it from now on"
-            );
+            ),
+            PinDecision::Refused => {
+                tracing::error!(
+                    fingerprint = %fingerprint_display(&fp),
+                    "broker certificate CHANGED since it was trusted; refusing the connection until the user trusts the new one"
+                );
+                return Err(rustls::Error::InvalidCertificate(
+                    CertificateError::ApplicationVerificationFailure,
+                ));
+            }
+            PinDecision::Chain | PinDecision::Matched => {}
         }
         Ok(ServerCertVerified::assertion())
     }
@@ -362,6 +398,31 @@ mod tests {
         assert_eq!(parse_fingerprint(""), None);
         assert_eq!(parse_fingerprint(&hex[..62]), None);
         assert_eq!(parse_fingerprint(&"zz".repeat(32)), None);
+    }
+
+    #[test]
+    fn first_use_is_decided_once_under_the_lock() {
+        let (a, b) = ([1u8; 32], [2u8; 32]);
+        let pin = CertPin::new(None);
+        assert_eq!(pin.decide(a, false), PinDecision::Learned);
+        assert_eq!(pin.decide(a, false), PinDecision::Matched);
+        assert_eq!(pin.decide(b, false), PinDecision::Refused);
+        assert_eq!(pin.decide(b, true), PinDecision::Chain);
+        let fresh = CertPin::new(None);
+        assert_eq!(fresh.decide(b, true), PinDecision::ChainLearned);
+        assert_eq!(fresh.decide(b, false), PinDecision::Matched);
+        // Many handshakes at once: exactly one of them is the first use.
+        let shared = Arc::new(CertPin::new(None));
+        let firsts: usize = (0..8)
+            .map(|_| {
+                let p = Arc::clone(&shared);
+                std::thread::spawn(move || p.decide(a, false) == PinDecision::Learned)
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|h| usize::from(h.join().unwrap_or(false)))
+            .sum();
+        assert_eq!(firsts, 1);
     }
 
     #[test]
