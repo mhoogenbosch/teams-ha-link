@@ -14,7 +14,7 @@ Je hoeft geen programmeur te zijn. Deze handleiding neemt je stap voor stap mee.
 
 1. [Wat heb je nodig?](#1-wat-heb-je-nodig)
 2. [Geen beheerdersrechten nodig](#2-geen-beheerdersrechten-nodig)
-3. [Installeren](#3-installeren)
+3. [Installeren](#3-installeren) (ook [Bijwerken](#bijwerken))
 4. [Home Assistant klaarzetten](#4-home-assistant-klaarzetten)
 5. [De eerste verbinding](#5-de-eerste-verbinding)
 6. [Alleen thuis: het thuisnetwerk](#6-alleen-thuis-het-thuisnetwerk)
@@ -115,6 +115,22 @@ de autostart of de snelkoppeling nooit over van de geïnstalleerde kopie.
 Bij de eerste start zet de app een snelkoppeling "Teams HA Link" in je Startmenu. Die heeft
 Windows nodig voor de meldingen. Het pictogram verschijnt in het systeemvak; zie je het
 niet, klik dan op het pijltje naast de klok.
+
+### Bijwerken
+
+Automatisch bijwerken kan nog niet. Zo installeer je een nieuwe versie:
+
+1. Sluit de draaiende app af: klik met de rechtermuisknop op het pictogram in het systeemvak
+   en kies **Afsluiten**. Het venster sluiten is niet genoeg: de app blijft dan in het
+   systeemvak draaien, en een nieuwe versie die je ernaast start, haalt alleen het oude
+   venster naar voren.
+2. Download de nieuwe exe (zie stap 1 hierboven) en start hem.
+3. Klik op het tabblad Status op **Installeren voor deze gebruiker**. De nieuwe versie
+   vervangt de geïnstalleerde kopie, houdt je instellingen en statistieken, en biedt aan de
+   download te verwijderen.
+
+Is de geïnstalleerde kopie nieuwer dan de kopie die je start, dan vraagt de app eerst of je
+hem wilt vervangen.
 
 ## 4. Home Assistant klaarzetten
 
