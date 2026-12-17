@@ -1,9 +1,0 @@
-type = "security"
-
-[en]
-summary = "Another program can no longer stop the app from starting by pretending to be a running copy, unless it runs as the same user at the same integrity level."
-detail = "A second launch now gives way only when the running app really answers, and an answer from a program at a lower integrity level, such as a sandboxed process, is ignored. If you come from v0.1.0, which cannot answer, quit it from the tray first: v0.1.2 no longer recognises a running v0.1.0 and would start next to it."
-
-[nl]
-summary = "Een ander programma kan het starten van de app niet meer tegenhouden door te doen alsof het een draaiende kopie is, tenzij het als dezelfde gebruiker op hetzelfde integriteitsniveau draait."
-detail = "Een tweede start wijkt nu alleen als de draaiende app echt antwoordt, en een antwoord van een programma op een lager integriteitsniveau, zoals een programma in een sandbox, telt niet mee. Kom je van v0.1.0, die niet kan antwoorden, sluit die dan eerst af via het systeemvak: v0.1.2 herkent een draaiende v0.1.0 niet meer en zou ernaast starten."

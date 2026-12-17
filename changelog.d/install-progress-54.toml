@@ -1,9 +1,0 @@
-type = "fixed"
-
-[en]
-summary = "Install for this user no longer freezes the window: it runs in the background and shows a progress bar with the current step."
-detail = "While it runs, the install buttons are hidden and Remove app data and Start with Windows are unavailable, and an error still shows as a message. Each step is logged with how long it took, and a temporary copy left by an interrupted install is removed by the next install."
-
-[nl]
-summary = "Installeren voor deze gebruiker laat het venster niet meer vastlopen: het draait op de achtergrond en toont een voortgangsbalk met de huidige stap."
-detail = "Zolang het loopt, zijn de installatieknoppen verborgen en zijn App-gegevens verwijderen en Starten met Windows niet beschikbaar, en een fout verschijnt nog steeds als melding. Elke stap komt met zijn duur in het logboek, en een tijdelijke kopie van een onderbroken installatie ruimt de volgende installatie op."
