@@ -212,7 +212,11 @@ impl GuiApp {
 
     fn quit(&mut self, save: bool) -> ! {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = self.cmd.send(EngineCmd::Shutdown { save, done: tx });
+        let _ = self.cmd.send(EngineCmd::Shutdown {
+            save,
+            forget: false,
+            done: tx,
+        });
         let _ = rx.recv_timeout(Duration::from_secs(3));
         // Remove the tray icon before exiting so no ghost icon stays behind.
         self.tray = None;
@@ -732,6 +736,7 @@ impl GuiApp {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = self.cmd.send(EngineCmd::Shutdown {
             save: false,
+            forget: true,
             done: tx,
         });
         let _ = rx.recv_timeout(Duration::from_secs(3));

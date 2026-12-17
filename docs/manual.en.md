@@ -223,7 +223,8 @@ Good to know: the app also keeps a small retained message on the topic
 functions, plus a random installation id. It contains no personal data. It is meant for
 tools that want to find the app. The app also reads it back: when another PC publishes
 there with the same device id, the Status tab warns you to give one of them a different
-**Device id**.
+**Device id**. A message left by an earlier installation on this PC (after a reinstall) does
+not count: the app only compares after its own message has come back.
 
 ## 8. Meeting statistics
 
@@ -413,8 +414,9 @@ automatically.
    which Windows cleans up later. If older copies of the app are still in that folder (see
    section 3), the app lists them and asks whether to remove them too.
 2. If you also kept a downloaded copy, delete that exe.
-3. In Home Assistant, delete the device "Teams HA Link (PC name)" under the MQTT
-   integration if it is still there.
+3. If the app was connected to the broker, it also clears its retained messages there, so
+   Home Assistant removes the device "Teams HA Link (PC name)". If it was not connected,
+   delete that device under the MQTT integration yourself.
 
 Doing it by hand: quit the app, untick **Start with Windows**, delete the exe, the folder
 `%LOCALAPPDATA%\Programs\TeamsHaLink\`, the folder `%LOCALAPPDATA%\TeamsHaLink\` and the

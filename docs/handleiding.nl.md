@@ -230,7 +230,9 @@ Verder zet de app een klein, blijvend (retained) bericht op het topic
 een willekeurig installatie-id. Daar staan geen persoonlijke gegevens in. Het is bedoeld
 voor hulpmiddelen die de app willen vinden. De app leest het ook zelf terug: publiceert een
 andere pc daar met hetzelfde apparaat-id, dan waarschuwt het tabblad Status je om een van
-beide een ander **Apparaat-id** te geven.
+beide een ander **Apparaat-id** te geven. Een bericht van een eerdere installatie op deze pc
+(na opnieuw installeren) telt niet mee: de app vergelijkt pas als zijn eigen bericht is
+teruggekomen.
 
 ## 8. Vergaderstatistieken
 
@@ -421,8 +423,9 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
    later opruimt. Staan er nog oudere kopieën van de app in die map (zie hoofdstuk 3), dan
    toont de app die en vraagt hij of ze ook weg mogen.
 2. Heb je ook een gedownloade kopie bewaard, verwijder die exe dan.
-3. Verwijder in Home Assistant het apparaat "Teams HA Link (pc-naam)" bij de
-   MQTT-integratie, als het er nog staat.
+3. Was de app met de broker verbonden, dan wist hij daar ook zijn blijvende berichten, zodat
+   Home Assistant het apparaat "Teams HA Link (pc-naam)" verwijdert. Was hij niet verbonden,
+   verwijder dat apparaat dan zelf bij de MQTT-integratie.
 
 Liever met de hand? Sluit de app af, zet **Starten met Windows** uit, en verwijder de exe,
 de map `%LOCALAPPDATA%\Programs\TeamsHaLink\`, de map `%LOCALAPPDATA%\TeamsHaLink\` en de

@@ -295,6 +295,7 @@ pub fn main() -> ExitCode {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = end_cmd.send(EngineCmd::Shutdown {
             save: true,
+            forget: false,
             done: tx,
         });
         let _ = rx.recv_timeout(Duration::from_secs(3));
