@@ -843,6 +843,10 @@ impl eframe::App for GuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.commit_pending();
         }
+        // A fingerprint learned on first use goes into the settings and the draft before an
+        // auto-save, so that save cannot apply a draft without it (review L6).
+        let u = self.shared.snapshot();
+        self.adopt_learned_pin(&u);
         // Auto-save waits while a connection field is still being edited (#28).
         if !self.conn_pending
             && self
@@ -852,8 +856,6 @@ impl eframe::App for GuiApp {
             self.try_save();
         }
         self.apply_theme(ctx);
-        let u = self.shared.snapshot();
-        self.adopt_learned_pin(&u);
         let lang = self.lang();
         let wanted = self.settings.mqtt_enabled;
         let auto = self.autostart;
