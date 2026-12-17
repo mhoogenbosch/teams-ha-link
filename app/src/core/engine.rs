@@ -753,9 +753,11 @@ impl<P: Platform> Engine<P> {
         let list = self.settings.home_gateway_macs.clone();
         match self.platform.gateway_macs() {
             Ok(gws) => {
-                let changed = gws != self.gateways;
+                let changed = !same_gateways(&gws, &self.gateways);
                 self.gateways.clone_from(&gws);
                 if changed {
+                    // Another network: the broker name may resolve differently here (L5).
+                    self.forget_private_broker();
                     self.restart_waiting_connection();
                 }
                 self.home = if list.is_empty() {
@@ -1110,8 +1112,18 @@ impl<P: Platform> Engine<P> {
                 u.warnings.retain(|w| *w != Warning::PlaintextPublic);
                 u.private_broker = Some(host);
             });
-        } else if self.private_broker.take().is_some() {
-            tracing::warn!("the broker name now resolves to a public address");
+        } else if self.private_broker.is_some() {
+            tracing::warn!(
+                "the broker name no longer resolves to private addresses only (or the lookup failed)"
+            );
+            self.forget_private_broker();
+        }
+    }
+
+    /// Drops the "resolves to private addresses" result (a failed lookup, another network)
+    /// and shows the public-network warning again if the settings call for it (review L5).
+    fn forget_private_broker(&mut self) {
+        if self.private_broker.take().is_some() {
             let s = &self.settings;
             let want = connection_warnings(s).contains(&Warning::PlaintextPublic);
             self.shared.update(|u| {
@@ -1386,6 +1398,15 @@ pub fn connection_warnings(s: &Settings) -> Vec<Warning> {
     connection_warnings_for(s, false)
 }
 
+/// Whether two gateway lists hold the same addresses, in any order.
+fn same_gateways(a: &[String], b: &[String]) -> bool {
+    let mut a: Vec<&str> = a.iter().map(String::as_str).collect();
+    let mut b: Vec<&str> = b.iter().map(String::as_str).collect();
+    a.sort_unstable();
+    b.sort_unstable();
+    a == b
+}
+
 /// Like [`connection_warnings`]; `resolved_private` = the broker name was looked up and all
 /// its addresses are private, so the name heuristic is overruled (#32).
 pub fn connection_warnings_for(s: &Settings, resolved_private: bool) -> Vec<Warning> {
@@ -1644,6 +1665,21 @@ mod tests {
                 .warnings
                 .contains(&Warning::PlaintextPublic)
         );
+        // A failed lookup (reported as no addresses) drops an earlier private result (L5).
+        e.on_resolved(&["10.0.0.5".parse().unwrap()]);
+        assert!(e.private_broker.is_some());
+        e.on_resolved(&[]);
+        assert_eq!(e.private_broker, None);
+        assert!(e.shared.snapshot().private_broker.is_none());
+    }
+
+    #[test]
+    fn gateway_lists_compare_in_any_order() {
+        let a = vec!["aa".to_owned(), "bb".to_owned()];
+        let b = vec!["bb".to_owned(), "aa".to_owned()];
+        assert!(same_gateways(&a, &b));
+        assert!(!same_gateways(&a, &["aa".to_owned()]));
+        assert!(same_gateways(&[], &[]));
     }
 
     #[test]
