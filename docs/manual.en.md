@@ -234,6 +234,10 @@ All entities belong to the device "Teams HA Link (PC name)". The entity IDs star
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
 | Meetings today / this week / last week / total | sensor | Number of meetings |
+| Current meeting minutes | sensor (min) | Minutes in the meeting you are in now; 0 outside a meeting |
+| Minutes since last meeting | sensor (min) | Minutes since your last meeting ended; 0 during a meeting, unknown until the first meeting |
+| Teams log health | sensor (diagnostic) | Whether the app can read the Teams log: `ok`, `stale`, `unknown_format` or `not_found` (see below) |
+| Teams log last valid line | sensor (diagnostic, timestamp) | When the app last read a Teams log line it recognised (only the time, never the line) |
 
 When the app stops, the PC sleeps or the connection drops, all entities become
 **unavailable**. That is on purpose: Home Assistant should not show an old "in meeting".
@@ -245,6 +249,34 @@ tools that want to find the app. The app also reads it back: when another PC pub
 there with the same device id, the Status tab warns you to give one of them a different
 **Device id**. A message left by an earlier installation on this PC (after a reinstall) does
 not count: the app only compares after its own message has come back.
+
+### Teams log health
+
+The app reads its Teams information from the Teams log on your PC. **Teams log health** shows
+whether that still works:
+
+- `ok`: the log is found and looks as expected.
+- `stale`: Teams runs, but nothing the app can read was written for an hour. When Teams is
+  closed, a quiet log is normal and never counts as stale. The hour starts again when Teams
+  starts and after the PC wakes up.
+- `unknown_format`: the log no longer looks as expected: the last 200 lines all have an
+  unknown layout, or 30,000 lines went by without any line the app understands (presence,
+  call or mute). This usually means a Teams update changed the log; look for an app update.
+- `not_found`: there is no Teams log folder or no log file in it (new Teams not installed or
+  never started).
+
+**Teams log last valid line** only holds the time of that line, rounded down to the minute
+and updated at most every five minutes. Teams logs contain company data, so the content of a
+line is never sent anywhere.
+
+### Break reminders
+
+**Current meeting minutes** and **Minutes since last meeting** update once a minute and right
+away when a meeting starts or ends. A call shorter than 60 seconds does not count as the end
+of a meeting. The time of the last meeting end is kept in `stats.json`, so it survives a
+restart; after a crash during a meeting, its last checkpoint counts as the end. Example: a
+reminder after 90 minutes of meetings in a row is an automation on **Current meeting
+minutes** above 90.
 
 ## 8. Meeting statistics
 

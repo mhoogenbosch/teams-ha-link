@@ -10,9 +10,15 @@
 //!   and statistics graphs, because they catch up correctly after an offline period.
 //! * `meeting_minutes_yesterday`, `meeting_minutes_last_week`, `meetings_last_week`: no
 //!   `state_class` (they are reports, not meters, so they should not get long-term statistics).
+//! * `current_meeting_minutes`, `minutes_since_last_meeting` (#8): `measurement`. They go up
+//!   and back to 0 all day, so they are no meters; `minutes_since_last_meeting` is unknown
+//!   (`None`) until the first meeting this app has seen.
+//! * `teams_log_health` (#7): diagnostic `enum`; `teams_log_last_valid`: diagnostic
+//!   `timestamp` of the last log line with a recognised header (never the line itself).
 
 use serde_json::{Map, Value, json};
 
+use super::loghealth::LogHealth;
 use super::presence::Presence;
 use super::{APP_VERSION, REPO_URL, arch_name};
 
@@ -172,6 +178,7 @@ const fn count(
 }
 
 const TI: Option<&str> = Some("total_increasing");
+const MEASUREMENT: Option<&str> = Some("measurement");
 
 /// Every entity the app publishes.
 pub const ENTITIES: &[EntityDef] = &[
@@ -216,6 +223,39 @@ pub const ENTITIES: &[EntityDef] = &[
     count("meetings_week", "Meetings this week", TI),
     count("meetings_last_week", "Meetings last week", None),
     count("meetings_total", "Meetings total", TI),
+    minutes(
+        "current_meeting_minutes",
+        "Current meeting minutes",
+        MEASUREMENT,
+    ),
+    EntityDef {
+        icon: "mdi:timer-sand",
+        ..minutes(
+            "minutes_since_last_meeting",
+            "Minutes since last meeting",
+            MEASUREMENT,
+        )
+    },
+    EntityDef {
+        key: "teams_log_health",
+        component: Component::Sensor,
+        name: "Teams log health",
+        icon: "mdi:file-document-check-outline",
+        device_class: Some("enum"),
+        state_class: None,
+        unit: None,
+        diagnostic: true,
+    },
+    EntityDef {
+        key: "teams_log_last_valid",
+        component: Component::Sensor,
+        name: "Teams log last valid line",
+        icon: "mdi:file-clock-outline",
+        device_class: Some("timestamp"),
+        state_class: None,
+        unit: None,
+        diagnostic: true,
+    },
     EntityDef {
         key: "system_mic_muted",
         component: Component::Switch,
@@ -273,6 +313,15 @@ pub fn info_payload(t: &Topics, pc_name: &str, installation: Option<&str>) -> St
     v.to_string()
 }
 
+/// The `options` of an `enum` sensor.
+fn enum_options(key: &str) -> Option<Vec<&'static str>> {
+    match key {
+        "presence" => Some(Presence::ALL.iter().map(|p| p.as_str()).collect()),
+        "teams_log_health" => Some(LogHealth::ALL.iter().map(|h| h.as_str()).collect()),
+        _ => None,
+    }
+}
+
 /// Builds one discovery config.
 pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
     let mut m = Map::new();
@@ -311,8 +360,7 @@ pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
         }
         Component::Sensor => {
             m.insert("state_topic".into(), json!(t.state(e.key)));
-            if e.key == "presence" {
-                let opts: Vec<&str> = Presence::ALL.iter().map(|p| p.as_str()).collect();
+            if let Some(opts) = enum_options(e.key) {
                 m.insert("options".into(), json!(opts));
             }
             if e.key == "meeting_minutes_today" {
@@ -440,6 +488,45 @@ mod tests {
                 .unwrap()
                 .contains(&json!("do_not_disturb"))
         );
+    }
+
+    #[test]
+    fn meeting_timing_sensors() {
+        for key in ["current_meeting_minutes", "minutes_since_last_meeting"] {
+            let e = ENTITIES.iter().find(|e| e.key == key).unwrap();
+            let v = config_payload(&t(), "PC", e);
+            assert_eq!(v["unit_of_measurement"], "min", "{key}");
+            assert_eq!(v["device_class"], "duration", "{key}");
+            assert_eq!(v["state_class"], "measurement", "{key}");
+            assert!(v.get("entity_category").is_none(), "{key}");
+        }
+        let features = info_payload(&t(), "PC", None);
+        assert!(features.contains("\"current_meeting_minutes\""));
+        assert!(features.contains("\"minutes_since_last_meeting\""));
+    }
+
+    #[test]
+    fn teams_log_health_sensors() {
+        let get = |k: &str| {
+            let e = ENTITIES.iter().find(|e| e.key == k).unwrap();
+            config_payload(&t(), "PC", e)
+        };
+        let h = get("teams_log_health");
+        assert_eq!(h["device_class"], "enum");
+        assert_eq!(h["entity_category"], "diagnostic");
+        assert_eq!(
+            h["options"],
+            json!(["ok", "stale", "unknown_format", "not_found"])
+        );
+        assert!(h.get("unit_of_measurement").is_none());
+        assert!(h.get("state_class").is_none());
+        let l = get("teams_log_last_valid");
+        assert_eq!(l["device_class"], "timestamp");
+        assert_eq!(l["entity_category"], "diagnostic");
+        assert!(l.get("options").is_none());
+        let features = info_payload(&t(), "PC", None);
+        assert!(features.contains("\"teams_log_health\""));
+        assert!(features.contains("\"teams_log_last_valid\""));
     }
 
     #[test]

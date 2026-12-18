@@ -12,6 +12,7 @@ pub mod ico;
 pub mod install;
 pub mod instance;
 pub mod logging;
+pub mod loghealth;
 pub mod logparse;
 pub mod logtail;
 pub mod mqtt;

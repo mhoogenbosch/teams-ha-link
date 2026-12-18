@@ -1,0 +1,9 @@
+type = "new"
+
+[en]
+summary = "New sensors for the current meeting's minutes and the minutes since the last meeting, for example for a break reminder after back-to-back meetings."
+detail = "They update once a minute and right away when a meeting starts or ends; the time since the last meeting is unknown until the first meeting and is kept across restarts."
+
+[nl]
+summary = "Nieuwe sensoren voor de minuten van de huidige vergadering en de minuten sinds de laatste vergadering, bijvoorbeeld voor een pauzeherinnering na vergaderingen achter elkaar."
+detail = "Ze worden elke minuut bijgewerkt en meteen bij het begin of einde van een vergadering; de tijd sinds de laatste vergadering is onbekend tot de eerste vergadering en blijft bewaard na een herstart."

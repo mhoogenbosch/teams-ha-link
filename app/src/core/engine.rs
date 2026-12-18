@@ -15,6 +15,7 @@ use super::commands::{self, Inbound};
 use super::debounce::{DEBOUNCE, Debounced};
 use super::discovery::{self, Topics};
 use super::files;
+use super::loghealth::{self, LogHealth};
 use super::logparse::LogState;
 use super::logtail::LogTailer;
 use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
@@ -23,7 +24,7 @@ use super::presence::Presence;
 use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
 use super::settings::{Settings, from_hex};
 use super::signals::{Derived, Deriver, RawInputs, Tri};
-use super::stats::{CHECKPOINT_EVERY, Stats, Summary};
+use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing};
 use super::tls;
 use super::toast::ToastContent;
 
@@ -47,6 +48,9 @@ pub const SHUTDOWN_GUI_WAIT: Duration = Duration::from_secs(3);
 pub const FORGET_ACK_WAIT: Duration = Duration::from_millis(2000);
 /// Remove app data: the whole engine-side wait, clears and disconnect together.
 pub const FORGET_TOTAL_WAIT: Duration = Duration::from_millis(2700);
+/// `teams_log_last_valid` is published when it moved at least this far, so a busy log does
+/// not send a new timestamp every minute (#7). A health change publishes it at once.
+pub const LOG_LAST_VALID_STEP: Duration = Duration::from_secs(5 * 60);
 /// How often the acknowledgement count is checked while waiting.
 const ACK_POLL: Duration = Duration::from_millis(20);
 /// Retry period when a connection cannot even be set up (bad CA file etc.).
@@ -452,6 +456,27 @@ pub fn stats_payloads(s: &Summary) -> Vec<(&'static str, String)> {
     ]
 }
 
+/// The meeting timing sensors as (key, payload); `None` makes Home Assistant show unknown.
+pub fn timing_payloads(t: &Timing) -> [(&'static str, String); 2] {
+    [
+        (
+            "current_meeting_minutes",
+            t.current_meeting_minutes.to_string(),
+        ),
+        (
+            "minutes_since_last_meeting",
+            t.minutes_since_last_meeting
+                .map_or_else(|| "None".to_owned(), |m| m.to_string()),
+        ),
+    ]
+}
+
+/// A timestamp rounded down to the whole minute.
+fn floor_to_minute(t: jiff::Timestamp) -> jiff::Timestamp {
+    let s = t.as_second();
+    jiff::Timestamp::from_second(s - s.rem_euclid(60)).unwrap_or(t)
+}
+
 /// The `history` attribute payload.
 pub fn history_payload(s: &Summary) -> String {
     serde_json::json!({ "history": s.history }).to_string()
@@ -507,6 +532,19 @@ pub struct Engine<P: Platform> {
     /// installation id in the retained info topic is a leftover from before a reinstall of
     /// this PC, not another PC (review M2).
     own_info_seen: bool,
+    /// Meeting timing sensors as last published (#8).
+    last_timing: Option<Timing>,
+    /// A Teams log file is being followed (#7).
+    log_files_found: bool,
+    /// Valid log lines read so far, and when that count last grew (#7).
+    log_valid_seen: u64,
+    log_last_read: Option<Instant>,
+    /// Since when Teams runs, as far as we know; reset on resume (#7).
+    teams_running_since: Option<Instant>,
+    /// Log health and last-valid timestamp as last published (#7).
+    last_log_health: Option<LogHealth>,
+    last_log_valid: Option<jiff::Timestamp>,
+    log_valid_published: bool,
 }
 
 /// Whether a network change should restart a connection that is not up (#20).
@@ -567,6 +605,14 @@ impl<P: Platform> Engine<P> {
             last_network_restart: None,
             private_broker: None,
             own_info_seen: false,
+            last_timing: None,
+            log_files_found: false,
+            log_valid_seen: 0,
+            log_last_read: None,
+            teams_running_since: None,
+            last_log_health: None,
+            last_log_valid: None,
+            log_valid_published: false,
         };
         (e, mqtt_rx)
     }
@@ -621,7 +667,7 @@ impl<P: Platform> Engine<P> {
     fn startup(&mut self) {
         let found = if let Some(t) = self.tailer.as_mut() {
             match t.initial_scan(&mut self.log_state) {
-                Ok(()) => true,
+                Ok(()) => t.has_file(),
                 Err(e) => {
                     tracing::warn!(error = %e, "Teams log folder not readable yet");
                     false
@@ -636,6 +682,7 @@ impl<P: Platform> Engine<P> {
             "initial Teams log scan done"
         );
         let device_id = self.device_id();
+        self.log_files_found = found;
         self.shared.update(|u| {
             u.teams_log_dir_found = found;
             u.device_id = device_id;
@@ -691,13 +738,14 @@ impl<P: Platform> Engine<P> {
         if self.stats.advance(mono, local_now) {
             self.stats_dirty = true;
         }
+        self.stats.note_wall_time(jiff::Timestamp::now());
 
         if gap {
             tracing::info!("time gap detected (sleep/resume or clock change): reconnecting");
             self.on_resume();
         }
 
-        self.poll_logs();
+        self.poll_logs(now);
 
         let full = now.saturating_duration_since(self.last_full) >= FULL_EVERY;
         if full || now.saturating_duration_since(self.last_sample) >= SAMPLE_EVERY {
@@ -713,6 +761,8 @@ impl<P: Platform> Engine<P> {
         }
 
         self.publish_stats_if_changed(false);
+        self.publish_timing_if_changed(false);
+        self.update_log_health(now, false);
         if self.stats_dirty
             && (!self.stats.in_meeting()
                 || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
@@ -725,17 +775,104 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    fn poll_logs(&mut self) {
+    fn poll_logs(&mut self, now: Instant) {
         let Some(t) = self.tailer.as_mut() else {
+            self.log_files_found = false;
             return;
         };
         // An error means the folder is missing (Teams not installed yet) or unreadable: keep
         // the last state.
-        if let Ok(events) = t.poll() {
-            for ev in events {
-                self.log_state.apply(ev);
+        match t.poll() {
+            Ok(events) => {
+                for ev in events {
+                    self.log_state.apply(ev);
+                }
+                self.log_files_found = t.has_file();
             }
+            Err(_) => self.log_files_found = false,
         }
+        let valid = t.health().valid_lines();
+        if valid != self.log_valid_seen {
+            self.log_valid_seen = valid;
+            self.log_last_read = Some(now);
+        }
+    }
+
+    /// The log health right now (#7).
+    fn log_health(&self, now: Instant) -> LogHealth {
+        let Some(t) = self.tailer.as_ref() else {
+            return LogHealth::NotFound;
+        };
+        // Freshness only counts while Teams runs; the wait starts again when Teams starts
+        // or the PC resumes.
+        let quiet_for = self.teams_running_since.map(|since| {
+            let base = self.log_last_read.map_or(since, |read| read.max(since));
+            now.saturating_duration_since(base)
+        });
+        loghealth::assess(self.log_files_found, t.health(), quiet_for)
+    }
+
+    /// Publishes `teams_log_health` on a change, and `teams_log_last_valid` when it moved
+    /// [`LOG_LAST_VALID_STEP`] or the health changed (#7).
+    fn update_log_health(&mut self, now: Instant, force: bool) {
+        let health = self.log_health(now);
+        let health_changed = self.last_log_health != Some(health);
+        if health_changed {
+            tracing::info!(health = health.as_str(), "Teams log health");
+        }
+        let last_valid = self
+            .tailer
+            .as_ref()
+            .and_then(|t| t.health().last_valid())
+            .map(floor_to_minute);
+        let step = i64::try_from(LOG_LAST_VALID_STEP.as_secs()).unwrap_or(i64::MAX);
+        let valid_due = !self.log_valid_published
+            || match (self.last_log_valid, last_valid) {
+                (Some(a), Some(b)) => (b.as_second() - a.as_second()).abs() >= step,
+                (a, b) => a != b,
+            };
+        // Remembered even while offline: a reconnect publishes everything anyway.
+        self.last_log_health = Some(health);
+        if valid_due || health_changed {
+            self.last_log_valid = last_valid;
+            self.log_valid_published = true;
+        }
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        if force || health_changed {
+            let _ = conn.client.publish(
+                &conn.topics.state("teams_log_health"),
+                health.as_str().as_bytes(),
+                true,
+            );
+        }
+        if force || health_changed || valid_due {
+            let payload = last_valid.map_or_else(|| "None".to_owned(), |t| t.to_string());
+            let _ = conn.client.publish(
+                &conn.topics.state("teams_log_last_valid"),
+                payload.as_bytes(),
+                true,
+            );
+        }
+    }
+
+    /// Publishes the meeting timing sensors when a value changed: once a minute while it
+    /// counts, and at a meeting's start and end (#8).
+    fn publish_timing_if_changed(&mut self, force: bool) {
+        let timing = self.stats.timing(jiff::Timestamp::now());
+        if !force && self.last_timing == Some(timing) {
+            return;
+        }
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        for (key, payload) in timing_payloads(&timing) {
+            let _ = conn
+                .client
+                .publish(&conn.topics.state(key), payload.as_bytes(), true);
+        }
+        self.last_timing = Some(timing);
     }
 
     fn sample(&mut self, full: bool, now: Instant) {
@@ -764,8 +901,14 @@ impl<P: Platform> Engine<P> {
                 tracing::info!(signal = key, state = p, "state changed");
             }
         }
+        if changed.contains(&"teams_running") {
+            self.teams_running_since = snap.teams_running.is_on().then_some(now);
+        }
         if changed.contains(&"in_meeting") {
             let local_now = jiff::ZonedDateTime::now().datetime();
+            if !snap.in_meeting.is_on() {
+                self.stats.record_meeting_end(jiff::Timestamp::now());
+            }
             if self
                 .stats
                 .set_in_meeting(snap.in_meeting.is_on(), local_now)
@@ -781,6 +924,7 @@ impl<P: Platform> Engine<P> {
         }
         self.shared.update(|u| u.derived = snap);
         self.publish_stats_if_changed(false);
+        self.publish_timing_if_changed(false);
     }
 
     fn check_network(&mut self) {
@@ -1091,6 +1235,10 @@ impl<P: Platform> Engine<P> {
     }
 
     fn on_resume(&mut self) {
+        // The log was quiet while the PC slept: start the stale wait again (#7).
+        if self.teams_running_since.is_some() {
+            self.teams_running_since = Some(Instant::now());
+        }
         // Drop the (probably dead) connection and reconnect right away.
         if let Some(conn) = self.conn.take() {
             conn.task.abort();
@@ -1513,6 +1661,8 @@ impl<P: Platform> Engine<P> {
             .publish(&conn.topics.availability(), b"online", true);
         self.republish_signals();
         self.publish_stats_if_changed(true);
+        self.publish_timing_if_changed(true);
+        self.update_log_health(Instant::now(), true);
     }
 }
 
@@ -2030,6 +2180,80 @@ mod tests {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         assert!(wait_for_acks(&client, 5, &mut rx, deadline).await);
         assert!(tokio::time::Instant::now() < deadline);
+    }
+
+    #[test]
+    fn timing_payloads_show_unknown_as_none() {
+        let t = Timing {
+            current_meeting_minutes: 12,
+            minutes_since_last_meeting: None,
+        };
+        assert_eq!(
+            timing_payloads(&t),
+            [
+                ("current_meeting_minutes", "12".to_owned()),
+                ("minutes_since_last_meeting", "None".to_owned())
+            ]
+        );
+        for (k, _) in timing_payloads(&t) {
+            assert!(discovery::ENTITIES.iter().any(|e| e.key == k), "{k}");
+        }
+        let t = Timing {
+            current_meeting_minutes: 0,
+            minutes_since_last_meeting: Some(7),
+        };
+        assert_eq!(timing_payloads(&t)[1].1, "7");
+        let ts: jiff::Timestamp = "2030-01-02T08:05:59.9Z".parse().unwrap();
+        assert_eq!(floor_to_minute(ts).to_string(), "2030-01-02T08:05:00Z");
+    }
+
+    #[test]
+    fn teams_log_health_follows_the_log_and_teams() {
+        use super::super::logparse::fixtures::{CALL_ACTIVE, PRESENCE_BUSY};
+        use std::io::Write as _;
+        // Without a log folder: not found.
+        let e = engine();
+        assert_eq!(e.log_health(Instant::now()), LogHealth::NotFound);
+
+        let dir = std::env::temp_dir().join(format!("thl-engine-7-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("MSTeams_2030-01-02_08-00-00.00.log");
+        std::fs::write(&file, format!("{PRESENCE_BUSY}\n")).unwrap();
+        let (mut e, _rx) = Engine::new(
+            EngineConfig {
+                data_dir: std::env::temp_dir().join("thl-engine-7-data"),
+                machine_name: "TEST-PC".into(),
+                teams_log_dir: Some(dir.clone()),
+            },
+            Fake::default(),
+            Arc::new(Shared::default()),
+            Settings::default(),
+            Stats::default(),
+        );
+        e.startup();
+        let now = Instant::now();
+        assert_eq!(e.log_health(now), LogHealth::Ok);
+        let later = now + loghealth::STALE_AFTER + Duration::from_secs(1);
+        // Teams not running (or unknown): a quiet log is fine.
+        assert_eq!(e.log_health(later), LogHealth::Ok);
+        // Teams runs and writes nothing readable for an hour: stale.
+        e.teams_running_since = Some(now);
+        assert_eq!(e.log_health(later), LogHealth::Stale);
+        // A new line is read: fine again.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&file)
+            .unwrap();
+        writeln!(f, "{CALL_ACTIVE}").unwrap();
+        drop(f);
+        e.poll_logs(later);
+        assert_eq!(e.log_health(later), LogHealth::Ok);
+        // The log file is gone: not found.
+        std::fs::remove_file(&file).unwrap();
+        e.poll_logs(later);
+        assert_eq!(e.log_health(later), LogHealth::NotFound);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -242,6 +242,10 @@ met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg je bijvoor
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |
 | Meetings today / this week / last week / total | sensor | Aantal vergaderingen |
+| Current meeting minutes | sensor (min) | Minuten in de vergadering waar je nu in zit; 0 buiten een vergadering |
+| Minutes since last meeting | sensor (min) | Minuten sinds je laatste vergadering afliep; 0 tijdens een vergadering, onbekend tot de eerste vergadering |
+| Teams log health | sensor (diagnostisch) | Of de app het Teams-logboek kan lezen: `ok`, `stale` (verouderd), `unknown_format` (onbekend formaat) of `not_found` (niet gevonden); zie hieronder |
+| Teams log last valid line | sensor (diagnostisch, tijdstip) | Wanneer de app voor het laatst een herkende regel uit het Teams-logboek las (alleen de tijd, nooit de regel) |
 
 Stopt de app, slaapt de pc of valt de verbinding weg, dan gaan alle entiteiten naar **niet
 beschikbaar**. Dat is bewust: Home Assistant moet geen oude "in vergadering" blijven tonen.
@@ -254,6 +258,35 @@ andere pc daar met hetzelfde apparaat-id, dan waarschuwt het tabblad Status je o
 beide een ander **Apparaat-id** te geven. Een bericht van een eerdere installatie op deze pc
 (na opnieuw installeren) telt niet mee: de app vergelijkt pas als zijn eigen bericht is
 teruggekomen.
+
+### Gezondheid van het Teams-logboek
+
+De app haalt zijn Teams-gegevens uit het Teams-logboek op je pc. **Teams log health** laat
+zien of dat nog werkt:
+
+- `ok`: het logboek is gevonden en ziet eruit zoals verwacht.
+- `stale` (verouderd): Teams draait, maar er is een uur lang niets geschreven dat de app kan
+  lezen. Is Teams gesloten, dan is een stil logboek normaal en telt het nooit als
+  verouderd. Het uur begint opnieuw als Teams start en als de pc uit de slaapstand komt.
+- `unknown_format` (onbekend formaat): het logboek ziet er anders uit dan verwacht: de
+  laatste 200 regels hebben allemaal een onbekende opbouw, of er kwamen 30.000 regels
+  voorbij zonder één regel die de app begrijpt (status, gesprek of dempen). Meestal heeft
+  een Teams-update het logboek veranderd; kijk dan of er een app-update is.
+- `not_found` (niet gevonden): er is geen map met Teams-logboeken of er staat geen
+  logbestand in (nieuwe Teams niet geïnstalleerd of nooit gestart).
+
+**Teams log last valid line** bevat alleen de tijd van die regel, naar beneden afgerond op de
+minuut en hooguit elke vijf minuten bijgewerkt. Teams-logboeken bevatten bedrijfsgegevens,
+dus de inhoud van een regel wordt nergens heen gestuurd.
+
+### Pauzeherinneringen
+
+**Current meeting minutes** en **Minutes since last meeting** worden elke minuut bijgewerkt,
+en meteen als een vergadering begint of eindigt. Een gesprek korter dan 60 seconden telt
+niet als het einde van een vergadering. Het tijdstip van het laatste einde staat in
+`stats.json` en blijft dus bewaard na een herstart; na een crash tijdens een vergadering
+telt het laatste controlepunt als einde. Voorbeeld: een herinnering na 90 minuten vergaderen
+achter elkaar is een automatisering op **Current meeting minutes** boven 90.
 
 ## 8. Vergaderstatistieken
 

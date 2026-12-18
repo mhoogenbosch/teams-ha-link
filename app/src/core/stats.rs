@@ -14,6 +14,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use jiff::Timestamp;
 use jiff::ToSpan;
 use jiff::civil::{Date, DateTime};
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,10 @@ pub struct Running {
     pub ms: u64,
     /// Whether it has already been counted as a meeting.
     pub counted: bool,
+    /// Wall-clock time the meeting was last seen running (checkpointed with it), so the end
+    /// of a meeting cut short by a crash is still known (#8).
+    #[serde(default)]
+    pub last_seen: Option<Timestamp>,
 }
 
 /// Persistent statistics (`stats.json`).
@@ -72,6 +77,10 @@ pub struct Stats {
     /// Running meeting, checkpointed.
     #[serde(default)]
     pub running: Option<Running>,
+    /// Wall-clock time the last counted meeting ended, for `minutes_since_last_meeting` (#8).
+    /// Kept across restarts and statistics resets.
+    #[serde(default)]
+    pub last_meeting_end: Option<Timestamp>,
 }
 
 fn file_version() -> u32 {
@@ -86,8 +95,19 @@ impl Default for Stats {
             total_ms: 0,
             total_meetings: 0,
             running: None,
+            last_meeting_end: None,
         }
     }
+}
+
+/// The meeting timing sensors (#8).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timing {
+    /// Minutes in the current meeting; 0 when not in a meeting.
+    pub current_meeting_minutes: u64,
+    /// Minutes since the last counted meeting ended; 0 during a meeting; `None` before the
+    /// first meeting ever seen (unknown).
+    pub minutes_since_last_meeting: Option<u64>,
 }
 
 /// One entry of the `history` attribute.
@@ -171,7 +191,49 @@ impl Stats {
     /// (crash, power loss, quit) during a meeting. Its time up to the last checkpoint has
     /// already been credited, so it is simply closed.
     pub fn recover_after_load(&mut self) -> bool {
-        self.running.take().is_some()
+        let Some(r) = self.running.take() else {
+            return false;
+        };
+        // It ended somewhere after its last checkpoint; that is the best known end.
+        if r.counted
+            && let Some(seen) = r.last_seen
+        {
+            self.last_meeting_end = Some(self.last_meeting_end.map_or(seen, |e| e.max(seen)));
+        }
+        true
+    }
+
+    /// Notes the wall-clock time while a meeting runs (#8). Saved with the next checkpoint.
+    pub fn note_wall_time(&mut self, now: Timestamp) {
+        if let Some(r) = self.running.as_mut() {
+            r.last_seen = Some(now);
+        }
+    }
+
+    /// Notes that the running meeting ends now. Only a counted meeting (at least
+    /// [`MIN_MEETING`]) sets the end, so a brief blip does not restart a break (#8). Call it
+    /// before [`Stats::set_in_meeting`] with `false`.
+    pub fn record_meeting_end(&mut self, now: Timestamp) {
+        if self.running.as_ref().is_some_and(|r| r.counted) {
+            self.last_meeting_end = Some(now);
+        }
+    }
+
+    /// The meeting timing sensors (#8) at wall-clock time `now`.
+    pub fn timing(&self, now: Timestamp) -> Timing {
+        match &self.running {
+            Some(r) => Timing {
+                current_meeting_minutes: ms_to_minutes(r.ms),
+                minutes_since_last_meeting: Some(0),
+            },
+            None => Timing {
+                current_meeting_minutes: 0,
+                minutes_since_last_meeting: self.last_meeting_end.map(|end| {
+                    // A clock set back can put the end in the future: 0, never negative.
+                    u64::try_from(now.duration_since(end).as_secs()).unwrap_or(0) / 60
+                }),
+            },
+        }
     }
 
     /// True while a meeting is being timed.
@@ -237,6 +299,7 @@ impl Stats {
                     start_date: now.date(),
                     ms: 0,
                     counted: false,
+                    last_seen: None,
                 });
                 true
             }
@@ -254,9 +317,12 @@ impl Stats {
             start_date: r.start_date,
             ms: 0,
             counted: false,
+            last_seen: r.last_seen,
         });
+        let last_meeting_end = self.last_meeting_end;
         *self = Stats::default();
         self.running = running;
+        self.last_meeting_end = last_meeting_end;
     }
 
     fn prune(&mut self, today: Date) {
@@ -319,6 +385,79 @@ mod tests {
     }
     fn d(s: &str) -> Date {
         s.parse().unwrap()
+    }
+
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
+    }
+
+    /// #8: minutes in the current meeting and since the last one.
+    #[test]
+    fn meeting_timing() {
+        let mut st = Stats::default();
+        let t0 = ts("2030-01-07T09:00:00Z");
+        // Before any meeting: 0 and unknown.
+        assert_eq!(
+            st.timing(t0),
+            Timing {
+                current_meeting_minutes: 0,
+                minutes_since_last_meeting: None
+            }
+        );
+        st.set_in_meeting(true, dt("2030-01-07T10:00"));
+        st.advance(Duration::from_secs(90), dt("2030-01-07T10:01:30"));
+        st.advance(Duration::from_secs(90), dt("2030-01-07T10:03"));
+        assert_eq!(
+            st.timing(t0),
+            Timing {
+                current_meeting_minutes: 3,
+                minutes_since_last_meeting: Some(0)
+            }
+        );
+        let end = ts("2030-01-07T09:03:00Z");
+        st.record_meeting_end(end);
+        st.set_in_meeting(false, dt("2030-01-07T10:03"));
+        let later = ts("2030-01-07T09:20:30Z");
+        assert_eq!(
+            st.timing(later),
+            Timing {
+                current_meeting_minutes: 0,
+                minutes_since_last_meeting: Some(17)
+            }
+        );
+        // A clock set back: 0, never negative.
+        assert_eq!(st.timing(t0).minutes_since_last_meeting, Some(0));
+
+        // A blip under a minute does not restart the break.
+        st.set_in_meeting(true, dt("2030-01-07T10:30"));
+        st.advance(Duration::from_secs(20), dt("2030-01-07T10:30:20"));
+        st.record_meeting_end(ts("2030-01-07T09:30:20Z"));
+        st.set_in_meeting(false, dt("2030-01-07T10:30:20"));
+        assert_eq!(st.last_meeting_end, Some(end));
+
+        // Kept across a reload and a statistics reset.
+        let mut back = Stats::from_json(&st.to_json().unwrap()).unwrap();
+        assert_eq!(back.last_meeting_end, Some(end));
+        back.reset();
+        assert_eq!(back.last_meeting_end, Some(end));
+        assert_eq!(back.total_meetings, 0);
+    }
+
+    /// #8: a meeting cut short by a crash ended at its last checkpoint.
+    #[test]
+    fn crash_during_a_meeting_keeps_its_last_seen_time_as_the_end() {
+        let mut st = Stats::default();
+        st.set_in_meeting(true, dt("2030-01-07T10:00"));
+        st.advance(Duration::from_secs(90), dt("2030-01-07T10:01:30"));
+        let seen = ts("2030-01-07T09:01:30Z");
+        st.note_wall_time(seen);
+        let mut back = Stats::from_json(&st.to_json().unwrap()).unwrap();
+        assert!(back.recover_after_load());
+        assert_eq!(back.last_meeting_end, Some(seen));
+        // An older file without the new fields still loads.
+        let old = Stats::from_json(r#"{"version": 1, "running": {"start_date": "2030-01-07", "ms": 90000, "counted": true}}"#).unwrap();
+        assert_eq!(old.last_meeting_end, None);
+        assert_eq!(old.running.as_ref().unwrap().last_seen, None);
     }
 
     /// #20: a 25-hour day (end of daylight saving time) survives a reload.
