@@ -7,7 +7,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use teams_ha_link::core::engine::{EngineCmd, Shared, UiState};
+use teams_ha_link::core::engine::{EngineCmd, SHUTDOWN_GUI_WAIT, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T};
 use teams_ha_link::core::install::{
@@ -242,7 +242,7 @@ impl GuiApp {
             forget: false,
             done: tx,
         });
-        let _ = rx.recv_timeout(Duration::from_secs(3));
+        let _ = rx.recv_timeout(SHUTDOWN_GUI_WAIT);
         // Remove the tray icon before exiting so no ghost icon stays behind.
         self.tray = None;
         tracing::info!("quit");
@@ -853,7 +853,8 @@ impl GuiApp {
             forget: true,
             done: tx,
         });
-        let _ = rx.recv_timeout(Duration::from_secs(3));
+        // The engine waits for the clears within this limit and says what did not go out.
+        let report = rx.recv_timeout(SHUTDOWN_GUI_WAIT).ok();
         self.tray = None;
         // Only our own fixed folder under %LOCALAPPDATA% is removed.
         if self.data_dir.ends_with("TeamsHaLink") {
@@ -876,8 +877,19 @@ impl GuiApp {
                     .replacen("{}", &e, 1),
             ),
         };
-        if let Some(text) = left {
-            super::shell::message_box("Teams HA Link", &text);
+        let broker = match report {
+            Some(r) if r.complete() => None,
+            Some(r) => Some(
+                T::RemovedNotCleared
+                    .get(lang)
+                    .replacen("{}", &r.unsent.to_string(), 1)
+                    .replacen("{}", &r.planned.to_string(), 1),
+            ),
+            None => Some(T::RemovedClearUnknown.get(lang).to_owned()),
+        };
+        let text: Vec<String> = [left, broker].into_iter().flatten().collect();
+        if !text.is_empty() {
+            super::shell::message_box("Teams HA Link", &text.join("\n\n"));
         }
         std::process::exit(0);
     }
