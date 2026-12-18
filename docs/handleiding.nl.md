@@ -268,12 +268,16 @@ zien of dat nog werkt:
 - `stale` (verouderd): Teams draait, maar er is een uur lang niets geschreven dat de app kan
   lezen. Is Teams gesloten, dan is een stil logboek normaal en telt het nooit als
   verouderd. Het uur begint opnieuw als Teams start en als de pc uit de slaapstand komt.
-- `unknown_format` (onbekend formaat): het logboek ziet er anders uit dan verwacht: de
-  laatste 200 regels hebben allemaal een onbekende opbouw, of er kwamen 30.000 regels
-  voorbij zonder één regel die de app begrijpt (status, gesprek of dempen). Meestal heeft
-  een Teams-update het logboek veranderd; kijk dan of er een app-update is.
+- `unknown_format` (onbekend formaat): het logboek ziet er al minstens vijf minuten anders
+  uit dan verwacht: de laatste 200 regels hebben allemaal een onbekende opbouw, of er
+  kwamen sinds de start van Teams 30.000 regels voorbij zonder één regel die de app begrijpt
+  (status, gesprek of dempen). Heeft Teams eenmaal zo'n regel geschreven, dan telt een
+  rustige Teams (bijvoorbeeld 's nachts, status ongewijzigd) nooit als onbekend formaat.
+  Meestal heeft een Teams-update het logboek veranderd; kijk dan of er een app-update is.
 - `not_found` (niet gevonden): er is geen map met Teams-logboeken of er staat geen
-  logbestand in (nieuwe Teams niet geïnstalleerd of nooit gestart).
+  logbestand in (nieuwe Teams niet geïnstalleerd of nooit gestart), of het logbestand kon
+  drie keer achter elkaar niet worden gelezen. Eén leesfout (bijvoorbeeld als Teams een nieuw
+  logbestand begint) verandert de toestand niet.
 
 **Teams log last valid line** bevat alleen de tijd van die regel, naar beneden afgerond op de
 minuut en hooguit elke vijf minuten bijgewerkt. Teams-logboeken bevatten bedrijfsgegevens,
@@ -283,9 +287,12 @@ dus de inhoud van een regel wordt nergens heen gestuurd.
 
 **Current meeting minutes** en **Minutes since last meeting** worden elke minuut bijgewerkt,
 en meteen als een vergadering begint of eindigt. Een gesprek korter dan 60 seconden telt
-niet als het einde van een vergadering. Het tijdstip van het laatste einde staat in
-`stats.json` en blijft dus bewaard na een herstart; na een crash tijdens een vergadering
-telt het laatste controlepunt als einde. Voorbeeld: een herinnering na 90 minuten vergaderen
+niet als vergadering: het zet de tijd sinds de laatste vergadering niet terug en beëindigt
+hem ook niet. Na meer dan een uur zonder vergadering loopt **Minutes since last meeting** in
+stappen van vijf minuten (65, 70, …), zodat er niet de hele nacht elke minuut een nieuwe
+waarde wordt verstuurd. Het tijdstip van het laatste einde staat in `stats.json` en blijft
+dus bewaard na een herstart; na een crash tijdens een vergadering, of als de pc tijdens de
+vergadering in slaap viel, telt het laatste moment waarop hij nog liep als einde. Voorbeeld: een herinnering na 90 minuten vergaderen
 achter elkaar is een automatisering op **Current meeting minutes** boven 90.
 
 ## 8. Vergaderstatistieken

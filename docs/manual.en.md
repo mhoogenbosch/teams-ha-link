@@ -259,11 +259,14 @@ whether that still works:
 - `stale`: Teams runs, but nothing the app can read was written for an hour. When Teams is
   closed, a quiet log is normal and never counts as stale. The hour starts again when Teams
   starts and after the PC wakes up.
-- `unknown_format`: the log no longer looks as expected: the last 200 lines all have an
-  unknown layout, or 30,000 lines went by without any line the app understands (presence,
-  call or mute). This usually means a Teams update changed the log; look for an app update.
+- `unknown_format`: the log no longer looks as expected for at least five minutes: the last
+  200 lines all have an unknown layout, or, since Teams started, 30,000 lines went by
+  without any line the app understands (presence, call or mute). Once Teams showed one such
+  line, an idle Teams (for example overnight, status unchanged) never counts as an unknown
+  format. This usually means a Teams update changed the log; look for an app update.
 - `not_found`: there is no Teams log folder or no log file in it (new Teams not installed or
-  never started).
+  never started), or the log file could not be read three times in a row. A single read
+  error (for example while Teams rotates its log) does not change the state.
 
 **Teams log last valid line** only holds the time of that line, rounded down to the minute
 and updated at most every five minutes. Teams logs contain company data, so the content of a
@@ -272,9 +275,12 @@ line is never sent anywhere.
 ### Break reminders
 
 **Current meeting minutes** and **Minutes since last meeting** update once a minute and right
-away when a meeting starts or ends. A call shorter than 60 seconds does not count as the end
-of a meeting. The time of the last meeting end is kept in `stats.json`, so it survives a
-restart; after a crash during a meeting, its last checkpoint counts as the end. Example: a
+away when a meeting starts or ends. A call shorter than 60 seconds does not count as a
+meeting: it neither resets nor ends the time since the last meeting. After more than an hour
+without meetings, **Minutes since last meeting** moves in steps of five minutes (65, 70, …),
+so it does not send a new value every minute all night. The time of the last meeting end is
+kept in `stats.json`, so it survives a restart; after a crash during a meeting, or when the
+PC went to sleep during it, the last moment it was seen running counts as the end. Example: a
 reminder after 90 minutes of meetings in a row is an automation on **Current meeting
 minutes** above 90.
 
