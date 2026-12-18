@@ -4,6 +4,20 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.1.3 — 2026-12-18
+
+**In het kort:** Nieuwe sensoren voor pauzeherinneringen en voor de gezondheid van het Teams-logboek, plus een betrouwbaardere overdracht bij installeren en App-gegevens verwijderen.
+
+### ✨ Nieuw
+
+- Nieuwe sensoren voor de minuten van de huidige vergadering en de minuten sinds de laatste vergadering, bijvoorbeeld voor een pauzeherinnering na vergaderingen achter elkaar. Ze worden elke minuut bijgewerkt en meteen bij het begin of einde van een vergadering, en na een uur zonder vergadering loopt de tijd sinds de laatste in stappen van vijf minuten. Een gesprek korter dan een minuut telt niet als vergadering, en de tijd sinds de laatste vergadering is onbekend tot de eerste en blijft bewaard na een herstart.
+- Nieuwe diagnostische sensoren tonen of de app het Teams-logboek nog kan lezen (ok, verouderd, onbekend formaat of niet gevonden), en wanneer hij voor het laatst een herkende regel las. Zo is in Home Assistant te zien wanneer een Teams-update het logboek verandert, terwijl een gesloten of rustige Teams nooit als probleem wordt gemeld. Alleen de tijd van die regel wordt verstuurd, nooit de inhoud.
+
+### 🐛 Opgelost
+
+- Installeren voor deze gebruiker eindigt niet meer zonder draaiende app als de oude kopie traag afsluit. De geïnstalleerde kopie wachtte hooguit 15 seconden op de oude, en stopte als die nog draaide. Hij wacht nu nog tot 90 seconden extra, en is de oude kopie dan nog steeds niet afgesloten, dan meldt hij dat in plaats van zonder iets te zeggen te stoppen.
+- App-gegevens verwijderen wacht nu tot de broker heeft bevestigd dat de bewaarde berichten zijn gewist, en meldt het als dat niet voor alle berichten lukte. De app wacht tot twee seconden op de bevestigingen van de broker, zodat wisopdrachten op een trage verbinding niet meer ongemerkt verloren gaan. Ontbreken er een paar of worden ze geweigerd, of is de app ingesteld maar op dat moment niet verbonden, dan vertelt een melding dat je het apparaat zelf in Home Assistant verwijdert.
+
 ## v0.1.2 — 2026-12-17
 
 **In het kort:** Installeren voor deze gebruiker laat het venster niet meer vastlopen, de controle op één draaiend exemplaar is niet meer te misleiden door een programma in een sandbox, en App-gegevens verwijderen ruimt de broker vollediger op zonder het apparaat van een andere pc te raken.

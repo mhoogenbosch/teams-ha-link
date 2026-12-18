@@ -1,9 +1,0 @@
-type = "new"
-
-[en]
-summary = "New diagnostic sensors show whether the app can still read the Teams log (ok, stale, unknown format or not found), and when it last read a line it recognised."
-detail = "A Teams update that changes the log becomes visible in Home Assistant this way, while a closed or idle Teams is never reported as a problem. Only the time of that line is published, never its content."
-
-[nl]
-summary = "Nieuwe diagnostische sensoren tonen of de app het Teams-logboek nog kan lezen (ok, verouderd, onbekend formaat of niet gevonden), en wanneer hij voor het laatst een herkende regel las."
-detail = "Zo is in Home Assistant te zien wanneer een Teams-update het logboek verandert, terwijl een gesloten of rustige Teams nooit als probleem wordt gemeld. Alleen de tijd van die regel wordt verstuurd, nooit de inhoud."
