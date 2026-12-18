@@ -8,7 +8,8 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use super::logparse::{LogEvent, LogState, parse_line};
+use super::loghealth::LineHealth;
+use super::logparse::{LogEvent, LogState, line_timestamp, parse_line};
 
 /// Prefix of the main Teams log files.
 pub const LOG_PREFIX: &str = "MSTeams_";
@@ -47,6 +48,8 @@ pub struct LogTailer {
     /// Set after an over-long partial line was discarded: the rest of that line (up to the
     /// next newline) must be skipped too, or its tail would be parsed as a line of its own.
     skip_to_newline: bool,
+    /// Header and parser counters for the log health (#7). Never holds line content.
+    health: LineHealth,
 }
 
 impl LogTailer {
@@ -57,7 +60,18 @@ impl LogTailer {
             offset: 0,
             partial: Vec::new(),
             skip_to_newline: false,
+            health: LineHealth::default(),
         }
+    }
+
+    /// Counters for the log health (#7).
+    pub fn health(&self) -> &LineHealth {
+        &self.health
+    }
+
+    /// Whether a Teams log file is being followed.
+    pub fn has_file(&self) -> bool {
+        self.current.is_some()
     }
 
     fn reset_partial(&mut self) {
@@ -84,7 +98,7 @@ impl LogTailer {
             // Older files: only the presence matters; call state from old files is stale.
             for f in files.iter().rev().skip(1).take(BACKSCAN_FILES) {
                 let mut last = None;
-                scan_whole_file(f, |ev| {
+                scan_whole_file(f, None, |ev| {
                     if let LogEvent::Availability(p) = ev {
                         last = Some(p);
                     }
@@ -99,7 +113,7 @@ impl LogTailer {
             availability: None,
             ..LogState::default()
         };
-        let len = scan_whole_file(&newest, |ev| newest_state.apply(ev))?;
+        let len = scan_whole_file(&newest, Some(&mut self.health), |ev| newest_state.apply(ev))?;
         if newest_state.availability.is_some() {
             state.availability = newest_state.availability;
         }
@@ -188,11 +202,11 @@ impl LogTailer {
         for (i, b) in chunk.iter().enumerate().skip(first) {
             if *b == b'\n' {
                 if self.partial.is_empty() {
-                    push_line(&chunk[start..i], events);
+                    push_line(&chunk[start..i], events, Some(&mut self.health));
                 } else {
                     self.partial.extend_from_slice(&chunk[start..i]);
                     let line = std::mem::take(&mut self.partial);
-                    push_line(&line, events);
+                    push_line(&line, events, Some(&mut self.health));
                 }
                 start = i + 1;
             }
@@ -207,25 +221,37 @@ impl LogTailer {
     }
 }
 
-fn push_line(bytes: &[u8], events: &mut Vec<LogEvent>) {
+fn push_line(bytes: &[u8], events: &mut Vec<LogEvent>, health: Option<&mut LineHealth>) {
     if bytes.len() > super::logparse::MAX_LINE_LEN {
         return;
     }
     let line = String::from_utf8_lossy(bytes);
-    if let Some(ev) = parse_line(line.trim_end_matches('\r')) {
+    let line = line.trim_end_matches('\r');
+    if line.is_empty() {
+        return;
+    }
+    let ev = parse_line(line);
+    if let Some(h) = health {
+        h.record(line_timestamp(line), ev.is_some());
+    }
+    if let Some(ev) = ev {
         events.push(ev);
     }
 }
 
 /// Reads a whole file line by line and calls `f` for every recognised event. Returns the
 /// number of bytes read.
-fn scan_whole_file(path: &Path, mut f: impl FnMut(LogEvent)) -> std::io::Result<u64> {
+fn scan_whole_file(
+    path: &Path,
+    mut health: Option<&mut LineHealth>,
+    mut f: impl FnMut(LogEvent),
+) -> std::io::Result<u64> {
     let mut file = File::open(path)?;
     let mut buf = Vec::new();
     let n = (&mut file).take(64 * 1024 * 1024).read_to_end(&mut buf)?;
     let mut events = Vec::new();
     for line in buf.split(|b| *b == b'\n') {
-        push_line(line, &mut events);
+        push_line(line, &mut events, health.as_deref_mut());
     }
     buf.fill(0);
     for ev in events {
@@ -368,6 +394,35 @@ mod tests {
                 LogEvent::Availability(Presence::Available)
             ]
         );
+    }
+
+    #[test]
+    fn health_counts_headers_and_keeps_only_the_time() {
+        let d = TempDir::new("health");
+        let f1 = d.0.join("MSTeams_2030-01-01_08-00-00.00.log");
+        write(&f1, &[UNRELATED, PRESENCE_AVAILABLE]);
+        let mut t = LogTailer::new(d.0.clone());
+        assert!(!t.has_file());
+        let mut s = LogState::default();
+        t.initial_scan(&mut s).unwrap();
+        assert!(t.has_file());
+        assert_eq!(t.health().valid_lines(), 2);
+        assert_eq!(
+            t.health().last_valid(),
+            super::super::logparse::line_timestamp(PRESENCE_AVAILABLE)
+        );
+        // Lines without a header are counted as such, but do not move the time.
+        write(&f1, &["no header here", "", CALL_ACTIVE]);
+        t.poll().unwrap();
+        assert_eq!(t.health().valid_lines(), 3);
+        assert_eq!(
+            t.health().last_valid(),
+            super::super::logparse::line_timestamp(CALL_ACTIVE)
+        );
+        // The folder emptied: no file followed any more.
+        fs::remove_file(&f1).unwrap();
+        t.poll().unwrap();
+        assert!(!t.has_file());
     }
 
     #[test]

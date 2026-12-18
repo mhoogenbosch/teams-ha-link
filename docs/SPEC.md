@@ -100,7 +100,15 @@ Rules for all signals:
   - sensor: `presence` (`device_class: enum` with the option list above),
     `meeting_minutes_today`, `meeting_minutes_week` (unit `min`, `state_class: total`,
     resets reflected via `last_reset` or as `measurement` — pick what HA's statistics
-    handle correctly and document it), `meetings_today`, `meetings_week`
+    handle correctly and document it), `meetings_today`, `meetings_week`;
+    `current_meeting_minutes` and `minutes_since_last_meeting` (#8: unit `min`,
+    `state_class: measurement`, published once a minute and at a meeting's start and end;
+    `minutes_since_last_meeting` is `None`/unknown until the first meeting, 0 during one,
+    and its last end is kept in `stats.json`);
+    diagnostic `teams_log_health` (#7: `device_class: enum`, options `ok`, `stale`,
+    `unknown_format`, `not_found`; stable names, thresholds in `core/loghealth.rs`) and
+    `teams_log_last_valid` (`device_class: timestamp`, the time of the last log line with
+    a recognised header, rounded to the minute; never line content)
   - switch: `system_mic_muted` (command topic; the app applies it and then publishes the
     real resulting state, never an optimistic one)
   - notify: `toast` — `notify.send_message` shows a Windows toast. Payload plain text, or

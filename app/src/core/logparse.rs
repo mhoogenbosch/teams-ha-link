@@ -60,10 +60,10 @@ const MUTE_FIELD_A: &str = "muteState: ";
 const MUTE_MARKER_B: &str = "HfpVoipCallCoordinatorImpl: reportMuteStateChange for callId:";
 const MUTE_FIELD_B: &str = "mute state:";
 
-/// Returns the message part of a log line: what follows the header
-/// `<timestamp> 0x<thread> <LEVEL>` and the spaces after it. `None` when the line does not
-/// start with such a header.
-fn message(line: &str) -> Option<&str> {
+/// Splits a log line into its timestamp and message: the header is
+/// `<timestamp> 0x<thread> <LEVEL>` followed by spaces. `None` when the line does not start
+/// with such a header.
+fn header(line: &str) -> Option<(&str, &str)> {
     let (ts, rest) = line.split_once(' ')?;
     if !ts.starts_with(|c: char| c.is_ascii_digit()) || !ts.contains('T') {
         return None;
@@ -76,7 +76,22 @@ fn message(line: &str) -> Option<&str> {
     if !(level.starts_with('<') && level.ends_with('>')) {
         return None;
     }
-    Some(rest.trim_start_matches(' '))
+    Some((ts, rest.trim_start_matches(' ')))
+}
+
+/// Returns the message part of a log line (see [`header`]).
+fn message(line: &str) -> Option<&str> {
+    header(line).map(|(_, msg)| msg)
+}
+
+/// The time in a line's header (ISO 8601 with offset, as Teams writes it), or `None` when
+/// the line has no valid header. Only this time is kept for the log health (#7); the rest of
+/// the line is never stored.
+pub fn line_timestamp(line: &str) -> Option<jiff::Timestamp> {
+    if line.len() > MAX_LINE_LEN {
+        return None;
+    }
+    header(line)?.0.parse().ok()
 }
 
 /// Parses one log line. Returns `None` for every line that is not one of the known patterns.
@@ -265,6 +280,20 @@ mod tests {
         );
         let mute_hfp = MUTE_TRUE_A.replace("CallInfo:", "HfpVoipCallCoordinatorImpl:");
         assert_eq!(parse_line(&mute_hfp), Some(LogEvent::CallMuted(true)));
+    }
+
+    #[test]
+    fn line_timestamp_is_read_from_the_header_only() {
+        let ts = line_timestamp(PRESENCE_BUSY).unwrap();
+        assert_eq!(ts.to_string(), "2030-01-02T08:05:00.000001Z");
+        assert_eq!(
+            line_timestamp(UNRELATED).map(jiff::Timestamp::as_second),
+            Some(1_893_574_920)
+        );
+        // No header, or a header whose time is not a time: none.
+        assert_eq!(line_timestamp("plain text without a header"), None);
+        assert_eq!(line_timestamp("2030-01-02Tlater 0x1 <INFO> x"), None);
+        assert_eq!(line_timestamp(""), None);
     }
 
     #[test]
