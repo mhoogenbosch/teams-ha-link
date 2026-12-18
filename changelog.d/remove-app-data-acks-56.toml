@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "Remove app data now waits until the broker has confirmed that the retained messages are cleared, and says so when not all of them went out."
+detail = "On a slow connection some clears could get lost without notice, so Home Assistant kept showing the PC. The app now waits up to two seconds for the broker's confirmations. If some are missing, or the app is not connected, a message tells you to delete the device in Home Assistant yourself."
+
+[nl]
+summary = "App-gegevens verwijderen wacht nu tot de broker heeft bevestigd dat de bewaarde berichten zijn gewist, en meldt het als dat niet voor alle berichten lukte."
+detail = "Op een trage verbinding konden wisopdrachten ongemerkt verloren gaan, waardoor Home Assistant de pc bleef tonen. De app wacht nu tot twee seconden op de bevestigingen van de broker. Ontbreken er een paar, of is de app niet verbonden, dan vertelt een melding dat je het apparaat zelf in Home Assistant verwijdert."

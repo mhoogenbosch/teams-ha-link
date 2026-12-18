@@ -19,6 +19,7 @@
 //! oversized packet.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use rumqttc::{TlsConfiguration, Transport as RTransport};
@@ -139,21 +140,65 @@ pub fn spawn_resolve(host: &str, port: u16, generation: u64, tx: MqttTx) {
     });
 }
 
+/// Counts our QoS-1 publishes: queued by [`MqttClient::publish`] and acknowledged by the
+/// broker (PUBACK). Remove app data waits on it so its retained clears go out (#56).
+#[derive(Debug, Default)]
+pub struct PublishCounter {
+    queued: AtomicU64,
+    acked: AtomicU64,
+}
+
+impl PublishCounter {
+    /// Publishes queued so far that the broker has not acknowledged yet.
+    pub fn pending(&self) -> u64 {
+        self.queued
+            .load(Ordering::Acquire)
+            .saturating_sub(self.acked.load(Ordering::Acquire))
+    }
+
+    fn queued(&self) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn acked(&self) {
+        self.acked.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 /// A cheap, clonable handle for publishing.
 #[derive(Clone, Debug)]
-pub enum MqttClient {
+pub struct MqttClient {
+    inner: Inner,
+    counter: Arc<PublishCounter>,
+}
+
+#[derive(Clone, Debug)]
+enum Inner {
     V4(rumqttc::AsyncClient),
     V5(rumqttc::v5::AsyncClient),
 }
 
 impl MqttClient {
+    /// A v3.1.1 client with a fresh publish counter.
+    pub fn v4(client: rumqttc::AsyncClient) -> Self {
+        Self {
+            inner: Inner::V4(client),
+            counter: Arc::default(),
+        }
+    }
+
+    /// The counter of queued and acknowledged publishes.
+    pub fn counter(&self) -> &PublishCounter {
+        &self.counter
+    }
+
     /// Queues a QoS-1 publish without waiting. Fails when the request queue is full.
     pub fn publish(&self, topic: &str, payload: &[u8], retain: bool) -> Result<(), String> {
-        match self {
-            MqttClient::V4(c) => c
+        let queued = match &self.inner {
+            Inner::V4(c) => c
                 .try_publish(topic, rumqttc::QoS::AtLeastOnce, retain, payload.to_vec())
                 .map_err(|e| e.to_string()),
-            MqttClient::V5(c) => c
+            Inner::V5(c) => c
                 .try_publish(
                     topic,
                     rumqttc::v5::mqttbytes::QoS::AtLeastOnce,
@@ -161,24 +206,28 @@ impl MqttClient {
                     payload.to_vec(),
                 )
                 .map_err(|e| e.to_string()),
+        };
+        if queued.is_ok() {
+            self.counter.queued();
         }
+        queued
     }
 
     pub fn subscribe(&self, topic: &str) -> Result<(), String> {
-        match self {
-            MqttClient::V4(c) => c
+        match &self.inner {
+            Inner::V4(c) => c
                 .try_subscribe(topic, rumqttc::QoS::AtLeastOnce)
                 .map_err(|e| e.to_string()),
-            MqttClient::V5(c) => c
+            Inner::V5(c) => c
                 .try_subscribe(topic, rumqttc::v5::mqttbytes::QoS::AtLeastOnce)
                 .map_err(|e| e.to_string()),
         }
     }
 
     pub fn disconnect(&self) -> Result<(), String> {
-        match self {
-            MqttClient::V4(c) => c.try_disconnect().map_err(|e| e.to_string()),
-            MqttClient::V5(c) => c.try_disconnect().map_err(|e| e.to_string()),
+        match &self.inner {
+            Inner::V4(c) => c.try_disconnect().map_err(|e| e.to_string()),
+            Inner::V5(c) => c.try_disconnect().map_err(|e| e.to_string()),
         }
     }
 }
@@ -240,8 +289,10 @@ pub fn spawn(
                 o.set_credentials(p.username.clone(), p.password.as_str());
             }
             let (client, eventloop) = rumqttc::AsyncClient::new(o, 256);
-            let handle = tokio::spawn(run_v4(eventloop, generation, tx));
-            Ok((MqttClient::V4(client), handle))
+            let client = MqttClient::v4(client);
+            let counter = Arc::clone(&client.counter);
+            let handle = tokio::spawn(run_v4(eventloop, generation, tx, counter));
+            Ok((client, handle))
         }
         Protocol::V5 => {
             use rumqttc::v5::mqttbytes::v5::LastWill;
@@ -261,13 +312,23 @@ pub fn spawn(
                 o.set_credentials(p.username.clone(), p.password.as_str());
             }
             let (client, eventloop) = rumqttc::v5::AsyncClient::new(o, 256);
-            let handle = tokio::spawn(run_v5(eventloop, generation, tx));
-            Ok((MqttClient::V5(client), handle))
+            let client = MqttClient {
+                inner: Inner::V5(client),
+                counter: Arc::default(),
+            };
+            let counter = Arc::clone(&client.counter);
+            let handle = tokio::spawn(run_v5(eventloop, generation, tx, counter));
+            Ok((client, handle))
         }
     }
 }
 
-async fn run_v4(mut el: rumqttc::EventLoop, generation: u64, tx: MqttTx) {
+async fn run_v4(
+    mut el: rumqttc::EventLoop,
+    generation: u64,
+    tx: MqttTx,
+    counter: Arc<PublishCounter>,
+) {
     use rumqttc::{ConnectReturnCode, Event, Outgoing, Packet};
     let mut dropped = 0u64;
     let mut policy = ReconnectPolicy::default();
@@ -299,6 +360,7 @@ async fn run_v4(mut el: rumqttc::EventLoop, generation: u64, tx: MqttTx) {
                     tracing::warn!("ignored oversized inbound message");
                 }
             }
+            Ok(Event::Incoming(Packet::PubAck(_))) => counter.acked(),
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 closing = true;
             }
@@ -322,7 +384,12 @@ async fn run_v4(mut el: rumqttc::EventLoop, generation: u64, tx: MqttTx) {
     let _ = emit(&tx, generation, MqttEvent::Closed).await;
 }
 
-async fn run_v5(mut el: rumqttc::v5::EventLoop, generation: u64, tx: MqttTx) {
+async fn run_v5(
+    mut el: rumqttc::v5::EventLoop,
+    generation: u64,
+    tx: MqttTx,
+    counter: Arc<PublishCounter>,
+) {
     use rumqttc::Outgoing;
     use rumqttc::v5::Event;
     use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Packet};
@@ -358,6 +425,7 @@ async fn run_v5(mut el: rumqttc::v5::EventLoop, generation: u64, tx: MqttTx) {
                     tracing::warn!("ignored oversized inbound message");
                 }
             }
+            Ok(Event::Incoming(Packet::PubAck(_))) => counter.acked(),
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 closing = true;
             }

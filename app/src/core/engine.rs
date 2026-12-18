@@ -39,6 +39,16 @@ pub const NETWORK_EVERY: Duration = Duration::from_secs(30);
 pub const RESUME_GAP: Duration = Duration::from_secs(30);
 /// How long to wait for a clean MQTT disconnect.
 pub const DISCONNECT_WAIT: Duration = Duration::from_millis(1500);
+/// How long the GUI waits for the engine to acknowledge a shutdown.
+pub const SHUTDOWN_GUI_WAIT: Duration = Duration::from_secs(3);
+/// Remove app data: how long to wait for the broker to acknowledge the retained clears
+/// (#56). About 60 publishes; the disconnect after them gets the rest of
+/// [`FORGET_TOTAL_WAIT`], which stays under [`SHUTDOWN_GUI_WAIT`].
+pub const FORGET_ACK_WAIT: Duration = Duration::from_millis(2000);
+/// Remove app data: the whole engine-side wait, clears and disconnect together.
+pub const FORGET_TOTAL_WAIT: Duration = Duration::from_millis(2700);
+/// How often the acknowledgement count is checked while waiting.
+const ACK_POLL: Duration = Duration::from_millis(20);
 /// Retry period when a connection cannot even be set up (bad CA file etc.).
 const SETUP_RETRY: Duration = Duration::from_secs(60);
 /// After the network changed, a connection that is not up is restarted at once (so a long
@@ -180,8 +190,25 @@ pub enum EngineCmd {
         /// Remove app data: also clear our retained info topic and discovery configs, so
         /// Home Assistant drops the device and a reinstall starts clean (review M2).
         forget: bool,
-        done: std::sync::mpsc::Sender<()>,
+        done: std::sync::mpsc::Sender<ShutdownReport>,
     },
+}
+
+/// What a shutdown managed to send to the broker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ShutdownReport {
+    /// Retained publishes that had to go out (clears, or `offline`).
+    pub planned: usize,
+    /// How many of them were not queued or not acknowledged in time. Only a connection
+    /// that was set up counts: with MQTT off there is nothing to clear.
+    pub unsent: usize,
+}
+
+impl ShutdownReport {
+    /// Everything that had to go out was acknowledged.
+    pub fn complete(&self) -> bool {
+        self.unsent == 0
+    }
 }
 
 /// MQTT status shown in the UI.
@@ -571,11 +598,11 @@ impl<P: Platform> Engine<P> {
                 _ = tick.tick() => self.on_tick(&mut mqtt_rx).await,
                 cmd = cmd_rx.recv() => match cmd {
                     Some(EngineCmd::Shutdown { save, forget, done }) => {
-                        self.go_offline(&mut mqtt_rx, forget).await;
+                        let report = self.go_offline(&mut mqtt_rx, forget).await;
                         if save {
                             self.save_stats();
                         }
-                        let _ = done.send(());
+                        let _ = done.send(report);
                         break;
                     }
                     Some(c) => self.on_cmd(c, &mut mqtt_rx).await,
@@ -971,24 +998,34 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// Publishes `offline`, disconnects cleanly and waits briefly for the task to finish.
-    async fn go_offline(&mut self, mqtt_rx: &mut MqttRx, forget: bool) {
+    /// Publishes `offline` (or, with `forget`, clears every retained topic), disconnects
+    /// cleanly and waits briefly for the task to finish.
+    ///
+    /// With `forget` it first waits, within [`FORGET_ACK_WAIT`], until the broker has
+    /// acknowledged the clears, and reports what did not go out (#56).
+    async fn go_offline(&mut self, mqtt_rx: &mut MqttRx, forget: bool) -> ShutdownReport {
+        let started = tokio::time::Instant::now();
         let Some(conn) = self.conn.take() else {
-            return;
+            return ShutdownReport::default();
+        };
+        // Another PC with the same device id shares these topics: clearing them would
+        // remove its device from Home Assistant too (review, #49).
+        let peer = forget
+            && self
+                .shared
+                .snapshot()
+                .warnings
+                .contains(&Warning::DuplicateDeviceId);
+        let publishes = offline_publishes(&conn.topics, &self.cfg.machine_name, forget, peer);
+        let mut report = ShutdownReport {
+            planned: publishes.len(),
+            unsent: publishes.len(),
         };
         if conn.connected {
-            // Another PC with the same device id shares these topics: clearing them would
-            // remove its device from Home Assistant too (review, #49).
-            let peer = forget
-                && self
-                    .shared
-                    .snapshot()
-                    .warnings
-                    .contains(&Warning::DuplicateDeviceId);
-            for (topic, payload) in
-                offline_publishes(&conn.topics, &self.cfg.machine_name, forget, peer)
-            {
+            let mut failed: usize = 0;
+            for (topic, payload) in publishes {
                 if let Err(e) = conn.client.publish(&topic, payload, true) {
+                    failed += 1;
                     tracing::warn!(error = %e, "could not publish a retained topic");
                 }
             }
@@ -996,28 +1033,61 @@ impl<P: Platform> Engine<P> {
                 tracing::warn!(
                     "another PC uses this device id: the shared retained topics on the broker are not cleared, only marked offline"
                 );
-            } else if forget {
-                tracing::info!(
-                    "cleared the retained info topic, discovery configs and entity states"
-                );
             }
-            let _ = conn.client.disconnect();
-            let deadline = tokio::time::Instant::now() + DISCONNECT_WAIT;
-            loop {
-                match tokio::time::timeout_at(deadline, mqtt_rx.recv()).await {
-                    Ok(Some((g, MqttEvent::Closed | MqttEvent::Disconnected(_))))
-                        if g == conn.generation =>
-                    {
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+            let mut lost = false;
+            if forget {
+                lost = wait_for_acks(
+                    &conn.client,
+                    conn.generation,
+                    mqtt_rx,
+                    started + FORGET_ACK_WAIT,
+                )
+                .await;
+            }
+            let pending = if forget {
+                usize::try_from(conn.client.counter().pending()).unwrap_or(usize::MAX)
+            } else {
+                0
+            };
+            report.unsent = failed.saturating_add(pending).min(report.planned);
+            if forget && !peer {
+                if report.complete() {
+                    tracing::info!(
+                        "cleared the retained info topic, discovery configs and entity states"
+                    );
+                } else {
+                    tracing::warn!(
+                        unsent = report.unsent,
+                        planned = report.planned,
+                        "not every retained topic could be cleared on the broker"
+                    );
                 }
             }
+            let _ = conn.client.disconnect();
+            if !lost {
+                let mut deadline = tokio::time::Instant::now() + DISCONNECT_WAIT;
+                if forget {
+                    deadline = deadline.min(started + FORGET_TOTAL_WAIT);
+                }
+                loop {
+                    match tokio::time::timeout_at(deadline, mqtt_rx.recv()).await {
+                        Ok(Some((g, MqttEvent::Closed | MqttEvent::Disconnected(_))))
+                            if g == conn.generation =>
+                        {
+                            break;
+                        }
+                        Ok(Some(_)) => {}
+                        Ok(None) | Err(_) => break,
+                    }
+                }
+            }
+        } else if forget {
+            tracing::warn!("not connected to MQTT: the retained topics on the broker stay");
         }
         conn.task.abort();
         tracing::info!("MQTT disconnected");
         self.shared.update(|u| u.mqtt = MqttStatus::Disabled);
+        report
     }
 
     fn on_resume(&mut self) {
@@ -1475,6 +1545,31 @@ fn forget_topics(t: &Topics, pc_name: &str) -> Vec<String> {
 /// What to publish (retained) before a clean disconnect, which sends no last will. A normal
 /// quit, or Remove app data while another PC shares the device id, marks availability
 /// `offline`; otherwise Remove app data clears our retained topics (review F2).
+/// Waits until the broker has acknowledged every queued publish, the connection drops,
+/// or `deadline` passes. Returns true when the connection dropped (#56).
+async fn wait_for_acks(
+    client: &MqttClient,
+    generation: u64,
+    mqtt_rx: &mut MqttRx,
+    deadline: tokio::time::Instant,
+) -> bool {
+    while client.counter().pending() > 0 {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        let step = (now + ACK_POLL).min(deadline);
+        match tokio::time::timeout_at(step, mqtt_rx.recv()).await {
+            Ok(Some((g, MqttEvent::Closed | MqttEvent::Disconnected(_)))) if g == generation => {
+                return true;
+            }
+            Ok(None) => return true,
+            Ok(Some(_)) | Err(_) => {}
+        }
+    }
+    false
+}
+
 fn offline_publishes(
     t: &Topics,
     pc_name: &str,
@@ -1743,7 +1838,7 @@ mod tests {
         let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
         let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
         Connection {
-            client: MqttClient::V4(client),
+            client: MqttClient::v4(client),
             task: tokio::spawn(async {}),
             generation,
             connected: true,
@@ -1876,6 +1971,65 @@ mod tests {
                 .iter()
                 .all(|x| x.starts_with(&t.base()) || x.starts_with("homeassistant/"))
         );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn remove_app_data_reports_clears_that_did_not_go_out() {
+        let (mut e, mut rx) = Engine::new(
+            EngineConfig {
+                data_dir: std::env::temp_dir().join("thl-engine-56"),
+                machine_name: "TEST-PC".into(),
+                teams_log_dir: None,
+            },
+            Fake::default(),
+            Arc::new(Shared::default()),
+            Settings::default(),
+            Stats::default(),
+        );
+        let planned = forget_topics(&e.topics(), "TEST-PC").len();
+        // Its event loop is gone, so nothing can be queued.
+        e.conn = Some(idle_connection(&e, 3));
+        let started = Instant::now();
+        let report = e.go_offline(&mut rx, true).await;
+        assert_eq!(
+            report,
+            ShutdownReport {
+                planned,
+                unsent: planned
+            }
+        );
+        assert!(!report.complete());
+        assert!(started.elapsed() < SHUTDOWN_GUI_WAIT);
+        // With MQTT off there is nothing to clear, and nothing to report.
+        assert!(e.go_offline(&mut rx, true).await.complete());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn waiting_for_acks_is_bounded_and_stops_when_the_connection_drops() {
+        let (tx, mut rx) = mqtt::channel();
+        let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
+        // The event loop stays alive but is never polled: queued, never acknowledged.
+        let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
+        let client = MqttClient::v4(client);
+        for _ in 0..3 {
+            client.publish("t", b"", true).unwrap();
+        }
+        assert_eq!(client.counter().pending(), 3);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(100);
+        assert!(!wait_for_acks(&client, 5, &mut rx, deadline).await);
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert_eq!(client.counter().pending(), 3);
+
+        // A drop of another connection does not count; one of ours ends the wait.
+        tx.send((4, MqttEvent::Disconnected("old".into())))
+            .await
+            .unwrap();
+        tx.send((5, MqttEvent::Disconnected("gone".into())))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        assert!(wait_for_acks(&client, 5, &mut rx, deadline).await);
+        assert!(tokio::time::Instant::now() < deadline);
     }
 
     #[test]
