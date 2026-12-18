@@ -267,6 +267,20 @@ pub fn transient_delete_error(code: Option<i32>) -> bool {
     matches!(code, Some(5 | 32 | 33))
 }
 
+/// A 64-bit file index (`nFileIndexHigh`/`nFileIndexLow`) as a 128-bit file id, laid out
+/// like `FILE_ID_128` on little-endian Windows.
+pub fn file_index_id(high: u32, low: u32) -> [u8; 16] {
+    let mut id = [0u8; 16];
+    id[..8].copy_from_slice(&((u64::from(high) << 32) | u64::from(low)).to_le_bytes());
+    id
+}
+
+/// Whether a file id identifies a file. Some network and FAT-like file systems report 0
+/// (#56); then the paths are compared as text instead.
+pub fn file_id_known(id: &[u8; 16]) -> bool {
+    id.iter().any(|b| *b != 0)
+}
+
 /// Whether the process found under the handover PID can be the copy that started us: it
 /// must have been created before us. A later process got the PID after the installer had
 /// already exited, so there is nothing to wait for (review, #49). Times are Windows
@@ -455,6 +469,18 @@ mod tests {
         for (i, a) in labels.iter().enumerate() {
             assert!(!labels[i + 1..].contains(a));
         }
+    }
+
+    #[test]
+    fn a_zero_file_id_is_unknown() {
+        assert!(!file_id_known(&[0; 16]));
+        assert!(!file_id_known(&file_index_id(0, 0)));
+        assert!(file_id_known(&file_index_id(0, 1)));
+        assert!(file_id_known(&file_index_id(1, 0)));
+        let mut refs = [0u8; 16];
+        refs[15] = 1; // only the high half, as a 128-bit ReFS id can be
+        assert!(file_id_known(&refs));
+        assert_ne!(file_index_id(1, 0), file_index_id(0, 1));
     }
 
     #[test]
