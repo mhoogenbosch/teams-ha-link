@@ -103,8 +103,9 @@ Rules for all signals:
     handle correctly and document it), `meetings_today`, `meetings_week`;
     `current_meeting_minutes` and `minutes_since_last_meeting` (#8: unit `min`,
     `state_class: measurement`, published once a minute and at a meeting's start and end;
-    `minutes_since_last_meeting` is `None`/unknown until the first meeting, 0 during one,
-    and its last end is kept in `stats.json`);
+    `minutes_since_last_meeting` is `None`/unknown until the first meeting, 0 during a
+    counted meeting (>= 60 s), rounded down to 5 minutes beyond 60, and its last end is kept
+    in `stats.json`);
     diagnostic `teams_log_health` (#7: `device_class: enum`, options `ok`, `stale`,
     `unknown_format`, `not_found`; stable names, thresholds in `core/loghealth.rs`) and
     `teams_log_last_valid` (`device_class: timestamp`, the time of the last log line with

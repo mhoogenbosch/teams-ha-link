@@ -2,8 +2,8 @@ type = "fixed"
 
 [en]
 summary = "Install for this user no longer ends with no copy running when the old copy takes long to quit."
-detail = "The installed copy waited at most 15 seconds for the old one, and quit if that was still running. It now waits up to another 90 seconds and then starts."
+detail = "The installed copy waited at most 15 seconds for the old one, and quit if that was still running. It now waits up to another 90 seconds, and if the old copy still has not quit, it says so in a message instead of closing without a word."
 
 [nl]
 summary = "Installeren voor deze gebruiker eindigt niet meer zonder draaiende app als de oude kopie traag afsluit."
-detail = "De geïnstalleerde kopie wachtte hooguit 15 seconden op de oude, en stopte als die nog draaide. Hij wacht nu nog tot 90 seconden extra en start dan."
+detail = "De geïnstalleerde kopie wachtte hooguit 15 seconden op de oude, en stopte als die nog draaide. Hij wacht nu nog tot 90 seconden extra, en is de oude kopie dan nog steeds niet afgesloten, dan meldt hij dat in plaats van zonder iets te zeggen te stoppen."
