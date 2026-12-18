@@ -4,6 +4,20 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.1.3 — 2026-12-18
+
+**In short:** New sensors for break reminders and for the health of the Teams log, plus a more reliable install handover and Remove app data.
+
+### ✨ New
+
+- New sensors for the current meeting's minutes and the minutes since the last meeting, for example for a break reminder after back-to-back meetings. They update once a minute and right away when a meeting starts or ends, and after an hour without meetings the time since the last one moves in steps of five minutes. A call under a minute does not count as a meeting, and the time since the last meeting is unknown until the first one and is kept across restarts.
+- New diagnostic sensors show whether the app can still read the Teams log (ok, stale, unknown format or not found), and when it last read a line it recognised. A Teams update that changes the log becomes visible in Home Assistant this way, while a closed or idle Teams is never reported as a problem. Only the time of that line is published, never its content.
+
+### 🐛 Fixed
+
+- Install for this user no longer ends with no copy running when the old copy takes long to quit. The installed copy waited at most 15 seconds for the old one, and quit if that was still running. It now waits up to another 90 seconds, and if the old copy still has not quit, it says so in a message instead of closing without a word.
+- Remove app data now waits until the broker has confirmed that the retained messages are cleared, and says so when not all of them went out. The app waits up to two seconds for the broker's confirmations, so on a slow connection the clears no longer get lost without notice. If some are missing or refused, or the app is set up but not connected at that moment, a message tells you to delete the device in Home Assistant yourself.
+
 ## v0.1.2 — 2026-12-17
 
 **In short:** Install for this user no longer freezes the window, the single-instance check can no longer be fooled by a sandboxed program, and Remove app data cleans up the broker more completely without touching another PC's device.
