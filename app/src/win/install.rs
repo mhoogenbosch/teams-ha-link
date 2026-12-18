@@ -19,11 +19,11 @@ use std::path::{Path, PathBuf};
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version,
-    download_retry_outcome, handover_process_plausible, install_dir, installed_exe,
-    is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported, removed_name,
-    same_path, select_leftovers, transient_delete_error, version_block_ok,
+    download_retry_outcome, file_id_known, file_index_id, handover_process_plausible, install_dir,
+    installed_exe, is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported,
+    removed_name, same_path, select_leftovers, transient_delete_error, version_block_ok,
 };
-use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
@@ -35,6 +35,10 @@ use super::paths;
 const MAX_EXE: u64 = 64 * 1024 * 1024;
 /// How long a freshly installed copy waits for the old one to exit.
 const HANDOVER_WAIT_MS: u32 = 15_000;
+/// How much longer it waits when the old copy still answers the single-instance check
+/// after that: a slow shortcut, Autostart or engine stop must not leave no copy running
+/// (#56).
+pub const HANDOVER_EXTRA_WAIT_MS: u32 = 90_000;
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
 
 /// `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`.
@@ -48,8 +52,8 @@ pub fn is_installed(exe: &Path) -> bool {
 }
 
 /// Whether two paths name the same file. By file identity (volume serial number and file
-/// index) when both can be opened, so a short 8.3 name, a `\\?\` prefix or a hard link is
-/// recognised; otherwise by text (review, #49).
+/// id) when both can be opened and report a usable id, so a short 8.3 name, a `\\?\`
+/// prefix or a hard link is recognised; otherwise by text (review, #49).
 pub fn same_file(a: &Path, b: &Path) -> bool {
     match (file_id(a), file_id(b)) {
         (Some(x), Some(y)) => x == y,
@@ -57,13 +61,16 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// The identity of a file: its volume serial number and file index.
-fn file_id(path: &Path) -> Option<(u32, u64)> {
+/// The identity of a file: its volume serial number and 128-bit file id (`FILE_ID_INFO`,
+/// so ReFS ids fit), or the 64-bit file index where that is not available. A zero id means
+/// the file system has no stable id (some network and FAT-like ones): unknown (#56).
+fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
-        FILE_SHARE_WRITE, GetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_INFO, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx,
     };
     // No access rights: enough to read metadata, and it never blocks other programs.
     let f = fs::OpenOptions::new()
@@ -72,13 +79,29 @@ fn file_id(path: &Path) -> Option<(u32, u64)> {
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
         .open(path)
         .ok()?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    // SAFETY: a valid handle owned by `f` and a writable information struct.
-    unsafe { GetFileInformationByHandle(HANDLE(f.as_raw_handle()), &raw mut info) }.ok()?;
-    Some((
-        info.dwVolumeSerialNumber,
-        (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
-    ))
+    let handle = HANDLE(f.as_raw_handle());
+    let mut info = FILE_ID_INFO::default();
+    // SAFETY: a valid handle owned by `f`, and a writable FILE_ID_INFO of the given size.
+    let ex = unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FileIdInfo,
+            (&raw mut info).cast(),
+            size_of::<FILE_ID_INFO>() as u32,
+        )
+    };
+    let id = if ex.is_ok() {
+        (info.VolumeSerialNumber, info.FileId.Identifier)
+    } else {
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        // SAFETY: a valid handle owned by `f` and a writable information struct.
+        unsafe { GetFileInformationByHandle(handle, &raw mut info) }.ok()?;
+        (
+            u64::from(info.dwVolumeSerialNumber),
+            file_index_id(info.nFileIndexHigh, info.nFileIndexLow),
+        )
+    };
+    file_id_known(&id.1).then_some(id)
 }
 
 fn read_exe(path: &Path) -> Result<Vec<u8>, String> {
@@ -375,32 +398,55 @@ pub fn relaunch(installed: &Path, from: &Path) -> Result<(), String> {
         .map_err(|e| format!("start installed copy: {e}"))
 }
 
+/// The process that installed us, kept open so it can be waited on again (#56).
+pub struct Handover(HANDLE);
+
+impl Handover {
+    /// Waits up to `ms` for the process to exit. True when it has exited.
+    pub fn wait_for_exit(&self, ms: u32) -> bool {
+        // SAFETY: waits on a process handle with SYNCHRONIZE rights that we own.
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+}
+
+impl Drop for Handover {
+    fn drop(&mut self) {
+        // SAFETY: closes the process handle we own, once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
+    }
+}
+
 /// Waits (bounded) until the process that installed us has exited, so the single-instance
 /// check sees it gone. A PID can be reused once its process has exited, so a process that
-/// was created after us is not waited for (review, #49).
-pub fn wait_for_handover(pid: u32) {
-    // SAFETY: opens a process handle with SYNCHRONIZE and limited query rights only, reads
-    // its times, waits on it with a timeout and closes it.
-    unsafe {
-        let Ok(h) = OpenProcess(
+/// was created after us is not waited for (review, #49). Returns the process when it is
+/// the plausible installer, so the caller can wait longer if it is still running.
+pub fn wait_for_handover(pid: u32) -> Option<Handover> {
+    // SAFETY: opens a process handle with SYNCHRONIZE and limited query rights only, and
+    // reads its times; the handle is closed by `Handover`'s Drop.
+    let h = unsafe {
+        OpenProcess(
             PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
             false,
             pid,
-        ) else {
-            return;
-        };
-        let plausible = match (creation_time(h), creation_time(GetCurrentProcess())) {
-            (Some(its), Some(ours)) => handover_process_plausible(its, ours),
-            // Cannot tell: the wait is bounded, so waiting is the safe side.
-            _ => true,
-        };
-        if plausible {
-            let _ = WaitForSingleObject(h, HANDOVER_WAIT_MS);
-        } else {
-            tracing::info!("the handover PID belongs to a newer process; not waiting");
-        }
-        let _ = CloseHandle(h);
+        )
     }
+    .ok()?;
+    let process = Handover(h);
+    // SAFETY: the pseudo handle of the current process needs no closing.
+    let ours = creation_time(unsafe { GetCurrentProcess() });
+    let plausible = match (creation_time(h), ours) {
+        (Some(its), Some(ours)) => handover_process_plausible(its, ours),
+        // Cannot tell: the wait is bounded, so waiting is the safe side.
+        _ => true,
+    };
+    if !plausible {
+        tracing::info!("the handover PID belongs to a newer process; not waiting");
+        return None;
+    }
+    process.wait_for_exit(HANDOVER_WAIT_MS);
+    Some(process)
 }
 
 /// A process's creation time as a FILETIME value.

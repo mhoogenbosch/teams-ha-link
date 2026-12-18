@@ -217,15 +217,31 @@ pub fn main() -> ExitCode {
     let start_hidden = std::env::args().any(|a| a == autostart::AUTOSTART_FLAG);
     let launch = teams_ha_link::core::install::parse_args(std::env::args().skip(1));
     // Started by the copy that just installed us: let it exit first (#38).
-    if let Some(pid) = launch.handover_pid {
-        super::install::wait_for_handover(pid);
-    }
+    let handover = launch
+        .handover_pid
+        .and_then(super::install::wait_for_handover);
 
+    let mut handover_retried = false;
     let instance = match acquire() {
         Acquire::First(i) => i,
+        // The copy that installed us is still quitting (a slow shortcut, Autostart or
+        // engine stop): wait longer for it, then try again, so the handover never ends
+        // with no copy running (#56).
+        Acquire::AlreadyRunning
+            if handover
+                .as_ref()
+                .is_some_and(|h| h.wait_for_exit(super::install::HANDOVER_EXTRA_WAIT_MS)) =>
+        {
+            handover_retried = true;
+            match acquire() {
+                Acquire::First(i) => i,
+                Acquire::AlreadyRunning => return ExitCode::SUCCESS,
+            }
+        }
         // The running instance answered and shows its window.
         Acquire::AlreadyRunning => return ExitCode::SUCCESS,
     };
+    drop(handover);
 
     let Some(data_dir) = paths::data_dir() else {
         return ExitCode::FAILURE;
@@ -240,6 +256,11 @@ pub fn main() -> ExitCode {
         arch = arch_name(),
         "Teams HA Link starting"
     );
+    if handover_retried {
+        tracing::info!(
+            "the copy that installed this one took longer than usual to quit; started after waiting for it"
+        );
+    }
     if instance.squatted() {
         tracing::warn!(
             "another process holds the single-instance lock but does not answer; starting anyway without the single-instance check"
