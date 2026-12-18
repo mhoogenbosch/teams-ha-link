@@ -146,6 +146,8 @@ pub fn spawn_resolve(host: &str, port: u16, generation: u64, tx: MqttTx) {
 pub struct PublishCounter {
     queued: AtomicU64,
     acked: AtomicU64,
+    /// Acknowledged with a failure reason (MQTT 5 only), so not stored by the broker.
+    rejected: AtomicU64,
 }
 
 impl PublishCounter {
@@ -154,14 +156,20 @@ impl PublishCounter {
         self.queued
             .load(Ordering::Acquire)
             .saturating_sub(self.acked.load(Ordering::Acquire))
+            .saturating_sub(self.rejected.load(Ordering::Acquire))
     }
 
-    fn queued(&self) {
-        self.queued.fetch_add(1, Ordering::AcqRel);
+    /// Publishes the broker answered with a failure reason (MQTT 5), so far.
+    pub fn rejected(&self) -> u64 {
+        self.rejected.load(Ordering::Acquire)
     }
 
     fn acked(&self) {
         self.acked.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn reject(&self) {
+        self.rejected.fetch_add(1, Ordering::AcqRel);
     }
 }
 
@@ -194,6 +202,9 @@ impl MqttClient {
 
     /// Queues a QoS-1 publish without waiting. Fails when the request queue is full.
     pub fn publish(&self, topic: &str, payload: &[u8], retain: bool) -> Result<(), String> {
+        // Counted before queuing: the connection task may see the PUBACK before
+        // `try_publish` returns, and `pending` must never count it as acked first.
+        self.counter.queued.fetch_add(1, Ordering::AcqRel);
         let queued = match &self.inner {
             Inner::V4(c) => c
                 .try_publish(topic, rumqttc::QoS::AtLeastOnce, retain, payload.to_vec())
@@ -207,8 +218,8 @@ impl MqttClient {
                 )
                 .map_err(|e| e.to_string()),
         };
-        if queued.is_ok() {
-            self.counter.queued();
+        if queued.is_err() {
+            self.counter.queued.fetch_sub(1, Ordering::AcqRel);
         }
         queued
     }
@@ -425,7 +436,19 @@ async fn run_v5(
                     tracing::warn!("ignored oversized inbound message");
                 }
             }
-            Ok(Event::Incoming(Packet::PubAck(_))) => counter.acked(),
+            Ok(Event::Incoming(Packet::PubAck(ack))) => {
+                use rumqttc::v5::mqttbytes::v5::PubAckReason;
+                // Only these mean the broker accepted (and, retained, stored) the message.
+                if matches!(
+                    ack.reason,
+                    PubAckReason::Success | PubAckReason::NoMatchingSubscribers
+                ) {
+                    counter.acked();
+                } else {
+                    tracing::warn!(reason = ?ack.reason, "the broker refused a publish");
+                    counter.reject();
+                }
+            }
             Ok(Event::Outgoing(Outgoing::Disconnect)) => {
                 closing = true;
             }
@@ -452,6 +475,23 @@ async fn run_v5(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_publish_is_not_counted_as_pending() {
+        let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
+        // The event loop is dropped: every publish fails to queue.
+        let (client, eventloop) = rumqttc::AsyncClient::new(opts, 8);
+        drop(eventloop);
+        let client = MqttClient::v4(client);
+        assert!(client.publish("t", b"", true).is_err());
+        assert_eq!(client.counter().pending(), 0);
+        // Refused by the broker: no longer pending, counted apart.
+        client.counter().queued.fetch_add(2, Ordering::AcqRel);
+        client.counter().acked();
+        client.counter().reject();
+        assert_eq!(client.counter().pending(), 0);
+        assert_eq!(client.counter().rejected(), 1);
+    }
 
     #[test]
     fn full_channel_drops_messages() {

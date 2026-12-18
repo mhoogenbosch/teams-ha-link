@@ -238,6 +238,21 @@ pub fn main() -> ExitCode {
                 Acquire::AlreadyRunning => return ExitCode::SUCCESS,
             }
         }
+        // The copy that installed us still runs after the extra wait (it hangs): say so,
+        // because logging has not started and the user would otherwise see nothing happen
+        // (#56 review L6).
+        Acquire::AlreadyRunning if handover.is_some() => {
+            let lang = if windows_ui_is_dutch() {
+                teams_ha_link::core::i18n::Lang::Nl
+            } else {
+                teams_ha_link::core::i18n::Lang::En
+            };
+            super::shell::message_box(
+                "Teams HA Link",
+                teams_ha_link::core::i18n::T::HandoverFailed.get(lang),
+            );
+            return ExitCode::FAILURE;
+        }
         // The running instance answered and shows its window.
         Acquire::AlreadyRunning => return ExitCode::SUCCESS,
     };
