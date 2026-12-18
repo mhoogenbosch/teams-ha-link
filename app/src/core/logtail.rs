@@ -50,6 +50,8 @@ pub struct LogTailer {
     skip_to_newline: bool,
     /// Header and parser counters for the log health (#7). Never holds line content.
     health: LineHealth,
+    /// The last poll could not list the folder (as opposed to a read error on a file).
+    listing_failed: bool,
 }
 
 impl LogTailer {
@@ -61,12 +63,23 @@ impl LogTailer {
             partial: Vec::new(),
             skip_to_newline: false,
             health: LineHealth::default(),
+            listing_failed: false,
         }
     }
 
     /// Counters for the log health (#7).
     pub fn health(&self) -> &LineHealth {
         &self.health
+    }
+
+    /// Teams (re)started: the log health waits for a line the parser understands again.
+    pub fn teams_started(&mut self) {
+        self.health.teams_started();
+    }
+
+    /// Whether the last [`LogTailer::poll`] failed because the folder could not be listed.
+    pub fn listing_failed(&self) -> bool {
+        self.listing_failed
     }
 
     /// Whether a Teams log file is being followed.
@@ -129,7 +142,9 @@ impl LogTailer {
     /// order.
     pub fn poll(&mut self) -> std::io::Result<Vec<LogEvent>> {
         let mut events = Vec::new();
-        let files = list_log_files(&self.dir)?;
+        let listed = list_log_files(&self.dir);
+        self.listing_failed = listed.is_err();
+        let files = listed?;
         let newest = files.last().cloned();
         match (&self.current, newest) {
             (_, None) => {
@@ -446,5 +461,7 @@ mod tests {
         let mut s = LogState::default();
         assert!(t.initial_scan(&mut s).is_err());
         assert!(t.poll().is_err());
+        // A folder that cannot be listed is told apart from a read error on a file.
+        assert!(t.listing_failed());
     }
 }

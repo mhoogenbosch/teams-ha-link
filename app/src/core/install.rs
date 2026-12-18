@@ -289,6 +289,22 @@ pub fn handover_process_plausible(its_creation: u64, our_creation: u64) -> bool 
     its_creation <= our_creation
 }
 
+/// Whether the image under the handover PID can be a copy of this app: an `.exe` whose
+/// file name starts with `teams-ha-link` (any case), such as the installed copy or a
+/// download like `teams-ha-link-x64 (1).exe`. Another program that got the PID is not
+/// waited for (#56 review N1).
+pub fn handover_image_plausible(image: &str) -> bool {
+    let name = image
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(image)
+        .to_ascii_lowercase();
+    name.starts_with("teams-ha-link")
+        && std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
 /// One step of "Install for this user" (#54), in the order they run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallStep {
@@ -481,6 +497,21 @@ mod tests {
         refs[15] = 1; // only the high half, as a 128-bit ReFS id can be
         assert!(file_id_known(&refs));
         assert_ne!(file_index_id(1, 0), file_index_id(0, 1));
+    }
+
+    #[test]
+    fn handover_image_must_be_this_app() {
+        assert!(handover_image_plausible(
+            r"C:\Users\u\AppData\Local\Programs\TeamsHaLink\teams-ha-link.exe"
+        ));
+        assert!(handover_image_plausible(
+            r"C:\Users\u\Downloads\Teams-HA-Link-x64 (1).EXE"
+        ));
+        assert!(!handover_image_plausible(
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(!handover_image_plausible(r"C:\teams-ha-link\other.exe"));
+        assert!(!handover_image_plausible(r"C:\x\teams-ha-link.txt"));
     }
 
     #[test]

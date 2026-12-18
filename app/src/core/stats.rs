@@ -28,6 +28,10 @@ pub const MIN_MEETING: Duration = Duration::from_secs(60);
 /// An interval longer than this between two ticks is treated as a gap (sleep, hang) and not
 /// credited to a running meeting.
 pub const MAX_TICK: Duration = Duration::from_secs(120);
+/// Up to this many minutes, `minutes_since_last_meeting` counts per minute (#8).
+pub const SINCE_FINE_UNTIL: u64 = 60;
+/// Beyond [`SINCE_FINE_UNTIL`], it is rounded down to this many minutes.
+pub const SINCE_COARSE_STEP: u64 = 5;
 /// How often the running meeting is checkpointed to disk.
 pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
 
@@ -57,7 +61,7 @@ pub struct Running {
     pub counted: bool,
     /// Wall-clock time the meeting was last seen running (checkpointed with it), so the end
     /// of a meeting cut short by a crash is still known (#8).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_timestamp")]
     pub last_seen: Option<Timestamp>,
 }
 
@@ -79,8 +83,18 @@ pub struct Stats {
     pub running: Option<Running>,
     /// Wall-clock time the last counted meeting ended, for `minutes_since_last_meeting` (#8).
     /// Kept across restarts and statistics resets.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "lenient_timestamp")]
     pub last_meeting_end: Option<Timestamp>,
+}
+
+/// A timestamp from `stats.json`; a damaged or out-of-range value drops only this field
+/// (`None`), never the totals in the same file.
+fn lenient_timestamp<'de, D>(d: D) -> Result<Option<Timestamp>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).ok())
 }
 
 fn file_version() -> u32 {
@@ -203,6 +217,11 @@ impl Stats {
         true
     }
 
+    /// The wall-clock time the running meeting was last seen, if any.
+    pub fn last_seen(&self) -> Option<Timestamp> {
+        self.running.as_ref().and_then(|r| r.last_seen)
+    }
+
     /// Notes the wall-clock time while a meeting runs (#8). Saved with the next checkpoint.
     pub fn note_wall_time(&mut self, now: Timestamp) {
         if let Some(r) = self.running.as_mut() {
@@ -220,19 +239,29 @@ impl Stats {
     }
 
     /// The meeting timing sensors (#8) at wall-clock time `now`.
+    ///
+    /// A meeting only counts once it lasted [`MIN_MEETING`]: before that, the time since the
+    /// last meeting keeps running, so a blip does not show 55 → 0 → 55. Beyond
+    /// [`SINCE_FINE_UNTIL`] minutes, the time since the last meeting is rounded down to
+    /// [`SINCE_COARSE_STEP`] minutes, so it changes (and is published) less often at night.
     pub fn timing(&self, now: Timestamp) -> Timing {
-        match &self.running {
-            Some(r) => Timing {
-                current_meeting_minutes: ms_to_minutes(r.ms),
-                minutes_since_last_meeting: Some(0),
-            },
-            None => Timing {
-                current_meeting_minutes: 0,
-                minutes_since_last_meeting: self.last_meeting_end.map(|end| {
-                    // A clock set back can put the end in the future: 0, never negative.
-                    u64::try_from(now.duration_since(end).as_secs()).unwrap_or(0) / 60
-                }),
-            },
+        let current = self.running.as_ref().map_or(0, |r| ms_to_minutes(r.ms));
+        let since = if self.running.as_ref().is_some_and(|r| r.counted) {
+            Some(0)
+        } else {
+            self.last_meeting_end.map(|end| {
+                // A clock set back can put the end in the future: 0, never negative.
+                let m = u64::try_from(now.duration_since(end).as_secs()).unwrap_or(0) / 60;
+                if m > SINCE_FINE_UNTIL {
+                    m - m % SINCE_COARSE_STEP
+                } else {
+                    m
+                }
+            })
+        };
+        Timing {
+            current_meeting_minutes: current,
+            minutes_since_last_meeting: since,
         }
     }
 
@@ -441,6 +470,51 @@ mod tests {
         back.reset();
         assert_eq!(back.last_meeting_end, Some(end));
         assert_eq!(back.total_meetings, 0);
+    }
+
+    /// #8 review M2: a blip under a minute does not reset the time since the last meeting,
+    /// and before the first meeting it stays unknown. N7: coarse beyond an hour.
+    #[test]
+    fn timing_ignores_blips_and_coarsens_after_an_hour() {
+        let mut st = Stats::default();
+        st.set_in_meeting(true, dt("2030-01-07T10:00"));
+        st.advance(Duration::from_secs(30), dt("2030-01-07T10:00:30"));
+        let now = ts("2030-01-07T09:00:30Z");
+        assert_eq!(st.timing(now).minutes_since_last_meeting, None);
+        st.set_in_meeting(false, dt("2030-01-07T10:00:30"));
+
+        st.last_meeting_end = Some(ts("2030-01-07T08:05:00Z"));
+        st.set_in_meeting(true, dt("2030-01-07T10:00"));
+        st.advance(Duration::from_secs(30), dt("2030-01-07T10:00:30"));
+        assert_eq!(st.timing(now).minutes_since_last_meeting, Some(55));
+        st.advance(Duration::from_secs(30), dt("2030-01-07T10:01"));
+        assert_eq!(st.timing(now).minutes_since_last_meeting, Some(0));
+        st.set_in_meeting(false, dt("2030-01-07T10:01"));
+
+        let end = ts("2030-01-07T08:00:00Z");
+        st.last_meeting_end = Some(end);
+        let at = |m: i64| st.timing(end + jiff::SignedDuration::from_mins(m));
+        assert_eq!(at(59).minutes_since_last_meeting, Some(59));
+        assert_eq!(at(60).minutes_since_last_meeting, Some(60));
+        assert_eq!(at(61).minutes_since_last_meeting, Some(60));
+        assert_eq!(at(64).minutes_since_last_meeting, Some(60));
+        assert_eq!(at(65).minutes_since_last_meeting, Some(65));
+        assert_eq!(at(127).minutes_since_last_meeting, Some(125));
+    }
+
+    /// #8 review N6: a damaged timestamp drops only that field.
+    #[test]
+    fn a_damaged_timestamp_keeps_the_totals() {
+        let st = Stats::from_json(
+            r#"{"version": 1, "total_ms": 120000, "total_meetings": 2,
+                "last_meeting_end": "not a time",
+                "running": {"start_date": "2030-01-07", "ms": 1, "counted": false, "last_seen": 99999999999999999}}"#,
+        )
+        .unwrap();
+        assert_eq!(st.total_meetings, 2);
+        assert_eq!(st.total_ms, 120_000);
+        assert_eq!(st.last_meeting_end, None);
+        assert_eq!(st.running.as_ref().unwrap().last_seen, None);
     }
 
     /// #8: a meeting cut short by a crash ended at its last checkpoint.

@@ -43,7 +43,8 @@ pub const DISCONNECT_WAIT: Duration = Duration::from_millis(1500);
 /// How long the GUI waits for the engine to acknowledge a shutdown.
 pub const SHUTDOWN_GUI_WAIT: Duration = Duration::from_secs(3);
 /// Remove app data: how long to wait for the broker to acknowledge the retained clears
-/// (#56). About 60 publishes; the disconnect after them gets the rest of
+/// (#56). 69 publishes for 23 entities (every config, state and attributes topic, plus info
+/// and availability); the disconnect after them gets the rest of
 /// [`FORGET_TOTAL_WAIT`], which stays under [`SHUTDOWN_GUI_WAIT`].
 pub const FORGET_ACK_WAIT: Duration = Duration::from_millis(2000);
 /// Remove app data: the whole engine-side wait, clears and disconnect together.
@@ -51,6 +52,13 @@ pub const FORGET_TOTAL_WAIT: Duration = Duration::from_millis(2700);
 /// `teams_log_last_valid` is published when it moved at least this far, so a busy log does
 /// not send a new timestamp every minute (#7). A health change publishes it at once.
 pub const LOG_LAST_VALID_STEP: Duration = Duration::from_secs(5 * 60);
+/// After a sleep during a meeting, a meeting that ends within this time ended when the PC
+/// went to sleep, not when it woke up (#8 review L1).
+const GAP_END_GRACE: Duration = Duration::from_secs(120);
+/// Consecutive read errors on the Teams log file before the log counts as not found. A
+/// failed or empty folder listing counts at once; a single read error (a file being rotated
+/// or locked) keeps the previous state.
+const LOG_READ_ERRORS_FOR_NOT_FOUND: u32 = 3;
 /// How often the acknowledgement count is checked while waiting.
 const ACK_POLL: Duration = Duration::from_millis(20);
 /// Retry period when a connection cannot even be set up (bad CA file etc.).
@@ -471,6 +479,19 @@ pub fn timing_payloads(t: &Timing) -> [(&'static str, String); 2] {
     ]
 }
 
+/// When a meeting that ends now really ended: at its last sighting before a sleep, if it
+/// ends within [`GAP_END_GRACE`] after waking up; otherwise now (#8 review L1).
+fn meeting_end_time(
+    gap_end: Option<(jiff::Timestamp, Instant)>,
+    now: Instant,
+    wall_now: jiff::Timestamp,
+) -> jiff::Timestamp {
+    match gap_end {
+        Some((seen, woke)) if now.saturating_duration_since(woke) < GAP_END_GRACE => seen,
+        _ => wall_now,
+    }
+}
+
 /// A timestamp rounded down to the whole minute.
 fn floor_to_minute(t: jiff::Timestamp) -> jiff::Timestamp {
     let s = t.as_second();
@@ -534,6 +555,9 @@ pub struct Engine<P: Platform> {
     own_info_seen: bool,
     /// Meeting timing sensors as last published (#8).
     last_timing: Option<Timing>,
+    /// A sleep interrupted the running meeting: when it was last seen before, and when the
+    /// PC woke up (#8 review L1).
+    gap_end: Option<(jiff::Timestamp, Instant)>,
     /// A Teams log file is being followed (#7).
     log_files_found: bool,
     /// Valid log lines read so far, and when that count last grew (#7).
@@ -541,6 +565,12 @@ pub struct Engine<P: Platform> {
     log_last_read: Option<Instant>,
     /// Since when Teams runs, as far as we know; reset on resume (#7).
     teams_running_since: Option<Instant>,
+    /// The published Teams-running state, to see Teams (re)start (#7).
+    teams_running_state: Tri,
+    /// Consecutive read errors on the Teams log (#7).
+    log_read_errors: u32,
+    /// Since when the log format looks unknown (#7).
+    format_unknown_since: Option<Instant>,
     /// Log health and last-valid timestamp as last published (#7).
     last_log_health: Option<LogHealth>,
     last_log_valid: Option<jiff::Timestamp>,
@@ -606,10 +636,14 @@ impl<P: Platform> Engine<P> {
             private_broker: None,
             own_info_seen: false,
             last_timing: None,
+            gap_end: None,
             log_files_found: false,
             log_valid_seen: 0,
             log_last_read: None,
             teams_running_since: None,
+            teams_running_state: Tri::Unknown,
+            log_read_errors: 0,
+            format_unknown_since: None,
             last_log_health: None,
             last_log_valid: None,
             log_valid_published: false,
@@ -738,7 +772,24 @@ impl<P: Platform> Engine<P> {
         if self.stats.advance(mono, local_now) {
             self.stats_dirty = true;
         }
-        self.stats.note_wall_time(jiff::Timestamp::now());
+        // A sleep during a meeting: keep the time it was last seen as its likely end, and do
+        // not move that time to the wake-up on this tick (#8 review L1).
+        if gap
+            && self.stats.in_meeting()
+            && let Some(seen) = self.stats.last_seen()
+        {
+            self.gap_end = Some((seen, now));
+        }
+        if self
+            .gap_end
+            .is_some_and(|(_, woke)| now.saturating_duration_since(woke) >= GAP_END_GRACE)
+        {
+            // The meeting went on after the sleep.
+            self.gap_end = None;
+        }
+        if self.gap_end.is_none() {
+            self.stats.note_wall_time(jiff::Timestamp::now());
+        }
 
         if gap {
             tracing::info!("time gap detected (sleep/resume or clock change): reconnecting");
@@ -780,16 +831,30 @@ impl<P: Platform> Engine<P> {
             self.log_files_found = false;
             return;
         };
-        // An error means the folder is missing (Teams not installed yet) or unreadable: keep
-        // the last state.
+        // An error keeps the signal state. For the log health, a folder that cannot be listed
+        // means not found at once; a read error on the file only after a few in a row.
         match t.poll() {
             Ok(events) => {
                 for ev in events {
                     self.log_state.apply(ev);
                 }
+                self.log_read_errors = 0;
                 self.log_files_found = t.has_file();
             }
-            Err(_) => self.log_files_found = false,
+            Err(_) if t.listing_failed() => self.log_files_found = false,
+            Err(e) => {
+                self.log_read_errors = self.log_read_errors.saturating_add(1);
+                if self.log_read_errors >= LOG_READ_ERRORS_FOR_NOT_FOUND {
+                    self.log_files_found = false;
+                } else {
+                    tracing::debug!(error = %e, "could not read the Teams log; keeping the log health");
+                }
+            }
+        }
+        if t.health().format_unknown() {
+            self.format_unknown_since.get_or_insert(now);
+        } else {
+            self.format_unknown_since = None;
         }
         let valid = t.health().valid_lines();
         if valid != self.log_valid_seen {
@@ -809,7 +874,11 @@ impl<P: Platform> Engine<P> {
             let base = self.log_last_read.map_or(since, |read| read.max(since));
             now.saturating_duration_since(base)
         });
-        loghealth::assess(self.log_files_found, t.health(), quiet_for)
+        let unknown_for = self
+            .format_unknown_since
+            .filter(|_| t.health().format_unknown())
+            .map(|since| now.saturating_duration_since(since));
+        loghealth::assess(self.log_files_found, unknown_for, quiet_for)
     }
 
     /// Publishes `teams_log_health` on a change, and `teams_log_last_valid` when it moved
@@ -903,11 +972,22 @@ impl<P: Platform> Engine<P> {
         }
         if changed.contains(&"teams_running") {
             self.teams_running_since = snap.teams_running.is_on().then_some(now);
+            // Teams started after being seen closed: it has to show a line the parser
+            // understands again (#7). Not on the first known state at app start, so the
+            // start-up scan still counts.
+            if snap.teams_running.is_on()
+                && self.teams_running_state == Tri::Off
+                && let Some(t) = self.tailer.as_mut()
+            {
+                t.teams_started();
+            }
+            self.teams_running_state = snap.teams_running;
         }
         if changed.contains(&"in_meeting") {
             let local_now = jiff::ZonedDateTime::now().datetime();
             if !snap.in_meeting.is_on() {
-                self.stats.record_meeting_end(jiff::Timestamp::now());
+                let end = meeting_end_time(self.gap_end.take(), now, jiff::Timestamp::now());
+                self.stats.record_meeting_end(end);
             }
             if self
                 .stats
@@ -1150,6 +1230,18 @@ impl<P: Platform> Engine<P> {
     async fn go_offline(&mut self, mqtt_rx: &mut MqttRx, forget: bool) -> ShutdownReport {
         let started = tokio::time::Instant::now();
         let Some(conn) = self.conn.take() else {
+            // MQTT turned off or never set up: nothing was ever published, nothing to report.
+            // Set up but not connected right now (away from home, just after resume, a setup
+            // retry): the retained topics stay on the broker, so say so (#56 review L4).
+            if forget && self.settings.mqtt_enabled && self.settings.is_configured() {
+                let planned =
+                    offline_publishes(&self.topics(), &self.cfg.machine_name, true, false).len();
+                tracing::warn!("not connected to MQTT: the retained topics on the broker stay");
+                return ShutdownReport {
+                    planned,
+                    unsent: planned,
+                };
+            }
             return ShutdownReport::default();
         };
         // Another PC with the same device id shares these topics: clearing them would
@@ -1166,6 +1258,7 @@ impl<P: Platform> Engine<P> {
             unsent: publishes.len(),
         };
         if conn.connected {
+            let rejected_before = conn.client.counter().rejected();
             let mut failed: usize = 0;
             for (topic, payload) in publishes {
                 if let Err(e) = conn.client.publish(&topic, payload, true) {
@@ -1188,12 +1281,21 @@ impl<P: Platform> Engine<P> {
                 )
                 .await;
             }
-            let pending = if forget {
-                usize::try_from(conn.client.counter().pending()).unwrap_or(usize::MAX)
+            let (pending, rejected) = if forget {
+                let c = conn.client.counter();
+                (
+                    usize::try_from(c.pending()).unwrap_or(usize::MAX),
+                    usize::try_from(c.rejected().saturating_sub(rejected_before))
+                        .unwrap_or(usize::MAX),
+                )
             } else {
-                0
+                (0, 0)
             };
-            report.unsent = failed.saturating_add(pending).min(report.planned);
+            // Refused by the broker (MQTT 5 failure reason) counts as not cleared too.
+            report.unsent = failed
+                .saturating_add(pending)
+                .saturating_add(rejected)
+                .min(report.planned);
             if forget && !peer {
                 if report.complete() {
                     tracing::info!(
@@ -2150,7 +2252,22 @@ mod tests {
         );
         assert!(!report.complete());
         assert!(started.elapsed() < SHUTDOWN_GUI_WAIT);
-        // With MQTT off there is nothing to clear, and nothing to report.
+        // Set up but not connected now (away from home, after resume): reported as unsent.
+        e.settings.broker_host = "broker.invalid".into();
+        assert_eq!(
+            e.go_offline(&mut rx, true).await,
+            ShutdownReport {
+                planned,
+                unsent: planned
+            }
+        );
+        // A normal quit while not connected reports nothing.
+        assert!(e.go_offline(&mut rx, false).await.complete());
+        // With MQTT off, or never set up, there is nothing to clear and nothing to report.
+        e.settings.mqtt_enabled = false;
+        assert!(e.go_offline(&mut rx, true).await.complete());
+        e.settings.mqtt_enabled = true;
+        e.settings.broker_host.clear();
         assert!(e.go_offline(&mut rx, true).await.complete());
     }
 
@@ -2205,6 +2322,19 @@ mod tests {
         assert_eq!(timing_payloads(&t)[1].1, "7");
         let ts: jiff::Timestamp = "2030-01-02T08:05:59.9Z".parse().unwrap();
         assert_eq!(floor_to_minute(ts).to_string(), "2030-01-02T08:05:00Z");
+    }
+
+    #[test]
+    fn a_meeting_ended_by_sleep_ends_when_it_was_last_seen() {
+        let seen: jiff::Timestamp = "2030-01-07T09:30:00Z".parse().unwrap();
+        let wall: jiff::Timestamp = "2030-01-07T11:00:00Z".parse().unwrap();
+        let woke = Instant::now();
+        // Ends right after waking up: it ended when the PC went to sleep.
+        assert_eq!(meeting_end_time(Some((seen, woke)), woke, wall), seen);
+        // Went on after waking up, or no sleep at all: now.
+        let later = woke + GAP_END_GRACE;
+        assert_eq!(meeting_end_time(Some((seen, woke)), later, wall), wall);
+        assert_eq!(meeting_end_time(None, woke, wall), wall);
     }
 
     #[test]

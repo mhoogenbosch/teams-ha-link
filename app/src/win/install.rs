@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version,
-    download_retry_outcome, file_id_known, file_index_id, handover_process_plausible, install_dir,
-    installed_exe, is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported,
-    removed_name, same_path, select_leftovers, transient_delete_error, version_block_ok,
+    download_retry_outcome, file_id_known, file_index_id, handover_image_plausible,
+    handover_process_plausible, install_dir, installed_exe, is_install_tmp_name, is_leftover_name,
+    is_running, posix_delete_unsupported, removed_name, same_path, select_leftovers,
+    transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
@@ -445,8 +446,33 @@ pub fn wait_for_handover(pid: u32) -> Option<Handover> {
         tracing::info!("the handover PID belongs to a newer process; not waiting");
         return None;
     }
+    // Cannot read the image name: the wait is bounded, so waiting is the safe side.
+    if image_name(h).is_some_and(|name| !handover_image_plausible(&name)) {
+        tracing::info!("the handover PID belongs to another program; not waiting");
+        return None;
+    }
     process.wait_for_exit(HANDOVER_WAIT_MS);
     Some(process)
+}
+
+/// The full path of a process's image, if it can be read.
+fn image_name(process: HANDLE) -> Option<String> {
+    use windows::Win32::System::Threading::{PROCESS_NAME_WIN32, QueryFullProcessImageNameW};
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: a process handle with limited query rights, a writable buffer and its length
+    // in characters; `len` is updated to the characters written.
+    unsafe {
+        QueryFullProcessImageNameW(
+            process,
+            PROCESS_NAME_WIN32,
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &raw mut len,
+        )
+    }
+    .ok()?;
+    buf.truncate(len as usize);
+    Some(String::from_utf16_lossy(&buf))
 }
 
 /// A process's creation time as a FILETIME value.
