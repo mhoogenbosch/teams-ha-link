@@ -1,5 +1,6 @@
 //! Platform-independent logic.
 
+pub mod backfill;
 pub mod backoff;
 pub mod brand;
 pub mod commands;

@@ -69,6 +69,22 @@ impl Topics {
         format!("{}/toast/send", self.base())
     }
 
+    /// Retained hourly statistics for the companion's backfill (#59).
+    pub fn stats_hourly(&self) -> String {
+        format!("{}/stats/hourly", self.base())
+    }
+
+    /// The companion asks for (part of) the hourly statistics again (#59).
+    pub fn stats_request(&self) -> String {
+        format!("{}/stats/request", self.base())
+    }
+
+    /// Retained topics outside the entities that the app publishes (protocol 2, #59). They
+    /// are cleared together with the entities' topics.
+    pub fn extra_retained(&self) -> Vec<String> {
+        vec![self.stats_hourly()]
+    }
+
     /// HA's birth/LWT topic.
     pub fn ha_status(&self) -> String {
         format!("{}/status", self.discovery_prefix)
@@ -93,6 +109,7 @@ impl Topics {
             self.ha_status(),
             // Our own retained info: another PC with the same device id shows up here (#19).
             self.info(),
+            self.stats_request(),
         ]
     }
 }
@@ -292,13 +309,26 @@ pub fn device_block(t: &Topics, pc_name: &str) -> Value {
 
 /// Version of the `info` payload layout. Bump only on incompatible changes; new fields
 /// may be added without a bump.
+///
+/// Protocol 2 (#59) adds topics, not a new layout, so it is announced per capability in
+/// `features` ([`CAPABILITIES`]) and this number stays 1: the companion v0.1.2 accepts
+/// exactly protocol 1 and would show a repair and refuse new PCs on a 2.
 pub const INFO_PROTOCOL: u32 = 1;
+
+/// Protocol 2 capabilities (#59), listed in `features` after the entity keys. The companion
+/// switches a feature on only when its capability is listed.
+/// * `stats_hourly`: `stats/hourly` and `stats/request` (see [`super::backfill`]).
+pub const CAPABILITIES: &[&str] = &["stats_hourly"];
 
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
-/// lists the entity keys this version publishes.
+/// lists the entity keys this version publishes, then its protocol 2 [`CAPABILITIES`].
 pub fn info_payload(t: &Topics, pc_name: &str, installation: Option<&str>) -> String {
-    let features: Vec<&str> = ENTITIES.iter().map(|e| e.key).collect();
+    let features: Vec<&str> = ENTITIES
+        .iter()
+        .map(|e| e.key)
+        .chain(CAPABILITIES.iter().copied())
+        .collect();
     let mut v = json!({
         "protocol": INFO_PROTOCOL,
         "version": APP_VERSION,
@@ -436,10 +466,42 @@ mod tests {
             .iter()
             .map(|f| f.as_str().unwrap())
             .collect();
-        assert_eq!(features.len(), ENTITIES.len());
+        assert_eq!(features.len(), ENTITIES.len() + CAPABILITIES.len());
         assert!(features.contains(&"in_meeting"));
+        assert!(features.contains(&"stats_hourly"));
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
+    }
+
+    /// #59: the companion v0.1.2 (protocol 1) must keep working. It accepts only
+    /// `protocol == 1`, reads at most 64 features of `[a-z0-9_]{1,64}` and at most 4096 bytes,
+    /// and ignores unknown fields.
+    #[test]
+    fn info_stays_compatible_with_companion_v0_1_2() {
+        let long = "x".repeat(64);
+        let p = info_payload(
+            &Topics::new(&long, "homeassistant"),
+            &long,
+            Some("0123456789abcdef"),
+        );
+        assert!(p.len() <= 4096, "{} bytes", p.len());
+        let v: Value = serde_json::from_str(&p).unwrap();
+        assert_eq!(v["protocol"], 1);
+        let features = v["features"].as_array().unwrap();
+        assert!(features.len() <= 64);
+        for f in features {
+            let f = f.as_str().unwrap();
+            assert!(
+                (1..=64).contains(&f.len())
+                    && f.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{f}"
+            );
+        }
+        // The entity keys come first, unchanged.
+        for (f, e) in features.iter().zip(ENTITIES) {
+            assert_eq!(f, e.key);
+        }
     }
 
     #[test]
@@ -453,7 +515,17 @@ mod tests {
         );
         assert_eq!(t.unique_id("presence"), "teamshalink_my_pc_presence");
         assert_eq!(t.ha_status(), "homeassistant/status");
-        assert_eq!(t.subscriptions().len(), 4);
+        assert_eq!(t.stats_hourly(), "teamshalink/my_pc/stats/hourly");
+        assert_eq!(t.stats_request(), "teamshalink/my_pc/stats/request");
+        assert_eq!(t.subscriptions().len(), 5);
+        // Everything the app subscribes to or publishes stays in its own namespace (the
+        // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
+        for topic in t.subscriptions().iter().chain(t.extra_retained().iter()) {
+            assert!(
+                topic.starts_with("teamshalink/my_pc/") || *topic == t.ha_status(),
+                "{topic}"
+            );
+        }
     }
 
     #[test]

@@ -8,6 +8,8 @@
 //!   `<prefix>/status` is still accepted.
 //! * A toast is plain text or JSON `{"title": "...", "message": "..."}`; it only ever becomes
 //!   escaped text in a toast. Nothing inbound can start a process or open a path or URL.
+//! * A statistics request (#59) is exactly `{"since": "<whole UTC hour>"}` and at most
+//!   [`MAX_STATS_REQUEST`] bytes.
 
 use serde::Deserialize;
 
@@ -16,6 +18,8 @@ use super::toast::ToastContent;
 
 /// Maximum inbound payload (SPEC: 2 KiB).
 pub const MAX_PAYLOAD: usize = 2048;
+/// Maximum `stats/request` payload (#59).
+pub const MAX_STATS_REQUEST: usize = 256;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_MESSAGE_CHARS: usize = 1000;
 
@@ -30,6 +34,11 @@ pub enum Inbound {
     /// carries no (valid) installation id, e.g. an older version or a cleared topic.
     Info {
         installation: Option<String>,
+    },
+    /// The companion asks for the hourly statistics from this hour on (#59). The hour
+    /// number is the Unix time of its start divided by 3600.
+    StatsRequest {
+        since_hour: i64,
     },
 }
 
@@ -55,6 +64,30 @@ impl Reject {
             Reject::Retained => "retained message on a command topic",
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatsRequestJson {
+    since: String,
+}
+
+/// Parses `{"since": "<timestamp>"}`: an RFC 3339 timestamp on a whole hour.
+fn parse_stats_request(payload: &[u8]) -> Result<Inbound, Reject> {
+    if payload.len() > MAX_STATS_REQUEST {
+        return Err(Reject::TooLarge);
+    }
+    let j: StatsRequestJson = serde_json::from_slice(payload).map_err(|_| Reject::BadPayload)?;
+    if j.since.len() > 40 {
+        return Err(Reject::BadPayload);
+    }
+    let since: jiff::Timestamp = j.since.parse().map_err(|_| Reject::BadPayload)?;
+    if since.subsec_nanosecond() != 0 || since.as_second().rem_euclid(3600) != 0 {
+        return Err(Reject::BadPayload);
+    }
+    Ok(Inbound::StatsRequest {
+        since_hour: since.as_second().div_euclid(3600),
+    })
 }
 
 #[derive(Deserialize)]
@@ -92,7 +125,11 @@ pub fn parse_message(
     payload: &[u8],
     retained: bool,
 ) -> Result<Inbound, Reject> {
-    if retained && (topic == topics.mic_mute_command() || topic == topics.toast_command()) {
+    if retained
+        && (topic == topics.mic_mute_command()
+            || topic == topics.toast_command()
+            || topic == topics.stats_request())
+    {
         return Err(Reject::Retained);
     }
     parse(topics, topic, payload)
@@ -123,6 +160,9 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
             .and_then(|v| v.get("installation")?.as_str().map(str::to_owned))
             .filter(|id| super::settings::valid_installation_id(id));
         return Ok(Inbound::Info { installation });
+    }
+    if topic == topics.stats_request() {
+        return parse_stats_request(payload);
     }
     if topic == topics.toast_command() {
         let text = std::str::from_utf8(payload).map_err(|_| Reject::NotUtf8)?;
@@ -284,6 +324,71 @@ mod tests {
                 title: None,
                 message: "ab[31mc".into()
             }))
+        );
+    }
+
+    /// #59: a statistics request is exact; anything else is ignored.
+    #[test]
+    fn stats_request() {
+        let t = t();
+        let topic = t.stats_request();
+        let p = |b: &[u8]| parse_message(&t, &topic, b, false);
+        let hour = |s: &str| s.parse::<jiff::Timestamp>().unwrap().as_second() / 3600;
+        assert_eq!(
+            p(br#"{"since":"2030-01-07T09:00:00Z"}"#),
+            Ok(Inbound::StatsRequest {
+                since_hour: hour("2030-01-07T09:00:00Z")
+            })
+        );
+        // Another offset on a whole UTC hour is fine; a half-hour zone is not a whole hour.
+        assert_eq!(
+            p(br#"{"since":"2030-01-07T10:00:00+01:00"}"#),
+            Ok(Inbound::StatsRequest {
+                since_hour: hour("2030-01-07T09:00:00Z")
+            })
+        );
+        assert_eq!(
+            p(br#"{"since":"1970-01-01T00:00:00Z"}"#),
+            Ok(Inbound::StatsRequest { since_hour: 0 })
+        );
+        for bad in [
+            &br#"{"since":"2030-01-07T10:00:00+05:30"}"#[..],
+            br#"{"since":"2030-01-07T09:30:00Z"}"#,
+            br#"{"since":"2030-01-07T09:00:00.5Z"}"#,
+            br#"{"since":"2030-01-07"}"#,
+            br#"{"since":"yesterday"}"#,
+            br#"{"since":1893999600}"#,
+            br#"{"since":null}"#,
+            br#"{"since":["2030-01-07T09:00:00Z"]}"#,
+            br#"{"since":"2030-01-07T09:00:00Z","all":true}"#,
+            br#"{"since":"2030-01-07T09:00:00Z","since":"2030-01-08T09:00:00Z"}"#,
+            b"{}",
+            b"[]",
+            b"",
+            b"null",
+            b"\xff\xfe",
+            br#"{"since":"2030-01-07T09:00:00Z""#,
+            br#"{"since":"99999-01-07T09:00:00Z"}"#,
+            br#"{"since":"2030-01-07T09:00:00[Europe/Amsterdam]"}"#,
+        ] {
+            assert_eq!(
+                p(bad),
+                Err(Reject::BadPayload),
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+        let long = format!(
+            r#"{{"since":"2030-01-07T09:00:00Z","pad":"{}"}}"#,
+            "a".repeat(300)
+        );
+        assert_eq!(p(long.as_bytes()), Err(Reject::TooLarge));
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert_eq!(p(deep.as_bytes()), Err(Reject::TooLarge));
+        // Only a live request counts.
+        assert_eq!(
+            parse_message(&t, &topic, br#"{"since":"2030-01-07T09:00:00Z"}"#, true),
+            Err(Reject::Retained)
         );
     }
 

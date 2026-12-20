@@ -127,6 +127,15 @@ Rules for all signals:
 - Retained `teamshalink/<device_id>/info` JSON: `{"protocol": 1, "version", "arch",
   "device_id", "name", "features": [...]}`. No secrets, no user data. Lets a future
   companion integration (§10.14) discover apps and stay compatible across versions.
+- Protocol 2 (#59) adds topics for the companion integration, each announced as a
+  capability in `features` after the entity keys. `protocol` stays 1: the layout of `info`
+  does not change, and the companion v0.1.2 rejects any other number. Every inbound topic
+  stays under `teamshalink/<device_id>/`, has its own size limit, exact validation
+  (`deny_unknown_fields`, types and ranges), a rate limit, and ignores retained messages.
+  - `stats_hourly`: retained `stats/hourly` with `{"from", "to", "hours": [{"start",
+    "minutes", "meetings"}], "reset_at"?}` for the last 14 days of finished UTC hours
+    (`core/backfill.rs`; one message, at most 32 KiB, no chunks), and inbound
+    `stats/request` `{"since": "<whole UTC hour>"}` (at most 256 bytes).
 - Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
   logged and ignored.
 

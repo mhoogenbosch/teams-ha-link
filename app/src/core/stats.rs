@@ -10,6 +10,8 @@
 //!   explicit reset.
 //! * The running meeting is checkpointed (the caller saves at least every 60 s), so a crash
 //!   loses at most one minute.
+//! * For the statistics backfill (#59), the same time is also kept per UTC hour for the last
+//!   [`HOURLY_DAYS`] days. A meeting counts in the hour in which it reaches [`MIN_MEETING`].
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -34,6 +36,12 @@ pub const SINCE_FINE_UNTIL: u64 = 60;
 pub const SINCE_COARSE_STEP: u64 = 5;
 /// How often the running meeting is checkpointed to disk.
 pub const CHECKPOINT_EVERY: Duration = Duration::from_secs(60);
+/// Days of hourly totals kept for the statistics backfill (#59).
+pub const HOURLY_DAYS: i64 = 14;
+/// Hours of hourly totals kept: [`HOURLY_DAYS`] whole days plus the hour in progress.
+pub const HOURS_KEPT: i64 = HOURLY_DAYS * 24 + 1;
+/// Milliseconds in an hour.
+pub const MS_PER_HOUR: u64 = 3_600_000;
 
 const FILE_VERSION: u32 = 1;
 const MS_PER_DAY: u64 = 86_400_000;
@@ -85,6 +93,15 @@ pub struct Stats {
     /// Kept across restarts and statistics resets.
     #[serde(default, deserialize_with = "lenient_timestamp")]
     pub last_meeting_end: Option<Timestamp>,
+    /// Meeting time and meetings per UTC hour, for the statistics backfill (#59). The key is
+    /// the hour number: the Unix time of the hour's start divided by 3600. Only the last
+    /// [`HOURS_KEPT`] hours are kept.
+    #[serde(default)]
+    pub hours: BTreeMap<i64, DayStats>,
+    /// When the user last reset the statistics (#59), so Home Assistant can start a new
+    /// series for the imported hours.
+    #[serde(default, deserialize_with = "lenient_timestamp")]
+    pub reset_at: Option<Timestamp>,
 }
 
 /// A timestamp from `stats.json`; a damaged or out-of-range value drops only this field
@@ -110,8 +127,15 @@ impl Default for Stats {
             total_meetings: 0,
             running: None,
             last_meeting_end: None,
+            hours: BTreeMap::new(),
+            reset_at: None,
         }
     }
+}
+
+/// The number of the UTC hour that holds `t` (Unix time divided by 3600, rounded down).
+pub fn hour_of(t: Timestamp) -> i64 {
+    t.as_second().div_euclid(3600)
 }
 
 /// The meeting timing sensors (#8).
@@ -192,6 +216,16 @@ impl Stats {
         while self.days.len() > keep {
             self.days.pop_first();
         }
+        let max_meetings_per_hour =
+            u32::try_from(MS_PER_HOUR / duration_ms(MIN_MEETING)).unwrap_or(u32::MAX);
+        for h in self.hours.values_mut() {
+            h.ms = h.ms.min(MS_PER_HOUR);
+            h.meetings = h.meetings.min(max_meetings_per_hour);
+        }
+        let keep_hours = usize::try_from(HOURS_KEPT).unwrap_or(usize::MAX);
+        while self.hours.len() > keep_hours {
+            self.hours.pop_first();
+        }
         if let Some(r) = self.running.as_mut() {
             r.ms = r.ms.min(MAX_DAY_MS);
         }
@@ -271,8 +305,24 @@ impl Stats {
     }
 
     /// Credits `elapsed` (monotonic) ending at local time `now` to the running meeting, if
-    /// any. Returns `true` when a published number may have changed.
+    /// any. Returns `true` when a published number may have changed. The hourly totals are
+    /// left alone; see [`Stats::advance_at`].
     pub fn advance(&mut self, elapsed: Duration, now: DateTime) -> bool {
+        self.advance_inner(elapsed, now, None)
+    }
+
+    /// Like [`Stats::advance`], and also credits the time to the UTC hours ending at
+    /// `utc_now`, for the statistics backfill (#59).
+    pub fn advance_at(&mut self, elapsed: Duration, now: DateTime, utc_now: Timestamp) -> bool {
+        self.advance_inner(elapsed, now, Some(utc_now))
+    }
+
+    fn advance_inner(
+        &mut self,
+        elapsed: Duration,
+        now: DateTime,
+        utc_now: Option<Timestamp>,
+    ) -> bool {
         let Some(running) = self.running.as_mut() else {
             return false;
         };
@@ -316,8 +366,50 @@ impl Stats {
             e.meetings = e.meetings.saturating_add(1);
             self.total_meetings = self.total_meetings.saturating_add(1);
         }
+        if let Some(utc) = utc_now {
+            self.credit_hours(ms, utc, newly_counted.is_some());
+        }
         self.prune(now.date());
         true
+    }
+
+    /// Splits `ms` ending at `utc` over UTC hours, walking backwards like the days, and
+    /// counts a newly counted meeting in the hour of `utc` (#59).
+    fn credit_hours(&mut self, ms: u64, utc: Timestamp, newly_counted: bool) {
+        let now_ms = utc.as_millisecond();
+        let hour_ms = i64::try_from(MS_PER_HOUR).unwrap_or(i64::MAX);
+        let mut hour = now_ms.div_euclid(hour_ms);
+        let mut available = u64::try_from(now_ms.rem_euclid(hour_ms)).unwrap_or(0);
+        let mut remaining = ms;
+        // `ms` is at most MAX_TICK, so this touches two hours at most.
+        loop {
+            let part = remaining.min(available);
+            if part > 0 {
+                let entry = self.hours.entry(hour).or_default();
+                entry.ms = entry.ms.saturating_add(part).min(MS_PER_HOUR);
+            }
+            remaining -= part;
+            if remaining == 0 {
+                break;
+            }
+            hour -= 1;
+            available = MS_PER_HOUR;
+        }
+        let current = now_ms.div_euclid(hour_ms);
+        if newly_counted {
+            let e = self.hours.entry(current).or_default();
+            e.meetings = e.meetings.saturating_add(1);
+        }
+        self.hours.retain(|h, _| *h > current - HOURS_KEPT);
+    }
+
+    /// Meeting time and meetings per UTC hour for the hours `from..to` (hour numbers, see
+    /// [`hour_of`]) that have any, oldest first (#59).
+    pub fn hours_between(&self, from: i64, to: i64) -> impl Iterator<Item = (i64, DayStats)> + '_ {
+        self.hours
+            .range(from..to.max(from))
+            .map(|(h, s)| (*h, *s))
+            .filter(|(_, s)| s.ms > 0 || s.meetings > 0)
     }
 
     /// Starts or ends a meeting. Returns `true` when something changed.
@@ -340,8 +432,9 @@ impl Stats {
         }
     }
 
-    /// Clears everything. The only way totals ever go down.
-    pub fn reset(&mut self) {
+    /// Clears everything. The only way totals ever go down. `now` is kept as the moment of
+    /// the reset, for the statistics backfill (#59).
+    pub fn reset(&mut self, now: Timestamp) {
         let running = self.running.as_ref().map(|r| Running {
             start_date: r.start_date,
             ms: 0,
@@ -352,6 +445,7 @@ impl Stats {
         *self = Stats::default();
         self.running = running;
         self.last_meeting_end = last_meeting_end;
+        self.reset_at = Some(now);
     }
 
     fn prune(&mut self, today: Date) {
@@ -467,7 +561,7 @@ mod tests {
         // Kept across a reload and a statistics reset.
         let mut back = Stats::from_json(&st.to_json().unwrap()).unwrap();
         assert_eq!(back.last_meeting_end, Some(end));
-        back.reset();
+        back.reset(ts("2030-01-08T00:00:00Z"));
         assert_eq!(back.last_meeting_end, Some(end));
         assert_eq!(back.total_meetings, 0);
     }
@@ -769,7 +863,7 @@ mod tests {
             assert!(now >= last);
             last = now;
         }
-        st.reset();
+        st.reset(Timestamp::UNIX_EPOCH);
         assert_eq!(st.summary(t.date()).minutes_total, 0);
         assert!(st.days.is_empty());
         // A meeting that is going on keeps being timed after the reset.
@@ -791,5 +885,96 @@ mod tests {
     fn week_start_is_monday() {
         assert_eq!(week_start(d("2030-01-06")), d("2029-12-31")); // Sunday
         assert_eq!(week_start(d("2030-01-07")), d("2030-01-07")); // Monday
+    }
+
+    /// #59: the meeting time is split over UTC hours and a meeting counts in the hour in
+    /// which it reaches a minute.
+    #[test]
+    fn hourly_totals_split_at_the_hour() {
+        let mut st = Stats::default();
+        let local = dt("2030-01-07T10:59:00");
+        let utc = ts("2030-01-07T09:59:00Z");
+        st.set_in_meeting(true, local);
+        // 30 s before 10:00 UTC, then 90 s across the hour (one tick of 90 s).
+        st.advance_at(
+            Duration::from_secs(30),
+            dt("2030-01-07T10:59:30"),
+            ts("2030-01-07T09:59:30Z"),
+        );
+        st.advance_at(
+            Duration::from_secs(90),
+            dt("2030-01-07T11:01:00"),
+            ts("2030-01-07T10:01:00Z"),
+        );
+        let h9 = hour_of(utc);
+        let h10 = h9 + 1;
+        assert_eq!(st.hours[&h9].ms, 60_000);
+        assert_eq!(st.hours[&h10].ms, 60_000);
+        // It reached a minute in the 10:00 hour.
+        assert_eq!(st.hours[&h9].meetings, 0);
+        assert_eq!(st.hours[&h10].meetings, 1);
+        let listed: Vec<_> = st.hours_between(h9, h10 + 1).collect();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(st.hours_between(h10, h10).count(), 0);
+        assert_eq!(st.hours_between(h10, h9).count(), 0);
+        // The daily totals are the same as without hours.
+        assert_eq!(st.total_ms, 120_000);
+        // Plain `advance` does not touch the hours.
+        st.advance(Duration::from_secs(60), dt("2030-01-07T11:02:00"));
+        assert_eq!(st.hours[&h10].ms, 60_000);
+    }
+
+    #[test]
+    fn hourly_totals_are_pruned_clamped_and_survive_a_reload() {
+        let mut st = Stats::default();
+        st.set_in_meeting(true, dt("2030-01-01T09:00"));
+        let mut utc = ts("2030-01-01T08:30:00Z");
+        let mut local = dt("2030-01-01T09:00");
+        // 20 days, a minute every hour.
+        for _ in 0..(20 * 24) {
+            utc += 1.hour();
+            local += 1.hour();
+            st.advance_at(Duration::from_secs(60), local, utc);
+        }
+        assert_eq!(st.hours.len(), usize::try_from(HOURS_KEPT).unwrap());
+        assert!(st.hours.keys().all(|h| *h > hour_of(utc) - HOURS_KEPT));
+        let back = Stats::from_json(&st.to_json().unwrap()).unwrap();
+        assert_eq!(back.hours, st.hours);
+        // A hand-edited file cannot hold more than an hour per hour or too many hours.
+        let mut many = serde_json::Map::new();
+        for h in 0..1000 {
+            many.insert(
+                h.to_string(),
+                serde_json::json!({"ms": u64::MAX, "meetings": u32::MAX}),
+            );
+        }
+        let j = serde_json::json!({ "hours": many }).to_string();
+        let st = Stats::from_json(&j).unwrap();
+        assert_eq!(st.hours.len(), usize::try_from(HOURS_KEPT).unwrap());
+        assert!(
+            st.hours
+                .values()
+                .all(|h| h.ms == MS_PER_HOUR && h.meetings == 60)
+        );
+        assert_eq!(st.hours.keys().next_back(), Some(&999));
+        // Garbage in the hours is an error like garbage elsewhere (the file is backed up).
+        assert!(Stats::from_json(r#"{"hours": {"x": {"ms": 1, "meetings": 0}}}"#).is_err());
+        assert!(Stats::from_json(r#"{"hours": 5}"#).is_err());
+        // A damaged reset time drops only that field.
+        let st = Stats::from_json(r#"{"total_ms": 5, "reset_at": "yesterday"}"#).unwrap();
+        assert_eq!((st.total_ms, st.reset_at), (5, None));
+    }
+
+    #[test]
+    fn reset_clears_the_hours_and_remembers_when() {
+        let mut st = Stats::default();
+        meeting(&mut st, dt("2030-01-02 10:00:00"), 120);
+        st.hours.insert(5, DayStats { ms: 1, meetings: 1 });
+        let when = ts("2030-01-02T12:00:00Z");
+        st.reset(when);
+        assert!(st.hours.is_empty());
+        assert_eq!(st.reset_at, Some(when));
+        let back = Stats::from_json(&st.to_json().unwrap()).unwrap();
+        assert_eq!(back.reset_at, Some(when));
     }
 }
