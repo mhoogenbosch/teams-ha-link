@@ -4,6 +4,14 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.1.4 — 2026-12-20
+
+**In short:** The first signed release: the exe now carries a Certum code signing signature, so Windows shows who published it.
+
+### ✨ New
+
+- Releases are signed with a Certum Open Source code signing certificate, so Windows shows who published the exe. The release notes, the README and SECURITY.md give the certificate's SHA-256 and say how to check a download. Signing happens on the maintainer's machine, and the signed files get their own build attestation.
+
 ## v0.1.3 — 2026-12-20
 
 **In short:** New sensors for break reminders and for the health of the Teams log, plus a more reliable install handover and Remove app data.
