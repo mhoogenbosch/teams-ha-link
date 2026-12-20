@@ -4,6 +4,14 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.1.4 — 2026-12-20
+
+**In het kort:** De eerste ondertekende release: de exe heeft nu een handtekening van Certum, zodat Windows laat zien wie hem heeft uitgebracht.
+
+### ✨ Nieuw
+
+- Releases zijn ondertekend met een Certum Open Source-certificaat, zodat Windows laat zien wie de exe heeft uitgebracht. De release-notes, de README en SECURITY.md geven de SHA-256 van het certificaat en leggen uit hoe je een download controleert. Ondertekenen gebeurt op de pc van de beheerder, en de ondertekende bestanden krijgen een eigen build-attestatie.
+
 ## v0.1.3 — 2026-12-20
 
 **In het kort:** Nieuwe sensoren voor pauzeherinneringen en voor de gezondheid van het Teams-logboek, plus een betrouwbaardere overdracht bij installeren en App-gegevens verwijderen.
