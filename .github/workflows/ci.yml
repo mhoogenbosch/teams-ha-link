@@ -42,6 +42,37 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask changelog --check
 
+  codesign-scripts:
+    name: Signing scripts (self-test, PSScriptAnalyzer)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Self-test (certificate, .sha256 format, PE reader, published fingerprints)
+        shell: pwsh
+        run: ./scripts/codesign/SelfTest.ps1
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          # Preinstalled on the runner image; no download.
+          Import-Module PSScriptAnalyzer
+          Write-Output "PSScriptAnalyzer $((Get-Module PSScriptAnalyzer).Version)"
+          $issues = Invoke-ScriptAnalyzer -Path scripts -Recurse -Severity Warning, Error
+          $issues | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+          if ($issues) { throw "PSScriptAnalyzer found $(@($issues).Count) issue(s)." }
+
+  codesign-windows:
+    name: Signature check self-test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Accepts a file's own signer, refuses another certificate
+        shell: pwsh
+        run: ./scripts/codesign/Test-Signature.ps1 -SelfTest
+
   windows:
     name: Windows ${{ matrix.target }}
     runs-on: windows-latest
@@ -65,3 +96,10 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }}
+      - name: The signing scripts read DependentLoadFlags 0x800 from the built exe
+        shell: pwsh
+        run: |
+          . ./scripts/codesign/CodeSigning.ps1
+          $flags = Get-DependentLoadFlags -Path target/${{ matrix.target }}/release/teams-ha-link.exe
+          if ($flags -ne 0x800) { throw ('DependentLoadFlags read as 0x{0:X}, expected 0x800' -f $flags) }
+          Write-Output 'DependentLoadFlags: 0x800'
