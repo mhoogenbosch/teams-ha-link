@@ -42,6 +42,45 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo xtask changelog --check
 
+  codesign-scripts:
+    name: Code-signing scripts (TOTP self-test, PSScriptAnalyzer, certificate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: TOTP self-test (RFC 6238 test vectors)
+        shell: pwsh
+        run: ./.github/scripts/codesign/Totp.ps1 -SelfTest
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        run: |
+          # Preinstalled on the runner image; no download.
+          Import-Module PSScriptAnalyzer
+          Write-Output "PSScriptAnalyzer $((Get-Module PSScriptAnalyzer).Version)"
+          $issues = Invoke-ScriptAnalyzer -Path .github/scripts/codesign -Recurse -Severity Warning, Error
+          $issues | Format-Table -AutoSize | Out-String -Width 200 | Write-Output
+          if ($issues) { throw "PSScriptAnalyzer found $(@($issues).Count) issue(s)." }
+      - name: The committed certificate is one public code-signing certificate
+        shell: pwsh
+        run: |
+          . ./.github/scripts/codesign/Certificate.ps1
+          $pinned = Get-PinnedCertificate -Path docs/codesign/certum-2026.pem
+          Write-Output "$($pinned.Certificate.Subject)"
+          Write-Output "SHA-1 $($pinned.Sha1)"
+          Write-Output "SHA-256 $($pinned.Sha256)"
+
+  codesign-check:
+    name: Signature check self-test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The checker accepts the own signer and refuses another certificate
+        shell: pwsh
+        run: ./.github/scripts/codesign/Test-Signature.ps1 -CertificatePath docs/codesign/certum-2026.pem -SelfTest
+
   windows:
     name: Windows ${{ matrix.target }}
     runs-on: windows-latest
