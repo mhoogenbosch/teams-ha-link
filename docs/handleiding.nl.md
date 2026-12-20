@@ -80,10 +80,14 @@ Er is geen installatieprogramma: de app is één bestand.
    een `.sha256`-bestand. In PowerShell:
    `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256`. De uitkomst moet gelijk zijn
    aan wat in het `.sha256`-bestand staat.
-3. Dubbelklik op de exe. Mogelijk toont Windows een blauw venster "Uw pc is beveiligd"
-   (SmartScreen), omdat de eerste versies nog geen digitale handtekening hebben. Klik op
-   **Meer informatie → Toch uitvoeren**. Op een laptop van de zaak kan IT niet-ondertekende
-   programma's blokkeren. Vraag het dan na, of wacht op een ondertekende versie.
+3. Dubbelklik op de exe. De releases zijn digitaal ondertekend: Windows noemt als uitgever
+   "Open Source Developer Bernardus M. Hoogenbosch". Controleren kan met rechts klikken op de
+   exe → **Eigenschappen → Digitale handtekeningen**, of met
+   `Get-AuthenticodeSignature .\teams-ha-link-x64.exe` (Status `Valid`); zie
+   [Code signing](CODESIGNING.md). Een nieuw certificaat heeft bij SmartScreen nog geen
+   reputatie, dus Windows kan nog een tijd een blauw venster "Uw pc is beveiligd" tonen: klik
+   dan op **Meer informatie → Toch uitvoeren**. Oudere releases (tot en met v0.1.3) zijn niet
+   ondertekend.
 4. Op het tabblad Status staat **Installeren voor deze gebruiker**. Klik erop: de app
    kopieert zichzelf naar `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, laat
    de snelkoppeling in het Startmenu (en **Starten met Windows**, als dat aan stond)

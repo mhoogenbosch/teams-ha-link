@@ -34,6 +34,20 @@ not to be.
 
 Anything that breaks one of these promises is a security bug.
 
+## Releases
+
+GitHub Actions builds the release exes from a tagged commit on main and attests them. The
+maintainer then signs them with Authenticode on his own machine, the key being in Certum's
+cloud HSM, and attests the signed files as well. No signing credential is stored on GitHub.
+Every published exe must carry a valid signature from this certificate, with an RFC 3161
+timestamp:
+
+- Subject: `CN=Open Source Developer Bernardus M. Hoogenbosch, O=Open Source Developer, S=Gelderland, C=NL`
+- SHA-256: `5752D13AA6A892F2B971779BB82B5B16E8A55F836D6CA2D4D79B7ECF4438990B`
+
+An exe signed with any other certificate, or not signed, did not come from this project. See
+[docs/CODESIGNING.md](docs/CODESIGNING.md) for the procedure and how to verify a download.
+
 ## Out of scope
 
 Other programs running as the same Windows user, at the same or a higher integrity level,

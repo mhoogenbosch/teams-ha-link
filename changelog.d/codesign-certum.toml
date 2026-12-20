@@ -1,0 +1,9 @@
+type = "new"
+
+[en]
+summary = "Releases are signed with a Certum Open Source code signing certificate, so Windows shows who published the exe."
+detail = "The release notes, the README and SECURITY.md give the certificate's SHA-256 and say how to check a download. Signing happens on the maintainer's machine, and the signed files get their own build attestation."
+
+[nl]
+summary = "Releases zijn ondertekend met een Certum Open Source-certificaat, zodat Windows laat zien wie de exe heeft uitgebracht."
+detail = "De release-notes, de README en SECURITY.md geven de SHA-256 van het certificaat en leggen uit hoe je een download controleert. Ondertekenen gebeurt op de pc van de beheerder, en de ondertekende bestanden krijgen een eigen build-attestatie."

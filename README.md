@@ -21,6 +21,18 @@ Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/h
 Changes: [CHANGELOG.md](CHANGELOG.md). Security: [SECURITY.md](SECURITY.md).
 Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
 
+### Signed releases
+
+The release exes are Authenticode-signed with a Certum Open Source code signing certificate.
+Windows shows the publisher as "Open Source Developer Bernardus M. Hoogenbosch".
+
+- Subject: `CN=Open Source Developer Bernardus M. Hoogenbosch, O=Open Source Developer, S=Gelderland, C=NL`
+- Certificate SHA-256: `5752D13AA6A892F2B971779BB82B5B16E8A55F836D6CA2D4D79B7ECF4438990B`
+
+Check a download with `Get-AuthenticodeSignature .\teams-ha-link-x64.exe` (Status `Valid`,
+same certificate) and `gh attestation verify .\teams-ha-link-x64.exe -R mhoogenbosch/teams-ha-link`.
+See [docs/CODESIGNING.md](docs/CODESIGNING.md).
+
 ## Nederlands
 
 Teams HA Link is een kleine Windows-app in het systeemvak die je Microsoft Teams-status
@@ -34,6 +46,10 @@ Je hebt **geen beheerdersrechten** nodig. Alles blijft onder je eigen gebruikers
 en er gaat niets naar de cloud: alleen de status, en alleen naar je eigen MQTT-broker.
 
 Lees de [handleiding](docs/handleiding.nl.md) om te beginnen.
+
+De exe's zijn digitaal ondertekend door "Open Source Developer Bernardus M. Hoogenbosch"
+(Certum); de vingerafdruk van het certificaat staat hierboven en in
+[docs/CODESIGNING.md](docs/CODESIGNING.md).
 
 ---
 
