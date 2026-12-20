@@ -263,6 +263,23 @@ beide een ander **Apparaat-id** te geven. Een bericht van een eerdere installati
 (na opnieuw installeren) telt niet mee: de app vergelijkt pas als zijn eigen bericht is
 teruggekomen.
 
+### Voor de companion-integratie
+
+De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
+extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
+In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`).
+
+| Topic | Richting | Inhoud |
+|---|---|---|
+| `stats/hourly` | app → Home Assistant, retained | Vergaderminuten en vergaderingen per UTC-uur van de laatste 14 dagen (zie [Vergaderstatistieken](#8-vergaderstatistieken)) |
+| `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: stuur de uren vanaf dit hele UTC-uur opnieuw |
+
+De app controleert elk binnenkomend bericht streng: een vaste opbouw, een maximale grootte en
+een maximaal aantal per tijdseenheid, en opgeslagen (retained) verzoeken negeert hij. Al het
+andere wordt genegeerd en in het logboek genoteerd. Deze topics blijven binnen
+`teamshalink/<apparaat-id>/`, dus een broker die de app alleen `teamshalink/<apparaat-id>/#`
+(en `homeassistant/#` voor discovery) toestaat, hoeft niet te worden aangepast.
+
 ### Gezondheid van het Teams-logboek
 
 De app haalt zijn Teams-gegevens uit het Teams-logboek op je pc. **Teams log health** laat
@@ -312,6 +329,13 @@ terug is, staan de juiste getallen weer in Home Assistant.
   getallen.
 - De geschiedenis van de laatste 400 dagen staat in `%LOCALAPPDATA%\TeamsHaLink\stats.json`.
 - **Meeting minutes today** heeft een attribuut `history` met de laatste 14 dagen.
+- Voor de [companion-integratie](#voor-de-companion-integratie) houdt de app ook de
+  vergadertijd en het aantal vergaderingen **per uur** (in UTC) van de laatste 14 dagen bij,
+  op `stats/hourly`. Zo kan Home Assistant dagen waarop de pc niet thuis was op het juiste uur
+  zetten. Alleen afgelopen uren worden verstuurd: elk uur, na elke verbinding en als de
+  companion erom vraagt. Minuten worden per uur afgerond, zodat de uren samen ongeveer het
+  dagtotaal geven. Een vergadering telt in het uur waarin hij 60 seconden haalt. Na
+  **Statistieken wissen** staat in het bericht ook `reset_at`, het moment van wissen.
 - Getallen gaan alleen omlaag bij een nieuwe dag of week, of als je bij Instellingen op
   **Statistieken wissen** klikt (na bevestiging).
 

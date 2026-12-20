@@ -10,6 +10,7 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::backfill;
 use super::backoff;
 use super::commands::{self, Inbound};
 use super::debounce::{DEBOUNCE, Debounced};
@@ -24,7 +25,7 @@ use super::presence::Presence;
 use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
 use super::settings::{Settings, from_hex};
 use super::signals::{Derived, Deriver, RawInputs, Tri};
-use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing};
+use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing, hour_of};
 use super::tls;
 use super::toast::ToastContent;
 
@@ -43,8 +44,8 @@ pub const DISCONNECT_WAIT: Duration = Duration::from_millis(1500);
 /// How long the GUI waits for the engine to acknowledge a shutdown.
 pub const SHUTDOWN_GUI_WAIT: Duration = Duration::from_secs(3);
 /// Remove app data: how long to wait for the broker to acknowledge the retained clears
-/// (#56). 69 publishes for 23 entities (every config, state and attributes topic, plus info
-/// and availability); the disconnect after them gets the rest of
+/// (#56). 70 publishes for 23 entities (every config, state and attributes topic, plus the
+/// hourly statistics, info and availability); the disconnect after them gets the rest of
 /// [`FORGET_TOTAL_WAIT`], which stays under [`SHUTDOWN_GUI_WAIT`].
 pub const FORGET_ACK_WAIT: Duration = Duration::from_millis(2000);
 /// Remove app data: the whole engine-side wait, clears and disconnect together.
@@ -535,6 +536,10 @@ pub struct Engine<P: Platform> {
     mqtt_tx: MqttTx,
     toast_limit: TokenBucket,
     mic_limit: TokenBucket,
+    /// Statistics requests from the companion (#59).
+    stats_request_limit: TokenBucket,
+    /// The UTC hour at which the full hourly statistics were last published (#59).
+    hourly_published: Option<i64>,
     republish: Coalescer,
     inbound_log: LogThrottle,
     next_setup_try: Instant,
@@ -622,6 +627,8 @@ impl<P: Platform> Engine<P> {
             mqtt_tx,
             toast_limit: TokenBucket::toasts(),
             mic_limit: TokenBucket::mic_commands(),
+            stats_request_limit: TokenBucket::stats_requests(),
+            hourly_published: None,
             republish: Coalescer::republish(),
             inbound_log: LogThrottle::inbound(),
             next_setup_try: now,
@@ -769,7 +776,10 @@ impl<P: Platform> Engine<P> {
 
         // Statistics: credit the elapsed monotonic time to the meeting state of the interval.
         let local_now = jiff::ZonedDateTime::now().datetime();
-        if self.stats.advance(mono, local_now) {
+        if self
+            .stats
+            .advance_at(mono, local_now, jiff::Timestamp::now())
+        {
             self.stats_dirty = true;
         }
         // A sleep during a meeting: keep the time it was last seen as its likely end, and do
@@ -814,6 +824,10 @@ impl<P: Platform> Engine<P> {
         self.publish_stats_if_changed(false);
         self.publish_timing_if_changed(false);
         self.update_log_health(now, false);
+        // A new hour: publish the finished one (#59).
+        if self.hourly_published != Some(hour_of(jiff::Timestamp::now())) {
+            self.publish_hourly(None);
+        }
         if self.stats_dirty
             && (!self.stats.in_meeting()
                 || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
@@ -1508,6 +1522,13 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::Toast(_)) if !self.toast_limit.try_take(now) => {
                 self.log_ignored(now, "toast: too many requests");
             }
+            Ok(Inbound::StatsRequest { .. }) if !self.stats_request_limit.try_take(now) => {
+                self.log_ignored(now, "statistics request: too many requests");
+            }
+            Ok(Inbound::StatsRequest { since_hour }) => {
+                tracing::info!("hourly statistics requested");
+                self.publish_hourly(Some(since_hour));
+            }
             Ok(Inbound::SetSystemMicMuted(m)) => {
                 tracing::info!(muted = m, "system microphone mute requested");
                 if let Err(e) = self.platform.set_system_mic_muted(m) {
@@ -1642,6 +1663,9 @@ impl<P: Platform> Engine<P> {
                             );
                         }
                         let _ = conn.client.publish(&old_topics.info(), b"", true);
+                        for topic in old_topics.extra_retained() {
+                            let _ = conn.client.publish(&topic, b"", true);
+                        }
                     }
                     let id = self.device_id();
                     self.shared.update(|u| u.device_id = id);
@@ -1666,10 +1690,11 @@ impl<P: Platform> Engine<P> {
             }
             EngineCmd::ResetStats => {
                 tracing::info!("statistics reset by the user");
-                self.stats.reset();
+                self.stats.reset(jiff::Timestamp::now());
                 self.stats_dirty = true;
                 self.save_stats();
                 self.publish_stats_if_changed(true);
+                self.publish_hourly(None);
             }
             EngineCmd::RefreshNetwork => self.check_network(),
             EngineCmd::Shutdown { .. } => {}
@@ -1697,6 +1722,34 @@ impl<P: Platform> Engine<P> {
                 .publish(&conn.topics.state(key), payload.as_bytes(), true)
         {
             tracing::warn!(error = %e, "publish failed");
+        }
+    }
+
+    /// Publishes the hourly statistics (#59): the whole window, or from `since` (an hour
+    /// number) when the companion asked for that. Retained, so the companion finds the last
+    /// answer after a restart; `from` says what it covers.
+    fn publish_hourly(&mut self, since: Option<i64>) {
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        let now_hour = hour_of(jiff::Timestamp::now());
+        let (from, to) = backfill::window(now_hour, since);
+        let payload = backfill::hourly_payload(&self.stats, from, to);
+        if payload.len() > backfill::MAX_HOURLY_PAYLOAD {
+            // Cannot happen with the clamped values in `Stats`; never send it anyway.
+            tracing::warn!(
+                bytes = payload.len(),
+                "hourly statistics too large; not sent"
+            );
+            return;
+        }
+        match conn
+            .client
+            .publish(&conn.topics.stats_hourly(), payload.as_bytes(), true)
+        {
+            Ok(()) if since.is_none() => self.hourly_published = Some(now_hour),
+            Ok(()) => {}
+            Err(e) => tracing::warn!(error = %e, "hourly statistics publish failed"),
         }
     }
 
@@ -1765,6 +1818,7 @@ impl<P: Platform> Engine<P> {
         self.publish_stats_if_changed(true);
         self.publish_timing_if_changed(true);
         self.update_log_health(Instant::now(), true);
+        self.publish_hourly(None);
     }
 }
 
@@ -1789,6 +1843,7 @@ fn forget_topics(t: &Topics, pc_name: &str) -> Vec<String> {
             v.push(t.attributes(e.key));
         }
     }
+    v.extend(t.extra_retained());
     v.push(t.info());
     v.push(t.availability());
     v
@@ -2032,6 +2087,24 @@ mod tests {
         assert_eq!(flips, 2);
     }
 
+    /// #59: statistics requests are rate limited like the other commands.
+    #[test]
+    fn stats_requests_are_rate_limited() {
+        let mut e = engine();
+        let t = e.topics();
+        for _ in 0..10 {
+            e.on_message(
+                &t.stats_request(),
+                br#"{"since":"2030-01-07T09:00:00Z"}"#,
+                false,
+            );
+        }
+        // 3 were answered (nothing to publish without a connection), 7 ignored: 3 of those
+        // logged (1st, 2nd, 4th), 4 in the next summary.
+        let later = Instant::now() + Duration::from_secs(61);
+        assert_eq!(e.inbound_log.take_summary(later), Some(4));
+    }
+
     #[test]
     fn ignored_inbound_messages_are_counted_for_throttled_logging() {
         let mut e = engine();
@@ -2213,9 +2286,14 @@ mod tests {
             assert!(topics.contains(&t.attributes(e.key)), "{}", e.key);
         }
         assert!(topics.contains(&t.state("meeting_minutes_today")));
+        // Protocol 2 (#59): the hourly statistics too.
+        assert!(topics.contains(&t.stats_hourly()));
         assert_eq!(
             topics.len(),
-            discovery::all_configs(&t, "PC").len() + 2 * stateful.len() + 2
+            discovery::all_configs(&t, "PC").len()
+                + 2 * stateful.len()
+                + 2
+                + t.extra_retained().len()
         );
         // Only our own topics.
         assert!(

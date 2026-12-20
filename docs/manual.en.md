@@ -252,6 +252,22 @@ there with the same device id, the Status tab warns you to give one of them a di
 **Device id**. A message left by an earlier installation on this PC (after a reinstall) does
 not count: the app only compares after its own message has come back.
 
+### For the companion integration
+
+The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
+extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
+app lists what it supports in `features` of its `info` message (here: `stats_hourly`).
+
+| Topic | Direction | What it holds |
+|---|---|---|
+| `stats/hourly` | app → Home Assistant, retained | Meeting minutes and meetings per UTC hour of the last 14 days (see [Meeting statistics](#8-meeting-statistics)) |
+| `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: send the hours from this whole UTC hour on again |
+
+The app checks every incoming message strictly: a fixed layout, a size limit and a rate
+limit, and stored (retained) requests are ignored. Anything else is ignored and noted in the
+log. These topics stay inside `teamshalink/<device id>/`, so a broker that only allows the
+app `teamshalink/<device id>/#` (and `homeassistant/#` for discovery) needs no change.
+
 ### Teams log health
 
 The app reads its Teams information from the Teams log on your PC. **Teams log health** shows
@@ -298,6 +314,13 @@ connection is back, the right numbers show up again.
 - Changing the clock or daylight saving time does not affect the numbers.
 - The history of the last 400 days is kept in `%LOCALAPPDATA%\TeamsHaLink\stats.json`.
 - **Meeting minutes today** has an attribute `history` with the last 14 days.
+- For the [companion integration](#for-the-companion-integration), the app also keeps the
+  meeting time and the meetings **per hour** (in UTC) of the last 14 days and publishes them
+  on `stats/hourly`, so Home Assistant can put days the PC was away at the right hour. Only
+  finished hours are sent: once an hour, after every connect and when the companion asks.
+  Minutes are rounded per hour, so the hours add up to about the day's total. A meeting
+  counts in the hour in which it reaches 60 seconds. After **Reset statistics** the message
+  also holds `reset_at`, the moment of the reset.
 - Numbers only go down at the start of a new day or week, or when you click **Reset
   statistics** in Settings (with confirmation).
 

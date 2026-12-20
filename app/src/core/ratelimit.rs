@@ -28,6 +28,11 @@ impl TokenBucket {
         Self::new(5, Duration::from_secs(2))
     }
 
+    /// Statistics requests from the companion (#59): one per 10 s, bursts of up to 3.
+    pub const fn stats_requests() -> Self {
+        Self::new(3, Duration::from_secs(10))
+    }
+
     /// Microphone commands: two per second.
     pub const fn mic_commands() -> Self {
         Self::new(2, Duration::from_millis(500))
