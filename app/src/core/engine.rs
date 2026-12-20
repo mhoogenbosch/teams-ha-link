@@ -37,6 +37,11 @@ pub const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 pub const FULL_EVERY: Duration = Duration::from_secs(15);
 /// Home-network re-check (SPEC: 30 s).
 pub const NETWORK_EVERY: Duration = Duration::from_secs(30);
+/// After a failed publish of the hourly statistics, the next try on the tick waits this long
+/// (#59), so a broken connection does not build and queue up to 32 KiB every second.
+pub const HOURLY_RETRY: Duration = Duration::from_secs(60);
+/// Window of the throttled "hourly statistics not sent" warning (#59).
+const HOURLY_LOG_WINDOW: Duration = Duration::from_secs(600);
 /// A gap larger than this between ticks (monotonic or wall clock) means the PC slept.
 pub const RESUME_GAP: Duration = Duration::from_secs(30);
 /// How long to wait for a clean MQTT disconnect.
@@ -540,6 +545,12 @@ pub struct Engine<P: Platform> {
     stats_request_limit: TokenBucket,
     /// The UTC hour at which the full hourly statistics were last published (#59).
     hourly_published: Option<i64>,
+    /// After a failed hourly publish: not again on the tick before this (#59).
+    hourly_retry_at: Option<Instant>,
+    /// Failed hourly publishes in a row, for the log (#59).
+    hourly_failures: u32,
+    /// Throttles the warning about failed hourly publishes (#59).
+    hourly_log: LogThrottle,
     republish: Coalescer,
     inbound_log: LogThrottle,
     next_setup_try: Instant,
@@ -629,6 +640,9 @@ impl<P: Platform> Engine<P> {
             mic_limit: TokenBucket::mic_commands(),
             stats_request_limit: TokenBucket::stats_requests(),
             hourly_published: None,
+            hourly_retry_at: None,
+            hourly_failures: 0,
+            hourly_log: LogThrottle::new(HOURLY_LOG_WINDOW),
             republish: Coalescer::republish(),
             inbound_log: LogThrottle::inbound(),
             next_setup_try: now,
@@ -824,10 +838,7 @@ impl<P: Platform> Engine<P> {
         self.publish_stats_if_changed(false);
         self.publish_timing_if_changed(false);
         self.update_log_health(now, false);
-        // A new hour: publish the finished one (#59).
-        if self.hourly_published != Some(hour_of(jiff::Timestamp::now())) {
-            self.publish_hourly(None);
-        }
+        self.publish_hourly_when_due(now);
         if self.stats_dirty
             && (!self.stats.in_meeting()
                 || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
@@ -1725,10 +1736,44 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// On the tick: a new hour publishes the finished one (#59). After a failure the next
+    /// try waits [`HOURLY_RETRY`]; a reconnect, a reset or a request still publish at once.
+    fn publish_hourly_when_due(&mut self, now: Instant) {
+        if let Some(n) = self.hourly_log.take_summary(now) {
+            tracing::warn!(
+                not_logged = n,
+                "hourly statistics: more failed publishes in the last 10 minutes"
+            );
+        }
+        let due = self.hourly_published != Some(hour_of(jiff::Timestamp::now()))
+            && self.hourly_retry_at.is_none_or(|t| now >= t);
+        if due {
+            self.publish_hourly_at(None, now);
+        }
+    }
+
+    /// A publish of the hourly statistics did not go out: wait before the next try on the
+    /// tick, and log the 1st, 2nd, 4th, ... failure with a summary per window (#59).
+    fn hourly_failed(&mut self, now: Instant, reason: &str) {
+        self.hourly_retry_at = Some(now + HOURLY_RETRY);
+        self.hourly_failures = self.hourly_failures.saturating_add(1);
+        if self.hourly_log.note(now) {
+            tracing::warn!(
+                reason,
+                failures = self.hourly_failures,
+                "hourly statistics not sent; retrying in a minute"
+            );
+        }
+    }
+
     /// Publishes the hourly statistics (#59): the whole window, or from `since` (an hour
     /// number) when the companion asked for that. Retained, so the companion finds the last
     /// answer after a restart; `from` says what it covers.
     fn publish_hourly(&mut self, since: Option<i64>) {
+        self.publish_hourly_at(since, Instant::now());
+    }
+
+    fn publish_hourly_at(&mut self, since: Option<i64>, now: Instant) {
         let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
             return;
         };
@@ -1737,19 +1782,30 @@ impl<P: Platform> Engine<P> {
         let payload = backfill::hourly_payload(&self.stats, from, to);
         if payload.len() > backfill::MAX_HOURLY_PAYLOAD {
             // Cannot happen with the clamped values in `Stats`; never send it anyway.
-            tracing::warn!(
-                bytes = payload.len(),
-                "hourly statistics too large; not sent"
-            );
+            self.hourly_failed(now, "too large");
             return;
         }
         match conn
             .client
             .publish(&conn.topics.stats_hourly(), payload.as_bytes(), true)
         {
-            Ok(()) if since.is_none() => self.hourly_published = Some(now_hour),
-            Ok(()) => {}
-            Err(e) => tracing::warn!(error = %e, "hourly statistics publish failed"),
+            Ok(()) => {
+                if since.is_none() {
+                    self.hourly_published = Some(now_hour);
+                }
+                if self.hourly_failures > 0 {
+                    tracing::info!(
+                        failures = self.hourly_failures,
+                        "hourly statistics sent again"
+                    );
+                }
+                self.hourly_retry_at = None;
+                self.hourly_failures = 0;
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "hourly statistics publish failed");
+                self.hourly_failed(now, "the publish could not be queued");
+            }
         }
     }
 
@@ -2103,6 +2159,32 @@ mod tests {
         // logged (1st, 2nd, 4th), 4 in the next summary.
         let later = Instant::now() + Duration::from_secs(61);
         assert_eq!(e.inbound_log.take_summary(later), Some(4));
+    }
+
+    /// #59 review: a publish that keeps failing is tried again once a minute, not every
+    /// tick, and its warning is throttled.
+    #[tokio::test(flavor = "current_thread")]
+    async fn failing_hourly_publish_backs_off_and_is_throttled() {
+        let mut e = engine();
+        // Its event loop is gone: every publish fails to queue.
+        e.conn = Some(idle_connection(&e, 1));
+        let t0 = Instant::now();
+        // Two minutes and a bit of ticks, one per second.
+        for s in 0..=125 {
+            e.publish_hourly_when_due(t0 + Duration::from_secs(s));
+        }
+        // Tried at the first tick and then about once a minute, not 126 times.
+        assert_eq!(e.hourly_failures, 3, "at 0, 60 and 120 s");
+        assert!(e.hourly_retry_at.is_some());
+        assert_eq!(e.hourly_published, None);
+        // Logged: the 1st and 2nd failure; the rest go into the summary.
+        let later = Instant::now() + HOURLY_LOG_WINDOW;
+        let summary = e.hourly_log.take_summary(later).unwrap_or(0);
+        assert_eq!(u64::from(e.hourly_failures), 2 + summary);
+        // A request from the companion is still answered (tried) at once.
+        let before = e.hourly_failures;
+        e.publish_hourly(Some(0));
+        assert_eq!(e.hourly_failures, before + 1);
     }
 
     #[test]
