@@ -79,10 +79,12 @@ There is no installer. The app is a single file.
 2. Optional but recommended: check the download. Next to each exe there is a `.sha256`
    file. In PowerShell: `Get-FileHash .\teams-ha-link-x64.exe -Algorithm SHA256` and
    compare the result with the content of the `.sha256` file.
-3. Double-click the exe. Windows may show a blue "Windows protected your PC" (SmartScreen)
-   window, because the first versions are not yet code-signed. Click **More info → Run
-   anyway**. On a company laptop, your IT department may block unsigned programs; in that
-   case, ask them or wait for a signed release.
+3. Double-click the exe. The release notes say whether that release is code-signed. For an
+   unsigned exe, Windows may show a blue "Windows protected your PC" (SmartScreen) window:
+   click **More info → Run anyway**. On a company laptop, your IT department may block
+   unsigned programs; in that case, ask them or use a signed release. A signed exe names
+   its publisher; check it with `Get-AuthenticodeSignature .\teams-ha-link-x64.exe`
+   (Status `Valid`). See [Code signing](CODESIGNING.md).
 4. The Status tab offers **Install for this user**. Click it: the app copies itself to
    `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, points the Start-menu
    shortcut (and **Start with Windows**, if it was on) there, and restarts from that
