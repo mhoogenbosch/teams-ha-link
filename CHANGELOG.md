@@ -18,6 +18,10 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 - Install for this user no longer ends with no copy running when the old copy takes long to quit. The installed copy waited at most 15 seconds for the old one, and quit if that was still running. It now waits up to another 90 seconds, and if the old copy still has not quit, it says so in a message instead of closing without a word.
 - Remove app data now waits until the broker has confirmed that the retained messages are cleared, and says so when not all of them went out. The app waits up to two seconds for the broker's confirmations, so on a slow connection the clears no longer get lost without notice. If some are missing or refused, or the app is set up but not connected at that moment, a message tells you to delete the device in Home Assistant yourself.
 
+### 🔒 Security
+
+- A broker connection over WebSocket can no longer crash the app by sending many empty messages at once. The WebSocket library is updated to ws_stream_tungstenite 0.15.1, which fixes RUSTSEC-2026-0694.
+
 ## v0.1.2 — 2026-12-17
 
 **In short:** Install for this user no longer freezes the window, the single-instance check can no longer be fooled by a sandboxed program, and Remove app data cleans up the broker more completely without touching another PC's device.
