@@ -4,7 +4,7 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
-## v0.1.3 — 2026-12-18
+## v0.1.3 — 2026-12-20
 
 **In het kort:** Nieuwe sensoren voor pauzeherinneringen en voor de gezondheid van het Teams-logboek, plus een betrouwbaardere overdracht bij installeren en App-gegevens verwijderen.
 

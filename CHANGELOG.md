@@ -4,7 +4,7 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
-## v0.1.3 — 2026-12-18
+## v0.1.3 — 2026-12-20
 
 **In short:** New sensors for break reminders and for the health of the Teams log, plus a more reliable install handover and Remove app data.
 
