@@ -30,7 +30,15 @@ Windows shows the publisher as "Open Source Developer Bernardus M. Hoogenbosch".
 - Certificate SHA-256: `5752D13AA6A892F2B971779BB82B5B16E8A55F836D6CA2D4D79B7ECF4438990B`
 
 Check a download with `Get-AuthenticodeSignature .\teams-ha-link-x64.exe` (Status `Valid`,
-same certificate) and `gh attestation verify .\teams-ha-link-x64.exe -R mhoogenbosch/teams-ha-link`.
+same certificate) and its origin with:
+
+```powershell
+gh attestation verify .\teams-ha-link-x64.exe -R mhoogenbosch/teams-ha-link --signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/attest-signed.yml --source-ref refs/heads/main
+```
+
+The release workflow's attestation of the unsigned build (its SHA-256 is in the release notes)
+checks with `--signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/release.yml
+--source-ref refs/tags/<tag>`.
 See [docs/CODESIGNING.md](docs/CODESIGNING.md).
 
 ## Nederlands

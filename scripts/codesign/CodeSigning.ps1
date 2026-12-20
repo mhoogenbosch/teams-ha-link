@@ -10,6 +10,8 @@
 
     Functions:
       Get-PinnedCertificate      Load the PEM; return the certificate, publisher, SHA-1, SHA-256.
+      Get-PeMachine              Read the PE Machine field (0x8664 x64, 0xAA64 ARM64).
+      Get-ExpectedMachine        The Machine a release asset must have, from its file name.
       Get-DependentLoadFlag     Read DependentLoadFlags from a PE file's load configuration.
       Get-AuthenticodeTimestamp  Read the RFC 3161 timestamp token from a signed PE file.
       Find-SignTool              signtool.exe: the given path, else PATH, else the Windows SDK.
@@ -33,6 +35,11 @@ $script:CodeSigningEku = '1.3.6.1.5.5.7.3.3'
 $script:Rfc3161CounterSignOid = '1.3.6.1.4.1.311.3.3.1'
 # LOAD_LIBRARY_SEARCH_SYSTEM32, set by /DEPENDENTLOADFLAG:0x800 in .cargo/config.toml.
 $script:ExpectedDependentLoadFlags = 0x800
+# IMAGE_FILE_MACHINE_* of each release asset.
+$script:AssetMachines = @{
+    'teams-ha-link-x64.exe'   = 0x8664   # AMD64
+    'teams-ha-link-arm64.exe' = 0xAA64   # ARM64
+}
 
 function Get-PinnedCertificate {
     <#
@@ -75,6 +82,7 @@ function Get-PeLayout {
     if ($pe -lt 0 -or $pe + 24 -gt $Bytes.Length -or [BitConverter]::ToUInt32($Bytes, $pe) -ne 0x00004550) {
         throw 'Not a PE file (no PE signature).'
     }
+    $machine = [BitConverter]::ToUInt16($Bytes, $pe + 4)
     $sectionCount = [BitConverter]::ToUInt16($Bytes, $pe + 6)
     $optionalSize = [BitConverter]::ToUInt16($Bytes, $pe + 20)
     $optional = $pe + 24
@@ -93,7 +101,7 @@ function Get-PeLayout {
             PointerToRawData = [BitConverter]::ToUInt32($Bytes, $s + 20)
         }
     }
-    [pscustomobject]@{ Magic = $magic; Directories = $directories; Sections = @($sections) }
+    [pscustomobject]@{ Machine = $machine; Magic = $magic; Directories = $directories; Sections = @($sections) }
 }
 
 function Get-PeDirectory {
@@ -108,6 +116,38 @@ function Get-PeDirectory {
         Address = [BitConverter]::ToUInt32($Bytes, $at)
         Size    = [BitConverter]::ToUInt32($Bytes, $at + 4)
     }
+}
+
+function Get-PeMachine {
+    <#
+    .SYNOPSIS
+        Returns the Machine field of a PE file's COFF header.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param(
+        [Parameter(Mandatory, ParameterSetName = 'Path')] [string] $Path,
+        [Parameter(Mandatory, ParameterSetName = 'Bytes')] [byte[]] $Bytes
+    )
+
+    if ($PSCmdlet.ParameterSetName -eq 'Path') {
+        $Bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $Path).Path)
+    }
+    return [int] (Get-PeLayout -Bytes $Bytes).Machine
+}
+
+function Get-ExpectedMachine {
+    <#
+    .SYNOPSIS
+        The Machine value a release asset must have (by file name), or $null for another name.
+    #>
+    [CmdletBinding()]
+    [OutputType([int])]
+    param([Parameter(Mandatory)] [string] $Name)
+
+    $key = $script:AssetMachines.Keys | Where-Object { $_ -eq $Name } | Select-Object -First 1
+    if ($key) { return $script:AssetMachines[$key] }
+    return $null
 }
 
 function Get-DependentLoadFlag {
@@ -247,8 +287,8 @@ function Assert-PinnedSignature {
     <#
     .SYNOPSIS
         Throws unless the file is validly signed with the pinned certificate, carries an
-        RFC 3161 timestamp from Certum, and still has DependentLoadFlags 0x800. Returns a
-        summary object.
+        RFC 3161 timestamp from Certum, still has DependentLoadFlags 0x800 and, for a release
+        asset name, the right PE Machine. Returns a summary object.
     #>
     [CmdletBinding()]
     [OutputType([pscustomobject])]
@@ -259,7 +299,10 @@ function Assert-PinnedSignature {
         [string] $SignTool,
         # The timestamp authority's certificate (subject or issuer) must contain this.
         [string] $TimestampAuthority = 'Certum',
-        [switch] $SkipLoadFlags
+        [switch] $SkipLoadFlags,
+        # IMAGE_FILE_MACHINE_* the file must have. Default: from the release asset name; no
+        # check for another name.
+        [Nullable[int]] $ExpectedMachine
     )
 
     $name = Split-Path -Leaf $Path
@@ -280,6 +323,15 @@ function Assert-PinnedSignature {
     if ($TimestampAuthority -and "$($tsa.Subject) | $($tsa.Issuer)" -notmatch [regex]::Escape($TimestampAuthority)) {
         throw "The timestamp of $name is not from $TimestampAuthority ($($tsa.Subject))."
     }
+    if ($null -eq $ExpectedMachine) { $ExpectedMachine = Get-ExpectedMachine -Name $name }
+    if ($null -ne $ExpectedMachine) {
+        $machine = Get-PeMachine -Path $Path
+        if ($machine -ne $ExpectedMachine) {
+            throw ('{0}: PE Machine is 0x{1:X4}, expected 0x{2:X4}.' -f $name, $machine, [int] $ExpectedMachine)
+        }
+    } else {
+        Write-Warning "$name is not a release asset name; its PE Machine was not checked."
+    }
     if (-not $SkipLoadFlags) {
         $flags = Get-DependentLoadFlag -Path $Path
         if ($flags -ne $script:ExpectedDependentLoadFlags) {
@@ -288,6 +340,7 @@ function Assert-PinnedSignature {
     }
     [pscustomobject]@{
         File      = $name
+        Machine   = if ($null -ne $ExpectedMachine) { '0x{0:X4}' -f [int] $ExpectedMachine } else { '' }
         Signer    = $sig.SignerCertificate.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)
         Timestamp = $token.TokenInfo.Timestamp.UtcDateTime
         Tsa       = $tsa.GetNameInfo([Security.Cryptography.X509Certificates.X509NameType]::SimpleName, $false)

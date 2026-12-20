@@ -40,12 +40,13 @@ function Test-Throw([string] $Name, [scriptblock] $Action) {
 }
 
 # A minimal PE image with one section that holds a load configuration directory.
-function Get-TestPe([bool] $Pe64, [int] $Flags, [int] $LoadConfigSize = 0x140, [bool] $NoLoadConfig = $false) {
+function Get-TestPe([bool] $Pe64, [int] $Flags, [int] $LoadConfigSize = 0x140, [bool] $NoLoadConfig = $false, [int] $Machine = 0x8664) {
     $b = [byte[]]::new(0x400)
     $b[0] = 0x4D; $b[1] = 0x5A
     [BitConverter]::GetBytes([int] 0x80).CopyTo($b, 0x3C)
     [BitConverter]::GetBytes([uint32] 0x00004550).CopyTo($b, 0x80)
     $optionalSize = if ($Pe64) { 240 } else { 224 }
+    [BitConverter]::GetBytes([uint16] $Machine).CopyTo($b, 0x84)          # Machine
     [BitConverter]::GetBytes([uint16] 1).CopyTo($b, 0x86)                 # NumberOfSections
     [BitConverter]::GetBytes([uint16] $optionalSize).CopyTo($b, 0x94)     # SizeOfOptionalHeader
     $optional = 0x98
@@ -119,6 +120,13 @@ Test-That 'a load configuration too small for the field reads 0' {
 }
 Test-That 'no load configuration reads 0' { (Get-DependentLoadFlag -Bytes (Get-TestPe $true 0x800 0x140 $true)) -eq 0 }
 Test-Throw 'not a PE file' { Get-DependentLoadFlag -Bytes ([byte[]]::new(0x100)) }
+
+# --- PE Machine ----------------------------------------------------------------------------
+Test-That 'x64 Machine is read' { (Get-PeMachine -Bytes (Get-TestPe $true 0x800 0x140 $false 0x8664)) -eq 0x8664 }
+Test-That 'ARM64 Machine is read' { (Get-PeMachine -Bytes (Get-TestPe $true 0x800 0x140 $false 0xAA64)) -eq 0xAA64 }
+Test-That 'the x64 asset must be AMD64' { (Get-ExpectedMachine -Name 'teams-ha-link-x64.exe') -eq 0x8664 }
+Test-That 'the arm64 asset must be ARM64' { (Get-ExpectedMachine -Name 'teams-ha-link-arm64.exe') -eq 0xAA64 }
+Test-That 'another name has no expected Machine' { $null -eq (Get-ExpectedMachine -Name 'other.exe') }
 
 # --- published fingerprints ----------------------------------------------------------------
 foreach ($doc in 'README.md', 'SECURITY.md', 'docs/CODESIGNING.md') {

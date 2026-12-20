@@ -232,6 +232,11 @@ jobs:
           CERT_SHA256: ${{ steps.cert.outputs.sha256 }}
         run: |
           version="${TAG#v}"
+          signed_check="gh attestation verify <file> -R $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/attest-signed.yml --source-ref refs/heads/main"
+          build_check="gh attestation verify <file> -R $GITHUB_REPOSITORY --signer-workflow $GITHUB_REPOSITORY/.github/workflows/release.yml --source-ref refs/tags/$TAG"
+          unsigned() { sha256sum "dist/teams-ha-link-$1.exe" | cut -d' ' -f1; }
+          x64=$(unsigned x64)
+          arm64=$(unsigned arm64)
           extract() {
             awk -v v="## v$version " 'index($0, v) == 1 {on=1; next} /^## v/ {on=0} on' "$1"
           }
@@ -241,7 +246,8 @@ jobs:
             echo "Verify a download:"
             echo
             echo "- Signature: the exes are signed by \"$PUBLISHER\" (Certum certificate, SHA-256 \`$CERT_SHA256\`). Check with \`Get-AuthenticodeSignature <file>\` (Status \`Valid\`) or Properties → Digital Signatures."
-            echo "- Origin: \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`"
+            echo "- Origin of the signed exe: \`$signed_check\`"
+            echo "- Unsigned build, as attested by the release workflow (\`$build_check\`): x64 SHA-256 \`$x64\`, arm64 SHA-256 \`$arm64\`. The maintainer checks this attestation before signing."
             echo
             echo "<details><summary>Nederlands</summary>"
             echo
@@ -250,7 +256,8 @@ jobs:
             echo "Een download controleren:"
             echo
             echo "- Handtekening: de exe's zijn ondertekend door \"$PUBLISHER\" (Certum-certificaat, SHA-256 \`$CERT_SHA256\`). Controleer met \`Get-AuthenticodeSignature <bestand>\` (Status \`Valid\`) of Eigenschappen → Digitale handtekeningen."
-            echo "- Herkomst: \`gh attestation verify <bestand> -R $GITHUB_REPOSITORY\`"
+            echo "- Herkomst van de ondertekende exe: \`$signed_check\`"
+            echo "- Ongetekende build, zoals de release-workflow die attesteert (\`$build_check\`): x64 SHA-256 \`$x64\`, arm64 SHA-256 \`$arm64\`. De beheerder controleert deze attestatie vóór het ondertekenen."
             echo
             echo "</details>"
           } > notes.md
@@ -259,4 +266,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --draft --verify-tag --title "Teams HA Link $TAG" --notes-file notes.md -R "$GITHUB_REPOSITORY"
+        run: |
+          set -euo pipefail
+          # This job can be rerun on its own (docs/CODESIGNING.md, "If something goes wrong"):
+          # it works only from this run's artifacts. A published release for the tag is never
+          # touched (releases are immutable); a draft for the tag is replaced by a fresh one.
+          releases=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | select(.tag_name == env.TAG) | "\(.id) \(.draft)"')
+          if grep -q ' false$' <<< "$releases"; then
+            echo "::error::$TAG is already published; a release cannot be recreated"
+            exit 1
+          fi
+          while read -r id draft; do
+            [ -n "$id" ] && [ "$draft" = "true" ] || continue
+            echo "Replacing the existing draft $id for $TAG"
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/releases/$id"
+          done <<< "$releases"
+          gh release create "$TAG" dist/* --draft --verify-tag --title "Teams HA Link $TAG" --notes-file notes.md -R "$GITHUB_REPOSITORY"

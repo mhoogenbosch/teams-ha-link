@@ -9,7 +9,9 @@
       - Get-AuthenticodeSignature reports Valid;
       - the signer certificate's SHA-256 equals that of the PEM given with -CertificatePath;
       - the signature holds an RFC 3161 timestamp token from Certum;
-      - DependentLoadFlags is still 0x800.
+      - DependentLoadFlags is still 0x800;
+      - the PE Machine fits the asset name (0x8664 for teams-ha-link-x64.exe, 0xAA64 for
+        teams-ha-link-arm64.exe).
     Used by sign-release.ps1 and by the attest-signed workflow; anyone can run it on a
     download.
 
@@ -43,12 +45,17 @@ if ($SelfTest) {
     $ownPin = [pscustomobject]@{
         Sha256 = $own.GetCertHashString([Security.Cryptography.HashAlgorithmName]::SHA256)
     }
-    $result = Assert-PinnedSignature -Path $sample -Pinned $ownPin -TimestampAuthority '' -SkipLoadFlags
+    $machine = Get-PeMachine -Path $sample
+    $result = Assert-PinnedSignature -Path $sample -Pinned $ownPin -TimestampAuthority '' -SkipLoadFlags -ExpectedMachine $machine
     Write-Output "Own signer accepted: $($result.Signer), RFC 3161 timestamp $($result.Timestamp.ToString('u'))"
     $failed = $false
-    try { $null = Assert-PinnedSignature -Path $sample -Pinned $pinned -SkipLoadFlags } catch { $failed = $true }
+    try { $null = Assert-PinnedSignature -Path $sample -Pinned $pinned -SkipLoadFlags -ExpectedMachine $machine } catch { $failed = $true }
     if (-not $failed) { throw 'Self-test: a file signed by someone else passed the check.' }
-    Write-Output 'Self-test passed: the own signer is accepted, another certificate is refused.'
+    $other = if ($machine -eq 0xAA64) { 0x8664 } else { 0xAA64 }
+    $failed = $false
+    try { $null = Assert-PinnedSignature -Path $sample -Pinned $ownPin -TimestampAuthority '' -SkipLoadFlags -ExpectedMachine $other } catch { $failed = $true }
+    if (-not $failed) { throw 'Self-test: a file for another architecture passed the check.' }
+    Write-Output 'Self-test passed: the own signer is accepted, another certificate and another architecture are refused.'
     return
 }
 
