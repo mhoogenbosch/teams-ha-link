@@ -100,6 +100,6 @@ jobs:
         shell: pwsh
         run: |
           . ./scripts/codesign/CodeSigning.ps1
-          $flags = Get-DependentLoadFlags -Path target/${{ matrix.target }}/release/teams-ha-link.exe
+          $flags = Get-DependentLoadFlag -Path target/${{ matrix.target }}/release/teams-ha-link.exe
           if ($flags -ne 0x800) { throw ('DependentLoadFlags read as 0x{0:X}, expected 0x800' -f $flags) }
           Write-Output 'DependentLoadFlags: 0x800'
