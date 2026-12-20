@@ -28,13 +28,14 @@ SECURITY.md publish the same subject and SHA-256.
 ## Releasing a signed version
 
 Published releases on GitHub are immutable, but a **draft** can still have its files replaced.
-The release workflow only makes drafts, so the exes are signed between "draft" and "publish".
+Release tags `v*` cannot be deleted or moved (a repository ruleset without bypass). The release
+workflow only makes drafts, so the exes are signed between "draft" and "publish".
 
 1. **Tag.** Push the tag `vX.Y.Z` on main. `release.yml` checks, tests and builds, writes the
    build attestation of the unsigned exes, and creates a draft release with the exes, their
    `.sha256` files and the release notes.
 2. **Log in to SimplySign Desktop** on the signing machine, with a code from the SimplySign
-   mobile app. The certificate then appears in `Cert:\CurrentUser\My`.
+   mobile app.
 3. **Sign.** In a PowerShell 7 window, in a checkout of main:
 
    ```powershell
@@ -44,39 +45,93 @@ The release workflow only makes drafts, so the exes are signed between "draft" a
 
    The script:
    - refuses unless the release is a draft;
-   - downloads `teams-ha-link-x64.exe` and `teams-ha-link-arm64.exe` into a new temp folder;
-   - checks each against its build attestation from `release.yml` at that tag, and that it is
-     not signed yet, so only what CI built gets signed;
-   - signs each with
-     `signtool sign /sha1 <thumbprint> /fd sha256 /tr http://time.certum.pl /td sha256 /v`;
+   - downloads `teams-ha-link-x64.exe` and `teams-ha-link-arm64.exe` into a new work folder;
+   - checks each before signing: not signed yet, the right PE Machine for its name (`0x8664`
+     for x64, `0xAA64` for arm64), and its build attestation from `release.yml` at that tag
+     (`gh attestation verify --signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/release.yml
+     --source-ref refs/tags/vX.Y.Z`), so only what CI built gets signed;
+   - signs each with `signtool sign /sha1 <thumbprint> /fd sha256 /tr http://time.certum.pl
+     /td sha256 /d "Teams HA Link" /du https://github.com/mhoogenbosch/teams-ha-link /v`;
    - verifies each: `signtool verify /pa`, the signer's SHA-256 equals the PEM's, an RFC 3161
-     timestamp from Certum is present, and `DependentLoadFlags` is still `0x800`;
+     timestamp from Certum is present, `DependentLoadFlags` is still `0x800`, and the PE
+     Machine;
    - writes new `.sha256` files in exactly the format of `release.yml`;
    - uploads the exes and `.sha256` files to the draft with `--clobber`, downloads them again
      and compares;
-   - prints a summary.
+   - prints a summary with the SHA-256 of each unsigned (attested) and signed exe, ready to
+     paste into the release notes or a PR.
 
-   `signtool` defaults to `%USERPROFILE%\Tools\sdk-buildtools\x64\signtool.exe` (the
+   `-DryRun` signs and verifies but does not upload; the signed files stay in the work folder.
+   Upload them later with `-Resume <work folder>`, which checks them again first and needs no
+   SimplySign login. If the upload or the comparison afterwards fails, the script keeps the
+   work folder and prints both `-Resume` and the plain `gh release upload … --clobber` command.
+
+   The repository and the timestamp server are fixed in the script. `signtool` defaults to
+   `%USERPROFILE%\Tools\sdk-buildtools\x64\signtool.exe` (the
    Microsoft.Windows.SDK.BuildTools NuGet package). Use `-SignTool <path>` for another one; if
    the default does not exist, the script uses `signtool.exe` on PATH, then an installed
-   Windows SDK. If the certificate or its key is missing, the script stops with "log in to
-   SimplySign Desktop first". It never asks for SimplySign credentials.
-4. **Attest the signed files:**
+   Windows SDK. The script never asks for SimplySign credentials.
+
+   **Logged in or not:** before signing, the script only checks that the certificate is in
+   `Cert:\CurrentUser\My` with a private key. That shows that SimplySign Desktop has
+   registered the certificate, not that the session is still logged in. If it is not,
+   `signtool sign` fails; the script shows signtool's full output and, for the usual errors,
+   says "log in to SimplySign Desktop first".
+4. **Log out of SimplySign Desktop** right after signing.
+5. **Attest the signed files:**
 
    ```powershell
    gh workflow run attest-signed.yml -R mhoogenbosch/teams-ha-link -f tag=vX.Y.Z
    ```
 
-   The workflow `attest-signed.yml` runs only from main. It checks that the release is a draft
-   and that the tag is on main. It downloads the draft's exes and checks their `.sha256` files.
-   On a Windows runner it checks each signature with the same checks as above. Then it writes a
-   build attestation for the signed files. The attestation of the unsigned build stays as it
-   is.
-5. **Verify** a downloaded exe as described below, for both architectures.
-6. **Publish** the draft on GitHub.
+   `attest-signed.yml` runs only from main. It checks that the release is a draft and that the
+   tag is on main, downloads the draft's exes and checks their `.sha256` files. On a Windows
+   runner it checks each exe with the same checks as the signing script. Then it writes a build
+   attestation for the signed files. The attestation of the unsigned build stays as it is.
+6. **Check the draft before publishing.** This is required:
 
-If something goes wrong before publishing, delete the draft and the tag, fix it, and start
-again from step 1. A draft whose exes are already signed is refused by the script.
+   ```powershell
+   ./scripts/check-draft.ps1 -Tag vX.Y.Z
+   ```
+
+   It downloads both exes and their `.sha256` files from the draft into a new temp folder and
+   runs `Test-Signature.ps1`'s checks on each. It checks the `.sha256` files and verifies each
+   exe's attestation from `attest-signed.yml` on main. It also confirms that the latest
+   attest-signed run for the tag is green. It exits non-zero if anything is wrong.
+7. **Publish** the draft on GitHub.
+
+### Known limit: what binds the signed exe to the CI build
+
+Signing changes the file, so the signed exe has a different SHA-256 from the build that
+`release.yml` attested. `attest-signed.yml` attests the signed exe, but it cannot see the
+unsigned build any more. The link between the two is the signing script's check of the build
+attestation **before** it signs. Only files that `release.yml` built at that tag get signed.
+The release notes list the unsigned build's SHA-256 per architecture, and the script prints
+both hashes. Anyone with the unsigned build can check it against the release workflow's
+attestation.
+
+### If something goes wrong
+
+A v* tag cannot be deleted or moved, so the fix happens within the same tag, or with a new
+version.
+
+- **Recreate the draft from the original build.** Delete the draft release, keeping the tag:
+  `gh release delete vX.Y.Z -R mhoogenbosch/teams-ha-link --yes`, without `--cleanup-tag`.
+  Then rerun only the publish job of the original release run:
+
+  ```powershell
+  $run = gh run list -R mhoogenbosch/teams-ha-link --workflow release.yml --branch vX.Y.Z -L 1 --json databaseId --jq '.[0].databaseId'
+  $job = gh run view $run -R mhoogenbosch/teams-ha-link --json jobs --jq '.jobs[] | select(.name == "Publish draft release") | .databaseId'
+  gh run rerun $run --job $job -R mhoogenbosch/teams-ha-link
+  ```
+
+  The publish job works only from that run's artifacts: the same unsigned exes, `.sha256`
+  files and build attestation. It also works when the draft still exists, because it replaces
+  a draft for the tag; it never touches a published release. Then sign again from step 2.
+  GitHub allows reruns up to 30 days after the original run.
+- **Fallback: bump the version.** If the build itself is wrong, or the run is older than 30
+  days, add a changelog fragment, raise the version, and release `vX.Y.(Z+1)` from step 1.
+  Leave the broken draft unpublished, or delete it.
 
 ## Verifying a download
 
@@ -93,12 +148,18 @@ Or right-click the exe → **Properties → Digital Signatures**: the signer is 
 Developer Bernardus M. Hoogenbosch".
 
 In a checkout of this repository, `./scripts/codesign/Test-Signature.ps1 -Path <exe>` runs all
-checks of the signing script, including the timestamp and `DependentLoadFlags`.
+checks of the signing script, including the timestamp, `DependentLoadFlags` and the PE Machine.
 
-The build attestation covers the signed file:
+The attestation of the signed exe:
 
 ```powershell
-gh attestation verify .\teams-ha-link-x64.exe -R mhoogenbosch/teams-ha-link
+gh attestation verify .\teams-ha-link-x64.exe -R mhoogenbosch/teams-ha-link --signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/attest-signed.yml --source-ref refs/heads/main
+```
+
+The attestation of the unsigned build, which the release notes list by SHA-256:
+
+```powershell
+gh attestation verify <unsigned exe> -R mhoogenbosch/teams-ha-link --signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/release.yml --source-ref refs/tags/vX.Y.Z
 ```
 
 The `.sha256` files are made from the signed exes, so `Get-FileHash` must match them as well.
@@ -107,7 +168,8 @@ The `.sha256` files are made from the signed exes, so `Get-FileHash` must match 
 
 - **Certificate renewed or replaced:** commit the new public certificate as
   `docs/codesign/certum-<year>.pem`, point `CodeSigning.ps1`'s callers (`sign-release.ps1`,
-  `Test-Signature.ps1`, `SelfTest.ps1`, `attest-signed.yml`, `release.yml`) at it, and update
+  `check-draft.ps1`, `Test-Signature.ps1`, `SelfTest.ps1`, `attest-signed.yml`, `release.yml`)
+  at it, and update
   the subject and SHA-256 here, in the README and in SECURITY.md (CI fails until they match).
   Exes signed earlier stay valid, because each signature has an RFC 3161 timestamp.
 - **Key or account compromised, or suspected:** ask Certum to revoke the certificate and to
@@ -126,6 +188,8 @@ The `.sha256` files are made from the signed exes, so `Get-FileHash` must match 
   <https://learn.microsoft.com/en-us/windows/win32/seccrypto/time-stamping-authenticode-signatures>
 - Microsoft, PE format (certificate table, load configuration, `DependentLoadFlags`):
   <https://learn.microsoft.com/en-us/windows/win32/debug/pe-format>
+- GitHub, re-running workflows and jobs (up to 30 days after the run):
+  <https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs>
 - GitHub, immutable releases and draft releases:
   <https://docs.github.com/en/code-security/supply-chain-security/understanding-your-software-supply-chain/immutable-releases>
 - GitHub, artifact attestations and `gh attestation verify`:
@@ -144,11 +208,16 @@ The `.sha256` files are made from the signed exes, so `Get-FileHash` must match 
   1. Tag pushen. `release.yml` maakt een concept-release.
   2. Inloggen in SimplySign Desktop.
   3. `./scripts/sign-release.ps1 -Tag vX.Y.Z` uitvoeren. Het script ondertekent alleen wat CI
-     heeft gebouwd, controleert het resultaat en zet het terug in het concept.
-  4. `gh workflow run attest-signed.yml -R mhoogenbosch/teams-ha-link -f tag=vX.Y.Z` uitvoeren.
-  5. Controleren.
-  6. Publiceren.
+     heeft gebouwd, controleert het resultaat en zet het terug in het concept. `-DryRun`
+     ondertekent zonder te uploaden; `-Resume <map>` uploadt later.
+  4. Direct uitloggen uit SimplySign Desktop.
+  5. `gh workflow run attest-signed.yml -R mhoogenbosch/teams-ha-link -f tag=vX.Y.Z` uitvoeren.
+  6. `./scripts/check-draft.ps1 -Tag vX.Y.Z` moet slagen (verplicht).
+  7. Publiceren.
+- **Mis gegaan?** Een v*-tag kan niet weg. Verwijder het concept (zonder de tag), draai alleen de
+  publish-job van de oorspronkelijke release-run opnieuw (`gh run rerun <run> --job <job>`, binnen
+  30 dagen) en onderteken opnieuw. Anders: versie ophogen.
 - **Controleren:** `Get-AuthenticodeSignature .\teams-ha-link-x64.exe` moet `Valid` geven, met
   het certificaat hierboven. Of klik met rechts op de exe → **Eigenschappen → Digitale
-  handtekeningen**. `gh attestation verify <bestand> -R mhoogenbosch/teams-ha-link` controleert
-  de herkomst.
+  handtekeningen**. De herkomst:
+  `gh attestation verify <bestand> -R mhoogenbosch/teams-ha-link --signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/attest-signed.yml --source-ref refs/heads/main`.

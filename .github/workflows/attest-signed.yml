@@ -1,4 +1,5 @@
 name: Attest signed release
+run-name: Attest signed release ${{ inputs.tag }}
 
 # Step 4 of the release procedure (docs/CODESIGNING.md): after scripts/sign-release.ps1 has
 # signed the exes of a draft release, attest the signed files. Run it with
