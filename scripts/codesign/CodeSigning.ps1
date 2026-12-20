@@ -10,7 +10,7 @@
 
     Functions:
       Get-PinnedCertificate      Load the PEM; return the certificate, publisher, SHA-1, SHA-256.
-      Get-DependentLoadFlags     Read DependentLoadFlags from a PE file's load configuration.
+      Get-DependentLoadFlag     Read DependentLoadFlags from a PE file's load configuration.
       Get-AuthenticodeTimestamp  Read the RFC 3161 timestamp token from a signed PE file.
       Find-SignTool              signtool.exe: the given path, else PATH, else the Windows SDK.
       Format-Sha256Line          One line of a .sha256 file, exactly as release.yml writes it.
@@ -110,7 +110,7 @@ function Get-PeDirectory {
     }
 }
 
-function Get-DependentLoadFlags {
+function Get-DependentLoadFlag {
     <#
     .SYNOPSIS
         Returns DependentLoadFlags from the load configuration of a PE file (0 when absent).
@@ -281,7 +281,7 @@ function Assert-PinnedSignature {
         throw "The timestamp of $name is not from $TimestampAuthority ($($tsa.Subject))."
     }
     if (-not $SkipLoadFlags) {
-        $flags = Get-DependentLoadFlags -Path $Path
+        $flags = Get-DependentLoadFlag -Path $Path
         if ($flags -ne $script:ExpectedDependentLoadFlags) {
             throw ('{0}: DependentLoadFlags is 0x{1:X}, expected 0x{2:X}.' -f $name, $flags, $script:ExpectedDependentLoadFlags)
         }

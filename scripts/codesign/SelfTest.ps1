@@ -35,12 +35,12 @@ function Test-That([string] $Name, [scriptblock] $Check) {
     }
 }
 
-function Test-Throws([string] $Name, [scriptblock] $Action) {
+function Test-Throw([string] $Name, [scriptblock] $Action) {
     try { & $Action | Out-Null; $script:failures.Add("$Name (did not throw)") } catch { $script:passed++ }
 }
 
 # A minimal PE image with one section that holds a load configuration directory.
-function New-TestPe([bool] $Pe64, [int] $Flags, [int] $LoadConfigSize = 0x140, [bool] $NoLoadConfig = $false) {
+function Get-TestPe([bool] $Pe64, [int] $Flags, [int] $LoadConfigSize = 0x140, [bool] $NoLoadConfig = $false) {
     $b = [byte[]]::new(0x400)
     $b[0] = 0x4D; $b[1] = 0x5A
     [BitConverter]::GetBytes([int] 0x80).CopyTo($b, 0x3C)
@@ -79,18 +79,18 @@ New-Item -ItemType Directory -Path $tmp | Out-Null
 try {
     $two = Join-Path $tmp 'two.pem'
     Set-Content -LiteralPath $two -Value ($pem + $pem) -NoNewline
-    Test-Throws 'a PEM with two certificates is refused' { Get-PinnedCertificate -Path $two }
+    Test-Throw 'a PEM with two certificates is refused' { Get-PinnedCertificate -Path $two }
     $key = Join-Path $tmp 'key.pem'
     Set-Content -LiteralPath $key -Value ($pem + "-----BEGIN PRIVATE KEY-----`nAAAA`n-----END PRIVATE KEY-----`n") -NoNewline
-    Test-Throws 'a PEM with a private key is refused' { Get-PinnedCertificate -Path $key }
+    Test-Throw 'a PEM with a private key is refused' { Get-PinnedCertificate -Path $key }
 
     # --- .sha256 format ------------------------------------------------------------------
     Test-That 'known vector' {
         (Format-Sha256Line -Hash 'BA7816BF8F01CFEA414140DE5DAE2223B00361A396177A9CB410FF61F20015AD' -Name 'teams-ha-link-x64.exe') -ceq
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  teams-ha-link-x64.exe`n"
     }
-    Test-Throws 'a short hash is refused' { Format-Sha256Line -Hash 'abc' -Name 'x.exe' }
-    Test-Throws 'a path is refused as name' { Format-Sha256Line -Hash ('0' * 64) -Name 'dir/x.exe' }
+    Test-Throw 'a short hash is refused' { Format-Sha256Line -Hash 'abc' -Name 'x.exe' }
+    Test-Throw 'a path is refused as name' { Format-Sha256Line -Hash ('0' * 64) -Name 'dir/x.exe' }
     $exe = Join-Path $tmp 'teams-ha-link-x64.exe'
     [IO.File]::WriteAllBytes($exe, [Text.Encoding]::ASCII.GetBytes('abc'))
     $written = Write-Sha256File -Path $exe
@@ -111,14 +111,14 @@ try {
 }
 
 # --- DependentLoadFlags --------------------------------------------------------------------
-Test-That 'PE32+ with 0x800' { (Get-DependentLoadFlags -Bytes (New-TestPe $true 0x800)) -eq 0x800 }
-Test-That 'PE32 with 0x800' { (Get-DependentLoadFlags -Bytes (New-TestPe $false 0x800)) -eq 0x800 }
-Test-That 'PE32+ with 0' { (Get-DependentLoadFlags -Bytes (New-TestPe $true 0)) -eq 0 }
+Test-That 'PE32+ with 0x800' { (Get-DependentLoadFlag -Bytes (Get-TestPe $true 0x800)) -eq 0x800 }
+Test-That 'PE32 with 0x800' { (Get-DependentLoadFlag -Bytes (Get-TestPe $false 0x800)) -eq 0x800 }
+Test-That 'PE32+ with 0' { (Get-DependentLoadFlag -Bytes (Get-TestPe $true 0)) -eq 0 }
 Test-That 'a load configuration too small for the field reads 0' {
-    (Get-DependentLoadFlags -Bytes (New-TestPe $true 0x800 0x40)) -eq 0
+    (Get-DependentLoadFlag -Bytes (Get-TestPe $true 0x800 0x40)) -eq 0
 }
-Test-That 'no load configuration reads 0' { (Get-DependentLoadFlags -Bytes (New-TestPe $true 0x800 0x140 $true)) -eq 0 }
-Test-Throws 'not a PE file' { Get-DependentLoadFlags -Bytes ([byte[]]::new(0x100)) }
+Test-That 'no load configuration reads 0' { (Get-DependentLoadFlag -Bytes (Get-TestPe $true 0x800 0x140 $true)) -eq 0 }
+Test-Throw 'not a PE file' { Get-DependentLoadFlag -Bytes ([byte[]]::new(0x100)) }
 
 # --- published fingerprints ----------------------------------------------------------------
 foreach ($doc in 'README.md', 'SECURITY.md', 'docs/CODESIGNING.md') {
