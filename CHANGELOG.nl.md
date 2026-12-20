@@ -18,6 +18,10 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 - Installeren voor deze gebruiker eindigt niet meer zonder draaiende app als de oude kopie traag afsluit. De geïnstalleerde kopie wachtte hooguit 15 seconden op de oude, en stopte als die nog draaide. Hij wacht nu nog tot 90 seconden extra, en is de oude kopie dan nog steeds niet afgesloten, dan meldt hij dat in plaats van zonder iets te zeggen te stoppen.
 - App-gegevens verwijderen wacht nu tot de broker heeft bevestigd dat de bewaarde berichten zijn gewist, en meldt het als dat niet voor alle berichten lukte. De app wacht tot twee seconden op de bevestigingen van de broker, zodat wisopdrachten op een trage verbinding niet meer ongemerkt verloren gaan. Ontbreken er een paar of worden ze geweigerd, of is de app ingesteld maar op dat moment niet verbonden, dan vertelt een melding dat je het apparaat zelf in Home Assistant verwijdert.
 
+### 🔒 Beveiliging
+
+- Een brokerverbinding via WebSocket kan de app niet meer laten crashen door heel veel lege berichten tegelijk te sturen. De WebSocket-bibliotheek is bijgewerkt naar ws_stream_tungstenite 0.15.1, die RUSTSEC-2026-0694 oplost.
+
 ## v0.1.2 — 2026-12-17
 
 **In het kort:** Installeren voor deze gebruiker laat het venster niet meer vastlopen, de controle op één draaiend exemplaar is niet meer te misleiden door een programma in een sandbox, en App-gegevens verwijderen ruimt de broker vollediger op zonder het apparaat van een andere pc te raken.
