@@ -1,9 +1,9 @@
 type = "new"
 
 [en]
-summary = "Home Assistant can now see since when you are in a meeting, and whether your camera is on and you are muted."
-detail = "The app keeps this on one retained MQTT topic while you are in a meeting and clears it afterwards. It holds no meeting title and no participants."
+summary = "The app now publishes since when you are in a meeting, and whether your camera is on and you are muted, for a future version of the Teams HA Link integration."
+detail = "It is kept on one retained MQTT topic while you are in a meeting and cleared afterwards and when the app quits normally. It holds no meeting title and no participants."
 
 [nl]
-summary = "Home Assistant kan nu zien sinds wanneer je in een vergadering zit, en of je camera aan staat en je gedempt bent."
-detail = "De app houdt dit bij op één retained MQTT-topic zolang je vergadert en maakt het daarna leeg. Er staat geen titel en er staan geen deelnemers in."
+summary = "De app publiceert nu sinds wanneer je in een vergadering zit, en of je camera aan staat en je gedempt bent, voor een toekomstige versie van de integratie Teams HA Link."
+detail = "Dit staat op één retained MQTT-topic zolang je vergadert en wordt daarna en bij een nette afsluiting leeggemaakt. Er staat geen titel en er staan geen deelnemers in."

@@ -178,10 +178,12 @@ Rules for all signals:
     changes (`remote_settings`, default on). With `ha_discovery` off the app clears its own
     discovery configs at every connect and publishes none.
   - `meeting`: retained `meeting` `{"since", "camera", "muted"}` while `in_meeting` is on
-    (`since` = now minus the monotonic meeting clock, whole seconds, fixed per meeting;
-    `camera`/`muted` from `video_on`/`teams_mic_muted`, `null` when unknown), an empty
-    retained payload otherwise and on a normal quit; republished on every connect
-    (`core/meeting.rs`).
+    (`since` = wall clock minus the monotonic meeting clock at the first publish, whole
+    seconds, fixed per meeting, so `now - since` includes sleep; `camera`/`muted` from
+    `video_on`/`teams_mic_muted`, `null` when unknown), an empty retained payload otherwise
+    and on a normal quit; republished on every connect (`core/meeting.rs`). After a crash or
+    power loss the last payload stays retained until the next connect: consumers must treat
+    it as valid only while `availability` is `online`.
 - Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
   logged and ignored.
 

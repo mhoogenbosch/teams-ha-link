@@ -2668,6 +2668,10 @@ impl<P: Platform> Engine<P> {
         if !force && self.meeting_sent.as_deref() == Some(payload.as_str()) {
             return;
         }
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().meeting(), payload.clone()));
+        }
         let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
             return;
         };
@@ -2924,6 +2928,26 @@ mod tests {
         e.evaluate(t0 + DEBOUNCE * 6);
         assert_ne!(e.published.snapshot().in_meeting, Tri::On);
         assert_eq!(e.meeting_since, None);
+        // What went out on the `meeting` topic: the start with the camera off, the same
+        // start with the camera on, then empty.
+        let topic = e.topics().meeting();
+        let sent: Vec<String> = e
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == topic)
+            .map(|(_, p)| p.clone())
+            .collect();
+        let at = |camera: bool| serde_json::json!({"since": since.to_string(), "camera": camera, "muted": false});
+        let parsed: Vec<serde_json::Value> = sent
+            .iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| serde_json::from_str(p).unwrap())
+            .collect();
+        assert_eq!(parsed.first(), Some(&at(false)));
+        assert_eq!(parsed.last(), Some(&at(true)));
+        assert_eq!(sent.last().map(String::as_str), Some(""));
     }
 
     #[test]
