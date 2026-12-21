@@ -93,6 +93,7 @@ const SKIP_LOG_EVERY: Duration = Duration::from_secs(600);
 #[implement(IMFSensorActivitiesReportCallback)]
 struct ReportCallback {
     state: Arc<Mutex<CameraActivity>>,
+    presence: Arc<Presence>,
     last_skip_log: Mutex<Option<Instant>>,
 }
 
@@ -191,7 +192,7 @@ impl IMFSensorActivitiesReportCallback_Impl for ReportCallback_Impl {
         }
         if let Ok(mut s) = self.state.lock() {
             let before = s.streaming_count();
-            skipped += s.apply(devices, Instant::now());
+            skipped += s.apply(devices, Instant::now(), |d| self.presence.check(d));
             let after = s.streaming_count();
             if before != after {
                 tracing::debug!(streaming = after, "camera activity changed");
@@ -208,6 +209,7 @@ pub struct CameraMonitor {
     /// `Option` so Drop can release it before `MFShutdown`.
     monitor: Option<IMFSensorActivityMonitor>,
     state: Arc<Mutex<CameraActivity>>,
+    presence: Arc<Presence>,
 }
 
 impl CameraMonitor {
@@ -220,8 +222,10 @@ impl CameraMonitor {
             .ok()
             .map_err(|e| map_err(&e))?;
         let state = Arc::new(Mutex::new(CameraActivity::new(Instant::now())));
+        let presence = Arc::new(Presence::default());
         let cb: IMFSensorActivitiesReportCallback = ReportCallback {
             state: state.clone(),
+            presence: presence.clone(),
             last_skip_log: Mutex::new(None),
         }
         .into();
@@ -241,6 +245,7 @@ impl CameraMonitor {
         };
         match monitor {
             Ok(m) => Ok(Self {
+                presence,
                 api,
                 monitor: Some(m),
                 state,
@@ -306,13 +311,45 @@ fn present(link: &str) -> Option<bool> {
     }
 }
 
+/// Most cameras whose first presence check is logged.
+const PRESENCE_LOG_MAX: usize = 32;
+
+/// [`present`], with one debug line per camera for its first answer (pre-release review
+/// N2): it shows in the field whether the symbolic links really are device interfaces. The
+/// line has a number in order of appearance, never the link or a name.
+#[derive(Default)]
+struct Presence {
+    /// Cameras checked so far (at most [`PRESENCE_LOG_MAX`]).
+    seen: Mutex<Vec<String>>,
+}
+
+impl Presence {
+    fn check(&self, link: &str) -> Option<bool> {
+        let answer = present(link);
+        if let Ok(mut seen) = self.seen.lock()
+            && seen.len() < PRESENCE_LOG_MAX
+            && !seen.iter().any(|l| l == link)
+        {
+            seen.push(link.to_owned());
+            tracing::debug!(
+                camera = seen.len(),
+                present = ?answer,
+                "camera presence: first check"
+            );
+        }
+        answer
+    }
+}
+
 impl CameraMonitor {
     /// Drops cameras that are gone and processes that are no longer in `running`, a process
     /// list taken at or after `listed_at`, so an unplugged camera does not stay in use
     /// (pre-release review M1).
     pub fn prune(&self, listed_at: Instant, running: &HashSet<u32>) {
         if let Ok(mut s) = self.state.lock() {
-            let dropped = s.prune(listed_at, running, super::process::created, present);
+            let dropped = s.prune(listed_at, running, super::process::created, |d| {
+                self.presence.check(d)
+            });
             if dropped > 0 {
                 tracing::debug!(
                     dropped,

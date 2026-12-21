@@ -33,7 +33,15 @@ pub struct WinPlatform {
     tx: UnboundedSender<PlatformEvent>,
     /// Shown rich toasts, until the engine is done with them.
     rich: HashMap<u64, ToastNotification>,
+    /// The latest plain toasts, to take them off the screen before a confirmation question
+    /// (pre-release review N1). Bounded: older ones have long left the screen.
+    plain: std::collections::VecDeque<ToastNotification>,
+    /// Tag of the next plain toast.
+    plain_tag: u64,
 }
+
+/// How many plain toasts are kept for [`Platform::hide_plain_toasts`].
+const PLAIN_KEPT: usize = 8;
 
 fn slot(f: Feature) -> u8 {
     f as u8
@@ -50,6 +58,8 @@ impl WinPlatform {
             limits: BTreeMap::new(),
             tx: tx.clone(),
             rich: HashMap::new(),
+            plain: std::collections::VecDeque::new(),
+            plain_tag: 0,
         };
         match Audio::new(tx) {
             Ok(a) => p.audio = Some(a),
@@ -237,12 +247,26 @@ impl Platform for WinPlatform {
     }
 
     fn show_toast(&mut self, content: &ToastContent) -> Result<(), PlatformError> {
-        let r = toast::show(content);
-        match &r {
-            Ok(()) => self.ok(Feature::Toasts),
-            Err(e) => self.limit(Feature::Toasts, e),
+        self.plain_tag = self.plain_tag.wrapping_add(1);
+        match toast::show(content, self.plain_tag) {
+            Ok(t) => {
+                self.ok(Feature::Toasts);
+                if self.plain.len() >= PLAIN_KEPT {
+                    self.plain.pop_front();
+                }
+                self.plain.push_back(t);
+                Ok(())
+            }
+            Err(e) => {
+                self.limit(Feature::Toasts, &e);
+                Err(e)
+            }
         }
-        r
+    }
+
+    fn hide_plain_toasts(&mut self) {
+        let shown: Vec<ToastNotification> = self.plain.drain(..).collect();
+        toast::hide_plain(&shown);
     }
 
     fn show_rich_toast(

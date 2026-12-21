@@ -110,10 +110,6 @@ struct CameraEntry {
     procs: Vec<ProcessActivity>,
     /// When that report was applied.
     applied: Instant,
-    /// Windows once confirmed that this camera is plugged in. Only such a camera is dropped
-    /// when it is no longer there: a link that is no device interface at all (a sensor group,
-    /// for example) can never be confirmed, and must not be mistaken for an unplugged one.
-    seen_present: bool,
 }
 
 /// The latest known activity per camera, built from sensor activity reports.
@@ -127,6 +123,12 @@ struct CameraEntry {
 pub struct CameraActivity {
     /// Symbolic link of the camera -> its latest entry.
     devices: BTreeMap<String, CameraEntry>,
+    /// Cameras (by symbolic link) that Windows confirmed to be plugged in, kept apart from
+    /// their entries so a later report does not forget it (pre-release review N3). Only such
+    /// a camera is dropped when it is no longer there: a link that is no device interface at
+    /// all (a sensor group, for example) can never be confirmed, and must not be mistaken for
+    /// an unplugged one.
+    confirmed: HashSet<String>,
     started: Instant,
     reported: bool,
 }
@@ -136,14 +138,22 @@ impl CameraActivity {
     pub fn new(started: Instant) -> Self {
         Self {
             devices: BTreeMap::new(),
+            confirmed: HashSet::new(),
             started,
             reported: false,
         }
     }
 
-    /// Applies one report, received at `now`. Returns how many cameras were skipped because
-    /// their processes could not be read.
-    pub fn apply<I>(&mut self, report: I, now: Instant) -> usize
+    /// Applies one report, received at `now`. A camera that is not confirmed yet is checked
+    /// with `present` right away, so it can be dropped as soon as it is unplugged (see
+    /// [`Self::prune`]). Returns how many cameras were skipped because their processes could
+    /// not be read.
+    pub fn apply<I>(
+        &mut self,
+        report: I,
+        now: Instant,
+        mut present: impl FnMut(&str) -> Option<bool>,
+    ) -> usize
     where
         I: IntoIterator<Item = DeviceReport>,
     {
@@ -156,14 +166,14 @@ impl CameraActivity {
                     if procs.is_empty() {
                         self.devices.remove(&r.device);
                     } else {
-                        let seen_present =
-                            self.devices.get(&r.device).is_some_and(|e| e.seen_present);
+                        if !self.confirmed.contains(&r.device) && present(&r.device) == Some(true) {
+                            self.confirmed.insert(r.device.clone());
+                        }
                         self.devices.insert(
                             r.device,
                             CameraEntry {
                                 procs,
                                 applied: now,
-                                seen_present,
                             },
                         );
                     }
@@ -178,8 +188,8 @@ impl CameraActivity {
     /// (pre-release review M1). Windows may never report such a camera again.
     ///
     /// `present` tells whether a camera (by symbolic link) is still there: `Some(false)`
-    /// drops it with its processes once an earlier call said `Some(true)`; `None` (cannot
-    /// tell) keeps it.
+    /// drops it with its processes once Windows confirmed it before (here or in
+    /// [`Self::apply`]); `None` (cannot tell) keeps it.
     ///
     /// `running` is a process list taken at or after `listed_at`. Only entries applied
     /// before `listed_at` are checked against it: a process in such a report existed before
@@ -198,10 +208,17 @@ impl CameraActivity {
         mut present: impl FnMut(&str) -> Option<bool>,
     ) -> usize {
         let mut dropped = 0;
-        self.devices.retain(|device, entry| {
+        let Self {
+            devices, confirmed, ..
+        } = self;
+        devices.retain(|device, entry| {
             match present(device) {
-                Some(true) => entry.seen_present = true,
-                Some(false) if entry.seen_present => {
+                Some(true) => {
+                    if !confirmed.contains(device) {
+                        confirmed.insert(device.clone());
+                    }
+                }
+                Some(false) if confirmed.contains(device) => {
                     dropped += entry.procs.len();
                     return false;
                 }
@@ -458,7 +475,7 @@ mod tests {
     }
 
     fn ap<I: IntoIterator<Item = DeviceReport>>(c: &mut CameraActivity, report: I) -> usize {
-        c.apply(report, Instant::now())
+        c.apply(report, Instant::now(), |_| None)
     }
 
     fn born(pid: u32, streaming: bool, created: u64) -> ProcessActivity {
@@ -476,8 +493,12 @@ mod tests {
         let teams: HashSet<u32> = [100].into();
         let (mut c, now) = settled();
         let t = Instant::now();
-        c.apply([dev("usb-cam", vec![pa(100, true)])], t);
-        c.apply([dev("built-in", vec![pa(7, true), pa(8, false)])], t);
+        c.apply([dev("usb-cam", vec![pa(100, true)])], t, |_| None);
+        c.apply(
+            [dev("built-in", vec![pa(7, true), pa(8, false)])],
+            t,
+            |_| None,
+        );
         // Everything still runs: nothing changes.
         let all: HashSet<u32> = [7, 8, 100].into();
         assert_eq!(
@@ -518,8 +539,8 @@ mod tests {
         let teams: HashSet<u32> = [100].into();
         let (mut c, now) = settled();
         let t = Instant::now();
-        c.apply([dev("usb-cam", vec![pa(100, true)])], t);
-        c.apply([dev("built-in", vec![pa(100, false)])], t);
+        c.apply([dev("usb-cam", vec![pa(100, true)])], t, |_| None);
+        c.apply([dev("built-in", vec![pa(100, false)])], t, |_| None);
         let running: HashSet<u32> = [100].into();
         let later = t + Duration::from_secs(1);
         assert_eq!(c.prune(later, &running, |_| None, |_| None), 0);
@@ -532,11 +553,39 @@ mod tests {
         assert_eq!(c.usage(&teams, now), Some(Usage::default()));
         assert_eq!(c.streaming_count(), 0);
         // Also a report newer than the process list.
-        c.apply([dev("usb-cam", vec![pa(100, true)])], later);
-        assert_eq!(c.prune(t, &running, |_| None, |_| Some(true)), 0);
-        c.apply([dev("usb-cam", vec![pa(100, true)])], later);
+        c.apply([dev("usb-cam", vec![pa(100, true)])], later, |_| None);
         assert_eq!(c.prune(t, &running, |_| None, gone), 1);
         assert_eq!(c.streaming_count(), 0);
+    }
+
+    /// Pre-release review N3: a camera is confirmed when its report comes in, and stays
+    /// confirmed when a later report replaces its entry.
+    #[test]
+    fn a_camera_is_confirmed_on_its_report_and_stays_confirmed() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(1);
+        let running: HashSet<u32> = [100].into();
+        let gone = |_: &str| Some(false);
+        let mut c = CameraActivity::new(t);
+        // Confirmed by the report itself: unplugged before any prune, still dropped.
+        let mut asked = 0;
+        c.apply([dev("usb-cam", vec![pa(100, true)])], t, |_| {
+            asked += 1;
+            Some(true)
+        });
+        assert_eq!(asked, 1);
+        assert_eq!(c.prune(later, &running, |_| None, gone), 1);
+        assert_eq!(c.streaming_count(), 0);
+        // Plugged in again: a late report inserts it anew without asking again, and it is
+        // still known as a real camera.
+        c.apply([dev("usb-cam", vec![pa(100, true)])], t, |_| {
+            panic!("asked again")
+        });
+        assert_eq!(c.prune(later, &running, |_| None, gone), 1);
+        // A link Windows never confirmed is not dropped on "not there".
+        c.apply([dev("group", vec![pa(100, true)])], t, |_| None);
+        assert_eq!(c.prune(later, &running, |_| None, gone), 0);
+        assert_eq!(c.streaming_count(), 1);
     }
 
     /// A report newer than the process list may name a process that started after it.
@@ -547,6 +596,7 @@ mod tests {
         c.apply(
             [dev("cam", vec![pa(200, true)])],
             t + Duration::from_secs(5),
+            |_| None,
         );
         assert_eq!(
             c.prune(
@@ -587,14 +637,14 @@ mod tests {
         let later = t + Duration::from_secs(1);
         let running: HashSet<u32> = [100].into();
         let mut c = CameraActivity::new(t);
-        c.apply([dev("cam", vec![born(100, true, 1_000)])], t);
+        c.apply([dev("cam", vec![born(100, true, 1_000)])], t, |_| None);
         assert_eq!(c.prune(later, &running, |_| Some(1_000), |_| None), 0);
         assert_eq!(c.prune(later, &running, |_| None, |_| None), 0);
         assert_eq!(c.streaming_count(), 1);
         assert_eq!(c.prune(later, &running, |_| Some(2_000), |_| None), 1);
         assert_eq!(c.streaming_count(), 0);
         // Without a recorded time only the process list counts.
-        c.apply([dev("cam", vec![pa(100, true)])], t);
+        c.apply([dev("cam", vec![pa(100, true)])], t, |_| None);
         assert_eq!(c.prune(later, &running, |_| Some(2_000), |_| None), 0);
         assert_eq!(c.streaming_count(), 1);
     }
