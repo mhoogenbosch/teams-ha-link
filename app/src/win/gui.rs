@@ -14,7 +14,7 @@ use teams_ha_link::core::install::{
     DownloadDeletion, InstallEvent, InstallStep, RunRepair, Version, confirm_replace,
     install_progress, install_steps, run_repair,
 };
-use teams_ha_link::core::settings::{Settings, Theme, to_hex};
+use teams_ha_link::core::settings::{ManagedEdits, Settings, Theme, to_hex};
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
 use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
@@ -323,8 +323,9 @@ impl GuiApp {
         self.write_settings();
     }
 
-    /// Stores managed settings that Home Assistant changed (#59 part 3). The engine applied
-    /// them already; the draft follows, so the next auto-save does not undo them.
+    /// Stores the managed settings with the revision the engine gave them (#59 part 3): a
+    /// change by Home Assistant, or the window's own edit. Only the engine hands out
+    /// revisions.
     fn adopt_managed_change(&mut self, u: &UiState) {
         let Some(c) = &u.managed_change else {
             return;
@@ -336,11 +337,18 @@ impl GuiApp {
             revision = c.revision,
             "saving settings changed by Home Assistant"
         );
-        for s in [&mut self.settings, &mut self.draft] {
-            s.settings_revision = c.revision;
-            s.ha_discovery = c.ha_discovery;
-            s.home_gateway_macs.clone_from(&c.home_gateway_macs);
+        // A field the user is still editing in the draft keeps the user's value; the next
+        // save sends it to the engine as an edit (#72 review).
+        if self.draft.ha_discovery == self.settings.ha_discovery {
+            self.draft.ha_discovery = c.ha_discovery;
         }
+        if self.draft.remote_settings == self.settings.remote_settings {
+            self.draft.remote_settings = c.remote_settings;
+        }
+        self.draft.settings_revision = c.revision;
+        self.settings.settings_revision = c.revision;
+        self.settings.ha_discovery = c.ha_discovery;
+        self.settings.remote_settings = c.remote_settings;
         self.write_settings();
     }
 
@@ -370,11 +378,9 @@ impl GuiApp {
         }
         self.password = empty_password();
         self.password_edit.saved();
-        // A local change of a managed setting gets a new revision too, so Home Assistant
-        // cannot overwrite it with a request based on the old state (#59 part 3).
-        if draft.managed_differs(&self.settings) {
-            draft.settings_revision = self.settings.settings_revision + 1;
-        }
+        // The managed settings the user changed here; the engine applies them on top of its
+        // own and sends back the new revision (#72 review).
+        let edits = ManagedEdits::between(&self.settings, &draft);
         self.draft = draft.clone();
         self.settings = draft;
         self.save_state = SaveState::Idle;
@@ -382,9 +388,10 @@ impl GuiApp {
         if !matches!(self.save_state, SaveState::Error(_)) {
             self.save_state = SaveState::Saved;
         }
-        let _ = self
-            .cmd
-            .send(EngineCmd::ApplySettings(Box::new(self.settings.clone())));
+        let _ = self.cmd.send(EngineCmd::ApplySettings {
+            settings: Box::new(self.settings.clone()),
+            edits,
+        });
     }
 
     /// Applies pending connection edits (window hidden, tab switched, Save clicked).
@@ -397,6 +404,9 @@ impl GuiApp {
     /// Before the app ends (Quit, log-off): saves pending connection edits and any auto-save
     /// that has not run yet. An invalid draft is not saved.
     fn flush_pending(&mut self) {
+        // A change the engine made last (Home Assistant) is stored before the app ends.
+        let u = self.shared.snapshot();
+        self.adopt_managed_change(&u);
         if self.conn_pending || self.edited_at.is_some() {
             self.try_save();
         }
