@@ -2658,8 +2658,7 @@ impl<P: Platform> Engine<P> {
         let snap = self.published.snapshot();
         if snap.in_meeting.is_on() {
             if self.meeting_since.is_none() {
-                let running = self.stats.running.as_ref().map_or(0, |r| r.ms);
-                self.meeting_since = Some(meeting::since(jiff::Timestamp::now(), running));
+                self.meeting_since = Some(meeting::since(jiff::Timestamp::now()));
             }
         } else {
             self.meeting_since = None;
@@ -2673,6 +2672,12 @@ impl<P: Platform> Engine<P> {
             sent.push((self.topics().meeting(), payload.clone()));
         }
         let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            // The tests have no broker: the recorder above stands in for a publish that
+            // succeeded, so the check against a repeat is tested too.
+            #[cfg(test)]
+            {
+                self.meeting_sent = Some(payload);
+            }
             return;
         };
         match conn
@@ -2921,6 +2926,9 @@ mod tests {
         e.evaluate(t0 + DEBOUNCE * 2);
         e.evaluate(t0 + DEBOUNCE * 3);
         assert_eq!(e.meeting_since, Some(since));
+        // Nothing changed: no second publish of the same payload.
+        e.evaluate(t0 + DEBOUNCE * 3 + Duration::from_secs(1));
+        e.publish_meeting(false);
         e.raw.teams_capture_active = Tri::Off;
         e.raw.teams_render_active = Tri::Off;
         e.raw.teams_running = Tri::Off;
@@ -2945,8 +2953,8 @@ mod tests {
             .filter(|p| !p.is_empty())
             .map(|p| serde_json::from_str(p).unwrap())
             .collect();
-        assert_eq!(parsed.first(), Some(&at(false)));
-        assert_eq!(parsed.last(), Some(&at(true)));
+        assert_eq!(parsed, vec![at(false), at(true)]);
+        assert_eq!(sent.len(), 3);
         assert_eq!(sent.last().map(String::as_str), Some(""));
     }
 

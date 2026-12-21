@@ -11,21 +11,18 @@
 //! `camera` and `muted` are `null` while Teams does not show them. Nothing else about the
 //! meeting is published: no title, no participants.
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use serde_json::json;
 
 use super::signals::Tri;
 
-/// When the meeting started: `now` minus the time it has been running, on a whole second.
-/// The running time comes from the monotonic meeting clock in the statistics, so the start
-/// includes the debounce delay. After a restart of the app during a meeting, the meeting
-/// starts again, like the "current meeting minutes" sensor.
-pub fn since(now: Timestamp, running_ms: u64) -> Timestamp {
-    let ms = i64::try_from(running_ms).unwrap_or(i64::MAX);
-    let t = now
-        .checked_sub(SignedDuration::from_millis(ms))
-        .unwrap_or(Timestamp::UNIX_EPOCH);
-    Timestamp::from_second(t.as_second()).unwrap_or(t)
+/// When the meeting started, as published: the wall clock at the moment `in_meeting` turns
+/// on, on a whole second. That is a few seconds after the real start (the debounce of about
+/// 2 s plus up to one sample interval); the debounce is not subtracted. After a restart of
+/// the app during a meeting, the meeting starts again, like the "current meeting minutes"
+/// sensor.
+pub fn since(now: Timestamp) -> Timestamp {
+    Timestamp::from_second(now.as_second()).unwrap_or(now)
 }
 
 fn flag(t: Tri) -> serde_json::Value {
@@ -52,19 +49,14 @@ mod tests {
     }
 
     #[test]
-    fn since_is_a_whole_second_before_now() {
+    fn since_is_now_on_a_whole_second() {
         assert_eq!(
-            since(ts("2030-01-07T09:05:00.700Z"), 180_400),
-            ts("2030-01-07T09:02:00Z")
-        );
-        assert_eq!(
-            since(ts("2030-01-07T09:05:00Z"), 0),
+            since(ts("2030-01-07T09:05:00.700Z")),
             ts("2030-01-07T09:05:00Z")
         );
-        // Nonsense running time: never before 1970, never a panic.
         assert_eq!(
-            since(ts("2030-01-07T09:05:00Z"), u64::MAX),
-            Timestamp::UNIX_EPOCH
+            since(ts("2030-01-07T09:05:00Z")),
+            ts("2030-01-07T09:05:00Z")
         );
     }
 
