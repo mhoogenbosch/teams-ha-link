@@ -403,10 +403,25 @@ pub fn settings_form(
             st.field_errors(ui, Field::DeviceId, lang);
             theme::help(ui, T::DeviceIdHelp.get(lang));
         });
+        form.row(ui, "", |ui, _| {
+            out.commit |= ui
+                .checkbox(&mut st.draft.ha_discovery, T::HaDiscovery.get(lang))
+                .changed();
+            theme::help(ui, T::HaDiscoveryHelp.get(lang));
+        });
+        form.row(ui, "", |ui, _| {
+            out.commit |= ui
+                .checkbox(&mut st.draft.remote_settings, T::RemoteSettings.get(lang))
+                .changed();
+            theme::help(ui, T::RemoteSettingsHelp.get(lang));
+        });
     });
 
     theme::card(ui, T::HomeSection.get(lang), |ui| {
         theme::help(ui, T::HomeHelp.get(lang));
+        if st.draft.remote_settings {
+            theme::help(ui, T::HomeManaged.get(lang));
+        }
         let mut remove = None;
         for (i, m) in st.draft.home_gateway_macs.iter().enumerate() {
             ui.horizontal(|ui| {

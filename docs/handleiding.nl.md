@@ -205,6 +205,9 @@ Over veiligheid:
 **Discovery-prefix** laat je op `homeassistant` staan, tenzij je dat in Home Assistant hebt
 veranderd. **Apparaat-id** is de naam in de topics en entiteit-ID's; standaard is dat de
 naam van je pc.
+**Entiteiten aanmaken met MQTT-discovery** staat standaard aan. Zet hem alleen uit als de
+integratie Teams HA Link in Home Assistant de entiteiten zelf aanmaakt (zie
+[Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)).
 
 ## 6. Alleen thuis: het thuisnetwerk
 
@@ -267,7 +270,8 @@ teruggekomen.
 
 De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
-In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`).
+In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
+`managed_settings`, `ha_discovery_setting`).
 
 | Topic | Richting | Inhoud |
 |---|---|---|
@@ -275,12 +279,40 @@ In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_
 | `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: stuur de uren vanaf dit hele UTC-uur opnieuw |
 | `toast/rich` | Home Assistant → app | Een melding met een afbeelding en hooguit drie knoppen (zie [Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)) |
 | `toast/result` | app → Home Assistant | De afloop: welke knop, of waarom hij eindigde |
+| `settings/state` | app → Home Assistant, retained | De instellingen die Home Assistant mag wijzigen (zie [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)) |
+| `settings/set` | Home Assistant → app | Een wijziging van die instellingen |
+| `settings/result` | app → Home Assistant | Of de wijziging is doorgevoerd, en zo niet, waarom |
 
 De app controleert elk binnenkomend bericht streng: een vaste opbouw, een maximale grootte en
 een maximaal aantal per tijdseenheid, en opgeslagen (retained) verzoeken negeert hij. Al het
 andere wordt genegeerd en in het logboek genoteerd. Deze topics blijven binnen
 `teamshalink/<apparaat-id>/`, dus een broker die de app alleen `teamshalink/<apparaat-id>/#`
 (en `homeassistant/#` voor discovery) toestaat, hoeft niet te worden aangepast.
+
+### Instellingen vanuit Home Assistant
+
+De companion-integratie mag twee instellingen wijzigen, en alleen die: de lijst met
+**thuisnetwerken** (hoofdstuk 6) en **Entiteiten aanmaken met MQTT-discovery**. Broker,
+gebruikersnaam, wachtwoord en TLS-instellingen zijn via MQTT nooit te lezen of te wijzigen.
+Zet bij **Instellingen** de optie **Home Assistant mag de thuisnetwerken en MQTT-discovery
+wijzigen** uit om elke wijziging te weigeren; standaard staat hij aan.
+
+- `settings/state` (retained) bevat `{"revision": 4, "remote_allowed": true,
+  "ha_discovery": true, "home_gateways": ["aa:bb:cc:dd:ee:ff"]}`.
+- Een wijziging op `settings/set` is `{"revision": 4, "changes": {"ha_discovery": false}}`,
+  hooguit 4 KiB. `revision` moet de actuele zijn, zodat een wijziging die intussen in het
+  venster is gedaan nooit wordt overschreven. De app voert alles of niets door, verhoogt de
+  revisie, slaat hem op en antwoordt op `settings/result`, bijvoorbeeld
+  `{"revision": 5, "ok": true, "errors": {}}`. Een weigering noemt het veld en de reden:
+  `stale`, `invalid`, `empty`, `too_many`, `not_allowed`, `would_disconnect` of
+  `remote_disabled`.
+- Een nieuwe lijst met thuisnetwerken moet de router bevatten die de pc nu gebruikt, en mag
+  niet leeg zijn. Zo kan Home Assistant de app nooit afsluiten of op elk netwerk laten
+  verbinden.
+- Met MQTT-discovery uit verwijdert de app bij elke verbinding zijn eigen discoveryberichten
+  (alleen die van dit apparaat-id); de entiteiten komen dan van de integratie. Alles onder
+  `teamshalink/<apparaat-id>/` blijft hetzelfde. Zet je hem weer aan, dan publiceert de app
+  ze opnieuw.
 
 ### Gezondheid van het Teams-logboek
 

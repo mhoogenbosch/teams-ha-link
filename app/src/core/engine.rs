@@ -19,6 +19,7 @@ use super::files;
 use super::loghealth::{self, LogHealth};
 use super::logparse::LogState;
 use super::logtail::LogTailer;
+use super::managed;
 use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
 use super::netgate;
 use super::presence::Presence;
@@ -304,6 +305,14 @@ pub struct LearnedPin {
     pub fingerprint: String,
 }
 
+/// Managed settings changed by Home Assistant (#59 part 3), for the GUI to store.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedChange {
+    pub revision: u64,
+    pub ha_discovery: bool,
+    pub home_gateway_macs: Vec<String>,
+}
+
 /// State the GUI and tray read.
 #[derive(Clone, Debug, Default)]
 pub struct UiState {
@@ -318,6 +327,8 @@ pub struct UiState {
     pub teams_log_dir_found: bool,
     /// Set when a self-signed certificate was trusted on first use; the GUI saves it.
     pub learned_pin: Option<LearnedPin>,
+    /// Set when Home Assistant changed managed settings; the GUI saves them (#59 part 3).
+    pub managed_change: Option<ManagedChange>,
     /// The plaintext broker host whose addresses are all private (#32).
     pub private_broker: Option<String>,
 }
@@ -590,6 +601,8 @@ pub struct Engine<P: Platform> {
     mic_limit: TokenBucket,
     /// Statistics requests from the companion (#59).
     stats_request_limit: TokenBucket,
+    /// Managed-settings changes from the companion (#59 part 3).
+    settings_limit: TokenBucket,
     /// The UTC hour at which the full hourly statistics were last published (#59).
     hourly_published: Option<i64>,
     /// After a failed hourly publish: not again on the tick before this (#59).
@@ -704,6 +717,7 @@ impl<P: Platform> Engine<P> {
             toast_limit: TokenBucket::toasts(),
             mic_limit: TokenBucket::mic_commands(),
             stats_request_limit: TokenBucket::stats_requests(),
+            settings_limit: TokenBucket::settings_requests(),
             hourly_published: None,
             hourly_retry_at: None,
             hourly_failures: 0,
@@ -1630,7 +1644,21 @@ impl<P: Platform> Engine<P> {
                 tracing::info!("hourly statistics requested");
                 self.publish_hourly(Some(since_hour));
             }
-
+            Ok(Inbound::SettingsSet(_) | Inbound::SettingsRefused { .. })
+                if !self.settings_limit.try_take(now) =>
+            {
+                self.log_ignored(now, "settings change: too many requests");
+            }
+            Ok(Inbound::SettingsSet(req)) => self.on_settings_set(&req),
+            Ok(Inbound::SettingsRefused { .. }) => {
+                self.log_ignored(now, "settings change refused");
+                let mut errors = std::collections::BTreeMap::new();
+                errors.insert("request".to_owned(), "invalid");
+                self.publish_settings_result(&managed::result_payload(
+                    self.settings.settings_revision,
+                    &errors,
+                ));
+            }
             Ok(Inbound::RichToast(t)) => self.show_rich_toast(*t, now),
             Ok(Inbound::RichToastRefused { id }) => {
                 self.log_ignored(now, "rich toast refused");
@@ -1919,6 +1947,93 @@ impl<P: Platform> Engine<P> {
 
     /// Publishes a rich toast outcome (#59), not retained. Without a connection it is lost:
     /// the companion then sees its own timeout.
+    /// Applies a managed-settings change from Home Assistant (#59 part 3), all or nothing,
+    /// and answers on `settings/result`.
+    fn on_settings_set(&mut self, req: &managed::SetRequest) {
+        match managed::validate(req, &self.settings, &self.gateways) {
+            Err(errors) => {
+                tracing::info!(
+                    fields = ?errors.keys().collect::<Vec<_>>(),
+                    "settings change from Home Assistant refused"
+                );
+                self.publish_settings_result(&managed::result_payload(
+                    self.settings.settings_revision,
+                    &errors,
+                ));
+            }
+            Ok(change) => {
+                let old = self.settings.clone();
+                if change.apply(&mut self.settings) {
+                    self.settings.settings_revision += 1;
+                    tracing::info!(
+                        revision = self.settings.settings_revision,
+                        "settings changed by Home Assistant"
+                    );
+                    let s = &self.settings;
+                    let stored = ManagedChange {
+                        revision: s.settings_revision,
+                        ha_discovery: s.ha_discovery,
+                        home_gateway_macs: s.home_gateway_macs.clone(),
+                    };
+                    self.shared.update(|u| u.managed_change = Some(stored));
+                    self.managed_changed(&old);
+                }
+                self.publish_settings_result(&managed::result_payload(
+                    self.settings.settings_revision,
+                    &std::collections::BTreeMap::new(),
+                ));
+            }
+        }
+    }
+
+    /// Follows up a change of the managed settings, from either side (#59 part 3).
+    fn managed_changed(&mut self, old: &Settings) {
+        if old.ha_discovery != self.settings.ha_discovery {
+            self.publish_discovery();
+        }
+        if old.home_gateway_macs != self.settings.home_gateway_macs {
+            self.check_network();
+        }
+        self.publish_settings_state();
+    }
+
+    /// Publishes the discovery configs, or clears them when `ha_discovery` is off (#70).
+    /// Clearing touches only this device's own config topics.
+    fn publish_discovery(&self) {
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        let on = self.settings.ha_discovery;
+        for (topic, payload) in discovery::all_configs(&conn.topics, &self.cfg.machine_name) {
+            let payload: &[u8] = if on { payload.as_bytes() } else { b"" };
+            if let Err(e) = conn.client.publish(&topic, payload, true) {
+                tracing::warn!(error = %e, "discovery publish failed");
+            }
+        }
+    }
+
+    fn publish_settings_state(&self) {
+        if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
+            && let Err(e) = conn.client.publish(
+                &conn.topics.settings_state(),
+                managed::state_payload(&self.settings).as_bytes(),
+                true,
+            )
+        {
+            tracing::warn!(error = %e, "settings state publish failed");
+        }
+    }
+
+    fn publish_settings_result(&self, payload: &str) {
+        if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
+            && let Err(e) =
+                conn.client
+                    .publish(&conn.topics.settings_result(), payload.as_bytes(), false)
+        {
+            tracing::warn!(error = %e, "settings result publish failed");
+        }
+    }
+
     fn publish_toast_result(&self, payload: &str) {
         #[cfg(test)]
         if let Ok(mut sent) = self.sent.lock() {
@@ -2005,7 +2120,16 @@ impl<P: Platform> Engine<P> {
 
     async fn on_cmd(&mut self, cmd: EngineCmd, mqtt_rx: &mut MqttRx) {
         match cmd {
-            EngineCmd::ApplySettings(new) => {
+            EngineCmd::ApplySettings(mut new) => {
+                // Settings from before a change by Home Assistant that the GUI has not
+                // stored yet: keep that change (#59 part 3).
+                if new.settings_revision < self.settings.settings_revision {
+                    new.settings_revision = self.settings.settings_revision;
+                    new.ha_discovery = self.settings.ha_discovery;
+                    new.remote_settings = self.settings.remote_settings;
+                    new.home_gateway_macs
+                        .clone_from(&self.settings.home_gateway_macs);
+                }
                 let old = std::mem::replace(&mut self.settings, *new);
                 let reconnect = old.broker_host != self.settings.broker_host
                     || old.broker_port != self.settings.broker_port
@@ -2049,7 +2173,13 @@ impl<P: Platform> Engine<P> {
                     self.go_offline(mqtt_rx, false).await;
                     self.next_setup_try = Instant::now();
                 }
-                if old.home_gateway_macs != self.settings.home_gateway_macs {
+                if !topics_changed
+                    && (old.managed_differs(&self.settings)
+                        || old.settings_revision != self.settings.settings_revision)
+                {
+                    self.managed_changed(&old);
+                }
+                if topics_changed && old.home_gateway_macs != self.settings.home_gateway_macs {
                     self.check_network();
                 }
                 self.manage_connection(mqtt_rx).await;
@@ -2211,11 +2341,9 @@ impl<P: Platform> Engine<P> {
         let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
             return;
         };
-        for (topic, payload) in discovery::all_configs(&conn.topics, &self.cfg.machine_name) {
-            if let Err(e) = conn.client.publish(&topic, payload.as_bytes(), true) {
-                tracing::warn!(error = %e, "discovery publish failed");
-            }
-        }
+        // With `ha_discovery` off this clears our configs at every connect: idempotent, and
+        // it also catches a change made while the app was offline (#70).
+        self.publish_discovery();
         let info = discovery::info_payload(
             &conn.topics,
             &self.cfg.machine_name,
@@ -2235,6 +2363,7 @@ impl<P: Platform> Engine<P> {
         self.publish_timing_if_changed(true);
         self.update_log_health(Instant::now(), true);
         self.publish_hourly(None);
+        self.publish_settings_state();
     }
 }
 
@@ -2506,6 +2635,120 @@ mod tests {
                 })
                 .collect()
         }
+    }
+
+    #[test]
+    fn managed_settings_from_home_assistant() {
+        let mut e = engine();
+        let home = "aa:bb:cc:dd:ee:ff".to_owned();
+        e.settings.home_gateway_macs = vec![home.clone()];
+        e.gateways = vec![home.clone()];
+        let t = e.topics();
+        let set = |e: &mut Engine<Fake>, p: &str, retained: bool| {
+            e.on_message(&t.settings_set(), p.as_bytes(), retained);
+        };
+        // A retained request is never applied.
+        set(
+            &mut e,
+            r#"{"revision":0,"changes":{"ha_discovery":false}}"#,
+            true,
+        );
+        assert!(e.settings.ha_discovery);
+        set(
+            &mut e,
+            r#"{"revision":0,"changes":{"ha_discovery":false}}"#,
+            false,
+        );
+        assert!(!e.settings.ha_discovery);
+        assert_eq!(e.settings.settings_revision, 1);
+        assert_eq!(
+            e.shared.snapshot().managed_change,
+            Some(ManagedChange {
+                revision: 1,
+                ha_discovery: false,
+                home_gateway_macs: vec![home.clone()],
+            })
+        );
+        // Stale, or a list that would cut this PC off: nothing changes.
+        set(
+            &mut e,
+            r#"{"revision":0,"changes":{"ha_discovery":true}}"#,
+            false,
+        );
+        assert!(!e.settings.ha_discovery);
+        e.settings_limit = TokenBucket::new(100, Duration::from_millis(1));
+        set(
+            &mut e,
+            r#"{"revision":1,"changes":{"home_gateways":["11:22:33:44:55:66"]}}"#,
+            false,
+        );
+        assert_eq!(e.settings.home_gateway_macs, vec![home.clone()]);
+        // One forbidden key refuses the whole request.
+        set(
+            &mut e,
+            r#"{"revision":1,"changes":{"ha_discovery":true,"broker_host":"evil"}}"#,
+            false,
+        );
+        assert!(!e.settings.ha_discovery);
+        assert_eq!(e.settings.broker_host, "");
+        // Remote management off: refused.
+        e.settings.remote_settings = false;
+        set(
+            &mut e,
+            r#"{"revision":1,"changes":{"ha_discovery":true}}"#,
+            false,
+        );
+        assert!(!e.settings.ha_discovery);
+        assert_eq!(e.settings.settings_revision, 1);
+    }
+
+    /// Settings the GUI sent before it stored a change by Home Assistant do not undo it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn stale_gui_settings_keep_the_remote_change() {
+        let (mut e, mut rx) = Engine::new(
+            EngineConfig {
+                data_dir: std::env::temp_dir().join("thl-engine-managed"),
+                machine_name: "TEST-PC".into(),
+                teams_log_dir: None,
+            },
+            Fake::default(),
+            Arc::new(Shared::default()),
+            Settings {
+                mqtt_enabled: false,
+                ha_discovery: false,
+                settings_revision: 3,
+                ..Settings::default()
+            },
+            Stats::default(),
+        );
+        let stale = Settings {
+            mqtt_enabled: false,
+            theme: crate::core::settings::Theme::Dark,
+            settings_revision: 2,
+            ..Settings::default()
+        };
+        e.on_cmd(EngineCmd::ApplySettings(Box::new(stale)), &mut rx)
+            .await;
+        assert!(!e.settings.ha_discovery);
+        assert_eq!(e.settings.settings_revision, 3);
+        assert_eq!(e.settings.theme, crate::core::settings::Theme::Dark);
+    }
+
+    #[test]
+    fn settings_requests_are_rate_limited() {
+        let mut e = engine();
+        let t = e.topics();
+        for _ in 0..3 {
+            e.on_message(&t.settings_set(), br#"{"revision":9,"changes":{}}"#, false);
+        }
+        // The fourth one within 10 s is dropped before it is read.
+        e.settings.settings_revision = 9;
+        e.on_message(
+            &t.settings_set(),
+            br#"{"revision":9,"changes":{"ha_discovery":false}}"#,
+            false,
+        );
+        assert!(e.settings.ha_discovery);
     }
 
     /// #59: a rich toast is shown with a fresh PNG and ends once, with the right outcome.
