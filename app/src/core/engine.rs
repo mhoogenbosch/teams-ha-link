@@ -538,8 +538,11 @@ struct Connection {
     pin: Option<Arc<tls::CertPin>>,
 }
 
-/// A rich-toast image checked on a blocking thread: the toast's serial and the fresh PNG.
+/// A rich-toast image checked on the image thread: the toast's serial and the fresh PNG.
 type Prepared = (u64, Result<Vec<u8>, toastimage::ImageError>);
+
+/// A rich-toast image waiting for the image thread: the toast's serial and the raw bytes.
+type ImageJob = (u64, Vec<u8>);
 
 /// The engine state.
 pub struct Engine<P: Platform> {
@@ -574,10 +577,13 @@ pub struct Engine<P: Platform> {
     hourly_log: LogThrottle,
     /// Rich toasts waiting for their outcome (#59).
     rich: Tracker,
-    /// Rich toasts whose image is being checked on a blocking thread, by serial (#59).
+    /// Rich toasts whose image is being checked on the image thread, by serial (#59).
     preparing: std::collections::BTreeMap<u64, RichToast>,
     /// Checked images come back here.
     prepared_tx: UnboundedSender<Prepared>,
+    /// The one image thread, started at the first picture: images are decoded one at a
+    /// time and in order of arrival (#71 review).
+    image_jobs: Option<std::sync::mpsc::Sender<ImageJob>>,
     prepared_rx: Option<UnboundedReceiver<Prepared>>,
     /// Answers on `toast/result` without a shown toast (#71 review).
     answer_limit: TokenBucket,
@@ -681,6 +687,7 @@ impl<P: Platform> Engine<P> {
             preparing: std::collections::BTreeMap::new(),
             prepared_tx,
             prepared_rx: Some(prepared_rx),
+            image_jobs: None,
             answer_limit: TokenBucket::toast_answers(),
             #[cfg(test)]
             sent: Mutex::new(Vec::new()),
@@ -1646,15 +1653,16 @@ impl<P: Platform> Engine<P> {
     /// Shows a rich toast (#59), or answers at once why it is not shown. An image is checked
     /// and re-encoded on a blocking thread first ([`Self::on_image_ready`]).
     fn show_rich_toast(&mut self, mut t: RichToast, now: Instant) {
-        if !self.toast_limit.try_take(now) {
-            self.log_ignored(now, "rich toast: too many requests");
-            self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
-            return;
-        }
+        // Before the rate limit: a repeated id is a duplicate, also when the bucket is empty.
         if self.rich_id_waiting(&t.id) {
             // That toast answers later; this one is not shown (#71 review).
             self.log_ignored(now, "rich toast: its id is still waiting");
             self.answer_without_toast(&t.id, richtoast::Reason::Duplicate, now);
+            return;
+        }
+        if !self.toast_limit.try_take(now) {
+            self.log_ignored(now, "rich toast: too many requests");
+            self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
             return;
         }
         if self.rich.len() + self.preparing.len() >= richtoast::MAX_PENDING {
@@ -1667,12 +1675,37 @@ impl<P: Platform> Engine<P> {
             self.display_rich_toast(serial, t, None, now);
             return;
         };
-        self.preparing.insert(serial, t);
         // Decoding a picture of up to 4 MP takes a moment: not on the engine thread.
+        if self.image_worker().send((serial, bytes)).is_ok() {
+            self.preparing.insert(serial, t);
+        } else {
+            tracing::warn!("the toast image thread is gone");
+            self.answer_without_toast(&t.id, richtoast::Reason::Invalid, now);
+        }
+    }
+
+    /// The queue of the image thread; starts the thread on first use. One thread decodes
+    /// the images one by one, so a burst of pictures never takes more than one core and
+    /// the toasts appear in the order they were asked for (#71 review).
+    fn image_worker(&mut self) -> &std::sync::mpsc::Sender<ImageJob> {
         let tx = self.prepared_tx.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = tx.send((serial, toastimage::sanitize(&bytes)));
-        });
+        self.image_jobs.get_or_insert_with(|| {
+            let (jobs, rx) = std::sync::mpsc::channel::<ImageJob>();
+            let spawned = std::thread::Builder::new()
+                .name("toast-images".into())
+                .spawn(move || {
+                    // Ends when the engine drops its sender.
+                    for (serial, bytes) in rx {
+                        if tx.send((serial, toastimage::sanitize(&bytes))).is_err() {
+                            break;
+                        }
+                    }
+                });
+            if let Err(e) = spawned {
+                tracing::warn!(error = %e, "could not start the toast image thread");
+            }
+            jobs
+        })
     }
 
     /// Whether a rich toast with this request id is waiting, shown or still being prepared.
@@ -2516,6 +2549,43 @@ mod tests {
         let serial = e.platform.rich.last().unwrap().0;
         e.on_rich_toast(serial, Outcome::Dismissed);
         assert_eq!(e.toast_answers().last().unwrap(), "ok:dismissed");
+    }
+
+    #[test]
+    fn a_waiting_id_is_a_duplicate_also_with_an_empty_bucket() {
+        let mut e = engine();
+        let t = e.topics();
+        e.on_message(&t.toast_rich(), br#"{"id":"a","message":"m"}"#, false);
+        assert_eq!(e.platform.rich.len(), 1);
+        // Empty the bucket: a new id is suppressed, the waiting id is still a duplicate.
+        e.toast_limit = TokenBucket::new(1, Duration::from_secs(3600));
+        assert!(e.toast_limit.try_take(Instant::now()));
+        e.on_message(&t.toast_rich(), br#"{"id":"a","message":"again"}"#, false);
+        e.on_message(&t.toast_rich(), br#"{"id":"b","message":"m"}"#, false);
+        assert_eq!(e.toast_answers(), vec!["a:duplicate", "b:suppressed"]);
+        assert_eq!(e.platform.rich.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn images_are_prepared_one_by_one_in_order() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        let t = e.topics();
+        let png = b64(&png_of(64, 64, png::ColorType::Rgb));
+        for id in ["p1", "p2", "p3"] {
+            let p = format!(r#"{{"id":"{id}","message":"m","image":"{png}"}}"#);
+            e.on_message(&t.toast_rich(), p.as_bytes(), false);
+        }
+        assert_eq!(e.preparing.len(), 3);
+        let rx = e.prepared_rx.as_mut().expect("receiver");
+        let mut order = Vec::new();
+        for _ in 0..3 {
+            order.push(rx.recv().await.expect("image").0);
+        }
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(order, sorted);
     }
 
     #[test]

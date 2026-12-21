@@ -476,10 +476,12 @@ Het antwoord blijft niet op de broker staan: is de app op dat moment niet verbon
 het verloren en ziet de afzender alleen zijn eigen time-out. Stopt de app, dan verdwijnen
 wachtende meldingen en krijgen ze het antwoord `suppressed`.
 
-Een melding met knoppen blijft op het scherm tot je klikt of de tijd om is (Windows-stijl
-"herinnering"); een melding zonder knoppen blijft de lange Windows-tijd staan. Staat hij
-eenmaal in het meldingencentrum, dan komt een klik daar mogelijk niet bij de app aan; het
-antwoord kan dan `timeout` zijn.
+Elke uitgebreide melding blijft de lange Windows-tijd (zo'n 25 seconden) als banner staan,
+ook een melding met knoppen. De app gebruikt bewust niet de Windows-stijl "herinnering": die
+breekt door Niet storen heen, ook als je presenteert of je scherm deelt. Staat Niet storen
+aan, dan gaat de melding zonder banner direct naar het meldingencentrum. Staat hij eenmaal in
+het meldingencentrum, dan komt een klik daar mogelijk niet bij de app aan; het antwoord is
+dan vaker `timeout`.
 
 **Let op je privacy.** Een afbeelding verschijnt zoals hij is op het scherm: ook als je in een
 vergadering je scherm deelt, en afhankelijk van je Windows-instellingen op het
