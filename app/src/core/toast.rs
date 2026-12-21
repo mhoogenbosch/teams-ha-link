@@ -50,6 +50,67 @@ pub fn build_toast_xml(content: &ToastContent) -> String {
     xml
 }
 
+/// Turns a local file path into a `file:///` URI for a toast image: forward slashes, and
+/// every byte other than `A-Z a-z 0-9 - . _ ~ / :` percent-encoded (spaces, `#`, `%`,
+/// non-ASCII user names).
+pub fn file_uri(path: &std::path::Path) -> String {
+    use std::fmt::Write as _;
+    let s = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::from("file:///");
+    for b in s.trim_start_matches('/').bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/' | b':') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+/// Builds the XML of a rich toast (#59): the text as in [`build_toast_xml`], an optional
+/// image (`image_uri`, a `file:///` URI of a PNG the app wrote itself) and the buttons. The
+/// buttons only carry fixed arguments with their index; a click starts nothing.
+pub fn build_rich_toast_xml(
+    content: &ToastContent,
+    image_uri: Option<&str>,
+    buttons: &[super::richtoast::Button],
+) -> String {
+    use super::richtoast::{BODY_ARGUMENT, button_argument};
+    let mut xml = format!(
+        r#"<toast launch="{}" activationType="foreground"><visual><binding template="ToastGeneric">"#,
+        xml_escape(BODY_ARGUMENT)
+    );
+    let title = content
+        .title
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+        .unwrap_or("Home Assistant");
+    xml.push_str("<text>");
+    xml.push_str(&xml_escape(title));
+    xml.push_str("</text><text>");
+    xml.push_str(&xml_escape(&content.message));
+    xml.push_str("</text>");
+    if let Some(uri) = image_uri {
+        xml.push_str(r#"<image src=""#);
+        xml.push_str(&xml_escape(uri));
+        xml.push_str(r#""/>"#);
+    }
+    xml.push_str("</binding></visual>");
+    if !buttons.is_empty() {
+        xml.push_str("<actions>");
+        for (i, b) in buttons.iter().enumerate() {
+            xml.push_str(r#"<action content=""#);
+            xml.push_str(&xml_escape(&b.title));
+            xml.push_str(r#"" arguments=""#);
+            xml.push_str(&xml_escape(&button_argument(i)));
+            xml.push_str(r#"" activationType="foreground"/>"#);
+        }
+        xml.push_str("</actions>");
+    }
+    xml.push_str("</toast>");
+    xml
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -76,6 +137,59 @@ mod tests {
         assert!(!xml.contains("<action"));
         assert!(xml.starts_with("<toast>"));
         assert!(xml.ends_with("</toast>"));
+    }
+
+    #[test]
+    fn rich_toast_xml_keeps_everything_text() {
+        use crate::core::richtoast::Button;
+        let evil = ToastContent {
+            title: Some("</text><image src='http://x'/>".into()),
+            message: "m\"><action/>".into(),
+        };
+        let buttons = vec![
+            Button {
+                id: "open".into(),
+                title: "Open\" arguments=\"calc:\" activationType=\"protocol".into(),
+            },
+            Button {
+                id: "no".into(),
+                title: "<b>No</b>".into(),
+            },
+        ];
+        let xml = build_rich_toast_xml(
+            &evil,
+            Some("file:///C:/Users/a%20b/AppData/Local/TeamsHaLink/toast/1.png"),
+            &buttons,
+        );
+        assert_eq!(xml.matches("<text>").count(), 2);
+        assert_eq!(xml.matches("<image ").count(), 1);
+        assert_eq!(xml.matches("<action ").count(), 2);
+        assert!(!xml.contains("activationType=\"protocol"));
+        assert!(!xml.contains("arguments=\"calc:"));
+        // The text may say "http://", but only escaped: no image points to it.
+        assert!(!xml.contains("src='http") && !xml.contains("src=\"http"));
+        assert!(xml.contains(r#"arguments="thl;button;0""#));
+        assert!(xml.contains(r#"arguments="thl;button;1""#));
+        assert!(xml.contains(r#"launch="thl;body""#));
+        // The button ids from MQTT are not in the XML at all.
+        assert!(!xml.contains("open\""));
+        // Without image and buttons: no image, no actions.
+        let plain = build_rich_toast_xml(&evil, None, &[]);
+        assert!(!plain.contains("<image") && !plain.contains("<actions"));
+    }
+
+    #[test]
+    fn file_uris_are_percent_encoded() {
+        let p =
+            std::path::Path::new(r"C:\Users\Jän de Vries\AppData\Local\TeamsHaLink\toast\7.png");
+        assert_eq!(
+            file_uri(p),
+            "file:///C:/Users/J%C3%A4n%20de%20Vries/AppData/Local/TeamsHaLink/toast/7.png"
+        );
+        assert_eq!(
+            file_uri(std::path::Path::new("/tmp/x#y.png")),
+            "file:///tmp/x%23y.png"
+        );
     }
 
     #[test]

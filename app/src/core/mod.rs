@@ -21,12 +21,14 @@ pub mod netgate;
 pub mod presence;
 pub mod probe;
 pub mod ratelimit;
+pub mod richtoast;
 pub mod runtime;
 pub mod settings;
 pub mod signals;
 pub mod stats;
 pub mod tls;
 pub mod toast;
+pub mod toastimage;
 
 /// Application version, from Cargo.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

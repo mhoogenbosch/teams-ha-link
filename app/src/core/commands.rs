@@ -10,10 +10,14 @@
 //!   escaped text in a toast. Nothing inbound can start a process or open a path or URL.
 //! * A statistics request (#59) is exactly `{"since": "<whole UTC hour>"}` and at most
 //!   [`MAX_STATS_REQUEST`] bytes.
+//! * A rich toast (#59) on `toast/rich` may be up to
+//!   [`MAX_RICH_TOAST_PAYLOAD`](super::richtoast::MAX_RICH_TOAST_PAYLOAD); see
+//!   [`super::richtoast`]. Every other topic keeps [`MAX_PAYLOAD`].
 
 use serde::Deserialize;
 
 use super::discovery::Topics;
+use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
 
 /// Maximum inbound payload (SPEC: 2 KiB).
@@ -27,6 +31,12 @@ const MAX_MESSAGE_CHARS: usize = 1000;
 pub enum Inbound {
     SetSystemMicMuted(bool),
     Toast(ToastContent),
+    /// A rich toast with image and buttons (#59).
+    RichToast(Box<RichToast>),
+    /// A refused rich toast with a valid id: answered with `invalid` (#59).
+    RichToastRefused {
+        id: String,
+    },
     HaStatus {
         online: bool,
     },
@@ -109,13 +119,27 @@ fn is_bidi_control(c: char) -> bool {
 
 /// Removes control and bidi-control characters (except newlines), trims and limits the
 /// length.
-fn clean(s: &str, max_chars: usize) -> String {
+pub(crate) fn clean(s: &str, max_chars: usize) -> String {
     let filtered: String = s
         .chars()
         .filter(|c| *c == '\n' || !(c.is_control() || is_bidi_control(*c)))
         .take(max_chars)
         .collect();
     filtered.trim().to_owned()
+}
+
+/// Topics that accept more than [`MAX_PAYLOAD`], with their own limit (#59). The connection
+/// task drops anything larger before it reaches the engine.
+pub fn payload_limits(topics: &Topics) -> Vec<(String, usize)> {
+    vec![(topics.toast_rich(), MAX_RICH_TOAST_PAYLOAD)]
+}
+
+/// The payload limit of `topic`.
+pub fn payload_limit(limits: &[(String, usize)], topic: &str) -> usize {
+    limits
+        .iter()
+        .find(|(t, _)| t == topic)
+        .map_or(MAX_PAYLOAD, |(_, l)| *l)
 }
 
 /// Parses one inbound message, taking the MQTT retain flag into account.
@@ -128,7 +152,8 @@ pub fn parse_message(
     if retained
         && (topic == topics.mic_mute_command()
             || topic == topics.toast_command()
-            || topic == topics.stats_request())
+            || topic == topics.stats_request()
+            || topic == topics.toast_rich())
     {
         return Err(Reject::Retained);
     }
@@ -137,8 +162,15 @@ pub fn parse_message(
 
 /// Parses one inbound payload (retain flag already checked).
 pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Reject> {
-    if payload.len() > MAX_PAYLOAD {
+    if payload.len() > payload_limit(&payload_limits(topics), topic) {
         return Err(Reject::TooLarge);
+    }
+    if topic == topics.toast_rich() {
+        return match richtoast::parse(payload, clean, MAX_TITLE_CHARS, MAX_MESSAGE_CHARS) {
+            Ok(t) => Ok(Inbound::RichToast(Box::new(t))),
+            Err(richtoast::Refused { id: Some(id) }) => Ok(Inbound::RichToastRefused { id }),
+            Err(richtoast::Refused { id: None }) => Err(Reject::BadPayload),
+        };
     }
     if topic == topics.mic_mute_command() {
         return match payload {
@@ -390,6 +422,51 @@ mod tests {
             parse_message(&t, &topic, br#"{"since":"2030-01-07T09:00:00Z"}"#, true),
             Err(Reject::Retained)
         );
+    }
+
+    /// #59: the rich toast has its own, larger limit; every other topic keeps 2 KiB.
+    #[test]
+    fn rich_toast_topic_and_limits() {
+        let t = t();
+        let topic = t.toast_rich();
+        assert_eq!(topic, "teamshalink/pc/toast/rich");
+        let limits = payload_limits(&t);
+        assert_eq!(payload_limit(&limits, &topic), MAX_RICH_TOAST_PAYLOAD);
+        assert_eq!(payload_limit(&limits, &t.toast_command()), MAX_PAYLOAD);
+        assert_eq!(
+            payload_limit(&limits, "teamshalink/other/toast/rich"),
+            MAX_PAYLOAD
+        );
+        match parse(&t, &topic, br#"{"id":"a1","message":"hi"}"#) {
+            Ok(Inbound::RichToast(r)) => assert_eq!(r.id, "a1"),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(
+            parse(&t, &topic, br#"{"id":"a1","message":"hi","exec":"x"}"#),
+            Ok(Inbound::RichToastRefused { id: "a1".into() })
+        );
+        assert_eq!(parse(&t, &topic, b"hi"), Err(Reject::BadPayload));
+        assert_eq!(
+            parse_message(&t, &topic, br#"{"id":"a1","message":"hi"}"#, true),
+            Err(Reject::Retained)
+        );
+        // A big payload is fine on the rich topic, not on the plain one.
+        let big = format!(r#"{{"id":"a1","message":"{}"}}"#, "x".repeat(10_000));
+        assert!(matches!(
+            parse(&t, &topic, big.as_bytes()),
+            Ok(Inbound::RichToast(_))
+        ));
+        assert_eq!(
+            parse(&t, &t.toast_command(), big.as_bytes()),
+            Err(Reject::TooLarge)
+        );
+        let huge = vec![b'a'; MAX_RICH_TOAST_PAYLOAD + 1];
+        assert_eq!(parse(&t, &topic, &huge), Err(Reject::TooLarge));
+        // The text is cleaned like a plain toast's.
+        match parse(&t, &topic, br#"{"id":"a","message":"x\u202Ey"}"#) {
+            Ok(Inbound::RichToast(r)) => assert_eq!(r.content.message, "xy"),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -256,12 +256,14 @@ not count: the app only compares after its own message has come back.
 
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
-app lists what it supports in `features` of its `info` message (here: `stats_hourly`).
+app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`).
 
 | Topic | Direction | What it holds |
 |---|---|---|
 | `stats/hourly` | app → Home Assistant, retained | Meeting minutes and meetings per UTC hour of the last 14 days (see [Meeting statistics](#8-meeting-statistics)) |
 | `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: send the hours from this whole UTC hour on again |
+| `toast/rich` | Home Assistant → app | A notification with a picture and up to three buttons (see [A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)) |
+| `toast/result` | app → Home Assistant | The outcome: which button, or why it ended |
 
 The app checks every incoming message strictly: a fixed layout, a size limit and a rate
 limit, and stored (retained) requests are ignored. Anything else is ignored and noted in the
@@ -417,6 +419,44 @@ To protect against floods, the app shows at most about one notification every 2 
 Commands that the broker keeps as "retained" messages are ignored: a command only counts
 when it is sent live.
 
+### A notification with a picture and buttons
+
+The [companion integration](#for-the-companion-integration) does this for you, with a camera
+snapshot and the chosen button as the answer of its action. Without it, publish JSON to
+`toast/rich` and listen on `toast/result`:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: teamshalink/laptop_1234/toast/rich
+  payload: >-
+    {"id": "door-1", "title": "Front door", "message": "Someone is at the door.",
+     "buttons": [{"id": "open", "title": "Open door"}, {"id": "ignore", "title": "Ignore"}],
+     "timeout": 30}
+```
+
+The answer on `teamshalink/laptop_1234/toast/result` is, for example,
+`{"id": "door-1", "button": "open", "reason": "clicked"}`. `reason` is `clicked` (a button,
+or the notification itself with `button` null), `dismissed` (closed), `timeout` (no answer
+in time; the notification then disappears), `suppressed` (not shown: notifications are off
+for the app, too many at once, or Windows refused it) or `invalid` (the request was refused,
+for example a picture that is not a PNG or JPEG).
+
+- `id`: 1 to 64 letters, digits, `_` or `-`. Only used to match the answer.
+- `message` is required; `title` is optional. Both are shown as plain text.
+- `image` (optional): a PNG or JPEG as base64, at most 384 KiB (the whole message at most
+  512 KiB) and at most 4096 × 4096 pixels. The app never fetches a URL. It reads the picture
+  itself, makes it at most 768 pixels wide or high, and shows a fresh copy, so nothing else
+  of the original file reaches Windows.
+- `buttons` (optional): at most 3, each with an `id` (1 to 32 of `a-z`, `0-9`, `_`) and a
+  `title` (at most 40 characters). A click only sends the button id back: nothing runs on
+  the PC.
+- `timeout` (optional): 5 to 300 seconds, default 30.
+
+Rich notifications share the limit of ordinary ones, and at most 5 can wait for an answer
+at the same time. The answer is not kept on the broker: when the app is not connected at
+that moment, it is lost and the sender only sees its own time-out.
+
 ## 10. The window and the tray icon
 
 The tray icon shows the state at a glance:
@@ -478,7 +518,7 @@ solved, the app reconnects only every few minutes. There are two usual causes:
   Settings.
 - **An oversized retained message** sits on one of the app's topics (its command topics
   under `teamshalink/<device id>/` or `homeassistant/status`). The app refuses packets
-  over 256 KiB and has to disconnect, and the broker sends the same message again after
+  over 1 MiB and has to disconnect, and the broker sends the same message again after
   every reconnect. Delete the retained message, for example in Home Assistant with
   **mqtt.publish** to that topic with an empty payload and *retain* switched on, or with a
   tool such as MQTT Explorer.

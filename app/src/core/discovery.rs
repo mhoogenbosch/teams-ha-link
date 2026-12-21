@@ -85,6 +85,16 @@ impl Topics {
         vec![self.stats_hourly()]
     }
 
+    /// Rich toast with image and buttons (#59).
+    pub fn toast_rich(&self) -> String {
+        format!("{}/toast/rich", self.base())
+    }
+
+    /// The outcome of a rich toast (#59), not retained.
+    pub fn toast_result(&self) -> String {
+        format!("{}/toast/result", self.base())
+    }
+
     /// HA's birth/LWT topic.
     pub fn ha_status(&self) -> String {
         format!("{}/status", self.discovery_prefix)
@@ -110,6 +120,7 @@ impl Topics {
             // Our own retained info: another PC with the same device id shows up here (#19).
             self.info(),
             self.stats_request(),
+            self.toast_rich(),
         ]
     }
 }
@@ -318,7 +329,8 @@ pub const INFO_PROTOCOL: u32 = 1;
 /// Protocol 2 capabilities (#59), listed in `features` after the entity keys. The companion
 /// switches a feature on only when its capability is listed.
 /// * `stats_hourly`: `stats/hourly` and `stats/request` (see [`super::backfill`]).
-pub const CAPABILITIES: &[&str] = &["stats_hourly"];
+/// * `toast_rich`: `toast/rich` and `toast/result` (see [`super::richtoast`]).
+pub const CAPABILITIES: &[&str] = &["stats_hourly", "toast_rich"];
 
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
@@ -469,6 +481,7 @@ mod tests {
         assert_eq!(features.len(), ENTITIES.len() + CAPABILITIES.len());
         assert!(features.contains(&"in_meeting"));
         assert!(features.contains(&"stats_hourly"));
+        assert!(features.contains(&"toast_rich"));
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
     }
@@ -517,10 +530,18 @@ mod tests {
         assert_eq!(t.ha_status(), "homeassistant/status");
         assert_eq!(t.stats_hourly(), "teamshalink/my_pc/stats/hourly");
         assert_eq!(t.stats_request(), "teamshalink/my_pc/stats/request");
-        assert_eq!(t.subscriptions().len(), 5);
+        assert_eq!(t.toast_rich(), "teamshalink/my_pc/toast/rich");
+        assert_eq!(t.toast_result(), "teamshalink/my_pc/toast/result");
+        assert_eq!(t.subscriptions().len(), 6);
         // Everything the app subscribes to or publishes stays in its own namespace (the
         // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
-        for topic in t.subscriptions().iter().chain(t.extra_retained().iter()) {
+        let published = [t.toast_result()];
+        for topic in t
+            .subscriptions()
+            .iter()
+            .chain(t.extra_retained().iter())
+            .chain(published.iter())
+        {
             assert!(
                 topic.starts_with("teamshalink/my_pc/") || *topic == t.ha_status(),
                 "{topic}"

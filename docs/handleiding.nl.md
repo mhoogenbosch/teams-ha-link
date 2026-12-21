@@ -267,12 +267,14 @@ teruggekomen.
 
 De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
-In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`).
+In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`).
 
 | Topic | Richting | Inhoud |
 |---|---|---|
 | `stats/hourly` | app → Home Assistant, retained | Vergaderminuten en vergaderingen per UTC-uur van de laatste 14 dagen (zie [Vergaderstatistieken](#8-vergaderstatistieken)) |
 | `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: stuur de uren vanaf dit hele UTC-uur opnieuw |
+| `toast/rich` | Home Assistant → app | Een melding met een afbeelding en hooguit drie knoppen (zie [Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)) |
+| `toast/result` | app → Home Assistant | De afloop: welke knop, of waarom hij eindigde |
 
 De app controleert elk binnenkomend bericht streng: een vaste opbouw, een maximale grootte en
 een maximaal aantal per tijdseenheid, en opgeslagen (retained) verzoeken negeert hij. Al het
@@ -432,6 +434,44 @@ Tegen een stortvloed aan berichten toont de app hooguit ongeveer één melding p
 seconde uit. Opdrachten die de broker als "retained" bericht bewaart, negeert de app: een
 opdracht telt alleen als hij op dat moment wordt verstuurd.
 
+### Een melding met een afbeelding en knoppen
+
+De [companion-integratie](#voor-de-companion-integratie) doet dit voor je, met een
+camerabeeld en de gekozen knop als antwoord van de actie. Zonder companion stuur je JSON naar
+`toast/rich` en luister je op `toast/result`:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: teamshalink/laptop_1234/toast/rich
+  payload: >-
+    {"id": "deur-1", "title": "Voordeur", "message": "Er staat iemand voor de deur.",
+     "buttons": [{"id": "open", "title": "Deur open"}, {"id": "negeer", "title": "Negeren"}],
+     "timeout": 30}
+```
+
+Het antwoord op `teamshalink/laptop_1234/toast/result` is bijvoorbeeld
+`{"id": "deur-1", "button": "open", "reason": "clicked"}`. `reason` is `clicked` (een knop, of
+de melding zelf met `button` null), `dismissed` (weggeklikt), `timeout` (niet op tijd
+beantwoord; de melding verdwijnt dan), `suppressed` (niet getoond: meldingen staan uit voor de
+app, te veel tegelijk, of Windows weigerde) of `invalid` (het verzoek is geweigerd,
+bijvoorbeeld een afbeelding die geen PNG of JPEG is).
+
+- `id`: 1 tot 64 letters, cijfers, `_` of `-`. Alleen om het antwoord te koppelen.
+- `message` is verplicht, `title` mag. Beide verschijnen als platte tekst.
+- `image` (optioneel): een PNG of JPEG als base64, hooguit 384 KiB (het hele bericht hooguit
+  512 KiB) en hooguit 4096 × 4096 pixels. De app haalt nooit een URL op. Hij leest de
+  afbeelding zelf, maakt hem hooguit 768 pixels breed of hoog en toont een nieuwe kopie,
+  zodat er verder niets van het oorspronkelijke bestand bij Windows komt.
+- `buttons` (optioneel): hooguit 3, elk met een `id` (1 tot 32 tekens uit `a-z`, `0-9`, `_`)
+  en een `title` (hooguit 40 tekens). Een klik stuurt alleen de id van de knop terug: er
+  start niets op de pc.
+- `timeout` (optioneel): 5 tot 300 seconden, standaard 30.
+
+Rijke meldingen delen de limiet van gewone meldingen, en er kunnen er hooguit 5 tegelijk op
+een antwoord wachten. Het antwoord blijft niet op de broker staan: is de app op dat moment
+niet verbonden, dan gaat het verloren en ziet de afzender alleen zijn eigen time-out.
+
 ## 10. Het venster en het pictogram
 
 Aan het pictogram zie je in één oogopslag hoe het ervoor staat:
@@ -493,7 +533,7 @@ van deze twee dingen:
   elke pc bij Instellingen een eigen **Apparaat-id**.
 - **Er staat een te groot retained bericht** op een van de topics van de app (de
   opdracht-topics onder `teamshalink/<apparaat-id>/` of `homeassistant/status`). De app
-  weigert pakketten groter dan 256 KiB en moet dan de verbinding verbreken, en de broker
+  weigert pakketten groter dan 1 MiB en moet dan de verbinding verbreken, en de broker
   stuurt hetzelfde bericht na elke nieuwe verbinding opnieuw. Verwijder dat bericht,
   bijvoorbeeld in Home Assistant met **mqtt.publish** naar dat topic met een lege payload en
   *retain* aan, of met een programma als MQTT Explorer.

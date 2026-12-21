@@ -4,12 +4,14 @@
 //! by a policy), the signal becomes `unknown` and the feature is listed as limited in the UI;
 //! the app never asks for elevation.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::ToastContent;
 use tokio::sync::mpsc::UnboundedSender;
+use windows::UI::Notifications::ToastNotification;
 use zeroize::Zeroizing;
 
 use super::audio::Audio;
@@ -23,6 +25,10 @@ pub struct WinPlatform {
     teams_pids: HashSet<u32>,
     ui_muted: Option<bool>,
     limits: BTreeMap<u8, (Feature, LimitReason)>,
+    /// For the outcome of rich toasts (#59).
+    tx: UnboundedSender<PlatformEvent>,
+    /// Shown rich toasts, until the engine is done with them.
+    rich: HashMap<u64, ToastNotification>,
 }
 
 fn slot(f: Feature) -> u8 {
@@ -37,6 +43,8 @@ impl WinPlatform {
             teams_pids: HashSet::new(),
             ui_muted: None,
             limits: BTreeMap::new(),
+            tx: tx.clone(),
+            rich: HashMap::new(),
         };
         match Audio::new(tx) {
             Ok(a) => p.audio = Some(a),
@@ -205,6 +213,30 @@ impl Platform for WinPlatform {
             Err(e) => self.limit(Feature::Toasts, e),
         }
         r
+    }
+
+    fn show_rich_toast(
+        &mut self,
+        serial: u64,
+        xml: &str,
+        timeout: Duration,
+    ) -> Result<(), PlatformError> {
+        match toast::show_rich(serial, xml, timeout, &self.tx) {
+            Ok(t) => {
+                self.ok(Feature::Toasts);
+                self.rich.insert(serial, t);
+                Ok(())
+            }
+            Err(e) => {
+                self.limit(Feature::Toasts, &e);
+                Err(e)
+            }
+        }
+    }
+
+    fn hide_rich_toast(&mut self, serial: u64) {
+        let t = self.rich.remove(&serial);
+        toast::hide_rich(serial, t.as_ref());
     }
 
     fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError> {

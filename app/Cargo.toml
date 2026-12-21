@@ -26,6 +26,11 @@ jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde
 # The window's theme and Status view live in the library (`ui`) so they are laid out and
 # rendered headlessly in tests on every platform. Same version eframe uses; no new crates.
 egui = { version = "=0.38.1", default-features = false, features = ["default_fonts"] }
+# Rich toasts (#59): the received PNG/JPEG is decoded in Rust and written again as a fresh
+# PNG, so Windows' own decoders never see the received bytes. Both are already in the tree
+# (via arboard's `image` and `tiff`); zune-jpeg runs with `set_use_unsafe(false)`.
+png = "=0.18.1"
+zune-jpeg = { version = "=0.5.15", default-features = false, features = ["std"] }
 # SHA-256 of the broker certificate for trust on first use (#15). Already in the tree via rustls.
 ring = { version = "=0.17.14", default-features = false }
 rumqttc = { version = "=0.25.1", default-features = false, features = ["use-rustls-no-provider", "websocket"] }
@@ -84,8 +89,6 @@ windows-core = "=0.62.2"
 # pulled in by rumqttc, so no new crates enter the lock file.
 tokio = { version = "=1.54.2", default-features = false, features = ["io-util", "net"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
-# Test-only: writes the optional headless PNG renders of the window (already in the tree).
-png = "=0.18.1"
 
 [build-dependencies]
 embed-resource = "=3.0.12"
