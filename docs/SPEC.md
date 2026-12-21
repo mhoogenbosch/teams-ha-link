@@ -136,7 +136,7 @@ Rules for all signals:
     "minutes", "meetings"}], "reset_at"?}` for the last 14 days of finished UTC hours
     (`core/backfill.rs`; one message, at most 32 KiB, no chunks), and inbound
     `stats/request` `{"since": "<whole UTC hour>"}` (at most 256 bytes).
-  - `toast_rich` (the rich toast of the companion wishlist, §10): inbound `toast/rich` `{"id", "title"?, "message", "image"?
+  - `toast_rich` (wish list §10.1, done): inbound `toast/rich` `{"id", "title"?, "message", "image"?
     (base64 PNG/JPEG), "buttons"? (≤ 3 × {"id", "title"}), "timeout"? (5–300 s)}`, at most
     512 KiB (the only topic above 2 KiB; the client's packet limit is 1 MiB). The image is
     decoded in Rust (`png`, `zune-jpeg` without `unsafe` SIMD), capped at 4096 × 4096 and
@@ -145,11 +145,12 @@ Rules for all signals:
     `thl;button;<n>` arguments. Outbound `toast/result` (not retained) `{"id", "button",
     "reason"}` with `clicked`, `dismissed`, `timeout`, `suppressed`, `duplicate` (the `id`
     is still waiting) or `invalid` (`core/richtoast.rs`, `core/toastimage.rs`). Answers
-    without a shown toast are rate limited (5, then one per 2 s); the image is checked on a
-    blocking thread; waiting toasts are answered `suppressed` at shutdown. With buttons the
-    toast uses `scenario="reminder"` (stays until clicked or timed out), otherwise
-    `duration="long"`: without a COM activator a click from the notification centre may not
-    reach the app.
+    without a shown toast are rate limited (5, then one per 2 s); a repeated waiting `id` is
+    `duplicate` before the rate limit is checked. Images are checked one at a time, in order,
+    on one image thread; waiting toasts are answered `suppressed` at shutdown. Every rich
+    toast uses `duration="long"`, never `scenario="reminder"` (that breaks through Do not
+    disturb while presenting or sharing); without a COM activator a click from the
+    notification centre may not reach the app, so the answer is then more often `timeout`.
 - Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
   logged and ignored.
 
@@ -275,7 +276,8 @@ previous tag. Empty sections are omitted. Each release starts with "In short / I
 Kept here so the design leaves room for it. Each item becomes a GitHub issue once the repo
 exists.
 
-1. **Rich toasts with image and action buttons.** Use case: the doorbell rings, the toast
+1. **Done (#59, PR #71): rich toasts with image and action buttons**, see §4
+   (`toast/rich`); no longer part of this wish list. Use case: the doorbell rings, the toast
    shows the camera snapshot with "Open door" / "Ignore" buttons, and the chosen button
    goes back to HA as an event, so HASS.Agent is no longer needed for this.
    Security design points to settle first:

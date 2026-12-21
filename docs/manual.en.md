@@ -461,10 +461,12 @@ not kept on the broker: when the app is not connected at that moment, it is lost
 sender only sees its own time-out. When the app quits, waiting notifications are removed and
 answered with `suppressed`.
 
-A notification with buttons stays on screen until you click or its time is up (Windows
-"reminder" style); one without buttons stays the long Windows time. Once it has gone to the
-notification centre, a click there may not reach the app, so the answer can then be
-`timeout`.
+Every rich notification stays the long Windows time (about 25 seconds) as a banner, also one
+with buttons. The app deliberately does not use the Windows "reminder" style: that one breaks
+through Do not disturb, also while you present or share your screen. With Do not disturb on,
+the notification goes straight to the notification centre without a banner. Once it is in
+the notification centre, a click there may not reach the app, so the answer is then more
+often `timeout`.
 
 **Mind your privacy.** A picture appears on the screen as it is: also while you share your
 screen in a meeting, and depending on your Windows settings on the lock screen. Send camera

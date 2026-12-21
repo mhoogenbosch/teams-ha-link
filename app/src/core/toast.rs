@@ -80,16 +80,12 @@ pub fn build_rich_toast_xml(
     buttons: &[super::richtoast::Button],
 ) -> String {
     use super::richtoast::{BODY_ARGUMENT, button_argument};
-    // With buttons the banner stays on screen until a click or the timeout ("reminder"):
-    // a click on a toast that already went to the notification centre may not reach the
-    // app, which has no COM activator (#71 review). Without buttons: the long duration.
-    let stay = if buttons.is_empty() {
-        r#"duration="long""#
-    } else {
-        r#"scenario="reminder""#
-    };
+    // Always the long duration, never `scenario="reminder"`: a reminder breaks through
+    // Do not disturb, also while presenting or sharing the screen (#71 re-review). The
+    // price: a click from the notification centre may not reach the app (no COM
+    // activator), so the answer can then be `timeout`.
     let mut xml = format!(
-        r#"<toast launch="{}" activationType="foreground" {stay}><visual><binding template="ToastGeneric">"#,
+        r#"<toast launch="{}" activationType="foreground" duration="long"><visual><binding template="ToastGeneric">"#,
         xml_escape(BODY_ARGUMENT)
     );
     let title = content
@@ -185,7 +181,9 @@ mod tests {
         assert!(xml.contains(r#"launch="thl;body""#));
         // The button ids from MQTT are not in the XML at all.
         assert!(!xml.contains("open\""));
-        assert!(xml.contains(r#"scenario="reminder""#));
+        // Also with buttons the long duration, never a reminder that breaks through
+        // Do not disturb.
+        assert!(xml.contains(r#"duration="long""#) && !xml.contains("scenario"));
         // Without image and buttons: no image, no actions, and the long duration.
         let plain = build_rich_toast_xml(&evil, None, &[]);
         assert!(!plain.contains("<image") && !plain.contains("<actions"));
