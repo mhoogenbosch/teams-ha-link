@@ -260,7 +260,7 @@ not count: the app only compares after its own message has come back.
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`).
+`managed_settings`, `ha_discovery_setting`, `meeting`).
 
 | Topic | Direction | What it holds |
 |---|---|---|
@@ -271,6 +271,7 @@ app lists what it supports in `features` of its `info` message (here: `stats_hou
 | `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
 | `settings/set` | Home Assistant → app | A change of those settings |
 | `settings/result` | app → Home Assistant | Whether the change was applied, and if not, why |
+| `meeting` | app → Home Assistant, retained | In a meeting: `{"since": "2030-01-07T09:02:13Z", "camera": true, "muted": false}` (start in UTC; `camera` and `muted` are `null` while Teams does not show them). Empty outside a meeting and after the app quits. No title, no participants |
 
 The app checks every incoming message strictly: a fixed layout, a size limit and a rate
 limit, and stored (retained) requests are ignored. Anything else is ignored and noted in the

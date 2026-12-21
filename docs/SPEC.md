@@ -177,6 +177,11 @@ Rules for all signals:
     own state and reports back for storing in `settings.toml`. The user can refuse all
     changes (`remote_settings`, default on). With `ha_discovery` off the app clears its own
     discovery configs at every connect and publishes none.
+  - `meeting`: retained `meeting` `{"since", "camera", "muted"}` while `in_meeting` is on
+    (`since` = now minus the monotonic meeting clock, whole seconds, fixed per meeting;
+    `camera`/`muted` from `video_on`/`teams_mic_muted`, `null` when unknown), an empty
+    retained payload otherwise and on a normal quit; republished on every connect
+    (`core/meeting.rs`).
 - Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
   logged and ignored.
 

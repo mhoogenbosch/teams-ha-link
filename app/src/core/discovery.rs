@@ -82,12 +82,17 @@ impl Topics {
     /// Retained topics outside the entities that the app publishes (protocol 2, #59). They
     /// are cleared together with the entities' topics.
     pub fn extra_retained(&self) -> Vec<String> {
-        vec![self.stats_hourly(), self.settings_state()]
+        vec![self.stats_hourly(), self.settings_state(), self.meeting()]
     }
 
     /// Rich toast with image and buttons (#59).
     pub fn toast_rich(&self) -> String {
         format!("{}/toast/rich", self.base())
+    }
+
+    /// The meeting you are in (#59 part 4), retained; empty outside a meeting.
+    pub fn meeting(&self) -> String {
+        format!("{}/meeting", self.base())
     }
 
     /// The managed settings (#59 part 3), retained.
@@ -349,11 +354,13 @@ pub const INFO_PROTOCOL: u32 = 1;
 /// * `managed_settings`: `settings/state`, `settings/set` and `settings/result` (see
 ///   [`super::managed`]).
 /// * `ha_discovery_setting`: the managed setting `ha_discovery` exists (#70).
+/// * `meeting`: retained `meeting` (see [`super::meeting`]).
 pub const CAPABILITIES: &[&str] = &[
     "stats_hourly",
     "toast_rich",
     "managed_settings",
     "ha_discovery_setting",
+    "meeting",
 ];
 
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
@@ -523,6 +530,7 @@ mod tests {
         assert!(features.contains(&"toast_rich"));
         assert!(features.contains(&"managed_settings"));
         assert!(features.contains(&"ha_discovery_setting"));
+        assert!(features.contains(&"meeting"));
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
     }
@@ -574,6 +582,7 @@ mod tests {
         assert_eq!(t.toast_rich(), "teamshalink/my_pc/toast/rich");
         assert_eq!(t.toast_result(), "teamshalink/my_pc/toast/result");
         assert_eq!(t.settings_state(), "teamshalink/my_pc/settings/state");
+        assert_eq!(t.meeting(), "teamshalink/my_pc/meeting");
         assert_eq!(t.settings_set(), "teamshalink/my_pc/settings/set");
         assert_eq!(t.settings_result(), "teamshalink/my_pc/settings/result");
         assert_eq!(t.subscriptions().len(), 7);

@@ -17,6 +17,7 @@ pub mod loghealth;
 pub mod logparse;
 pub mod logtail;
 pub mod managed;
+pub mod meeting;
 pub mod mqtt;
 pub mod netgate;
 pub mod presence;
