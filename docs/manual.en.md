@@ -54,7 +54,7 @@ What that means in practice:
 | Function | How it works without admin rights |
 |---|---|
 | Reading the Teams state | Reads Teams' log files in your own user folder, read-only |
-| Microphone/camera in use | Reads your own privacy settings in `HKCU` (the same place the Windows privacy icon uses) |
+| Microphone/camera in use | Asks Windows which apps record audio (the normal audio interface) and which apps use a camera (the Media Foundation camera activity report). Only when that does not work, it reads your own privacy settings in `HKCU` |
 | Muting the Windows microphone | The normal Windows volume control for your own audio device, just like the volume slider |
 | Teams mute button | Windows UI Automation (the accessibility interface screen readers use) on your own Teams window |
 | Notifications | Normal Windows notifications, through a shortcut in your own Start menu |
@@ -231,9 +231,9 @@ All entities belong to the device "Teams HA Link (PC name)". The entity IDs star
 | Presence | sensor | Your Teams status: `available`, `busy`, `do_not_disturb`, `away`, `be_right_back`, `in_a_meeting`, `in_a_call`, `presenting`, `offline` (or unknown) |
 | In meeting | binary sensor | You are in a Teams meeting or call |
 | Teams microphone muted | binary sensor | Muted inside the Teams meeting; unknown outside a meeting |
-| Video on | binary sensor | Your camera is on in the meeting |
-| Microphone in use | binary sensor | Any app uses the microphone |
-| Camera in use | binary sensor | Any app uses the camera |
+| Video on | binary sensor | Your camera is on in the meeting: Teams itself uses the camera. Unknown when the app cannot tell (see below) |
+| Microphone in use | binary sensor | Any app records from a microphone |
+| Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
@@ -572,6 +572,12 @@ the Start menu must exist; the app creates it again at every start.
 **Something is shown under "Limited functions".**
 Windows refused one of the functions, often because of a company policy. The rest keeps
 working. The app never asks for administrator rights to fix this.
+
+**"Microphone and camera use" is limited, and Camera in use or Video on is unknown.**
+The app asks Windows which apps use a microphone or camera. If Windows cannot answer, it
+falls back to the privacy settings in the registry. Recent Windows builds (seen on build
+26300) no longer keep usage times there. The app then shows these sensors as unknown
+instead of "not in use", so an automation never acts on a wrong "off".
 
 **"The broker closes the connection right after connecting".**
 The connection drops again within seconds every time the app connects. Until this is

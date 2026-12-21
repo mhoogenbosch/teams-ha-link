@@ -57,6 +57,8 @@ windows = { version = "=0.62.2", features = [
   "Win32_Globalization",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
+  # Sensor activity monitor: which process uses the camera (#75).
+  "Win32_Media_MediaFoundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
   "Win32_Networking_WinSock",

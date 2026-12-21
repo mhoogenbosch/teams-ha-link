@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use teams_ha_link::core::capture::ConsentReading;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
@@ -15,12 +16,15 @@ use windows::UI::Notifications::ToastNotification;
 use zeroize::Zeroizing;
 
 use super::audio::Audio;
+use super::camera::CameraMonitor;
 use super::uia::UiaProbe;
 use super::{consent, dpapi, network, process, toast};
 use teams_ha_link::core::probe::ProbeStatus;
 
 pub struct WinPlatform {
     audio: Option<Audio>,
+    /// Camera use from the sensor activity monitor; `None` = fall back to the registry.
+    camera: Option<CameraMonitor>,
     uia: Option<UiaProbe>,
     teams_pids: HashSet<u32>,
     ui_muted: Option<bool>,
@@ -39,6 +43,7 @@ impl WinPlatform {
     pub fn new(tx: UnboundedSender<PlatformEvent>) -> Self {
         let mut p = Self {
             audio: None,
+            camera: None,
             uia: None,
             teams_pids: HashSet::new(),
             ui_muted: None,
@@ -49,6 +54,12 @@ impl WinPlatform {
         match Audio::new(tx) {
             Ok(a) => p.audio = Some(a),
             Err(e) => p.limit(Feature::AudioSessions, &e),
+        }
+        match CameraMonitor::start() {
+            Ok(c) => p.camera = Some(c),
+            Err(e) => {
+                tracing::warn!(error = %e, "camera activity monitor not available; using the privacy registry");
+            }
         }
         match UiaProbe::start() {
             Ok(u) => p.uia = Some(u),
@@ -70,18 +81,20 @@ impl WinPlatform {
         }
     }
 
-    fn consent(&mut self, cap: &str) -> (Tri, Tri) {
-        match consent::usage(cap) {
-            Ok(u) => {
-                self.ok(Feature::PrivacyRegistry);
-                (Tri::from_bool(u.any), Tri::from_bool(u.teams))
-            }
-            Err(e) if consent::is_not_found(&e) => (Tri::Off, Tri::Off),
-            Err(e) => {
-                self.limit(Feature::PrivacyRegistry, &e);
-                (Tri::Unknown, Tri::Unknown)
-            }
-        }
+}
+
+/// Detail for the log when the registry lists apps without usage times (#75).
+const NO_TIMESTAMPS: &str = "privacy registry has no usage times on this Windows build";
+
+/// Registry fallback for `cap` (`microphone` or `webcam`): (any app, Teams). An error means
+/// the registry cannot tell, so the signals become unknown and the feature is limited.
+fn registry(cap: &str) -> Result<(Tri, Tri), PlatformError> {
+    match consent::usage(cap) {
+        Ok(ConsentReading::Known(u)) => Ok((Tri::from_bool(u.any), Tri::from_bool(u.teams))),
+        Ok(ConsentReading::NoTimestamps) => Err(PlatformError::Other(NO_TIMESTAMPS.into())),
+        // The device was never used.
+        Err(e) if consent::is_not_found(&e) => Ok((Tri::Off, Tri::Off)),
+        Err(e) => Err(e),
     }
 }
 
@@ -103,11 +116,31 @@ impl Platform for WinPlatform {
                 false
             }
         };
-        let (mic_any, _) = self.consent("microphone");
-        let (cam_any, cam_teams) = self.consent("webcam");
-        raw.mic_in_use = mic_any;
-        raw.camera_in_use = cam_any;
-        raw.teams_camera_in_use = cam_teams;
+        // Microphone and camera use (#75): documented sources first, the privacy registry
+        // only when they do not work.
+        let mic = match self.audio.as_ref().map(Audio::any_capture_active) {
+            Some(Ok(b)) => Ok(Tri::from_bool(b)),
+            _ => registry("microphone").map(|(any, _)| any),
+        };
+        let cam = match self.camera.as_ref().and_then(|c| c.usage(&self.teams_pids)) {
+            // Without a process list we cannot tell whether a streaming process is Teams.
+            Some(u) if processes_known => Ok((Tri::from_bool(u.any), Tri::from_bool(u.teams))),
+            Some(u) => Ok((Tri::from_bool(u.any), Tri::Unknown)),
+            None => registry("webcam"),
+        };
+        let mut capture_err = None;
+        raw.mic_in_use = mic.unwrap_or_else(|e| {
+            capture_err = Some(e);
+            Tri::Unknown
+        });
+        (raw.camera_in_use, raw.teams_camera_in_use) = cam.unwrap_or_else(|e| {
+            capture_err = Some(e);
+            (Tri::Unknown, Tri::Unknown)
+        });
+        match capture_err {
+            Some(e) => self.limit(Feature::PrivacyRegistry, &e),
+            None => self.ok(Feature::PrivacyRegistry),
+        }
 
         let mut audio_err = None;
         let mut mic_err = None;

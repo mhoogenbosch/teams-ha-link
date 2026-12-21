@@ -271,6 +271,22 @@ mod tests {
     }
 
     #[test]
+    fn camera_unknown_in_meeting_is_video_unknown_not_off() {
+        // #75: when no source can tell whether Teams uses the camera, `video_on` must not
+        // claim the camera is off.
+        let mut d = Deriver::default();
+        let mut log = LogState::default();
+        let mut raw = running();
+        raw.teams_capture_active = Tri::On;
+        raw.camera_in_use = Tri::Unknown;
+        raw.teams_camera_in_use = Tri::Unknown;
+        let out = d.derive(&raw, &mut log, Instant::now());
+        assert_eq!(out.in_meeting, Tri::On);
+        assert_eq!(out.video_on, Tri::Unknown);
+        assert_eq!(out.camera_in_use, Tri::Unknown);
+    }
+
+    #[test]
     fn ui_mute_wins_over_log() {
         let mut d = Deriver::default();
         let mut log = LogState {

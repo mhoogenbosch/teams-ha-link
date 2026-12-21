@@ -5,6 +5,7 @@
 pub mod app;
 pub mod audio;
 pub mod autostart;
+pub mod camera;
 pub mod consent;
 pub mod dpapi;
 pub mod gui;
