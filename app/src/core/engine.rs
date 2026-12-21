@@ -21,6 +21,7 @@ use super::loghealth::{self, LogHealth};
 use super::logparse::LogState;
 use super::logtail::LogTailer;
 use super::managed;
+use super::meeting;
 use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
 use super::netgate;
 use super::presence::Presence;
@@ -685,6 +686,10 @@ pub struct Engine<P: Platform> {
     confirm_cooldown_until: Option<Instant>,
     /// Questions declined or unanswered since the start (#72 re-review).
     confirm_refusals: u32,
+    /// Start of the meeting on the `meeting` topic, fixed once per meeting (#59 part 4).
+    meeting_since: Option<jiff::Timestamp>,
+    /// The last `meeting` payload sent, so it is only published when it changes.
+    meeting_sent: Option<String>,
     /// The UTC hour at which the full hourly statistics were last published (#59).
     hourly_published: Option<i64>,
     /// After a failed hourly publish: not again on the tick before this (#59).
@@ -803,6 +808,8 @@ impl<P: Platform> Engine<P> {
             confirm: None,
             confirm_cooldown_until: None,
             confirm_refusals: 0,
+            meeting_since: None,
+            meeting_sent: None,
             hourly_published: None,
             hourly_retry_at: None,
             hourly_failures: 0,
@@ -1215,6 +1222,12 @@ impl<P: Platform> Engine<P> {
             if let Some(p) = signal_payload(&snap, key) {
                 self.publish_state(key, p);
             }
+        }
+        if changed
+            .iter()
+            .any(|k| matches!(*k, "in_meeting" | "video_on" | "teams_mic_muted"))
+        {
+            self.publish_meeting(false);
         }
         self.shared.update(|u| u.derived = snap);
         self.publish_stats_if_changed(false);
@@ -2636,6 +2649,35 @@ impl<P: Platform> Engine<P> {
         self.update_log_health(Instant::now(), true);
         self.publish_hourly(None);
         self.publish_settings_state();
+        self.publish_meeting(true);
+    }
+
+    /// Publishes the `meeting` topic (#59 part 4) when it changed, or always with `force`
+    /// (after a connect, to replace whatever an earlier run left retained).
+    fn publish_meeting(&mut self, force: bool) {
+        let snap = self.published.snapshot();
+        if snap.in_meeting.is_on() {
+            if self.meeting_since.is_none() {
+                let running = self.stats.running.as_ref().map_or(0, |r| r.ms);
+                self.meeting_since = Some(meeting::since(jiff::Timestamp::now(), running));
+            }
+        } else {
+            self.meeting_since = None;
+        }
+        let payload = meeting::payload(self.meeting_since, snap.video_on, snap.teams_mic_muted);
+        if !force && self.meeting_sent.as_deref() == Some(payload.as_str()) {
+            return;
+        }
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        match conn
+            .client
+            .publish(&conn.topics.meeting(), payload.as_bytes(), true)
+        {
+            Ok(()) => self.meeting_sent = Some(payload),
+            Err(e) => tracing::warn!(error = %e, "meeting publish failed"),
+        }
     }
 }
 
@@ -2706,8 +2748,11 @@ fn offline_publishes(
             .into_iter()
             .map(|topic| (topic, &b""[..]))
             .collect()
-    } else {
+    } else if forget {
         vec![(t.availability(), &b"offline"[..])]
+    } else {
+        // A normal quit also ends the meeting summary: nothing updates it any more (#59).
+        vec![(t.meeting(), &b""[..]), (t.availability(), &b"offline"[..])]
     }
 }
 
@@ -2865,6 +2910,20 @@ mod tests {
         assert_eq!(e.published.snapshot().in_meeting, Tri::On);
         assert!(e.stats.in_meeting());
         assert_eq!(e.shared.snapshot().derived.in_meeting, Tri::On);
+        // #59 part 4: the meeting summary gets its start once, and loses it at the end.
+        let since = e.meeting_since.expect("a meeting start");
+        assert!(since <= jiff::Timestamp::now());
+        e.raw.teams_camera_in_use = Tri::On;
+        e.evaluate(t0 + DEBOUNCE * 2);
+        e.evaluate(t0 + DEBOUNCE * 3);
+        assert_eq!(e.meeting_since, Some(since));
+        e.raw.teams_capture_active = Tri::Off;
+        e.raw.teams_render_active = Tri::Off;
+        e.raw.teams_running = Tri::Off;
+        e.evaluate(t0 + DEBOUNCE * 4);
+        e.evaluate(t0 + DEBOUNCE * 6);
+        assert_ne!(e.published.snapshot().in_meeting, Tri::On);
+        assert_eq!(e.meeting_since, None);
     }
 
     #[test]
@@ -3959,8 +4018,12 @@ mod tests {
         let e = engine();
         let t = e.topics();
         let offline = vec![(t.availability(), &b"offline"[..])];
-        // A normal quit: offline, since a clean disconnect sends no last will.
-        assert_eq!(offline_publishes(&t, "PC", false, false), offline);
+        // A normal quit: offline, since a clean disconnect sends no last will, and the
+        // meeting summary is cleared.
+        assert_eq!(
+            offline_publishes(&t, "PC", false, false),
+            vec![(t.meeting(), &b""[..]), (t.availability(), &b"offline"[..])]
+        );
         // Another PC shares the device id: its device stays, but ours goes offline.
         assert_eq!(offline_publishes(&t, "PC", true, true), offline);
         // Remove app data alone: every retained topic is cleared.
