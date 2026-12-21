@@ -590,12 +590,17 @@ snelkoppeling in het Startmenu moet bestaan; de app maakt hem bij elke start opn
 Windows heeft een functie geweigerd, vaak door een bedrijfsbeleid. De rest werkt door. De
 app vraagt nooit om beheerdersrechten om dit op te lossen.
 
-**"Gebruik van microfoon en camera" is beperkt, en Camera in use of Video on is onbekend.**
+**"Gebruik van microfoon en camera" is beperkt, en Microphone in use, Camera in use of Video on is onbekend.**
 De app vraagt Windows welke apps een microfoon of camera gebruiken. Kan Windows dat niet
 beantwoorden, dan valt de app terug op de privacy-instellingen in het register. Recente
 Windows-builds (gezien op build 26300) houden daar geen gebruikstijden meer bij. De app toont
 deze sensoren dan als onbekend in plaats van "niet in gebruik", zodat een automatisering
 nooit op een verkeerde "uit" reageert.
+Windows N en KN zonder Media Feature Pack kunnen het cameragebruik helemaal niet melden: daar
+gebruikt de app voor de camera het register, of toont hij de functie als beperkt. Installeer
+het Media Feature Pack (een optionele functie in de Windows-instellingen) om dit op te lossen.
+De eerste paar seconden na het starten van de app is de camera onbekend, tot Windows zijn
+eerste melding stuurt.
 
 **"De broker verbreekt de verbinding steeds direct na het verbinden".**
 Elke keer dat de app verbinding maakt, valt die binnen een paar seconden weer weg. Tot dat

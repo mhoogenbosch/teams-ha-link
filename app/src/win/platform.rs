@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
-use teams_ha_link::core::capture::ConsentReading;
+use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
@@ -82,21 +82,6 @@ impl WinPlatform {
     }
 }
 
-/// Detail for the log when the registry lists apps without usage times (#75).
-const NO_TIMESTAMPS: &str = "privacy registry has no usage times on this Windows build";
-
-/// Registry fallback for `cap` (`microphone` or `webcam`): (any app, Teams). An error means
-/// the registry cannot tell, so the signals become unknown and the feature is limited.
-fn registry(cap: &str) -> Result<(Tri, Tri), PlatformError> {
-    match consent::usage(cap) {
-        Ok(ConsentReading::Known(u)) => Ok((Tri::from_bool(u.any), Tri::from_bool(u.teams))),
-        Ok(ConsentReading::NoTimestamps) => Err(PlatformError::Other(NO_TIMESTAMPS.into())),
-        // The device was never used.
-        Err(e) if consent::is_not_found(&e) => Ok((Tri::Off, Tri::Off)),
-        Err(e) => Err(e),
-    }
-}
-
 impl Platform for WinPlatform {
     fn sample(&mut self, full: bool) -> RawInputs {
         let mut raw = RawInputs::default();
@@ -115,28 +100,34 @@ impl Platform for WinPlatform {
                 false
             }
         };
+        // One pass over the capture sessions: Teams' own (meeting detection) and any app's
+        // (microphone in use, #75).
+        let capture = self.audio.as_ref().map(|a| a.capture(&self.teams_pids));
+
         // Microphone and camera use (#75): documented sources first, the privacy registry
-        // only when they do not work.
-        let mic = match self.audio.as_ref().map(Audio::any_capture_active) {
-            Some(Ok(b)) => Ok(Tri::from_bool(b)),
-            _ => registry("microphone").map(|(any, _)| any),
-        };
-        let cam = match self.camera.as_ref().and_then(|c| c.usage(&self.teams_pids)) {
-            // Without a process list we cannot tell whether a streaming process is Teams.
-            Some(u) if processes_known => Ok((Tri::from_bool(u.any), Tri::from_bool(u.teams))),
-            Some(u) => Ok((Tri::from_bool(u.any), Tri::Unknown)),
-            None => registry("webcam"),
-        };
-        let mut capture_err = None;
+        // only when they do not work. Errors are kept per source (#76 review N4).
+        let mic = capture::mic_signal(
+            capture
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .map(|c| c.any),
+            || consent::usage("microphone"),
+        );
+        let cam = capture::camera_signals(
+            self.camera.as_ref().map(|c| c.usage(&self.teams_pids)),
+            processes_known,
+            || consent::usage("webcam"),
+        );
+        let (mut mic_use_err, mut cam_err) = (None, None);
         raw.mic_in_use = mic.unwrap_or_else(|e| {
-            capture_err = Some(e);
+            mic_use_err = Some(e);
             Tri::Unknown
         });
         (raw.camera_in_use, raw.teams_camera_in_use) = cam.unwrap_or_else(|e| {
-            capture_err = Some(e);
+            cam_err = Some(e);
             (Tri::Unknown, Tri::Unknown)
         });
-        match capture_err {
+        match capture::capture_error(mic_use_err, cam_err) {
             Some(e) => self.limit(Feature::PrivacyRegistry, &e),
             None => self.ok(Feature::PrivacyRegistry),
         }
@@ -154,13 +145,14 @@ impl Platform for WinPlatform {
                 raw.teams_capture_active = Tri::Off;
                 raw.teams_render_active = Tri::Off;
             } else {
-                let (cap, ren) = a.teams_sessions(&self.teams_pids);
-                match (cap, ren) {
-                    (Ok(c), Ok(r)) => {
-                        raw.teams_capture_active = Tri::from_bool(c);
+                match (capture, a.teams_render(&self.teams_pids)) {
+                    (Some(Ok(c)), Ok(r)) => {
+                        raw.teams_capture_active = Tri::from_bool(c.teams);
                         raw.teams_render_active = Tri::from_bool(r);
                     }
-                    (Err(e), _) | (_, Err(e)) => audio_err = Some(e),
+                    (Some(Err(e)), _) | (_, Err(e)) => audio_err = Some(e),
+                    // Not reachable: `capture` is `Some` whenever `audio` is.
+                    (None, Ok(_)) => {}
                 }
             }
             match a.system_mic_muted() {

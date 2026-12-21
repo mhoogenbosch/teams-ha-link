@@ -1,8 +1,9 @@
 //! Process list: is new Teams running, and which process ids belong to it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use teams_ha_link::core::engine::PlatformError;
+use teams_ha_link::core::proctree::{ProcEntry, teams_tree};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -23,6 +24,28 @@ pub struct TeamsProcesses {
 impl TeamsProcesses {
     pub fn running(&self) -> bool {
         !self.main.is_empty()
+    }
+}
+
+/// Creation time of a process (FILETIME ticks), `None` when it cannot be read.
+fn created(pid: u32) -> Option<u64> {
+    use windows::Win32::Foundation::FILETIME;
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    // SAFETY: the handle is checked and closed; the FILETIME outputs are plain locals.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut creation = FILETIME::default();
+        let (mut exit, mut kernel, mut user) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        let res = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        let _ = CloseHandle(handle);
+        res.ok()?;
+        Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
     }
 }
 
@@ -53,26 +76,15 @@ pub fn scan() -> Result<TeamsProcesses, PlatformError> {
         let _ = CloseHandle(snap);
         v
     };
-    let mut out = TeamsProcesses::default();
-    let parent: HashMap<u32, u32> = entries.iter().map(|(p, pp, _)| (*p, *pp)).collect();
-    for (pid, _, name) in &entries {
-        if name.eq_ignore_ascii_case(TEAMS_EXE) {
-            out.main.insert(*pid);
-        }
-    }
-    for (pid, _, _) in &entries {
-        let mut cur = *pid;
-        for _ in 0..6 {
-            if out.main.contains(&cur) {
-                out.tree.insert(*pid);
-                break;
-            }
-            match parent.get(&cur) {
-                Some(p) if *p != cur && *p != 0 => cur = *p,
-                _ => break,
-            }
-        }
-    }
+    let entries: Vec<ProcEntry> = entries
+        .into_iter()
+        .map(|(pid, parent, exe)| ProcEntry { pid, parent, exe })
+        .collect();
+    let t = teams_tree(&entries, TEAMS_EXE, created);
+    let out = TeamsProcesses {
+        main: t.main,
+        tree: t.tree,
+    };
     Ok(out)
 }
 

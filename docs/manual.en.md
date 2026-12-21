@@ -573,11 +573,15 @@ the Start menu must exist; the app creates it again at every start.
 Windows refused one of the functions, often because of a company policy. The rest keeps
 working. The app never asks for administrator rights to fix this.
 
-**"Microphone and camera use" is limited, and Camera in use or Video on is unknown.**
+**"Microphone and camera use" is limited, and Microphone in use, Camera in use or Video on is unknown.**
 The app asks Windows which apps use a microphone or camera. If Windows cannot answer, it
 falls back to the privacy settings in the registry. Recent Windows builds (seen on build
 26300) no longer keep usage times there. The app then shows these sensors as unknown
 instead of "not in use", so an automation never acts on a wrong "off".
+Windows N and KN without the Media Feature Pack cannot report camera use at all: there the
+app uses the registry for the camera, or shows it as limited. Install the Media Feature Pack
+(an optional feature in Windows Settings) to fix this. For a few seconds after the app starts,
+the camera is unknown until Windows sends its first report.
 
 **"The broker closes the connection right after connecting".**
 The connection drops again within seconds every time the app connects. Until this is

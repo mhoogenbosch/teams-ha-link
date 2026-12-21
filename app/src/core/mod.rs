@@ -23,6 +23,7 @@ pub mod mqtt;
 pub mod netgate;
 pub mod presence;
 pub mod probe;
+pub mod proctree;
 pub mod ratelimit;
 pub mod richtoast;
 pub mod runtime;
