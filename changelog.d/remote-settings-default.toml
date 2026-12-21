@@ -1,9 +1,0 @@
-type = "heads-up"
-
-[en]
-summary = "The new option that lets Home Assistant turn MQTT discovery on or off is on by default, also after an update."
-detail = "It changes nothing else, and every change waits for your Allow in a notification on the PC. To refuse all changes, turn off \"Home Assistant may turn MQTT discovery on or off\" under Settings, Home Assistant, or click Don't ask again in the question."
-
-[nl]
-summary = "De nieuwe optie waarmee Home Assistant MQTT-discovery aan of uit kan zetten staat standaard aan, ook na een update."
-detail = "Verder kan hij niets wijzigen, en elke wijziging wacht op jouw Toestaan in een melding op de pc. Wil je alle wijzigingen weigeren, zet dan \"Home Assistant mag MQTT-discovery aan- of uitzetten\" uit bij Instellingen, Home Assistant, of klik in de vraag op Niet meer vragen."

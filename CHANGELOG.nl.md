@@ -4,6 +4,27 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.2.0 — 2026-12-21
+
+**In het kort:** Home Assistant kan nu meldingen met een afbeelding en knoppen sturen en vragen om MQTT-discovery uit te zetten, zodat de integratie Teams HA Link de entiteiten kan overnemen; camera- en microfoonherkenning werkt weer op recente Windows-builds.
+
+### ⚠️ Let op
+
+- De nieuwe optie waarmee Home Assistant MQTT-discovery aan of uit kan zetten staat standaard aan, ook na een update. Verder kan hij niets wijzigen, en elke wijziging wacht op jouw Toestaan in een melding op de pc. Wil je alle wijzigingen weigeren, zet dan "Home Assistant mag MQTT-discovery aan- of uitzetten" uit bij Instellingen, Home Assistant, of klik in de vraag op Niet meer vragen.
+
+### ✨ Nieuw
+
+- Home Assistant kan nu vragen om MQTT-discovery uit of aan te zetten, zodat de integratie Teams HA Link de entiteiten kan overnemen. Elke wijziging wacht op jouw Toestaan in een melding op de pc, en met Niet meer vragen of een optie bij Instellingen weiger je alle wijzigingen. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen zijn zo nooit te lezen of te wijzigen.
+- De app publiceert nu sinds wanneer je in een vergadering zit, en of je camera aan staat en je gedempt bent, voor een toekomstige versie van de integratie Teams HA Link. Dit staat op één retained MQTT-topic zolang je vergadert en wordt daarna en bij een nette afsluiting leeggemaakt. Er staat geen titel en er staan geen deelnemers in.
+- Home Assistant kan nu een melding met een afbeelding en hooguit drie knoppen sturen, en hoort terug op welke knop je klikte. De afbeelding zit in het bericht zelf en de app toont een eigen schone kopie, dus hij haalt nooit een link op. Een klik stuurt alleen de knop terug naar Home Assistant: er start niets op de pc.
+- De app houdt je vergadertijd nu ook per uur bij voor de laatste 14 dagen en stuurt die naar Home Assistant voor de companion-integratie. Daarmee kan de companion-integratie vergaderminuten op het juiste uur in de statistieken van Home Assistant zetten, ook voor dagen waarop de pc niet thuis was. De bestaande sensoren veranderen niet.
+
+### 🐛 Opgelost
+
+- Camera in use, Microphone in use en Video on werken weer op recente Windows-builds zoals 26300, die geen gebruikstijden meer in het privacyregister bijhouden. De app vraagt Windows nu rechtstreeks welke apps een camera gebruiken of geluid opnemen, en gebruikt het register alleen nog als terugval. Kan geen enkele bron het zien, dan staan deze sensoren op onbekend in plaats van een verkeerde "niet in gebruik".
+- Camera in use en Video on blijven niet meer aan staan als je tijdens een gesprek een USB- of dockcamera loskoppelt. De app vergeet een camera nu zodra hij is losgekoppeld of de app die hem gebruikte is gesloten, ook als Windows er geen nieuw bericht meer over stuurt.
+- Meldingen van Home Assistant verschijnen niet meer naast de vraag of je een instellingswijziging toestaat. De vergadersamenvatting houdt ook haar laatste waarde vast als de vergaderstatus even onbekend is, en een update die niet verstuurd kon worden wordt opnieuw geprobeerd.
+
 ## v0.1.4 — 2026-12-20
 
 **In het kort:** De eerste ondertekende release: de exe heeft nu een handtekening van Certum, zodat Windows laat zien wie hem heeft uitgebracht.
