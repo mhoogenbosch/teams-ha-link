@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use teams_ha_link::core::engine::{PlatformError, PlatformEvent};
 use teams_ha_link::core::richtoast::{Outcome, parse_activation};
-use teams_ha_link::core::toast::{ToastContent, build_toast_xml};
+use teams_ha_link::core::toast::{NOTIFICATIONS_OFF, ToastContent, build_toast_xml};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::{DateTime, IReference, PropertyValue, TypedEventHandler};
@@ -63,7 +63,7 @@ pub fn show_rich(
     if let Ok(setting) = notifier.Setting()
         && setting != NotificationSetting::Enabled
     {
-        return Err(PlatformError::Other("notifications are turned off".into()));
+        return Err(PlatformError::Other(NOTIFICATIONS_OFF.into()));
     }
     let doc = XmlDocument::new().map_err(|e| map_err(&e))?;
     doc.LoadXml(&HSTRING::from(xml)).map_err(|e| map_err(&e))?;

@@ -420,15 +420,21 @@ pub(crate) mod tests {
         assert!(sanitize(&flipped).is_err());
         let jpeg = tiny_jpeg();
         assert!(sanitize(&jpeg[..jpeg.len() - 8]).is_err());
-        // Dimensions beyond the caps are refused before decoding the pixels: the header
-        // says 5000 x 1 or 3000 x 3000, the data is tiny.
-        let mut wide = png_of(1, 1, png::ColorType::Rgb);
-        wide[16..20].copy_from_slice(&5000u32.to_be_bytes());
-        assert!(sanitize(&wide).is_err());
-        let mut huge = png_of(1, 1, png::ColorType::Rgb);
-        huge[16..20].copy_from_slice(&3000u32.to_be_bytes());
-        huge[20..24].copy_from_slice(&3000u32.to_be_bytes());
-        assert!(sanitize(&huge).is_err());
+        // Dimensions beyond the caps are refused before the pixels are decoded. Real,
+        // valid PNGs (correct CRCs), small on the wire: a decompression bomb of 3000 x 3000
+        // (9 MP in a few KiB), a strip wider than 4096, and 2100 x 2100, which is within
+        // 4096 per side but above 4 megapixels (#71 review).
+        let bomb = png_of(3000, 3000, png::ColorType::Grayscale);
+        assert!(bomb.len() < MAX_IMAGE_BYTES, "{}", bomb.len());
+        assert_eq!(sanitize(&bomb), Err(ImageError::Dimensions));
+        let wide = png_of(5000, 1, png::ColorType::Grayscale);
+        assert_eq!(sanitize(&wide), Err(ImageError::Dimensions));
+        let square = png_of(2100, 2100, png::ColorType::Grayscale);
+        assert!(square.len() < MAX_IMAGE_BYTES, "{}", square.len());
+        assert_eq!(sanitize(&square), Err(ImageError::Dimensions));
+        // Just within both caps: accepted (and scaled down).
+        let ok = png_of(2048, 2048, png::ColorType::Grayscale);
+        assert_eq!(decode_output(&sanitize(&ok).unwrap()), (768, 768));
         let mut jpeg_big = tiny_jpeg();
         // SOF0 height/width at offsets after SOI (2) + DQT (69) + marker/len/precision.
         let sof = jpeg_big.windows(2).position(|w| w == [0xFF, 0xC0]).unwrap();

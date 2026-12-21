@@ -28,6 +28,12 @@ impl TokenBucket {
         Self::new(5, Duration::from_secs(2))
     }
 
+    /// Answers on `toast/result` that no shown toast backs (`suppressed`, `duplicate`,
+    /// `invalid`): one per 2 s, bursts of up to 5 (#71 review).
+    pub const fn toast_answers() -> Self {
+        Self::new(5, Duration::from_secs(2))
+    }
+
     /// Statistics requests from the companion (#59): one per 10 s, bursts of up to 3.
     pub const fn stats_requests() -> Self {
         Self::new(3, Duration::from_secs(10))

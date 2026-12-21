@@ -436,9 +436,9 @@ opdracht telt alleen als hij op dat moment wordt verstuurd.
 
 ### Een melding met een afbeelding en knoppen
 
-De [companion-integratie](#voor-de-companion-integratie) doet dit voor je, met een
-camerabeeld en de gekozen knop als antwoord van de actie. Zonder companion stuur je JSON naar
-`toast/rich` en luister je op `toast/result`:
+Een latere versie van de [companion-integratie](#voor-de-companion-integratie) (na v0.1.2)
+moet dit voor je gaan doen, met een camerabeeld en de gekozen knop als antwoord van de actie.
+Tot die tijd stuur je JSON naar `toast/rich` en luister je op `toast/result`:
 
 ```yaml
 action: mqtt.publish
@@ -454,13 +454,14 @@ Het antwoord op `teamshalink/laptop_1234/toast/result` is bijvoorbeeld
 `{"id": "deur-1", "button": "open", "reason": "clicked"}`. `reason` is `clicked` (een knop, of
 de melding zelf met `button` null), `dismissed` (weggeklikt), `timeout` (niet op tijd
 beantwoord; de melding verdwijnt dan), `suppressed` (niet getoond: meldingen staan uit voor de
-app, te veel tegelijk, of Windows weigerde) of `invalid` (het verzoek is geweigerd,
-bijvoorbeeld een afbeelding die geen PNG of JPEG is).
+app, te veel tegelijk, of Windows weigerde), `duplicate` (een melding met deze `id` wacht nog en
+antwoordt zelf; negeer dit antwoord) of `invalid` (het verzoek is geweigerd, bijvoorbeeld een
+afbeelding die geen PNG of JPEG is).
 
 - `id`: 1 tot 64 letters, cijfers, `_` of `-`. Alleen om het antwoord te koppelen.
 - `message` is verplicht, `title` mag. Beide verschijnen als platte tekst.
 - `image` (optioneel): een PNG of JPEG als base64, hooguit 384 KiB (het hele bericht hooguit
-  512 KiB) en hooguit 4096 × 4096 pixels. De app haalt nooit een URL op. Hij leest de
+  512 KiB), hooguit 4096 × 4096 pixels en hooguit 4 megapixel. De app haalt nooit een URL op. Hij leest de
   afbeelding zelf, maakt hem hooguit 768 pixels breed of hoog en toont een nieuwe kopie,
   zodat er verder niets van het oorspronkelijke bestand bij Windows komt.
 - `buttons` (optioneel): hooguit 3, elk met een `id` (1 tot 32 tekens uit `a-z`, `0-9`, `_`)
@@ -469,8 +470,21 @@ bijvoorbeeld een afbeelding die geen PNG of JPEG is).
 - `timeout` (optioneel): 5 tot 300 seconden, standaard 30.
 
 Rijke meldingen delen de limiet van gewone meldingen, en er kunnen er hooguit 5 tegelijk op
-een antwoord wachten. Het antwoord blijft niet op de broker staan: is de app op dat moment
-niet verbonden, dan gaat het verloren en ziet de afzender alleen zijn eigen time-out.
+een antwoord wachten. Antwoorden zonder getoonde melding (`suppressed`, `duplicate`,
+`invalid`) zijn ook begrensd: een stroom foute verzoeken krijgt hooguit een paar antwoorden.
+Het antwoord blijft niet op de broker staan: is de app op dat moment niet verbonden, dan gaat
+het verloren en ziet de afzender alleen zijn eigen time-out. Stopt de app, dan verdwijnen
+wachtende meldingen en krijgen ze het antwoord `suppressed`.
+
+Een melding met knoppen blijft op het scherm tot je klikt of de tijd om is (Windows-stijl
+"herinnering"); een melding zonder knoppen blijft de lange Windows-tijd staan. Staat hij
+eenmaal in het meldingencentrum, dan komt een klik daar mogelijk niet bij de app aan; het
+antwoord kan dan `timeout` zijn.
+
+**Let op je privacy.** Een afbeelding verschijnt zoals hij is op het scherm: ook als je in een
+vergadering je scherm deelt, en afhankelijk van je Windows-instellingen op het
+vergrendelscherm. Stuur camerabeelden alleen als niemand anders meekijkt, bijvoorbeeld met
+voorwaarden in de automatisering dat `in_meeting` en `session_locked` van deze pc `off` zijn.
 
 ## 10. Het venster en het pictogram
 

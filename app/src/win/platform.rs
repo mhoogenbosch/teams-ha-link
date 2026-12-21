@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::signals::{RawInputs, Tri};
-use teams_ha_link::core::toast::ToastContent;
+use teams_ha_link::core::toast::{self as toast_text, ToastContent};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::UI::Notifications::ToastNotification;
 use zeroize::Zeroizing;
@@ -228,7 +228,12 @@ impl Platform for WinPlatform {
                 Ok(())
             }
             Err(e) => {
-                self.limit(Feature::Toasts, &e);
+                // Only "notifications off" says something about toasts in general; another
+                // failure (a damaged picture, a busy notification platform) concerns this
+                // one toast (#71 review).
+                if matches!(&e, PlatformError::Other(s) if s == toast_text::NOTIFICATIONS_OFF) {
+                    self.limit(Feature::Toasts, &e);
+                }
                 Err(e)
             }
         }
