@@ -80,7 +80,6 @@ impl WinPlatform {
             tracing::info!(feature = f.name(), "feature available again");
         }
     }
-
 }
 
 /// Detail for the log when the registry lists apps without usage times (#75).

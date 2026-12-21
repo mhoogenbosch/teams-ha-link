@@ -7,7 +7,7 @@
 //!   and whether they stream.
 //! - Microphone: Core Audio capture sessions (`IAudioSessionManager2`); a session in state
 //!   `AudioSessionStateActive` has a running stream.
-//! - Fallback for both: the privacy "ConsentStore" in the registry (`LastUsedTimeStart` /
+//! - Fallback for both: the privacy `ConsentStore` in the registry (`LastUsedTimeStart` /
 //!   `LastUsedTimeStop`). Recent Windows builds (seen on 26300) no longer write those values;
 //!   then the registry says nothing and the state is unknown, never "not in use".
 
@@ -49,7 +49,11 @@ pub enum ConsentReading {
 /// Evaluates the app subkeys of one capability. An app uses the device while its start time
 /// is set and its stop time is 0.
 pub fn evaluate_consent(entries: &[ConsentEntry], teams_package: &str) -> ConsentReading {
-    if !entries.is_empty() && entries.iter().all(|e| e.start.is_none() && e.stop.is_none()) {
+    if !entries.is_empty()
+        && entries
+            .iter()
+            .all(|e| e.start.is_none() && e.stop.is_none())
+    {
         return ConsentReading::NoTimestamps;
     }
     let mut u = Usage::default();
@@ -116,7 +120,11 @@ impl CameraActivity {
 
     /// Number of streaming processes (for a log line without names).
     pub fn streaming_count(&self) -> usize {
-        self.devices.values().flatten().filter(|p| p.streaming).count()
+        self.devices
+            .values()
+            .flatten()
+            .filter(|p| p.streaming)
+            .count()
     }
 }
 
@@ -135,7 +143,7 @@ mod tests {
         }
     }
 
-    /// Synthetic fixture of a ConsentStore as older builds write it: usage times per app,
+    /// Synthetic fixture of a `ConsentStore` as older builds write it: usage times per app,
     /// Teams currently using the device.
     fn store_with_timestamps(teams_in_use: bool) -> Vec<ConsentEntry> {
         let teams_stop = if teams_in_use { 0 } else { 134_000_000_500 };
@@ -158,7 +166,7 @@ mod tests {
         ]
     }
 
-    /// Synthetic fixture of the ConsentStore seen on build 26300 (#75): the same kind of
+    /// Synthetic fixture of the `ConsentStore` seen on build 26300 (#75): the same kind of
     /// subkeys, Teams and `NonPackaged` among them, but not one usage time.
     fn store_without_timestamps() -> Vec<ConsentEntry> {
         vec![
@@ -251,10 +259,7 @@ mod tests {
     fn camera_used_by_other_app_only() {
         let teams: HashSet<u32> = [100].into();
         let mut c = CameraActivity::default();
-        c.apply([(
-            "cam".to_string(),
-            vec![pa(100, false), pa(555, true)],
-        )]);
+        c.apply([("cam".to_string(), vec![pa(100, false), pa(555, true)])]);
         assert_eq!(
             c.usage(&teams),
             Usage {
