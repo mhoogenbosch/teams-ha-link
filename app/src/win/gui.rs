@@ -323,6 +323,27 @@ impl GuiApp {
         self.write_settings();
     }
 
+    /// Stores managed settings that Home Assistant changed (#59 part 3). The engine applied
+    /// them already; the draft follows, so the next auto-save does not undo them.
+    fn adopt_managed_change(&mut self, u: &UiState) {
+        let Some(c) = &u.managed_change else {
+            return;
+        };
+        if c.revision <= self.settings.settings_revision {
+            return;
+        }
+        tracing::info!(
+            revision = c.revision,
+            "saving settings changed by Home Assistant"
+        );
+        for s in [&mut self.settings, &mut self.draft] {
+            s.settings_revision = c.revision;
+            s.ha_discovery = c.ha_discovery;
+            s.home_gateway_macs.clone_from(&c.home_gateway_macs);
+        }
+        self.write_settings();
+    }
+
     /// Auto-save: validates the draft and, when valid, stores and applies it.
     fn try_save(&mut self) {
         self.edited_at = None;
@@ -349,6 +370,11 @@ impl GuiApp {
         }
         self.password = empty_password();
         self.password_edit.saved();
+        // A local change of a managed setting gets a new revision too, so Home Assistant
+        // cannot overwrite it with a request based on the old state (#59 part 3).
+        if draft.managed_differs(&self.settings) {
+            draft.settings_revision = self.settings.settings_revision + 1;
+        }
         self.draft = draft.clone();
         self.settings = draft;
         self.save_state = SaveState::Idle;
@@ -1059,6 +1085,7 @@ impl eframe::App for GuiApp {
         // auto-save, so that save cannot apply a draft without it (review L6).
         let u = self.shared.snapshot();
         self.adopt_learned_pin(&u);
+        self.adopt_managed_change(&u);
         // Auto-save waits while a connection field is still being edited (#28).
         if !self.conn_pending
             && self

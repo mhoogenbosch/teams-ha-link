@@ -196,6 +196,9 @@ About security:
 
 **Discovery prefix** stays `homeassistant` unless you changed it in Home Assistant.
 **Device id** is the name used in topics and entity IDs. It is your PC name by default.
+**Create the entities with MQTT discovery** is on by default. Turn it off only when the
+Teams HA Link integration in Home Assistant creates the entities itself (see
+[Settings from Home Assistant](#settings-from-home-assistant)).
 
 ## 6. Only at home: the home network
 
@@ -256,7 +259,8 @@ not count: the app only compares after its own message has come back.
 
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
-app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`).
+app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
+`managed_settings`, `ha_discovery_setting`).
 
 | Topic | Direction | What it holds |
 |---|---|---|
@@ -264,11 +268,37 @@ app lists what it supports in `features` of its `info` message (here: `stats_hou
 | `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: send the hours from this whole UTC hour on again |
 | `toast/rich` | Home Assistant → app | A notification with a picture and up to three buttons (see [A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)) |
 | `toast/result` | app → Home Assistant | The outcome: which button, or why it ended |
+| `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
+| `settings/set` | Home Assistant → app | A change of those settings |
+| `settings/result` | app → Home Assistant | Whether the change was applied, and if not, why |
 
 The app checks every incoming message strictly: a fixed layout, a size limit and a rate
 limit, and stored (retained) requests are ignored. Anything else is ignored and noted in the
 log. These topics stay inside `teamshalink/<device id>/`, so a broker that only allows the
 app `teamshalink/<device id>/#` (and `homeassistant/#` for discovery) needs no change.
+
+### Settings from Home Assistant
+
+The companion integration may change two settings, and only those: the **home network**
+list (chapter 6) and **Create the entities with MQTT discovery**. Broker, username,
+password and TLS settings can never be read or changed over MQTT. Turn
+**Home Assistant may change the home networks and MQTT discovery** off under
+**Settings** to refuse every change; it is on by default.
+
+- `settings/state` (retained) holds `{"revision": 4, "remote_allowed": true,
+  "ha_discovery": true, "home_gateways": ["aa:bb:cc:dd:ee:ff"]}`.
+- A change on `settings/set` is `{"revision": 4, "changes": {"ha_discovery": false}}`, at
+  most 4 KiB. `revision` must be the current one, so a change made in the window in the
+  meantime is never overwritten. The app applies everything or nothing, raises the
+  revision, saves it, and answers on `settings/result`, for example
+  `{"revision": 5, "ok": true, "errors": {}}`. A refusal names the field and the reason:
+  `stale`, `invalid`, `empty`, `too_many`, `not_allowed`, `would_disconnect` or
+  `remote_disabled`.
+- A new home-network list must contain the router the PC uses right now, and may not be
+  empty, so Home Assistant can never cut the app off or make it connect on every network.
+- With MQTT discovery off, the app removes its own discovery messages (only those of this
+  device id) at every connection; the entities then come from the integration. Everything
+  under `teamshalink/<device id>/` stays the same. Turning it back on publishes them again.
 
 ### Teams log health
 

@@ -13,10 +13,13 @@
 //! * A rich toast (#59) on `toast/rich` may be up to
 //!   [`MAX_RICH_TOAST_PAYLOAD`](super::richtoast::MAX_RICH_TOAST_PAYLOAD); see
 //!   [`super::richtoast`]. Every other topic keeps [`MAX_PAYLOAD`].
+//! * A managed-settings change (#59) on `settings/set` may be up to
+//!   [`MAX_SETTINGS_SET`](super::managed::MAX_SETTINGS_SET); see [`super::managed`].
 
 use serde::Deserialize;
 
 use super::discovery::Topics;
+use super::managed;
 use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
 
@@ -49,6 +52,12 @@ pub enum Inbound {
     /// number is the Unix time of its start divided by 3600.
     StatsRequest {
         since_hour: i64,
+    },
+    /// The companion changes managed settings (#59 part 3); values not yet checked.
+    SettingsSet(managed::SetRequest),
+    /// An unreadable `settings/set` whose revision was readable: answered with an error.
+    SettingsRefused {
+        revision: u64,
     },
 }
 
@@ -131,7 +140,10 @@ pub(crate) fn clean(s: &str, max_chars: usize) -> String {
 /// Topics that accept more than [`MAX_PAYLOAD`], with their own limit (#59). The connection
 /// task drops anything larger before it reaches the engine.
 pub fn payload_limits(topics: &Topics) -> Vec<(String, usize)> {
-    vec![(topics.toast_rich(), MAX_RICH_TOAST_PAYLOAD)]
+    vec![
+        (topics.toast_rich(), MAX_RICH_TOAST_PAYLOAD),
+        (topics.settings_set(), managed::MAX_SETTINGS_SET),
+    ]
 }
 
 /// The payload limit of `topic`.
@@ -153,7 +165,8 @@ pub fn parse_message(
         && (topic == topics.mic_mute_command()
             || topic == topics.toast_command()
             || topic == topics.stats_request()
-            || topic == topics.toast_rich())
+            || topic == topics.toast_rich()
+            || topic == topics.settings_set())
     {
         return Err(Reject::Retained);
     }
@@ -170,6 +183,15 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
             Ok(t) => Ok(Inbound::RichToast(Box::new(t))),
             Err(richtoast::Refused { id: Some(id) }) => Ok(Inbound::RichToastRefused { id }),
             Err(richtoast::Refused { id: None }) => Err(Reject::BadPayload),
+        };
+    }
+    if topic == topics.settings_set() {
+        return match managed::parse(payload) {
+            Ok(r) => Ok(Inbound::SettingsSet(r)),
+            Err(managed::Unreadable {
+                revision: Some(revision),
+            }) => Ok(Inbound::SettingsRefused { revision }),
+            Err(managed::Unreadable { revision: None }) => Err(Reject::BadPayload),
         };
     }
     if topic == topics.mic_mute_command() {
@@ -422,6 +444,36 @@ mod tests {
             parse_message(&t, &topic, br#"{"since":"2030-01-07T09:00:00Z"}"#, true),
             Err(Reject::Retained)
         );
+    }
+
+    /// #59 part 3: `settings/set` is live only, at most 4 KiB, and answered when its
+    /// revision can be read.
+    #[test]
+    fn settings_set_topic() {
+        let t = t();
+        let topic = t.settings_set();
+        assert_eq!(topic, "teamshalink/pc/settings/set");
+        let limits = payload_limits(&t);
+        assert_eq!(payload_limit(&limits, &topic), managed::MAX_SETTINGS_SET);
+        let ok = br#"{"revision":2,"changes":{"ha_discovery":false}}"#;
+        match parse(&t, &topic, ok) {
+            Ok(Inbound::SettingsSet(r)) => {
+                assert_eq!(r.revision, 2);
+                assert_eq!(r.changes.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(parse_message(&t, &topic, ok, true), Err(Reject::Retained));
+        assert_eq!(
+            parse(&t, &topic, br#"{"revision":2,"changes":{},"x":1}"#),
+            Ok(Inbound::SettingsRefused { revision: 2 })
+        );
+        assert_eq!(parse(&t, &topic, b"nonsense"), Err(Reject::BadPayload));
+        let big = format!(
+            r#"{{"revision":2,"changes":{{"ha_discovery":false}},"pad":"{}"}}"#,
+            "a".repeat(managed::MAX_SETTINGS_SET)
+        );
+        assert_eq!(parse(&t, &topic, big.as_bytes()), Err(Reject::TooLarge));
     }
 
     /// #59: the rich toast has its own, larger limit; every other topic keeps 2 KiB.

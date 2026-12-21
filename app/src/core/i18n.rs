@@ -166,6 +166,11 @@ strings! {
     CaFileHelp => "Optional: a PEM file with your own CA certificate.", "Optioneel: een PEM-bestand met je eigen CA-certificaat.";
     PrefixHelp => "The MQTT discovery prefix of Home Assistant, usually homeassistant.", "Het MQTT-discoveryvoorvoegsel van Home Assistant, meestal homeassistant.";
     DeviceIdHelp => "Leave empty to use the computer name.", "Laat leeg om de computernaam te gebruiken.";
+    HaDiscovery => "Create the entities with MQTT discovery", "Entiteiten aanmaken met MQTT-discovery";
+    HaDiscoveryHelp => "Turn off when the Teams HA Link integration in Home Assistant creates the entities itself.", "Zet uit als de integratie Teams HA Link in Home Assistant de entiteiten zelf aanmaakt.";
+    RemoteSettings => "Home Assistant may change the home networks and MQTT discovery", "Home Assistant mag de thuisnetwerken en MQTT-discovery wijzigen";
+    RemoteSettingsHelp => "Through the Teams HA Link integration. Broker, password and TLS settings never.", "Via de integratie Teams HA Link. Broker-, wachtwoord- en TLS-instellingen nooit.";
+    HomeManaged => "Home Assistant can change this list.", "Home Assistant kan deze lijst wijzigen.";
     PendingApply => "Not applied yet: press Enter, leave the field or click Save.", "Nog niet toegepast: druk op Enter, verlaat het veld of klik op Opslaan.";
     NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
     DataSection => "Data", "Gegevens";
