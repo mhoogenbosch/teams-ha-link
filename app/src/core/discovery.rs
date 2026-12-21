@@ -452,6 +452,21 @@ pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
 }
 
 /// All discovery messages as (topic, payload).
+/// What the app publishes on its discovery topics (#70): with `ha_discovery` on the full
+/// configs, off an empty retained payload on exactly the same topics, which removes them.
+/// Only this device's own config topics, never anything else under the prefix.
+pub fn discovery_publishes(t: &Topics, pc_name: &str, on: bool) -> Vec<(String, String)> {
+    let configs = all_configs(t, pc_name);
+    if on {
+        configs
+    } else {
+        configs
+            .into_iter()
+            .map(|(topic, _)| (topic, String::new()))
+            .collect()
+    }
+}
+
 pub fn all_configs(t: &Topics, pc_name: &str) -> Vec<(String, String)> {
     ENTITIES
         .iter()
@@ -683,5 +698,28 @@ mod tests {
             get("meeting_minutes_today")["json_attributes_topic"],
             "teamshalink/my_pc/meeting_minutes_today/attributes"
         );
+    }
+
+    /// #70: discovery off clears exactly our own configs; on publishes them in full.
+    #[test]
+    fn discovery_publishes_on_and_off() {
+        for (prefix, id) in [("homeassistant", "my_pc"), ("ha_test", "other_pc")] {
+            let t = Topics::new(id, prefix);
+            let on = discovery_publishes(&t, "PC", true);
+            let off = discovery_publishes(&t, "PC", false);
+            assert_eq!(on, all_configs(&t, "PC"));
+            assert_eq!(on.len(), off.len());
+            assert_ne!(on.len(), 0);
+            let own = format!("teamshalink_{id}/");
+            for ((t_on, p_on), (t_off, p_off)) in on.iter().zip(&off) {
+                assert_eq!(t_on, t_off);
+                assert!(t_on.starts_with(&format!("{prefix}/")), "{t_on}");
+                assert!(t_on.contains(&own) && t_on.ends_with("/config"), "{t_on}");
+                assert!(p_on.starts_with('{'));
+                assert_eq!(p_off, "");
+            }
+            // On, off, on: the same configs again.
+            assert_eq!(discovery_publishes(&t, "PC", true), on);
+        }
     }
 }

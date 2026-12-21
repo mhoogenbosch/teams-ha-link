@@ -1,9 +1,9 @@
 type = "new"
 
 [en]
-summary = "Home Assistant can now change the home networks and turn off MQTT discovery, so the Teams HA Link integration can take over the entities."
-detail = "Broker, password and TLS settings can never be read or changed this way, and a new home-network list must include the network the PC is on. You can refuse all changes under Settings."
+summary = "Home Assistant can now ask to turn MQTT discovery off or on, so the Teams HA Link integration can take over the entities."
+detail = "Each change waits for your Allow in a notification on the PC, and you can refuse all changes under Settings. Home networks, broker, password and TLS settings can never be read or changed this way."
 
 [nl]
-summary = "Home Assistant kan nu de thuisnetwerken wijzigen en MQTT-discovery uitzetten, zodat de integratie Teams HA Link de entiteiten kan overnemen."
-detail = "Broker-, wachtwoord- en TLS-instellingen zijn zo nooit te lezen of te wijzigen, en een nieuwe lijst met thuisnetwerken moet het netwerk bevatten waarop de pc zit. Bij Instellingen kun je alle wijzigingen weigeren."
+summary = "Home Assistant kan nu vragen om MQTT-discovery uit of aan te zetten, zodat de integratie Teams HA Link de entiteiten kan overnemen."
+detail = "Elke wijziging wacht op jouw Toestaan in een melding op de pc, en bij Instellingen kun je alle wijzigingen weigeren. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen zijn zo nooit te lezen of te wijzigen."

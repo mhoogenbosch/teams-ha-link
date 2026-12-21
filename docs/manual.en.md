@@ -279,23 +279,30 @@ app `teamshalink/<device id>/#` (and `homeassistant/#` for discovery) needs no c
 
 ### Settings from Home Assistant
 
-The companion integration may change two settings, and only those: the **home network**
-list (chapter 6) and **Create the entities with MQTT discovery**. Broker, username,
-password and TLS settings can never be read or changed over MQTT. Turn
-**Home Assistant may change the home networks and MQTT discovery** off under
+The companion integration may change one setting, and only that one: **Create the entities
+with MQTT discovery**. The home networks, broker, username, password and TLS settings can
+never be read or changed over MQTT; the MAC addresses of your home networks never go to the
+broker. Turn **Home Assistant may turn MQTT discovery on or off (asks you first)** off under
 **Settings** to refuse every change; it is on by default.
 
+**Every change asks you first.** A notification on the PC says what Home Assistant wants to
+change, with **Allow** and **Decline**. Only after **Allow** does the app change the
+setting, and another notification confirms it. **Decline**, closing the notification or no
+answer within 2 minutes leaves everything as it was. One question at a time.
+
 - `settings/state` (retained) holds `{"revision": 4, "remote_allowed": true,
-  "ha_discovery": true, "home_gateways": ["aa:bb:cc:dd:ee:ff"]}`.
+  "ha_discovery": true}`.
 - A change on `settings/set` is `{"revision": 4, "changes": {"ha_discovery": false}}`, at
   most 4 KiB. `revision` must be the current one, so a change made in the window in the
-  meantime is never overwritten. The app applies everything or nothing, raises the
-  revision, saves it, and answers on `settings/result`, for example
-  `{"revision": 5, "ok": true, "errors": {}}`. A refusal names the field and the reason:
-  `stale`, `invalid`, `empty`, `too_many`, `not_allowed`, `would_disconnect` or
-  `remote_disabled`.
-- A new home-network list must contain the router the PC uses right now, and may not be
-  empty, so Home Assistant can never cut the app off or make it connect on every network.
+  meantime is never overwritten.
+- The app answers on `settings/result`: first
+  `{"revision": 4, "ok": false, "errors": {"request": "pending"}}` while it asks you, then
+  `{"revision": 5, "ok": true, "errors": {}}` after **Allow**, or `"request": "declined"`.
+  A refusal names the field and the reason: `revision: stale`, `changes: empty`,
+  `changes: invalid` (a key that is not a setting name), `<field>: invalid` (wrong type),
+  `<field>: not_allowed` (any setting other than `ha_discovery`), `request: invalid` (an
+  unreadable request), `request: pending` (another question is still open),
+  `request: declined` or `request: remote_disabled`.
 - With MQTT discovery off, the app removes its own discovery messages (only those of this
   device id) at every connection; the entities then come from the integration. Everything
   under `teamshalink/<device id>/` stays the same. Turning it back on publishes them again.

@@ -16,6 +16,7 @@ use super::commands::{self, Inbound};
 use super::debounce::{DEBOUNCE, Debounced};
 use super::discovery::{self, Topics};
 use super::files;
+use super::i18n::{Lang, T};
 use super::loghealth::{self, LogHealth};
 use super::logparse::LogState;
 use super::logtail::LogTailer;
@@ -25,7 +26,7 @@ use super::netgate;
 use super::presence::Presence;
 use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
 use super::richtoast::{self, Outcome, Pending, RichToast, Tracker};
-use super::settings::{Settings, from_hex};
+use super::settings::{ManagedEdits, Settings, from_hex};
 use super::signals::{Derived, Deriver, RawInputs, Tri};
 use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing, hour_of};
 use super::tls;
@@ -216,7 +217,13 @@ pub enum PlatformEvent {
 /// Commands from the GUI/tray.
 #[derive(Debug)]
 pub enum EngineCmd {
-    ApplySettings(Box<Settings>),
+    /// New settings from the window. `edits` are the managed settings the user changed in
+    /// the window; the engine applies only those on top of its own managed settings, and is
+    /// the only one that hands out revisions (#72 review).
+    ApplySettings {
+        settings: Box<Settings>,
+        edits: ManagedEdits,
+    },
     SetMqttEnabled(bool),
     ResetStats,
     RefreshNetwork,
@@ -310,8 +317,32 @@ pub struct LearnedPin {
 pub struct ManagedChange {
     pub revision: u64,
     pub ha_discovery: bool,
-    pub home_gateway_macs: Vec<String>,
+    pub remote_settings: bool,
 }
+
+impl ManagedChange {
+    fn of(s: &Settings) -> Self {
+        Self {
+            revision: s.settings_revision,
+            ha_discovery: s.ha_discovery,
+            remote_settings: s.remote_settings,
+        }
+    }
+}
+
+/// A change from Home Assistant waiting for the user's "Allow" on the PC (#72 review).
+#[derive(Clone, Copy, Debug)]
+struct Confirmation {
+    /// The rich toast asking for it.
+    serial: u64,
+    change: managed::Change,
+    /// The revision the request was made at; still required when the user allows it.
+    revision: u64,
+    deadline: Instant,
+}
+
+/// How long the confirmation toast waits for "Allow".
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// State the GUI and tray read.
 #[derive(Clone, Debug, Default)]
@@ -378,6 +409,8 @@ pub struct EngineConfig {
     pub data_dir: PathBuf,
     pub machine_name: String,
     pub teams_log_dir: Option<PathBuf>,
+    /// The Windows UI language is Dutch (for the confirmation toast, #72).
+    pub windows_dutch: bool,
 }
 
 /// Debounced published values.
@@ -603,6 +636,8 @@ pub struct Engine<P: Platform> {
     stats_request_limit: TokenBucket,
     /// Managed-settings changes from the companion (#59 part 3).
     settings_limit: TokenBucket,
+    /// A change from Home Assistant waiting for the user's answer (#72 review).
+    confirm: Option<Confirmation>,
     /// The UTC hour at which the full hourly statistics were last published (#59).
     hourly_published: Option<i64>,
     /// After a failed hourly publish: not again on the tick before this (#59).
@@ -718,6 +753,7 @@ impl<P: Platform> Engine<P> {
             mic_limit: TokenBucket::mic_commands(),
             stats_request_limit: TokenBucket::stats_requests(),
             settings_limit: TokenBucket::settings_requests(),
+            confirm: None,
             hourly_published: None,
             hourly_retry_at: None,
             hourly_failures: 0,
@@ -879,6 +915,7 @@ impl<P: Platform> Engine<P> {
             self.publish_everything();
         }
         self.expire_rich_toasts(now);
+        self.expire_confirmation(now);
         let wall = SystemTime::now();
         let mono = now.saturating_duration_since(self.last_tick);
         let wall_elapsed = wall
@@ -1649,14 +1686,12 @@ impl<P: Platform> Engine<P> {
             {
                 self.log_ignored(now, "settings change: too many requests");
             }
-            Ok(Inbound::SettingsSet(req)) => self.on_settings_set(&req),
+            Ok(Inbound::SettingsSet(req)) => self.on_settings_set(&req, now),
             Ok(Inbound::SettingsRefused { .. }) => {
                 self.log_ignored(now, "settings change refused");
-                let mut errors = std::collections::BTreeMap::new();
-                errors.insert("request".to_owned(), "invalid");
-                self.publish_settings_result(&managed::result_payload(
+                self.publish_settings_result(&managed::request_result(
                     self.settings.settings_revision,
-                    &errors,
+                    "invalid",
                 ));
             }
             Ok(Inbound::RichToast(t)) => self.show_rich_toast(*t, now),
@@ -1867,6 +1902,12 @@ impl<P: Platform> Engine<P> {
 
     /// Windows reported what happened to a rich toast (#59).
     fn on_rich_toast(&mut self, serial: u64, outcome: Outcome) {
+        if let Some(c) = self.confirm.filter(|c| c.serial == serial) {
+            // The confirmation of a settings change: only the first button allows it.
+            self.confirm = None;
+            self.on_confirmation(c, outcome == Outcome::Activated(Some(0)));
+            return;
+        }
         if let Some((p, payload)) = self.rich.finish(serial, outcome) {
             tracing::info!(outcome = ?outcome, "rich toast ended");
             remove_file_quietly(p.image.as_deref());
@@ -1923,6 +1964,9 @@ impl<P: Platform> Engine<P> {
                 richtoast::Reason::Suppressed,
             ));
         }
+        if let Some(c) = self.confirm.take() {
+            self.on_confirmation(c, false);
+        }
         for t in std::mem::take(&mut self.preparing).into_values() {
             self.publish_toast_result(&richtoast::result_payload(
                 &t.toast.id,
@@ -1945,44 +1989,135 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// Publishes a rich toast outcome (#59), not retained. Without a connection it is lost:
-    /// the companion then sees its own timeout.
-    /// Applies a managed-settings change from Home Assistant (#59 part 3), all or nothing,
-    /// and answers on `settings/result`.
-    fn on_settings_set(&mut self, req: &managed::SetRequest) {
-        match managed::validate(req, &self.settings, &self.gateways) {
+    fn lang(&self) -> Lang {
+        Lang::resolve(self.settings.language, self.cfg.windows_dutch)
+    }
+
+    /// A managed-settings change from Home Assistant (#59 part 3). A valid change is not
+    /// applied yet: the user is asked on the PC first, and the answer is `pending` (#72
+    /// review). One question at a time.
+    fn on_settings_set(&mut self, req: &managed::SetRequest, now: Instant) {
+        let revision = self.settings.settings_revision;
+        let change = match managed::validate(req, &self.settings) {
             Err(errors) => {
                 tracing::info!(
                     fields = ?errors.keys().collect::<Vec<_>>(),
                     "settings change from Home Assistant refused"
                 );
-                self.publish_settings_result(&managed::result_payload(
-                    self.settings.settings_revision,
-                    &errors,
-                ));
+                self.publish_settings_result(&managed::result_payload(revision, &errors));
+                return;
             }
-            Ok(change) => {
-                let old = self.settings.clone();
-                if change.apply(&mut self.settings) {
-                    self.settings.settings_revision += 1;
-                    tracing::info!(
-                        revision = self.settings.settings_revision,
-                        "settings changed by Home Assistant"
-                    );
-                    let s = &self.settings;
-                    let stored = ManagedChange {
-                        revision: s.settings_revision,
-                        ha_discovery: s.ha_discovery,
-                        home_gateway_macs: s.home_gateway_macs.clone(),
-                    };
-                    self.shared.update(|u| u.managed_change = Some(stored));
-                    self.managed_changed(&old);
+            Ok(change) => change,
+        };
+        if !change.differs(&self.settings) {
+            // Nothing to ask: the setting already has that value.
+            self.publish_settings_result(&managed::result_payload(
+                revision,
+                &std::collections::BTreeMap::new(),
+            ));
+            return;
+        }
+        if self.confirm.is_some() {
+            self.publish_settings_result(&managed::request_result(revision, "pending"));
+            return;
+        }
+        let lang = self.lang();
+        let off = change.ha_discovery == Some(false);
+        let content = ToastContent {
+            title: Some(T::ConfirmTitle.get(lang).to_owned()),
+            message: if off {
+                T::ConfirmDiscoveryOff.get(lang)
+            } else {
+                T::ConfirmDiscoveryOn.get(lang)
+            }
+            .to_owned(),
+        };
+        let buttons = [
+            richtoast::Button {
+                id: "allow".into(),
+                title: T::Allow.get(lang).into(),
+            },
+            richtoast::Button {
+                id: "decline".into(),
+                title: T::Decline.get(lang).into(),
+            },
+        ];
+        let serial = self.rich.next_serial();
+        let xml = toast::build_rich_toast_xml(&content, None, &buttons);
+        match self.platform.show_rich_toast(serial, &xml, CONFIRM_TIMEOUT) {
+            Ok(()) => {
+                tracing::info!("settings change from Home Assistant: asking the user");
+                self.confirm = Some(Confirmation {
+                    serial,
+                    change,
+                    revision,
+                    deadline: now + CONFIRM_TIMEOUT,
+                });
+                self.publish_settings_result(&managed::request_result(revision, "pending"));
+            }
+            Err(e) => {
+                // Nobody can say yes: not applied.
+                tracing::warn!(error = %e, "could not ask to confirm a settings change");
+                self.publish_settings_result(&managed::request_result(revision, "declined"));
+            }
+        }
+    }
+
+    /// The user answered the confirmation toast, or it timed out (`allowed` = false).
+    fn on_confirmation(&mut self, c: Confirmation, allowed: bool) {
+        self.platform.hide_rich_toast(c.serial);
+        let revision = self.settings.settings_revision;
+        if !allowed {
+            tracing::info!("settings change from Home Assistant declined");
+            self.publish_settings_result(&managed::request_result(revision, "declined"));
+            return;
+        }
+        // Checked again: the window may have changed something in the meantime.
+        if !self.settings.remote_settings {
+            self.publish_settings_result(&managed::request_result(revision, "remote_disabled"));
+            return;
+        }
+        if c.revision != revision {
+            let mut errors = std::collections::BTreeMap::new();
+            errors.insert("revision".to_owned(), "stale");
+            self.publish_settings_result(&managed::result_payload(revision, &errors));
+            return;
+        }
+        let old = self.settings.clone();
+        if c.change.apply(&mut self.settings) {
+            self.settings.settings_revision += 1;
+            tracing::info!(
+                revision = self.settings.settings_revision,
+                "settings changed by Home Assistant, allowed by the user"
+            );
+            let stored = ManagedChange::of(&self.settings);
+            self.shared.update(|u| u.managed_change = Some(stored));
+            self.managed_changed(&old);
+            let lang = self.lang();
+            let done = ToastContent {
+                title: Some(T::ChangedTitle.get(lang).to_owned()),
+                message: if self.settings.ha_discovery {
+                    T::ChangedDiscoveryOn.get(lang)
+                } else {
+                    T::ChangedDiscoveryOff.get(lang)
                 }
-                self.publish_settings_result(&managed::result_payload(
-                    self.settings.settings_revision,
-                    &std::collections::BTreeMap::new(),
-                ));
+                .to_owned(),
+            };
+            if let Err(e) = self.platform.show_toast(&done) {
+                tracing::warn!(error = %e, "could not show the settings-changed toast");
             }
+        }
+        self.publish_settings_result(&managed::result_payload(
+            self.settings.settings_revision,
+            &std::collections::BTreeMap::new(),
+        ));
+    }
+
+    /// The confirmation toast whose time is up counts as declined.
+    fn expire_confirmation(&mut self, now: Instant) {
+        if let Some(c) = self.confirm.filter(|c| now >= c.deadline) {
+            self.confirm = None;
+            self.on_confirmation(c, false);
         }
     }
 
@@ -1990,9 +2125,6 @@ impl<P: Platform> Engine<P> {
     fn managed_changed(&mut self, old: &Settings) {
         if old.ha_discovery != self.settings.ha_discovery {
             self.publish_discovery();
-        }
-        if old.home_gateway_macs != self.settings.home_gateway_macs {
-            self.check_network();
         }
         self.publish_settings_state();
     }
@@ -2003,16 +2135,25 @@ impl<P: Platform> Engine<P> {
         let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
             return;
         };
-        let on = self.settings.ha_discovery;
-        for (topic, payload) in discovery::all_configs(&conn.topics, &self.cfg.machine_name) {
-            let payload: &[u8] = if on { payload.as_bytes() } else { b"" };
-            if let Err(e) = conn.client.publish(&topic, payload, true) {
+        for (topic, payload) in discovery::discovery_publishes(
+            &conn.topics,
+            &self.cfg.machine_name,
+            self.settings.ha_discovery,
+        ) {
+            if let Err(e) = conn.client.publish(&topic, payload.as_bytes(), true) {
                 tracing::warn!(error = %e, "discovery publish failed");
             }
         }
     }
 
     fn publish_settings_state(&self) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((
+                self.topics().settings_state(),
+                managed::state_payload(&self.settings),
+            ));
+        }
         if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
             && let Err(e) = conn.client.publish(
                 &conn.topics.settings_state(),
@@ -2025,6 +2166,10 @@ impl<P: Platform> Engine<P> {
     }
 
     fn publish_settings_result(&self, payload: &str) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().settings_result(), payload.to_owned()));
+        }
         if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
             && let Err(e) =
                 conn.client
@@ -2034,6 +2179,8 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// Publishes a rich toast outcome (#59), not retained. Without a connection it is lost:
+    /// the companion then sees its own timeout.
     fn publish_toast_result(&self, payload: &str) {
         #[cfg(test)]
         if let Ok(mut sent) = self.sent.lock() {
@@ -2120,17 +2267,26 @@ impl<P: Platform> Engine<P> {
 
     async fn on_cmd(&mut self, cmd: EngineCmd, mqtt_rx: &mut MqttRx) {
         match cmd {
-            EngineCmd::ApplySettings(mut new) => {
-                // Settings from before a change by Home Assistant that the GUI has not
-                // stored yet: keep that change (#59 part 3).
-                if new.settings_revision < self.settings.settings_revision {
-                    new.settings_revision = self.settings.settings_revision;
-                    new.ha_discovery = self.settings.ha_discovery;
-                    new.remote_settings = self.settings.remote_settings;
-                    new.home_gateway_macs
-                        .clone_from(&self.settings.home_gateway_macs);
+            EngineCmd::ApplySettings {
+                settings: mut new,
+                edits,
+            } => {
+                // The managed settings stay the engine's, with only what the user changed in
+                // the window on top. So a change by Home Assistant that the window has not
+                // stored yet is not undone, and only the engine raises the revision (#72
+                // review).
+                new.ha_discovery = self.settings.ha_discovery;
+                new.remote_settings = self.settings.remote_settings;
+                new.settings_revision = self.settings.settings_revision;
+                let edited = edits.apply(&mut new);
+                if edited {
+                    new.settings_revision += 1;
                 }
                 let old = std::mem::replace(&mut self.settings, *new);
+                if edited {
+                    let stored = ManagedChange::of(&self.settings);
+                    self.shared.update(|u| u.managed_change = Some(stored));
+                }
                 let reconnect = old.broker_host != self.settings.broker_host
                     || old.broker_port != self.settings.broker_port
                     || old.transport != self.settings.transport
@@ -2173,13 +2329,10 @@ impl<P: Platform> Engine<P> {
                     self.go_offline(mqtt_rx, false).await;
                     self.next_setup_try = Instant::now();
                 }
-                if !topics_changed
-                    && (old.managed_differs(&self.settings)
-                        || old.settings_revision != self.settings.settings_revision)
-                {
+                if !topics_changed && edited {
                     self.managed_changed(&old);
                 }
-                if topics_changed && old.home_gateway_macs != self.settings.home_gateway_macs {
+                if old.home_gateway_macs != self.settings.home_gateway_macs {
                     self.check_network();
                 }
                 self.manage_connection(mqtt_rx).await;
@@ -2563,6 +2716,7 @@ mod tests {
             data_dir: std::env::temp_dir().join(format!("thl-engine-{}", std::process::id())),
             machine_name: "TEST-PC".into(),
             teams_log_dir: None,
+            windows_dutch: false,
         };
         let _ = std::fs::create_dir_all(&cfg.data_dir);
         Engine::new(
@@ -2637,28 +2791,50 @@ mod tests {
         }
     }
 
-    #[test]
-    fn managed_settings_from_home_assistant() {
-        let mut e = engine();
-        let home = "aa:bb:cc:dd:ee:ff".to_owned();
-        e.settings.home_gateway_macs = vec![home.clone()];
-        e.gateways = vec![home.clone()];
+    impl Engine<Fake> {
+        /// The payloads published on `settings/result` so far.
+        fn settings_results(&self) -> Vec<serde_json::Value> {
+            let topic = self.topics().settings_result();
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t == topic)
+                .map(|(_, p)| serde_json::from_str(p).unwrap())
+                .collect()
+        }
+    }
+
+    fn set_discovery(e: &mut Engine<Fake>, revision: u64, on: bool, retained: bool) {
         let t = e.topics();
-        let set = |e: &mut Engine<Fake>, p: &str, retained: bool| {
-            e.on_message(&t.settings_set(), p.as_bytes(), retained);
-        };
-        // A retained request is never applied.
-        set(
-            &mut e,
-            r#"{"revision":0,"changes":{"ha_discovery":false}}"#,
-            true,
-        );
+        let p = format!(r#"{{"revision":{revision},"changes":{{"ha_discovery":{on}}}}}"#);
+        e.on_message(&t.settings_set(), p.as_bytes(), retained);
+    }
+
+    /// #59 part 3 / #72 review: a change from Home Assistant waits for "Allow" on the PC.
+    #[test]
+    fn managed_settings_need_confirmation() {
+        let mut e = engine();
+        e.settings_limit = TokenBucket::new(100, Duration::from_millis(1));
+        // A retained request is never applied or asked.
+        set_discovery(&mut e, 0, false, true);
+        assert_eq!(e.platform.rich.len(), 0);
+        // A valid request: asked, `pending`, nothing changed yet.
+        set_discovery(&mut e, 0, false, false);
         assert!(e.settings.ha_discovery);
-        set(
-            &mut e,
-            r#"{"revision":0,"changes":{"ha_discovery":false}}"#,
-            false,
+        assert_eq!(e.platform.rich.len(), 1);
+        let (serial, xml, timeout) = e.platform.rich[0].clone();
+        assert_eq!(timeout, CONFIRM_TIMEOUT);
+        assert!(xml.contains("Allow") && xml.contains("Decline"));
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "pending"
         );
+        // A second request while it waits: `pending`, no second question.
+        set_discovery(&mut e, 0, false, false);
+        assert_eq!(e.platform.rich.len(), 1);
+        // Allowed: applied, revision raised, handed to the GUI, a plain toast follows.
+        e.on_rich_toast(serial, Outcome::Activated(Some(0)));
         assert!(!e.settings.ha_discovery);
         assert_eq!(e.settings.settings_revision, 1);
         assert_eq!(
@@ -2666,72 +2842,163 @@ mod tests {
             Some(ManagedChange {
                 revision: 1,
                 ha_discovery: false,
-                home_gateway_macs: vec![home.clone()],
+                remote_settings: true,
             })
         );
-        // Stale, or a list that would cut this PC off: nothing changes.
-        set(
-            &mut e,
-            r#"{"revision":0,"changes":{"ha_discovery":true}}"#,
-            false,
+        assert_eq!(e.platform.toasts.len(), 1);
+        let last = e.settings_results().last().unwrap().clone();
+        assert_eq!(
+            last,
+            serde_json::json!({"revision": 1, "ok": true, "errors": {}})
         );
+        assert_eq!(e.platform.hidden, vec![serial]);
+
+        // Declined, or the time is up: not applied.
+        set_discovery(&mut e, 1, true, false);
+        let s2 = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast(s2, Outcome::Activated(Some(1)));
         assert!(!e.settings.ha_discovery);
-        e.settings_limit = TokenBucket::new(100, Duration::from_millis(1));
-        set(
-            &mut e,
-            r#"{"revision":1,"changes":{"home_gateways":["11:22:33:44:55:66"]}}"#,
-            false,
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "declined"
         );
-        assert_eq!(e.settings.home_gateway_macs, vec![home.clone()]);
-        // One forbidden key refuses the whole request.
-        set(
-            &mut e,
-            r#"{"revision":1,"changes":{"ha_discovery":true,"broker_host":"evil"}}"#,
-            false,
-        );
+        set_discovery(&mut e, 1, true, false);
+        e.expire_confirmation(Instant::now() + CONFIRM_TIMEOUT + Duration::from_secs(1));
         assert!(!e.settings.ha_discovery);
-        assert_eq!(e.settings.broker_host, "");
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "declined"
+        );
+        // The window changed the revision while the question waited: `stale` at "Allow".
+        set_discovery(&mut e, 1, true, false);
+        let s4 = e.platform.rich.last().unwrap().0;
+        e.settings.settings_revision = 2;
+        e.on_rich_toast(s4, Outcome::Activated(Some(0)));
+        assert!(!e.settings.ha_discovery);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["revision"],
+            "stale"
+        );
+        // A forbidden key, or the home networks: refused at once, nothing asked.
+        let asked = e.platform.rich.len();
+        let t = e.topics();
+        e.on_message(
+            &t.settings_set(),
+            br#"{"revision":2,"changes":{"home_gateways":["aa:bb:cc:dd:ee:ff"]}}"#,
+            false,
+        );
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["home_gateways"],
+            "not_allowed"
+        );
+        assert_eq!(e.platform.rich.len(), asked);
         // Remote management off: refused.
         e.settings.remote_settings = false;
-        set(
-            &mut e,
-            r#"{"revision":1,"changes":{"ha_discovery":true}}"#,
-            false,
+        set_discovery(&mut e, 2, true, false);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "remote_disabled"
         );
-        assert!(!e.settings.ha_discovery);
-        assert_eq!(e.settings.settings_revision, 1);
+        assert_eq!(e.platform.rich.len(), asked);
     }
 
-    /// Settings the GUI sent before it stored a change by Home Assistant do not undo it.
-    #[tokio::test(flavor = "current_thread")]
-    async fn stale_gui_settings_keep_the_remote_change() {
-        let (mut e, mut rx) = Engine::new(
+    /// Notifications off: nobody can allow it, so it is declined at once.
+    #[test]
+    fn confirmation_that_cannot_be_shown_is_declined() {
+        let mut e = engine();
+        e.platform.rich_fails = true;
+        set_discovery(&mut e, 0, false, false);
+        assert!(e.settings.ha_discovery);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "declined"
+        );
+    }
+
+    fn cmd_engine(settings: Settings) -> (Engine<Fake>, MqttRx) {
+        Engine::new(
             EngineConfig {
                 data_dir: std::env::temp_dir().join("thl-engine-managed"),
                 machine_name: "TEST-PC".into(),
                 teams_log_dir: None,
+                windows_dutch: false,
             },
             Fake::default(),
             Arc::new(Shared::default()),
             Settings {
                 mqtt_enabled: false,
-                ha_discovery: false,
-                settings_revision: 3,
-                ..Settings::default()
+                ..settings
             },
             Stats::default(),
-        );
-        let stale = Settings {
+        )
+    }
+
+    /// #72 review: the window turns remote management off from an older revision; the
+    /// engine takes that edit, and only the engine raises the revision.
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_edit_from_an_older_revision_is_applied() {
+        let (mut e, mut rx) = cmd_engine(Settings {
+            settings_revision: 5,
+            ..Settings::default()
+        });
+        let gui = Settings {
             mqtt_enabled: false,
-            theme: crate::core::settings::Theme::Dark,
-            settings_revision: 2,
+            remote_settings: false,
+            settings_revision: 3,
             ..Settings::default()
         };
-        e.on_cmd(EngineCmd::ApplySettings(Box::new(stale)), &mut rx)
-            .await;
+        let base = Settings {
+            settings_revision: 3,
+            ..Settings::default()
+        };
+        let edits = ManagedEdits::between(&base, &gui);
+        e.on_cmd(
+            EngineCmd::ApplySettings {
+                settings: Box::new(gui),
+                edits,
+            },
+            &mut rx,
+        )
+        .await;
+        assert!(!e.settings.remote_settings);
+        assert_eq!(e.settings.settings_revision, 6);
+        assert_eq!(
+            e.shared.snapshot().managed_change,
+            Some(ManagedChange {
+                revision: 6,
+                ha_discovery: true,
+                remote_settings: false,
+            })
+        );
+    }
+
+    /// #72 review: a save from the window that did not touch the managed settings does not
+    /// undo a change by Home Assistant the window has not stored yet.
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_save_keeps_a_remote_change() {
+        let (mut e, mut rx) = cmd_engine(Settings {
+            ha_discovery: false,
+            settings_revision: 4,
+            ..Settings::default()
+        });
+        let gui = Settings {
+            mqtt_enabled: false,
+            theme: crate::core::settings::Theme::Dark,
+            settings_revision: 3,
+            ..Settings::default()
+        };
+        e.on_cmd(
+            EngineCmd::ApplySettings {
+                settings: Box::new(gui),
+                edits: ManagedEdits::default(),
+            },
+            &mut rx,
+        )
+        .await;
         assert!(!e.settings.ha_discovery);
-        assert_eq!(e.settings.settings_revision, 3);
+        assert_eq!(e.settings.settings_revision, 4);
         assert_eq!(e.settings.theme, crate::core::settings::Theme::Dark);
+        assert_eq!(e.shared.snapshot().managed_change, None);
     }
 
     #[test]
@@ -2741,14 +3008,11 @@ mod tests {
         for _ in 0..3 {
             e.on_message(&t.settings_set(), br#"{"revision":9,"changes":{}}"#, false);
         }
-        // The fourth one within 10 s is dropped before it is read.
+        // The fourth one within 10 s is dropped before it is read: nothing is asked.
         e.settings.settings_revision = 9;
-        e.on_message(
-            &t.settings_set(),
-            br#"{"revision":9,"changes":{"ha_discovery":false}}"#,
-            false,
-        );
-        assert!(e.settings.ha_discovery);
+        set_discovery(&mut e, 9, false, false);
+        assert_eq!(e.platform.rich.len(), 0);
+        assert_eq!(e.settings_results().len(), 3);
     }
 
     /// #59: a rich toast is shown with a fresh PNG and ends once, with the right outcome.
@@ -3151,6 +3415,7 @@ mod tests {
                 data_dir: std::env::temp_dir().join("thl-engine-n3"),
                 machine_name: "TEST-PC".into(),
                 teams_log_dir: None,
+                windows_dutch: false,
             },
             Fake::default(),
             Arc::new(Shared::default()),
@@ -3281,6 +3546,7 @@ mod tests {
                 data_dir: std::env::temp_dir().join("thl-engine-56"),
                 machine_name: "TEST-PC".into(),
                 teams_log_dir: None,
+                windows_dutch: false,
             },
             Fake::default(),
             Arc::new(Shared::default()),
@@ -3404,6 +3670,7 @@ mod tests {
                 data_dir: std::env::temp_dir().join("thl-engine-7-data"),
                 machine_name: "TEST-PC".into(),
                 teams_log_dir: Some(dir.clone()),
+                windows_dutch: false,
             },
             Fake::default(),
             Arc::new(Shared::default()),

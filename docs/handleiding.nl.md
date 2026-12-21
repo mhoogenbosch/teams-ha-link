@@ -291,24 +291,30 @@ andere wordt genegeerd en in het logboek genoteerd. Deze topics blijven binnen
 
 ### Instellingen vanuit Home Assistant
 
-De companion-integratie mag twee instellingen wijzigen, en alleen die: de lijst met
-**thuisnetwerken** (hoofdstuk 6) en **Entiteiten aanmaken met MQTT-discovery**. Broker,
-gebruikersnaam, wachtwoord en TLS-instellingen zijn via MQTT nooit te lezen of te wijzigen.
-Zet bij **Instellingen** de optie **Home Assistant mag de thuisnetwerken en MQTT-discovery
-wijzigen** uit om elke wijziging te weigeren; standaard staat hij aan.
+De companion-integratie mag één instelling wijzigen, en alleen die: **Entiteiten aanmaken met
+MQTT-discovery**. De thuisnetwerken, broker, gebruikersnaam, wachtwoord en TLS-instellingen
+zijn via MQTT nooit te lezen of te wijzigen; de MAC-adressen van je thuisnetwerken gaan nooit
+naar de broker. Zet bij **Instellingen** de optie **Home Assistant mag MQTT-discovery aan- of
+uitzetten (vraagt het je eerst)** uit om elke wijziging te weigeren; standaard staat hij aan.
+
+**Elke wijziging vraagt het je eerst.** Een melding op de pc zegt wat Home Assistant wil
+wijzigen, met **Toestaan** en **Weigeren**. Pas na **Toestaan** wijzigt de app de instelling,
+en een tweede melding bevestigt dat. **Weigeren**, de melding wegklikken of geen antwoord
+binnen 2 minuten laat alles zoals het was. Eén vraag tegelijk.
 
 - `settings/state` (retained) bevat `{"revision": 4, "remote_allowed": true,
-  "ha_discovery": true, "home_gateways": ["aa:bb:cc:dd:ee:ff"]}`.
+  "ha_discovery": true}`.
 - Een wijziging op `settings/set` is `{"revision": 4, "changes": {"ha_discovery": false}}`,
   hooguit 4 KiB. `revision` moet de actuele zijn, zodat een wijziging die intussen in het
-  venster is gedaan nooit wordt overschreven. De app voert alles of niets door, verhoogt de
-  revisie, slaat hem op en antwoordt op `settings/result`, bijvoorbeeld
-  `{"revision": 5, "ok": true, "errors": {}}`. Een weigering noemt het veld en de reden:
-  `stale`, `invalid`, `empty`, `too_many`, `not_allowed`, `would_disconnect` of
-  `remote_disabled`.
-- Een nieuwe lijst met thuisnetwerken moet de router bevatten die de pc nu gebruikt, en mag
-  niet leeg zijn. Zo kan Home Assistant de app nooit afsluiten of op elk netwerk laten
-  verbinden.
+  venster is gedaan nooit wordt overschreven.
+- De app antwoordt op `settings/result`: eerst
+  `{"revision": 4, "ok": false, "errors": {"request": "pending"}}` terwijl hij het je vraagt,
+  daarna `{"revision": 5, "ok": true, "errors": {}}` na **Toestaan**, of
+  `"request": "declined"`. Een weigering noemt het veld en de reden: `revision: stale`,
+  `changes: empty`, `changes: invalid` (een sleutel die geen instellingsnaam is),
+  `<veld>: invalid` (verkeerd type), `<veld>: not_allowed` (elke andere instelling dan
+  `ha_discovery`), `request: invalid` (een onleesbaar verzoek), `request: pending` (er staat
+  nog een vraag open), `request: declined` of `request: remote_disabled`.
 - Met MQTT-discovery uit verwijdert de app bij elke verbinding zijn eigen discoveryberichten
   (alleen die van dit apparaat-id); de entiteiten komen dan van de integratie. Alles onder
   `teamshalink/<apparaat-id>/` blijft hetzelfde. Zet je hem weer aan, dan publiceert de app
