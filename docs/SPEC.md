@@ -161,13 +161,16 @@ Rules for all signals:
     only `ha_discovery`. Broker, credential, TLS and home-network settings are never in the
     state (no MACs on the broker) and refused as `not_allowed`. Every valid change is
     confirmed on the PC first: a rich toast (`duration="long"`) with Allow / Decline /
-    Don't ask again (120 s); meanwhile `request: pending`, on Decline/close/timeout
-    `request: declined`; after Allow it is applied and a plain toast confirms it. "Don't ask
+    Don't ask again (25 s, the banner time: a late click from the notification centre may not
+    arrive and must not count as a refusal); meanwhile `request: pending`, on
+    Decline/X/timeout `request: declined`; a click on the toast body ends it as
+    `request: declined` without counting; after Allow it is applied and a plain toast confirms it. "Don't ask
     again" declines and turns `remote_settings` off. One question at a time: another request
     meanwhile gets `request: busy` (only the asked request gets a final answer). After a
-    declined or unanswered question every request is `request: declined` without a toast
-    for 10 minutes, and after 3 of them until the app restarts (or the user turns
-    `remote_settings` on again). A change of a managed setting in the window closes an open
+    declined (Decline or X) or unanswered question every valid change is
+    `request: declined` without a toast for 10 minutes (invalid requests still get their
+    field errors, no-ops `ok`), and after 3 of them until the app restarts or the user turns
+    `remote_settings` off and on again; a body click and quitting the app do not count. A change of a managed setting in the window closes an open
     question at once (`request: remote_disabled` or `revision: stale`). All or nothing, only
     at the current `revision`, checked again at Allow. Only the engine hands out revisions:
     the window sends its edits of the managed fields, which the engine applies on top of its
