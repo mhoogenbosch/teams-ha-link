@@ -282,7 +282,7 @@ In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_
 | `settings/state` | app → Home Assistant, retained | De instellingen die Home Assistant mag wijzigen (zie [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)) |
 | `settings/set` | Home Assistant → app | Een wijziging van die instellingen |
 | `settings/result` | app → Home Assistant | Of de wijziging is doorgevoerd, en zo niet, waarom |
-| `meeting` | app → Home Assistant, retained | In een vergadering: `{"since": "2030-01-07T09:02:13Z", "camera": true, "muted": false}` (begin in UTC; `camera` en `muted` zijn `null` zolang Teams ze niet toont). Leeg buiten een vergadering en nadat de app stopt. Geen titel, geen deelnemers |
+| `meeting` | app → Home Assistant, retained | In een vergadering: `{"since": "2030-01-07T09:02:13Z", "camera": true, "muted": false}` (`since`: het begin op de klok, in UTC, vast voor de hele vergadering, dus de tijd sindsdien telt ook een slaapstand van de pc mee; `camera` en `muted` zijn `null` zolang Teams ze niet toont). Leeg buiten een vergadering en na een nette afsluiting. Na een crash of stroomuitval blijft het laatste bericht staan, dus het telt alleen zolang `availability` `online` is. Geen titel, geen deelnemers |
 
 De app controleert elk binnenkomend bericht streng: een vaste opbouw, een maximale grootte en
 een maximaal aantal per tijdseenheid, en opgeslagen (retained) verzoeken negeert hij. Al het
