@@ -24,8 +24,11 @@
 //!   is `timeout`.
 //! * `reason`: `clicked` (a button, or the toast itself with `button` null), `dismissed` (the
 //!   user closed it), `timeout`, `suppressed` (not shown: notifications are off, too many
-//!   toasts, or Windows refused it) or `invalid` (the request had a valid `id` but was refused,
-//!   for example an image that is not a PNG or JPEG).
+//!   toasts, or Windows refused it), `duplicate` (a toast with this `id` is still waiting; that
+//!   one answers later, so the companion ignores this answer) or `invalid` (the request had a
+//!   valid `id` but was refused, for example an image that is not a PNG or JPEG).
+//! * Answers without a toast (`suppressed`, `duplicate`, `invalid`) are rate limited, so a
+//!   flood of bad requests cannot make the app flood `toast/result`.
 
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
@@ -74,6 +77,8 @@ pub enum Reason {
     Timeout,
     Suppressed,
     Invalid,
+    /// A toast with the same `id` is still waiting (#71 review).
+    Duplicate,
 }
 
 impl Reason {
@@ -84,6 +89,7 @@ impl Reason {
             Reason::Timeout => "timeout",
             Reason::Suppressed => "suppressed",
             Reason::Invalid => "invalid",
+            Reason::Duplicate => "duplicate",
         }
     }
 }
@@ -569,11 +575,19 @@ mod tests {
             Reason::Timeout,
             Reason::Suppressed,
             Reason::Invalid,
+            Reason::Duplicate,
         ];
         let names: Vec<_> = all.iter().map(|r| r.as_str()).collect();
         assert_eq!(
             names,
-            ["clicked", "dismissed", "timeout", "suppressed", "invalid"]
+            [
+                "clicked",
+                "dismissed",
+                "timeout",
+                "suppressed",
+                "invalid",
+                "duplicate"
+            ]
         );
         let v: serde_json::Value =
             serde_json::from_str(&result_payload("i", None, Reason::Invalid)).unwrap();

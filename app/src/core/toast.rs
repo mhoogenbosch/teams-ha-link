@@ -7,6 +7,10 @@
 //! so later additions (an image, buttons) become new optional fields and a few more lines in
 //! the renderer, without changing callers.
 
+/// The error text when Windows notifications are turned off for the app: the only rich-toast
+/// failure that marks notifications as limited (#71 review).
+pub const NOTIFICATIONS_OFF: &str = "notifications are turned off";
+
 /// What a toast shows.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToastContent {
@@ -76,8 +80,16 @@ pub fn build_rich_toast_xml(
     buttons: &[super::richtoast::Button],
 ) -> String {
     use super::richtoast::{BODY_ARGUMENT, button_argument};
+    // With buttons the banner stays on screen until a click or the timeout ("reminder"):
+    // a click on a toast that already went to the notification centre may not reach the
+    // app, which has no COM activator (#71 review). Without buttons: the long duration.
+    let stay = if buttons.is_empty() {
+        r#"duration="long""#
+    } else {
+        r#"scenario="reminder""#
+    };
     let mut xml = format!(
-        r#"<toast launch="{}" activationType="foreground"><visual><binding template="ToastGeneric">"#,
+        r#"<toast launch="{}" activationType="foreground" {stay}><visual><binding template="ToastGeneric">"#,
         xml_escape(BODY_ARGUMENT)
     );
     let title = content
@@ -173,9 +185,11 @@ mod tests {
         assert!(xml.contains(r#"launch="thl;body""#));
         // The button ids from MQTT are not in the XML at all.
         assert!(!xml.contains("open\""));
-        // Without image and buttons: no image, no actions.
+        assert!(xml.contains(r#"scenario="reminder""#));
+        // Without image and buttons: no image, no actions, and the long duration.
         let plain = build_rich_toast_xml(&evil, None, &[]);
         assert!(!plain.contains("<image") && !plain.contains("<actions"));
+        assert!(plain.contains(r#"duration="long""#) && !plain.contains("scenario"));
     }
 
     #[test]

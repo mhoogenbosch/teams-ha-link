@@ -421,9 +421,9 @@ when it is sent live.
 
 ### A notification with a picture and buttons
 
-The [companion integration](#for-the-companion-integration) does this for you, with a camera
-snapshot and the chosen button as the answer of its action. Without it, publish JSON to
-`toast/rich` and listen on `toast/result`:
+A later version of the [companion integration](#for-the-companion-integration) (after
+v0.1.2) is meant to do this for you, with a camera snapshot and the chosen button as the
+answer of its action. Until then, publish JSON to `toast/rich` and listen on `toast/result`:
 
 ```yaml
 action: mqtt.publish
@@ -439,13 +439,14 @@ The answer on `teamshalink/laptop_1234/toast/result` is, for example,
 `{"id": "door-1", "button": "open", "reason": "clicked"}`. `reason` is `clicked` (a button,
 or the notification itself with `button` null), `dismissed` (closed), `timeout` (no answer
 in time; the notification then disappears), `suppressed` (not shown: notifications are off
-for the app, too many at once, or Windows refused it) or `invalid` (the request was refused,
-for example a picture that is not a PNG or JPEG).
+for the app, too many at once, or Windows refused it), `duplicate` (a notification with this
+`id` is still waiting and will answer itself; ignore this answer) or `invalid` (the request was
+refused, for example a picture that is not a PNG or JPEG).
 
 - `id`: 1 to 64 letters, digits, `_` or `-`. Only used to match the answer.
 - `message` is required; `title` is optional. Both are shown as plain text.
 - `image` (optional): a PNG or JPEG as base64, at most 384 KiB (the whole message at most
-  512 KiB) and at most 4096 × 4096 pixels. The app never fetches a URL. It reads the picture
+  512 KiB), at most 4096 × 4096 pixels and at most 4 megapixels. The app never fetches a URL. It reads the picture
   itself, makes it at most 768 pixels wide or high, and shows a fresh copy, so nothing else
   of the original file reaches Windows.
 - `buttons` (optional): at most 3, each with an `id` (1 to 32 of `a-z`, `0-9`, `_`) and a
@@ -454,8 +455,21 @@ for example a picture that is not a PNG or JPEG).
 - `timeout` (optional): 5 to 300 seconds, default 30.
 
 Rich notifications share the limit of ordinary ones, and at most 5 can wait for an answer
-at the same time. The answer is not kept on the broker: when the app is not connected at
-that moment, it is lost and the sender only sees its own time-out.
+at the same time. Answers without a shown notification (`suppressed`, `duplicate`,
+`invalid`) are limited too: a flood of bad requests gets at most a few answers. The answer is
+not kept on the broker: when the app is not connected at that moment, it is lost and the
+sender only sees its own time-out. When the app quits, waiting notifications are removed and
+answered with `suppressed`.
+
+A notification with buttons stays on screen until you click or its time is up (Windows
+"reminder" style); one without buttons stays the long Windows time. Once it has gone to the
+notification centre, a click there may not reach the app, so the answer can then be
+`timeout`.
+
+**Mind your privacy.** A picture appears on the screen as it is: also while you share your
+screen in a meeting, and depending on your Windows settings on the lock screen. Send camera
+pictures only when nobody else can see them, for example with conditions in the automation
+that `in_meeting` and `session_locked` of this PC are `off`.
 
 ## 10. The window and the tray icon
 

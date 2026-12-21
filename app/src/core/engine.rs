@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
@@ -538,6 +538,9 @@ struct Connection {
     pin: Option<Arc<tls::CertPin>>,
 }
 
+/// A rich-toast image checked on a blocking thread: the toast's serial and the fresh PNG.
+type Prepared = (u64, Result<Vec<u8>, toastimage::ImageError>);
+
 /// The engine state.
 pub struct Engine<P: Platform> {
     cfg: EngineConfig,
@@ -571,6 +574,16 @@ pub struct Engine<P: Platform> {
     hourly_log: LogThrottle,
     /// Rich toasts waiting for their outcome (#59).
     rich: Tracker,
+    /// Rich toasts whose image is being checked on a blocking thread, by serial (#59).
+    preparing: std::collections::BTreeMap<u64, RichToast>,
+    /// Checked images come back here.
+    prepared_tx: UnboundedSender<Prepared>,
+    prepared_rx: Option<UnboundedReceiver<Prepared>>,
+    /// Answers on `toast/result` without a shown toast (#71 review).
+    answer_limit: TokenBucket,
+    /// What the engine published on its own result and summary topics, for the tests.
+    #[cfg(test)]
+    sent: Mutex<Vec<(String, String)>>,
     republish: Coalescer,
     inbound_log: LogThrottle,
     next_setup_try: Instant,
@@ -635,6 +648,7 @@ impl<P: Platform> Engine<P> {
         stats: Stats,
     ) -> (Self, MqttRx) {
         let (mqtt_tx, mqtt_rx) = mqtt::channel();
+        let (prepared_tx, prepared_rx) = tokio::sync::mpsc::unbounded_channel();
         let now = Instant::now();
         let long_ago = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
         let tailer = cfg.teams_log_dir.clone().map(LogTailer::new);
@@ -664,6 +678,12 @@ impl<P: Platform> Engine<P> {
             hourly_failures: 0,
             hourly_log: LogThrottle::new(HOURLY_LOG_WINDOW),
             rich: Tracker::default(),
+            preparing: std::collections::BTreeMap::new(),
+            prepared_tx,
+            prepared_rx: Some(prepared_rx),
+            answer_limit: TokenBucket::toast_answers(),
+            #[cfg(test)]
+            sent: Mutex::new(Vec::new()),
             republish: Coalescer::republish(),
             inbound_log: LogThrottle::inbound(),
             next_setup_try: now,
@@ -718,6 +738,9 @@ impl<P: Platform> Engine<P> {
         mut mqtt_rx: MqttRx,
     ) {
         self.startup();
+        let Some(mut prepared_rx) = self.prepared_rx.take() else {
+            return;
+        };
         let mut tick = tokio::time::interval(TICK);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -742,6 +765,9 @@ impl<P: Platform> Engine<P> {
                     }
                 },
                 Some(ev) = plat_rx.recv() => self.on_platform(ev, &mut mqtt_rx).await,
+                Some((serial, image)) = prepared_rx.recv() => {
+                    self.on_image_ready(serial, image, Instant::now());
+                }
                 Some((g, ev)) = mqtt_rx.recv() => self.on_mqtt(g, ev),
             }
         }
@@ -1575,11 +1601,13 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::RichToast(t)) => self.show_rich_toast(*t, now),
             Ok(Inbound::RichToastRefused { id }) => {
                 self.log_ignored(now, "rich toast refused");
-                self.publish_toast_result(&richtoast::result_payload(
-                    &id,
-                    None,
-                    richtoast::Reason::Invalid,
-                ));
+                // A waiting toast with this id answers for itself (#71 review).
+                let reason = if self.rich_id_waiting(&id) {
+                    richtoast::Reason::Duplicate
+                } else {
+                    richtoast::Reason::Invalid
+                };
+                self.answer_without_toast(&id, reason, now);
             }
             Ok(Inbound::SetSystemMicMuted(m)) => {
                 tracing::info!(muted = m, "system microphone mute requested");
@@ -1615,26 +1643,60 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// Shows a rich toast (#59), or answers at once why it is not shown.
-    fn show_rich_toast(&mut self, t: RichToast, now: Instant) {
-        let answer = |reason| richtoast::result_payload(&t.id, None, reason);
+    /// Shows a rich toast (#59), or answers at once why it is not shown. An image is checked
+    /// and re-encoded on a blocking thread first ([`Self::on_image_ready`]).
+    fn show_rich_toast(&mut self, mut t: RichToast, now: Instant) {
         if !self.toast_limit.try_take(now) {
             self.log_ignored(now, "rich toast: too many requests");
-            self.publish_toast_result(&answer(richtoast::Reason::Suppressed));
+            self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
             return;
         }
-        if self.rich.is_full() || self.rich.has_id(&t.id) {
-            self.log_ignored(now, "rich toast: too many waiting, or a repeated id");
-            self.publish_toast_result(&answer(richtoast::Reason::Suppressed));
+        if self.rich_id_waiting(&t.id) {
+            // That toast answers later; this one is not shown (#71 review).
+            self.log_ignored(now, "rich toast: its id is still waiting");
+            self.answer_without_toast(&t.id, richtoast::Reason::Duplicate, now);
+            return;
+        }
+        if self.rich.len() + self.preparing.len() >= richtoast::MAX_PENDING {
+            self.log_ignored(now, "rich toast: too many waiting");
+            self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
             return;
         }
         let serial = self.rich.next_serial();
-        let image = match t.image.as_deref().map(toastimage::sanitize) {
-            None => None,
-            Some(Ok(png)) => {
+        let Some(bytes) = t.image.take() else {
+            self.display_rich_toast(serial, t, None, now);
+            return;
+        };
+        self.preparing.insert(serial, t);
+        // Decoding a picture of up to 4 MP takes a moment: not on the engine thread.
+        let tx = self.prepared_tx.clone();
+        tokio::task::spawn_blocking(move || {
+            let _ = tx.send((serial, toastimage::sanitize(&bytes)));
+        });
+    }
+
+    /// Whether a rich toast with this request id is waiting, shown or still being prepared.
+    fn rich_id_waiting(&self, id: &str) -> bool {
+        self.rich.has_id(id) || self.preparing.values().any(|p| p.id == id)
+    }
+
+    /// The image of rich toast `serial` was checked: show the toast, or refuse it.
+    fn on_image_ready(
+        &mut self,
+        serial: u64,
+        image: Result<Vec<u8>, toastimage::ImageError>,
+        now: Instant,
+    ) {
+        // Gone when the app is stopping.
+        let Some(t) = self.preparing.remove(&serial) else {
+            return;
+        };
+        match image {
+            Ok(png) => {
                 let dir = self.toast_image_dir();
                 let path = dir.join(format!("{serial}.png"));
-                match std::fs::create_dir_all(&dir).and_then(|()| files::atomic_write(&path, &png))
+                let path = match std::fs::create_dir_all(&dir)
+                    .and_then(|()| files::atomic_write(&path, &png))
                 {
                     Ok(()) => Some(path),
                     Err(e) => {
@@ -1642,15 +1704,24 @@ impl<P: Platform> Engine<P> {
                         tracing::warn!(error = %e, "could not write the toast image");
                         None
                     }
-                }
+                };
+                self.display_rich_toast(serial, t, path, now);
             }
-            Some(Err(e)) => {
+            Err(e) => {
                 self.log_ignored(now, "rich toast: image refused");
                 tracing::debug!(reason = ?e, "rich toast image refused");
-                self.publish_toast_result(&answer(richtoast::Reason::Invalid));
-                return;
+                self.answer_without_toast(&t.id, richtoast::Reason::Invalid, now);
             }
-        };
+        }
+    }
+
+    fn display_rich_toast(
+        &mut self,
+        serial: u64,
+        t: RichToast,
+        image: Option<PathBuf>,
+        now: Instant,
+    ) {
         let uri = image.as_deref().map(toast::file_uri);
         let xml = toast::build_rich_toast_xml(&t.content, uri.as_deref(), &t.buttons);
         tracing::info!(
@@ -1672,8 +1743,18 @@ impl<P: Platform> Engine<P> {
             Err(e) => {
                 tracing::warn!(error = %e, "rich toast could not be shown");
                 remove_file_quietly(image.as_deref());
-                self.publish_toast_result(&answer(richtoast::Reason::Suppressed));
+                self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
             }
+        }
+    }
+
+    /// An answer that no shown toast backs. Rate limited, so a flood of bad requests cannot
+    /// make the app flood `toast/result` (#71 review); beyond the limit it is only logged.
+    fn answer_without_toast(&mut self, id: &str, reason: richtoast::Reason, now: Instant) {
+        if self.answer_limit.try_take(now) {
+            self.publish_toast_result(&richtoast::result_payload(id, None, reason));
+        } else {
+            self.log_ignored(now, "rich toast answer: too many");
         }
     }
 
@@ -1698,11 +1779,24 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// The app stops: remove the waiting rich toasts, which can no longer be answered.
+    /// The app stops: remove the waiting rich toasts, which can no longer be answered, and
+    /// tell Home Assistant so (`suppressed`) while the connection is still up (#71 review).
     fn end_rich_toasts(&mut self) {
         for (serial, p) in self.rich.drain() {
             self.platform.hide_rich_toast(serial);
             remove_file_quietly(p.image.as_deref());
+            self.publish_toast_result(&richtoast::result_payload(
+                &p.id,
+                None,
+                richtoast::Reason::Suppressed,
+            ));
+        }
+        for t in std::mem::take(&mut self.preparing).into_values() {
+            self.publish_toast_result(&richtoast::result_payload(
+                &t.id,
+                None,
+                richtoast::Reason::Suppressed,
+            ));
         }
     }
 
@@ -1722,6 +1816,10 @@ impl<P: Platform> Engine<P> {
     /// Publishes a rich toast outcome (#59), not retained. Without a connection it is lost:
     /// the companion then sees its own timeout.
     fn publish_toast_result(&self, payload: &str) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().toast_result(), payload.to_owned()));
+        }
         if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
             && let Err(e) =
                 conn.client
@@ -2276,13 +2374,44 @@ mod tests {
         assert_eq!(e.platform.toasts.len(), 1);
     }
 
+    impl Engine<Fake> {
+        /// Waits until every image sent to the blocking thread is back and handled.
+        async fn settle_images(&mut self) {
+            while !self.preparing.is_empty() {
+                let rx = self.prepared_rx.as_mut().expect("receiver");
+                let (serial, image) = rx.recv().await.expect("image");
+                self.on_image_ready(serial, image, Instant::now());
+            }
+        }
+
+        /// The `reason`s published on `toast/result` so far, as `id:reason`.
+        fn toast_answers(&self) -> Vec<String> {
+            let topic = self.topics().toast_result();
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t == topic)
+                .map(|(_, p)| {
+                    let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                    format!(
+                        "{}:{}",
+                        v["id"].as_str().unwrap(),
+                        v["reason"].as_str().unwrap()
+                    )
+                })
+                .collect()
+        }
+    }
+
     /// #59: a rich toast is shown with a fresh PNG and ends once, with the right outcome.
-    #[test]
-    fn rich_toast_flow() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn rich_toast_flow() {
         use crate::core::toastimage::tests::{b64, png_of};
         let mut e = engine();
-        // Room for every request below; the rate limit itself is tested elsewhere.
+        // Room for every request below; the rate limits themselves are tested elsewhere.
         e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.answer_limit = TokenBucket::new(100, Duration::from_millis(1));
         e.cfg.data_dir =
             std::env::temp_dir().join(format!("thl-engine-rich-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&e.cfg.data_dir);
@@ -2292,6 +2421,9 @@ mod tests {
             r#"{{"id":"r1","message":"Door","image":"{img}","buttons":[{{"id":"open","title":"Open"}}],"timeout":10}}"#
         );
         e.on_message(&t.toast_rich(), payload.as_bytes(), false);
+        // While the image is checked, the same id is already a duplicate.
+        e.on_message(&t.toast_rich(), payload.as_bytes(), false);
+        e.settle_images().await;
         assert_eq!(e.platform.rich.len(), 1);
         let (serial, xml, timeout) = e.platform.rich[0].clone();
         assert_eq!(timeout, Duration::from_secs(10));
@@ -2299,15 +2431,26 @@ mod tests {
         assert!(xml.contains(r#"arguments="thl;button;0""#));
         let png_path = e.toast_image_dir().join(format!("{serial}.png"));
         assert!(std::fs::read(&png_path).unwrap().starts_with(b"\x89PNG"));
-        // The same id again while it waits: not shown twice.
+        // The same id again while it is shown: not shown twice, answered `duplicate`; so is
+        // a refused request with that id (#71 review).
         e.on_message(&t.toast_rich(), payload.as_bytes(), false);
+        e.on_message(
+            &t.toast_rich(),
+            br#"{"id":"r1","message":"x","run":"cmd"}"#,
+            false,
+        );
         assert_eq!(e.platform.rich.len(), 1);
+        assert_eq!(
+            e.toast_answers(),
+            ["r1:duplicate", "r1:duplicate", "r1:duplicate"]
+        );
         // Clicked: the image is removed, a second event changes nothing.
         e.on_rich_toast(serial, Outcome::Activated(Some(0)));
         assert!(!png_path.exists());
         assert!(e.rich.is_empty());
         e.on_rich_toast(serial, Outcome::Dismissed);
         assert_eq!(e.platform.hidden, vec![serial]);
+        assert_eq!(e.toast_answers().last().unwrap(), "r1:clicked");
 
         // A toast whose time is up is hidden.
         e.on_message(
@@ -2326,6 +2469,7 @@ mod tests {
             b64(b"GIF89a.....")
         );
         e.on_message(&t.toast_rich(), bad.as_bytes(), false);
+        e.settle_images().await;
         e.on_message(
             &t.toast_rich(),
             br#"{"id":"r4","message":"x","run":"cmd"}"#,
@@ -2333,13 +2477,17 @@ mod tests {
         );
         e.on_message(&t.toast_rich(), br#"{"id":"r5","message":"x"}"#, true);
         assert_eq!(e.platform.rich.len(), 2);
+        let answers = e.toast_answers();
+        assert_eq!(answers[answers.len() - 2..], ["r3:invalid", "r4:invalid"]);
 
         // Notifications off: not waiting for anything.
         e.platform.rich_fails = true;
         e.on_message(&t.toast_rich(), br#"{"id":"r6","message":"x"}"#, false);
         assert!(e.rich.is_empty());
+        assert_eq!(e.toast_answers().last().unwrap(), "r6:suppressed");
 
-        // Leftover images are cleared at start-up; shutdown hides what still waits.
+        // Leftover images are cleared at start-up; shutdown hides what still waits and
+        // answers it with `suppressed`.
         e.platform.rich_fails = false;
         std::fs::write(e.toast_image_dir().join("99.png"), b"x").unwrap();
         e.clear_toast_images();
@@ -2348,7 +2496,26 @@ mod tests {
         let s7 = e.platform.rich.last().unwrap().0;
         e.end_rich_toasts();
         assert_eq!(e.platform.hidden.last(), Some(&s7));
+        assert_eq!(e.toast_answers().last().unwrap(), "r7:suppressed");
         let _ = std::fs::remove_dir_all(&e.cfg.data_dir);
+    }
+
+    /// Answers without a shown toast are rate limited; real outcomes are not (#71 review).
+    #[test]
+    fn toast_answers_without_a_toast_are_rate_limited() {
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        let t = e.topics();
+        for i in 0..20 {
+            let p = format!(r#"{{"id":"x{i}","message":"m","bad":1}}"#);
+            e.on_message(&t.toast_rich(), p.as_bytes(), false);
+        }
+        assert_eq!(e.toast_answers().len(), 5);
+        // A shown toast still gets its answer.
+        e.on_message(&t.toast_rich(), br#"{"id":"ok","message":"m"}"#, false);
+        let serial = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast(serial, Outcome::Dismissed);
+        assert_eq!(e.toast_answers().last().unwrap(), "ok:dismissed");
     }
 
     #[test]

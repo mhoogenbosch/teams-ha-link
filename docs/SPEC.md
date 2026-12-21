@@ -136,15 +136,20 @@ Rules for all signals:
     "minutes", "meetings"}], "reset_at"?}` for the last 14 days of finished UTC hours
     (`core/backfill.rs`; one message, at most 32 KiB, no chunks), and inbound
     `stats/request` `{"since": "<whole UTC hour>"}` (at most 256 bytes).
-  - `toast_rich` (§10.1): inbound `toast/rich` `{"id", "title"?, "message", "image"?
+  - `toast_rich` (the rich toast of the companion wishlist, §10): inbound `toast/rich` `{"id", "title"?, "message", "image"?
     (base64 PNG/JPEG), "buttons"? (≤ 3 × {"id", "title"}), "timeout"? (5–300 s)}`, at most
     512 KiB (the only topic above 2 KiB; the client's packet limit is 1 MiB). The image is
     decoded in Rust (`png`, `zune-jpeg` without `unsafe` SIMD), capped at 4096 × 4096 and
     4 MP, scaled to ≤ 768 px and written as a fresh PNG under `%LOCALAPPDATA%\TeamsHaLink\toast`
     (removed when the toast ends, leftovers at start-up). Buttons carry only fixed
     `thl;button;<n>` arguments. Outbound `toast/result` (not retained) `{"id", "button",
-    "reason"}` with `clicked`, `dismissed`, `timeout`, `suppressed` or `invalid`
-    (`core/richtoast.rs`, `core/toastimage.rs`).
+    "reason"}` with `clicked`, `dismissed`, `timeout`, `suppressed`, `duplicate` (the `id`
+    is still waiting) or `invalid` (`core/richtoast.rs`, `core/toastimage.rs`). Answers
+    without a shown toast are rate limited (5, then one per 2 s); the image is checked on a
+    blocking thread; waiting toasts are answered `suppressed` at shutdown. With buttons the
+    toast uses `scenario="reminder"` (stays until clicked or timed out), otherwise
+    `duration="long"`: without a COM activator a click from the notification centre may not
+    reach the app.
 - Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
   logged and ignored.
 
