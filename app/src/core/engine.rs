@@ -195,6 +195,9 @@ pub trait Platform {
     ) -> Result<(), PlatformError>;
     /// Removes rich toast `serial` from the screen and the notification centre.
     fn hide_rich_toast(&mut self, serial: u64);
+    /// Removes the plain toasts from the screen and the notification centre, before a
+    /// confirmation question (pre-release review N1).
+    fn hide_plain_toasts(&mut self);
     /// Decrypts the DPAPI-protected password.
     fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError>;
     /// Features that currently do not work, with the reason.
@@ -647,6 +650,9 @@ type ImageJob = (u64, Vec<u8>);
 /// The image thread: its queue, and the flags it shares with the engine.
 struct ImageThread {
     jobs: std::sync::mpsc::Sender<ImageJob>,
+    /// Which thread this is: the pictures it took carry the same number (pre-release
+    /// review N5).
+    generation: u64,
     /// Set when the engine gives the thread up: it takes no further job from its queue
     /// (pre-release review L2).
     cancelled: Arc<AtomicBool>,
@@ -684,6 +690,8 @@ const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
 struct Preparing {
     toast: RichToast,
     deadline: Instant,
+    /// The image thread that has its image (pre-release review N5).
+    generation: u64,
 }
 
 /// Runs `decode` and turns a panic into [`toastimage::ImageError::Decode`], so a decoder bug
@@ -759,6 +767,8 @@ pub struct Engine<P: Platform> {
     /// The `alive` flag of an image thread that was given up because a check took too
     /// long. While it still runs no new thread is started (pre-release review L2).
     image_abandoned: Option<Arc<AtomicBool>>,
+    /// Number of the last image thread started.
+    image_generation: u64,
     /// What the image thread runs on each image.
     image_decode: ImageDecode,
     prepared_rx: Option<UnboundedReceiver<Prepared>>,
@@ -875,6 +885,7 @@ impl<P: Platform> Engine<P> {
             prepared_rx: Some(prepared_rx),
             image_thread: None,
             image_abandoned: None,
+            image_generation: 0,
             image_decode: toastimage::sanitize,
             answer_limit: TokenBucket::toast_answers(),
             #[cfg(test)]
@@ -1838,6 +1849,10 @@ impl<P: Platform> Engine<P> {
                 }
                 self.publish_state("system_mic_muted", raw.system_mic_muted.payload());
             }
+            Ok(Inbound::Toast(_)) if self.confirm_quiet(now) => {
+                // Its own text could pose as part of the question (pre-release review N1).
+                self.log_ignored(now, "toast: a confirmation question is open");
+            }
             Ok(Inbound::Toast(content)) => {
                 tracing::info!(chars = content.message.chars().count(), "toast requested");
                 if let Err(e) = self.platform.show_toast(&content) {
@@ -1890,10 +1905,16 @@ impl<P: Platform> Engine<P> {
         };
         // Decoding a picture of up to 4 MP takes a moment: not on the engine thread.
         match self.queue_image((serial, bytes)) {
-            Ok(()) => {
+            Ok(generation) => {
                 let deadline = now + PREPARE_TIMEOUT;
-                self.preparing
-                    .insert(serial, Preparing { toast: t, deadline });
+                self.preparing.insert(
+                    serial,
+                    Preparing {
+                        toast: t,
+                        deadline,
+                        generation,
+                    },
+                );
             }
             Err(QueueError::Busy) => {
                 self.log_ignored(now, "rich toast: the previous image check still runs");
@@ -1906,17 +1927,19 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Hands an image to the image thread. When that thread is gone, one new thread is
-    /// started and tried (#71 re-review).
-    fn queue_image(&mut self, job: ImageJob) -> Result<(), QueueError> {
-        let job = match self.image_worker()?.jobs.send(job) {
-            Ok(()) => return Ok(()),
+    /// started and tried (#71 re-review). Returns the generation of the thread that took it.
+    fn queue_image(&mut self, job: ImageJob) -> Result<u64, QueueError> {
+        let w = self.image_worker()?;
+        let job = match w.jobs.send(job) {
+            Ok(()) => return Ok(w.generation),
             Err(std::sync::mpsc::SendError(job)) => job,
         };
         tracing::warn!("the toast image thread is gone; starting a new one");
         self.image_thread = None;
-        self.image_worker()?
-            .jobs
+        let w = self.image_worker()?;
+        w.jobs
             .send(job)
+            .map(|()| w.generation)
             .map_err(|_| QueueError::NoThread)
     }
 
@@ -1954,8 +1977,10 @@ impl<P: Platform> Engine<P> {
                 });
             match spawned {
                 Ok(_) => {
+                    self.image_generation = self.image_generation.wrapping_add(1);
                     self.image_thread = Some(ImageThread {
                         jobs,
+                        generation: self.image_generation,
                         cancelled,
                         alive,
                     });
@@ -2065,10 +2090,13 @@ impl<P: Platform> Engine<P> {
         self.confirm.is_some() || self.confirm_quiet_until.is_some_and(|t| now < t)
     }
 
-    /// Hides the rich toasts from Home Assistant that are on screen, answered `suppressed`,
-    /// so the confirmation question that comes next is the only toast of this app and
-    /// cannot be mistaken for one of them (pre-release review L1).
-    fn hide_rich_toasts_for_question(&mut self) {
+    /// Hides the toasts that are on screen: the rich ones from Home Assistant, answered
+    /// `suppressed`, and the plain ones. So the confirmation question that comes next is the
+    /// only toast of this app and cannot be mistaken for one of them (pre-release review L1,
+    /// N1).
+    fn hide_toasts_for_question(&mut self) {
+        // Plain toasts get no answer; they are only taken away (pre-release review N1).
+        self.platform.hide_plain_toasts();
         let shown = self.rich.drain();
         if !shown.is_empty() {
             tracing::info!(
@@ -2107,25 +2135,41 @@ impl<P: Platform> Engine<P> {
 
     /// Rich toasts whose time is up disappear and are answered with `timeout` (#59).
     /// A toast whose image check takes longer than [`PREPARE_TIMEOUT`] is given up as
-    /// `suppressed`, together with the pictures queued behind it: a hanging thread keeps no
-    /// waiting slots (#71 re-review). That thread takes no further job, and the next picture
-    /// gets a new thread once it has ended (pre-release review L2).
+    /// `suppressed`, together with the pictures queued behind it on the same thread: a
+    /// hanging thread keeps no waiting slots (#71 re-review). That thread takes no further
+    /// job, and the next picture gets a new thread once it has ended (pre-release review L2).
+    /// Pictures of a newer thread are left alone (pre-release review N5).
     fn expire_rich_toasts(&mut self, now: Instant) {
         for (serial, p, payload) in self.rich.expire(now) {
             self.platform.hide_rich_toast(serial);
             remove_file_quietly(p.image.as_deref());
             self.publish_toast_result(&payload);
         }
-        if !self.preparing.values().any(|p| now >= p.deadline) {
+        let overdue: std::collections::BTreeSet<u64> = self
+            .preparing
+            .values()
+            .filter(|p| now >= p.deadline)
+            .map(|p| p.generation)
+            .collect();
+        if overdue.is_empty() {
             return;
         }
-        // Every picture still waiting sits in the queue of the thread given up here.
-        let stuck = std::mem::take(&mut self.preparing);
+        // Every picture still waiting on such a thread sits in its queue: all given up.
+        let (stuck, keep): (std::collections::BTreeMap<_, _>, _) =
+            std::mem::take(&mut self.preparing)
+                .into_iter()
+                .partition(|(_, p)| overdue.contains(&p.generation));
+        self.preparing = keep;
         tracing::warn!(
             toasts = stuck.len(),
             "the toast image check takes too long; giving up"
         );
-        if let Some(t) = self.image_thread.take() {
+        if self
+            .image_thread
+            .as_ref()
+            .is_some_and(|t| overdue.contains(&t.generation))
+            && let Some(t) = self.image_thread.take()
+        {
             t.cancelled.store(true, Ordering::Release);
             self.image_abandoned = Some(t.alive);
         }
@@ -2245,7 +2289,7 @@ impl<P: Platform> Engine<P> {
                 title: T::DontAskAgain.get(lang).into(),
             },
         ];
-        self.hide_rich_toasts_for_question();
+        self.hide_toasts_for_question();
         let serial = self.rich.next_serial();
         let xml = toast::build_rich_toast_xml(&content, None, &buttons);
         match self.platform.show_rich_toast(serial, &xml, CONFIRM_TIMEOUT) {
@@ -3000,6 +3044,7 @@ mod tests {
         toasts: Vec<ToastContent>,
         rich: Vec<(u64, String, Duration)>,
         hidden: Vec<u64>,
+        plain_hidden: usize,
         rich_fails: bool,
     }
 
@@ -3034,6 +3079,9 @@ mod tests {
         }
         fn hide_rich_toast(&mut self, serial: u64) {
             self.hidden.push(serial);
+        }
+        fn hide_plain_toasts(&mut self) {
+            self.plain_hidden += 1;
         }
         fn unprotect(&self, b: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError> {
             Ok(Zeroizing::new(b.to_vec()))
@@ -3436,12 +3484,18 @@ mod tests {
         let pic = format!(r#"{{"id":"pic","message":"m","image":"{png}"}}"#);
         e.on_message(&t.toast_rich(), pic.as_bytes(), false);
         assert_eq!(e.preparing.len(), 1);
-        // The question hides the shown toast before it appears.
+        e.on_message(&t.toast_command(), b"plain before", false);
+        assert_eq!(e.platform.toasts.len(), 1);
+        // The question hides the shown toasts, rich and plain, before it appears.
         set_discovery(&mut e, 0, false, false);
         assert_eq!(e.platform.hidden, vec![shown]);
+        assert_eq!(e.platform.plain_hidden, 1);
         assert!(e.rich.is_empty());
         let question = e.platform.rich.last().unwrap().0;
-        // While it is open: a new toast and the checked picture are not shown.
+        // While it is open: new toasts, plain too (N1), and the checked picture are not
+        // shown.
+        e.on_message(&t.toast_command(), b"Click Allow", false);
+        assert_eq!(e.platform.toasts.len(), 1);
         e.on_message(&t.toast_rich(), br#"{"id":"during","message":"m"}"#, false);
         e.settle_images().await;
         assert_eq!(e.platform.rich.len(), 2);
@@ -3454,9 +3508,13 @@ mod tests {
         e.on_message(&t.toast_rich(), br#"{"id":"after","message":"m"}"#, false);
         assert_eq!(e.toast_answers().last().unwrap(), "after:suppressed");
         assert_eq!(e.platform.rich.len(), 2);
+        e.on_message(&t.toast_command(), b"plain after", false);
+        assert_eq!(e.platform.toasts.len(), 1);
         e.confirm_quiet_until = Some(Instant::now());
         e.on_message(&t.toast_rich(), br#"{"id":"later","message":"m"}"#, false);
         assert_eq!(e.platform.rich.len(), 3);
+        e.on_message(&t.toast_command(), b"plain later", false);
+        assert_eq!(e.platform.toasts.len(), 2);
         assert!(e.rich.has_id("later"));
     }
 
@@ -3838,6 +3896,7 @@ mod tests {
         drop(rx);
         e.image_thread = Some(ImageThread {
             jobs: dead,
+            generation: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
             alive: Arc::new(AtomicBool::new(false)),
         });
@@ -3849,6 +3908,62 @@ mod tests {
         e.settle_images().await;
         assert_eq!(e.platform.rich.len(), 1);
         assert_eq!(e.toast_answers().len(), 0);
+    }
+
+    /// Pre-release review N5: a picture lost with a dead image thread expires alone; the
+    /// pictures of the new thread are not given up with it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn only_the_overdue_thread_is_given_up() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.answer_limit = TokenBucket::new(100, Duration::from_millis(1));
+        let t = e.topics();
+        let png = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let pic = |id: &str| format!(r#"{{"id":"{id}","message":"m","image":"{png}"}}"#);
+        // "lost" went to thread 1, which then died with it.
+        let (dead, rx) = std::sync::mpsc::channel::<ImageJob>();
+        drop(rx);
+        e.image_generation = 1;
+        e.image_thread = Some(ImageThread {
+            jobs: dead,
+            generation: 1,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(false)),
+        });
+        let lost = RichToast {
+            id: "lost".into(),
+            content: ToastContent {
+                title: None,
+                message: "m".into(),
+            },
+            image: None,
+            buttons: Vec::new(),
+            timeout: Duration::from_secs(10),
+        };
+        let deadline = Instant::now();
+        let serial = e.rich.next_serial();
+        e.preparing.insert(
+            serial,
+            Preparing {
+                toast: lost,
+                deadline,
+                generation: 1,
+            },
+        );
+        // The next picture finds the thread dead and goes to thread 2.
+        e.on_message(&t.toast_rich(), pic("new").as_bytes(), false);
+        assert_eq!(e.image_thread.as_ref().map(|t| t.generation), Some(2));
+        assert_eq!(e.preparing.len(), 2);
+        // "lost" is overdue: only it is given up, thread 2 and its picture stay.
+        e.expire_rich_toasts(Instant::now() + Duration::from_millis(1));
+        assert_eq!(e.toast_answers().last().unwrap(), "lost:suppressed");
+        assert_eq!(e.preparing.len(), 1);
+        assert_eq!(e.image_thread.as_ref().map(|t| t.generation), Some(2));
+        assert!(e.image_abandoned.is_none());
+        e.settle_images().await;
+        assert_eq!(e.platform.rich.len(), 1);
+        assert_eq!(e.toast_answers(), ["lost:suppressed"]);
     }
 
     /// #71 re-review: an image check that takes too long frees its slot as `suppressed`, and

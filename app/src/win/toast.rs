@@ -22,17 +22,43 @@ use super::util::map_err;
 
 /// Notification-centre group of the rich toasts (#59); the tag is the serial number.
 const RICH_GROUP: &str = "thl-rich";
+/// Notification-centre group of the plain toasts, so they can be removed before a
+/// confirmation question (pre-release review N1).
+const PLAIN_GROUP: &str = "thl-plain";
 /// 100-ns intervals between 1601-01-01 (WinRT `DateTime`) and 1970-01-01.
 const EPOCH_DIFF_TICKS: u128 = 116_444_736_000_000_000;
 
-pub fn show(content: &ToastContent) -> Result<(), PlatformError> {
+/// Shows a plain toast. `tag` is unique per toast, so a toast never replaces an earlier one
+/// in [`PLAIN_GROUP`].
+pub fn show(content: &ToastContent, tag: u64) -> Result<ToastNotification, PlatformError> {
     let xml = build_toast_xml(content);
     let doc = XmlDocument::new().map_err(|e| map_err(&e))?;
     doc.LoadXml(&HSTRING::from(xml)).map_err(|e| map_err(&e))?;
     let toast = ToastNotification::CreateToastNotification(&doc).map_err(|e| map_err(&e))?;
+    toast
+        .SetTag(&HSTRING::from(tag.to_string()))
+        .map_err(|e| map_err(&e))?;
+    toast
+        .SetGroup(&HSTRING::from(PLAIN_GROUP))
+        .map_err(|e| map_err(&e))?;
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
         .map_err(|e| map_err(&e))?;
-    notifier.Show(&toast).map_err(|e| map_err(&e))
+    notifier.Show(&toast).map_err(|e| map_err(&e))?;
+    Ok(toast)
+}
+
+/// Removes plain toasts from the screen (`ToastNotifier.Hide`, for the ones still known)
+/// and every plain toast of the app from the notification centre
+/// (`ToastNotificationHistory.RemoveGroup`). Errors are ignored: they may already be gone.
+pub fn hide_plain(toasts: &[ToastNotification]) {
+    if let Ok(n) = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID)) {
+        for t in toasts {
+            let _ = n.Hide(t);
+        }
+    }
+    if let Ok(history) = ToastNotificationManager::History() {
+        let _ = history.RemoveGroupWithId(&HSTRING::from(PLAIN_GROUP), &HSTRING::from(AUMID));
+    }
 }
 
 /// `now + timeout` as a WinRT date for [`ToastNotification::SetExpirationTime`].
