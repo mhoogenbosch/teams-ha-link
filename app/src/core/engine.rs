@@ -345,15 +345,18 @@ struct Confirmation {
     deadline: Instant,
 }
 
-/// How long the confirmation toast waits for "Allow".
-const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the confirmation toast waits for "Allow": as long as the banner stays on screen
+/// (`duration="long"`, about 25 s). A click from the notification centre may not reach the
+/// app (no COM activator), so a longer wait would turn such a late click into a time-out
+/// that counts as a refusal (#72 re-review).
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(25);
 
 /// After a declined or unanswered question, requests are declined without asking for this
 /// long: no stream of questions until the user gives in (#72 re-review).
 const CONFIRM_COOLDOWN: Duration = Duration::from_secs(600);
 
 /// After this many declined or unanswered questions the app asks nothing more until it
-/// restarts (or the user turns remote changes on again in the window).
+/// restarts, or until the user turns remote changes off and on again in the window.
 const MAX_CONFIRM_REFUSALS: u32 = 3;
 
 /// How a confirmation question ended.
@@ -365,16 +368,20 @@ enum ConfirmAnswer {
     DontAsk,
     /// Nobody answered in time.
     Timeout,
-    /// The app stops: declined, but not counted as a refusal.
+    /// The app stops, or the user clicked the toast itself instead of a button: declined,
+    /// but not counted as a refusal (#72 re-review).
     Closed,
 }
 
 impl ConfirmAnswer {
-    /// Button 0 allows, button 2 is "Don't ask again"; anything else declines.
+    /// Button 0 allows, button 2 is "Don't ask again", button 1 and the X decline. A click on
+    /// the toast itself is no answer: Windows removes the toast, so the question ends
+    /// without counting.
     fn of(outcome: Outcome) -> Self {
         match outcome {
             Outcome::Activated(Some(0)) => Self::Allow,
             Outcome::Activated(Some(2)) => Self::DontAsk,
+            Outcome::Activated(None) => Self::Closed,
             _ => Self::Decline,
         }
     }
@@ -3055,6 +3062,31 @@ mod tests {
         assert!(declined(&e));
         assert_eq!(e.platform.rich.len(), 3);
         assert!(e.settings.ha_discovery);
+    }
+
+    /// #72 re-review: a click on the toast itself is no refusal: the question ends as
+    /// `declined`, without counting and without a cool-down, so the next request asks again.
+    #[test]
+    fn a_body_click_is_not_a_refusal() {
+        let mut e = engine();
+        e.settings_limit = TokenBucket::new(100, Duration::from_millis(1));
+        set_discovery(&mut e, 0, false, false);
+        let serial = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast(serial, Outcome::Activated(None));
+        assert!(e.confirm.is_none());
+        assert!(e.settings.ha_discovery);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "declined"
+        );
+        assert_eq!(e.confirm_refusals, 0);
+        assert_eq!(e.confirm_cooldown_until, None);
+        set_discovery(&mut e, 0, false, false);
+        assert_eq!(e.platform.rich.len(), 2);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "pending"
+        );
     }
 
     /// #72 re-review: "Don't ask again" declines and turns remote changes off, for the GUI

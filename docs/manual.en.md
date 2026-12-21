@@ -288,11 +288,14 @@ broker. Turn **Home Assistant may turn MQTT discovery on or off (asks you first)
 **Every change asks you first.** A notification on the PC says what Home Assistant wants to
 change, with **Allow**, **Decline** and **Don't ask again**. Only after **Allow** does the
 app change the setting, and another notification confirms it. **Decline**, closing the
-notification or no answer within 2 minutes leaves everything as it was. **Don't ask again**
-also turns off **Home Assistant may turn MQTT discovery on or off** under **Settings**.
-One question at a time. So a stream of questions cannot wear you down: after a declined or
-unanswered question the app declines every request for 10 minutes without asking, and after
-3 of them until the app restarts or you turn the option back on. Changing the option or MQTT
+notification with the X or no answer while it is on screen (about 25 seconds) leaves
+everything as it was. A click on the notification itself, not on a button, also leaves
+everything as it was. **Don't ask again** also turns off **Home Assistant may turn MQTT
+discovery on or off** under **Settings**. One question at a time. So a stream of questions
+cannot wear you down: after **Decline**, the X or no answer, the app declines every change
+for 10 minutes without asking, and after 3 of them until the app restarts. To allow
+questions again sooner, turn **Home Assistant may turn MQTT discovery on or off** off and on
+again. A click on the notification itself and quitting the app do not count. Changing the option or MQTT
 discovery yourself in the window while a question is open closes that question.
 
 - `settings/state` (retained) holds `{"revision": 4, "remote_allowed": true,
