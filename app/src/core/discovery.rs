@@ -82,12 +82,27 @@ impl Topics {
     /// Retained topics outside the entities that the app publishes (protocol 2, #59). They
     /// are cleared together with the entities' topics.
     pub fn extra_retained(&self) -> Vec<String> {
-        vec![self.stats_hourly()]
+        vec![self.stats_hourly(), self.settings_state()]
     }
 
     /// Rich toast with image and buttons (#59).
     pub fn toast_rich(&self) -> String {
         format!("{}/toast/rich", self.base())
+    }
+
+    /// The managed settings (#59 part 3), retained.
+    pub fn settings_state(&self) -> String {
+        format!("{}/settings/state", self.base())
+    }
+
+    /// Home Assistant changes managed settings (#59 part 3).
+    pub fn settings_set(&self) -> String {
+        format!("{}/settings/set", self.base())
+    }
+
+    /// The answer to a `settings/set` (#59 part 3), not retained.
+    pub fn settings_result(&self) -> String {
+        format!("{}/settings/result", self.base())
     }
 
     /// The outcome of a rich toast (#59), not retained.
@@ -121,6 +136,7 @@ impl Topics {
             self.info(),
             self.stats_request(),
             self.toast_rich(),
+            self.settings_set(),
         ]
     }
 }
@@ -330,7 +346,15 @@ pub const INFO_PROTOCOL: u32 = 1;
 /// switches a feature on only when its capability is listed.
 /// * `stats_hourly`: `stats/hourly` and `stats/request` (see [`super::backfill`]).
 /// * `toast_rich`: `toast/rich` and `toast/result` (see [`super::richtoast`]).
-pub const CAPABILITIES: &[&str] = &["stats_hourly", "toast_rich"];
+/// * `managed_settings`: `settings/state`, `settings/set` and `settings/result` (see
+///   [`super::managed`]).
+/// * `ha_discovery_setting`: the managed setting `ha_discovery` exists (#70).
+pub const CAPABILITIES: &[&str] = &[
+    "stats_hourly",
+    "toast_rich",
+    "managed_settings",
+    "ha_discovery_setting",
+];
 
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
@@ -482,6 +506,8 @@ mod tests {
         assert!(features.contains(&"in_meeting"));
         assert!(features.contains(&"stats_hourly"));
         assert!(features.contains(&"toast_rich"));
+        assert!(features.contains(&"managed_settings"));
+        assert!(features.contains(&"ha_discovery_setting"));
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
     }
@@ -532,10 +558,13 @@ mod tests {
         assert_eq!(t.stats_request(), "teamshalink/my_pc/stats/request");
         assert_eq!(t.toast_rich(), "teamshalink/my_pc/toast/rich");
         assert_eq!(t.toast_result(), "teamshalink/my_pc/toast/result");
-        assert_eq!(t.subscriptions().len(), 6);
+        assert_eq!(t.settings_state(), "teamshalink/my_pc/settings/state");
+        assert_eq!(t.settings_set(), "teamshalink/my_pc/settings/set");
+        assert_eq!(t.settings_result(), "teamshalink/my_pc/settings/result");
+        assert_eq!(t.subscriptions().len(), 7);
         // Everything the app subscribes to or publishes stays in its own namespace (the
         // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
-        let published = [t.toast_result()];
+        let published = [t.toast_result(), t.settings_result()];
         for topic in t
             .subscriptions()
             .iter()

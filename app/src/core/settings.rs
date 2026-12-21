@@ -115,6 +115,14 @@ pub struct Settings {
     pub installation_id: String,
     /// Offer "Install for this user" when the app runs from another folder (#38).
     pub install_prompt: bool,
+    /// Publish Home Assistant MQTT discovery configs (#70). Off: the companion integration
+    /// creates the entities itself, and the app clears its own configs.
+    pub ha_discovery: bool,
+    /// Home Assistant may change the managed settings over `settings/set` (#59 part 3):
+    /// only `home_gateway_macs` and `ha_discovery`, never broker or TLS settings.
+    pub remote_settings: bool,
+    /// Revision of the managed settings, raised on every change from either side (#59).
+    pub settings_revision: u64,
 }
 
 impl Default for Settings {
@@ -139,6 +147,9 @@ impl Default for Settings {
             client_id_suffix: String::new(),
             installation_id: String::new(),
             install_prompt: true,
+            ha_discovery: true,
+            remote_settings: true,
+            settings_revision: 0,
         }
     }
 }
@@ -318,6 +329,13 @@ impl Settings {
         true
     }
 
+    /// Whether the settings Home Assistant may manage differ from `other`'s (#59 part 3).
+    pub fn managed_differs(&self, other: &Settings) -> bool {
+        self.ha_discovery != other.ha_discovery
+            || self.remote_settings != other.remote_settings
+            || self.home_gateway_macs != other.home_gateway_macs
+    }
+
     /// The random per-installation id, if valid (#19).
     pub fn installation(&self) -> Option<&str> {
         valid_installation_id(&self.installation_id).then_some(self.installation_id.as_str())
@@ -476,6 +494,29 @@ mod tests {
         let t = s.to_toml().unwrap();
         assert_eq!(Settings::from_toml(&t).unwrap(), s);
         assert_eq!(Settings::from_toml("").unwrap(), s);
+    }
+
+    /// #59 part 3 / #70: the managed settings survive a restart; an older file gets
+    /// discovery and remote management on, at revision 0.
+    #[test]
+    fn managed_settings_persist() {
+        let old = Settings::from_toml("broker_host = \"mqtt.local\"\n").unwrap();
+        assert!(old.ha_discovery && old.remote_settings);
+        assert_eq!(old.settings_revision, 0);
+        let s = Settings {
+            ha_discovery: false,
+            remote_settings: false,
+            settings_revision: 7,
+            ..Settings::default()
+        };
+        let back = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+        assert_eq!(back, s);
+        assert!(!s.managed_differs(&back));
+        let other = Settings {
+            ha_discovery: true,
+            ..back
+        };
+        assert!(s.managed_differs(&other));
     }
 
     #[test]

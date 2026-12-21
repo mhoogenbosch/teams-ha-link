@@ -39,6 +39,11 @@ impl TokenBucket {
         Self::new(3, Duration::from_secs(10))
     }
 
+    /// Managed-settings changes from the companion (#59 part 3): one per 10 s, bursts of 3.
+    pub const fn settings_requests() -> Self {
+        Self::new(3, Duration::from_secs(10))
+    }
+
     /// Microphone commands: two per second.
     pub const fn mic_commands() -> Self {
         Self::new(2, Duration::from_millis(500))
