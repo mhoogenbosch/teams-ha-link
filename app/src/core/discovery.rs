@@ -451,7 +451,6 @@ pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
     Value::Object(m)
 }
 
-/// All discovery messages as (topic, payload).
 /// What the app publishes on its discovery topics (#70): with `ha_discovery` on the full
 /// configs, off an empty retained payload on exactly the same topics, which removes them.
 /// Only this device's own config topics, never anything else under the prefix.
@@ -467,6 +466,7 @@ pub fn discovery_publishes(t: &Topics, pc_name: &str, on: bool) -> Vec<(String, 
     }
 }
 
+/// All discovery messages as (topic, payload).
 pub fn all_configs(t: &Topics, pc_name: &str) -> Vec<(String, String)> {
     ENTITIES
         .iter()

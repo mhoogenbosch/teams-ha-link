@@ -286,9 +286,14 @@ broker. Turn **Home Assistant may turn MQTT discovery on or off (asks you first)
 **Settings** to refuse every change; it is on by default.
 
 **Every change asks you first.** A notification on the PC says what Home Assistant wants to
-change, with **Allow** and **Decline**. Only after **Allow** does the app change the
-setting, and another notification confirms it. **Decline**, closing the notification or no
-answer within 2 minutes leaves everything as it was. One question at a time.
+change, with **Allow**, **Decline** and **Don't ask again**. Only after **Allow** does the
+app change the setting, and another notification confirms it. **Decline**, closing the
+notification or no answer within 2 minutes leaves everything as it was. **Don't ask again**
+also turns off **Home Assistant may turn MQTT discovery on or off** under **Settings**.
+One question at a time. So a stream of questions cannot wear you down: after a declined or
+unanswered question the app declines every request for 10 minutes without asking, and after
+3 of them until the app restarts or you turn the option back on. Changing the option or MQTT
+discovery yourself in the window while a question is open closes that question.
 
 - `settings/state` (retained) holds `{"revision": 4, "remote_allowed": true,
   "ha_discovery": true}`.
@@ -301,8 +306,9 @@ answer within 2 minutes leaves everything as it was. One question at a time.
   A refusal names the field and the reason: `revision: stale`, `changes: empty`,
   `changes: invalid` (a key that is not a setting name), `<field>: invalid` (wrong type),
   `<field>: not_allowed` (any setting other than `ha_discovery`), `request: invalid` (an
-  unreadable request), `request: pending` (another question is still open),
-  `request: declined` or `request: remote_disabled`.
+  unreadable request), `request: busy` (another question is still open; this request gets
+  no later answer), `request: declined` (also without a question during the cool-down) or
+  `request: remote_disabled`.
 - With MQTT discovery off, the app removes its own discovery messages (only those of this
   device id) at every connection; the entities then come from the integration. Everything
   under `teamshalink/<device id>/` stays the same. Turning it back on publishes them again.

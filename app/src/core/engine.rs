@@ -312,20 +312,24 @@ pub struct LearnedPin {
     pub fingerprint: String,
 }
 
-/// Managed settings changed by Home Assistant (#59 part 3), for the GUI to store.
+/// Managed settings changed by the engine (#59 part 3), for the GUI to store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedChange {
     pub revision: u64,
     pub ha_discovery: bool,
     pub remote_settings: bool,
+    /// A change Home Assistant asked for (and the user allowed); otherwise one made on this
+    /// PC, in the window or with "Don't ask again". Only for the log (#72 re-review).
+    pub by_home_assistant: bool,
 }
 
 impl ManagedChange {
-    fn of(s: &Settings) -> Self {
+    fn of(s: &Settings, by_home_assistant: bool) -> Self {
         Self {
             revision: s.settings_revision,
             ha_discovery: s.ha_discovery,
             remote_settings: s.remote_settings,
+            by_home_assistant,
         }
     }
 }
@@ -343,6 +347,38 @@ struct Confirmation {
 
 /// How long the confirmation toast waits for "Allow".
 const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// After a declined or unanswered question, requests are declined without asking for this
+/// long: no stream of questions until the user gives in (#72 re-review).
+const CONFIRM_COOLDOWN: Duration = Duration::from_secs(600);
+
+/// After this many declined or unanswered questions the app asks nothing more until it
+/// restarts (or the user turns remote changes on again in the window).
+const MAX_CONFIRM_REFUSALS: u32 = 3;
+
+/// How a confirmation question ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConfirmAnswer {
+    Allow,
+    Decline,
+    /// "Don't ask again": declined, and remote changes are turned off.
+    DontAsk,
+    /// Nobody answered in time.
+    Timeout,
+    /// The app stops: declined, but not counted as a refusal.
+    Closed,
+}
+
+impl ConfirmAnswer {
+    /// Button 0 allows, button 2 is "Don't ask again"; anything else declines.
+    fn of(outcome: Outcome) -> Self {
+        match outcome {
+            Outcome::Activated(Some(0)) => Self::Allow,
+            Outcome::Activated(Some(2)) => Self::DontAsk,
+            _ => Self::Decline,
+        }
+    }
+}
 
 /// State the GUI and tray read.
 #[derive(Clone, Debug, Default)]
@@ -638,6 +674,10 @@ pub struct Engine<P: Platform> {
     settings_limit: TokenBucket,
     /// A change from Home Assistant waiting for the user's answer (#72 review).
     confirm: Option<Confirmation>,
+    /// No question before this, after a declined or unanswered one (#72 re-review).
+    confirm_cooldown_until: Option<Instant>,
+    /// Questions declined or unanswered since the start (#72 re-review).
+    confirm_refusals: u32,
     /// The UTC hour at which the full hourly statistics were last published (#59).
     hourly_published: Option<i64>,
     /// After a failed hourly publish: not again on the tick before this (#59).
@@ -754,6 +794,8 @@ impl<P: Platform> Engine<P> {
             stats_request_limit: TokenBucket::stats_requests(),
             settings_limit: TokenBucket::settings_requests(),
             confirm: None,
+            confirm_cooldown_until: None,
+            confirm_refusals: 0,
             hourly_published: None,
             hourly_retry_at: None,
             hourly_failures: 0,
@@ -1905,7 +1947,7 @@ impl<P: Platform> Engine<P> {
         if let Some(c) = self.confirm.filter(|c| c.serial == serial) {
             // The confirmation of a settings change: only the first button allows it.
             self.confirm = None;
-            self.on_confirmation(c, outcome == Outcome::Activated(Some(0)));
+            self.on_confirmation(c, ConfirmAnswer::of(outcome), Instant::now());
             return;
         }
         if let Some((p, payload)) = self.rich.finish(serial, outcome) {
@@ -1965,7 +2007,7 @@ impl<P: Platform> Engine<P> {
             ));
         }
         if let Some(c) = self.confirm.take() {
-            self.on_confirmation(c, false);
+            self.on_confirmation(c, ConfirmAnswer::Closed, Instant::now());
         }
         for t in std::mem::take(&mut self.preparing).into_values() {
             self.publish_toast_result(&richtoast::result_payload(
@@ -1995,7 +2037,10 @@ impl<P: Platform> Engine<P> {
 
     /// A managed-settings change from Home Assistant (#59 part 3). A valid change is not
     /// applied yet: the user is asked on the PC first, and the answer is `pending` (#72
-    /// review). One question at a time.
+    /// review). One question at a time: another request meanwhile is `busy`. After a
+    /// declined or unanswered question nothing is asked for [`CONFIRM_COOLDOWN`], and after
+    /// [`MAX_CONFIRM_REFUSALS`] of them not until the restart; those requests are
+    /// `declined` at once (#72 re-review).
     fn on_settings_set(&mut self, req: &managed::SetRequest, now: Instant) {
         let revision = self.settings.settings_revision;
         let change = match managed::validate(req, &self.settings) {
@@ -2018,7 +2063,17 @@ impl<P: Platform> Engine<P> {
             return;
         }
         if self.confirm.is_some() {
-            self.publish_settings_result(&managed::request_result(revision, "pending"));
+            // `pending` belongs to the request being asked; this one gets no later answer.
+            self.publish_settings_result(&managed::request_result(revision, "busy"));
+            return;
+        }
+        let cooling = self.confirm_cooldown_until.is_some_and(|t| now < t);
+        if cooling || self.confirm_refusals >= MAX_CONFIRM_REFUSALS {
+            tracing::info!(
+                refusals = self.confirm_refusals,
+                "settings change from Home Assistant declined without asking"
+            );
+            self.publish_settings_result(&managed::request_result(revision, "declined"));
             return;
         }
         let lang = self.lang();
@@ -2040,6 +2095,10 @@ impl<P: Platform> Engine<P> {
             richtoast::Button {
                 id: "decline".into(),
                 title: T::Decline.get(lang).into(),
+            },
+            richtoast::Button {
+                id: "dont_ask".into(),
+                title: T::DontAskAgain.get(lang).into(),
             },
         ];
         let serial = self.rich.next_serial();
@@ -2063,14 +2122,44 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// The user answered the confirmation toast, or it timed out (`allowed` = false).
-    fn on_confirmation(&mut self, c: Confirmation, allowed: bool) {
+    /// The user answered the confirmation toast, it timed out, or the app stops.
+    fn on_confirmation(&mut self, c: Confirmation, answer: ConfirmAnswer, now: Instant) {
         self.platform.hide_rich_toast(c.serial);
         let revision = self.settings.settings_revision;
-        if !allowed {
-            tracing::info!("settings change from Home Assistant declined");
-            self.publish_settings_result(&managed::request_result(revision, "declined"));
-            return;
+        match answer {
+            ConfirmAnswer::Allow => {}
+            ConfirmAnswer::Decline | ConfirmAnswer::Timeout => {
+                self.confirm_refusals = self.confirm_refusals.saturating_add(1);
+                self.confirm_cooldown_until = Some(now + CONFIRM_COOLDOWN);
+                tracing::info!(
+                    ?answer,
+                    refusals = self.confirm_refusals,
+                    "settings change from Home Assistant declined"
+                );
+                self.publish_settings_result(&managed::request_result(revision, "declined"));
+                return;
+            }
+            ConfirmAnswer::Closed => {
+                self.publish_settings_result(&managed::request_result(revision, "declined"));
+                return;
+            }
+            ConfirmAnswer::DontAsk => {
+                // Remote changes off, stored by the GUI like any other managed change.
+                tracing::info!("settings change from Home Assistant declined; not asking again");
+                if self.settings.remote_settings {
+                    let old = self.settings.clone();
+                    self.settings.remote_settings = false;
+                    self.settings.settings_revision += 1;
+                    let stored = ManagedChange::of(&self.settings, false);
+                    self.shared.update(|u| u.managed_change = Some(stored));
+                    self.managed_changed(&old);
+                }
+                self.publish_settings_result(&managed::request_result(
+                    self.settings.settings_revision,
+                    "declined",
+                ));
+                return;
+            }
         }
         // Checked again: the window may have changed something in the meantime.
         if !self.settings.remote_settings {
@@ -2090,7 +2179,7 @@ impl<P: Platform> Engine<P> {
                 revision = self.settings.settings_revision,
                 "settings changed by Home Assistant, allowed by the user"
             );
-            let stored = ManagedChange::of(&self.settings);
+            let stored = ManagedChange::of(&self.settings, true);
             self.shared.update(|u| u.managed_change = Some(stored));
             self.managed_changed(&old);
             let lang = self.lang();
@@ -2117,7 +2206,29 @@ impl<P: Platform> Engine<P> {
     fn expire_confirmation(&mut self, now: Instant) {
         if let Some(c) = self.confirm.filter(|c| now >= c.deadline) {
             self.confirm = None;
-            self.on_confirmation(c, false);
+            self.on_confirmation(c, ConfirmAnswer::Timeout, now);
+        }
+    }
+
+    /// The user changed a managed setting in the window (#72 re-review). A question that is
+    /// still open no longer fits: it is closed at once with `remote_disabled` (remote
+    /// changes turned off) or `stale` (the revision moved on). Turning remote changes on
+    /// again lifts the cool-down and the refusal limit.
+    fn window_changed_managed(&mut self, old: &Settings) {
+        if let Some(c) = self.confirm.take() {
+            self.platform.hide_rich_toast(c.serial);
+            let revision = self.settings.settings_revision;
+            if self.settings.remote_settings {
+                let mut errors = std::collections::BTreeMap::new();
+                errors.insert("revision".to_owned(), "stale");
+                self.publish_settings_result(&managed::result_payload(revision, &errors));
+            } else {
+                self.publish_settings_result(&managed::request_result(revision, "remote_disabled"));
+            }
+        }
+        if !old.remote_settings && self.settings.remote_settings {
+            self.confirm_refusals = 0;
+            self.confirm_cooldown_until = None;
         }
     }
 
@@ -2284,8 +2395,9 @@ impl<P: Platform> Engine<P> {
                 }
                 let old = std::mem::replace(&mut self.settings, *new);
                 if edited {
-                    let stored = ManagedChange::of(&self.settings);
+                    let stored = ManagedChange::of(&self.settings, false);
                     self.shared.update(|u| u.managed_change = Some(stored));
+                    self.window_changed_managed(&old);
                 }
                 let reconnect = old.broker_host != self.settings.broker_host
                     || old.broker_port != self.settings.broker_port
@@ -2825,14 +2937,19 @@ mod tests {
         assert_eq!(e.platform.rich.len(), 1);
         let (serial, xml, timeout) = e.platform.rich[0].clone();
         assert_eq!(timeout, CONFIRM_TIMEOUT);
-        assert!(xml.contains("Allow") && xml.contains("Decline"));
+        assert!(xml.contains("Allow") && xml.contains("Decline") && xml.contains("ask again"));
+        assert!(xml.contains(r#"duration="long""#) && !xml.contains("reminder"));
         assert_eq!(
             e.settings_results().last().unwrap()["errors"]["request"],
             "pending"
         );
-        // A second request while it waits: `pending`, no second question.
+        // A second request while it waits: `busy`, no second question.
         set_discovery(&mut e, 0, false, false);
         assert_eq!(e.platform.rich.len(), 1);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "busy"
+        );
         // Allowed: applied, revision raised, handed to the GUI, a plain toast follows.
         e.on_rich_toast(serial, Outcome::Activated(Some(0)));
         assert!(!e.settings.ha_discovery);
@@ -2843,6 +2960,7 @@ mod tests {
                 revision: 1,
                 ha_discovery: false,
                 remote_settings: true,
+                by_home_assistant: true,
             })
         );
         assert_eq!(e.platform.toasts.len(), 1);
@@ -2862,6 +2980,7 @@ mod tests {
             e.settings_results().last().unwrap()["errors"]["request"],
             "declined"
         );
+        e.confirm_cooldown_until = None;
         set_discovery(&mut e, 1, true, false);
         e.expire_confirmation(Instant::now() + CONFIRM_TIMEOUT + Duration::from_secs(1));
         assert!(!e.settings.ha_discovery);
@@ -2869,6 +2988,9 @@ mod tests {
             e.settings_results().last().unwrap()["errors"]["request"],
             "declined"
         );
+        assert_eq!(e.confirm_refusals, 2);
+        e.confirm_refusals = 0;
+        e.confirm_cooldown_until = None;
         // The window changed the revision while the question waited: `stale` at "Allow".
         set_discovery(&mut e, 1, true, false);
         let s4 = e.platform.rich.last().unwrap().0;
@@ -2900,6 +3022,103 @@ mod tests {
             "remote_disabled"
         );
         assert_eq!(e.platform.rich.len(), asked);
+    }
+
+    /// #72 re-review: after a "no" a cool-down without questions, after three no more
+    /// questions until the restart.
+    #[test]
+    fn refused_questions_cool_down_and_stop() {
+        let mut e = engine();
+        e.settings_limit = TokenBucket::new(100, Duration::from_millis(1));
+        let declined = |e: &Engine<Fake>| {
+            e.settings_results().last().unwrap()["errors"]["request"] == "declined"
+        };
+        set_discovery(&mut e, 0, false, false);
+        let s1 = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast(s1, Outcome::Dismissed);
+        assert_eq!(e.confirm_refusals, 1);
+        // Within the cool-down: declined at once, nothing asked.
+        set_discovery(&mut e, 0, false, false);
+        assert!(declined(&e));
+        assert_eq!(e.platform.rich.len(), 1);
+        // After the cool-down it asks again; time-outs count as refusals too.
+        for n in 2..=3 {
+            e.confirm_cooldown_until = Some(Instant::now());
+            set_discovery(&mut e, 0, false, false);
+            assert_eq!(e.platform.rich.len(), n);
+            e.expire_confirmation(Instant::now() + CONFIRM_TIMEOUT + Duration::from_secs(1));
+        }
+        assert_eq!(e.confirm_refusals, MAX_CONFIRM_REFUSALS);
+        // Three refusals: no more questions, also after the cool-down.
+        e.confirm_cooldown_until = None;
+        set_discovery(&mut e, 0, false, false);
+        assert!(declined(&e));
+        assert_eq!(e.platform.rich.len(), 3);
+        assert!(e.settings.ha_discovery);
+    }
+
+    /// #72 re-review: "Don't ask again" declines and turns remote changes off, for the GUI
+    /// to store.
+    #[test]
+    fn dont_ask_again_turns_remote_changes_off() {
+        let mut e = engine();
+        set_discovery(&mut e, 0, false, false);
+        let serial = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast(serial, Outcome::Activated(Some(2)));
+        assert!(e.settings.ha_discovery);
+        assert!(!e.settings.remote_settings);
+        assert_eq!(e.settings.settings_revision, 1);
+        assert_eq!(
+            e.shared.snapshot().managed_change,
+            Some(ManagedChange {
+                revision: 1,
+                ha_discovery: true,
+                remote_settings: false,
+                by_home_assistant: false,
+            })
+        );
+        assert_eq!(
+            e.settings_results().last().unwrap(),
+            &serde_json::json!({"revision": 1, "ok": false, "errors": {"request": "declined"}})
+        );
+        assert_eq!(e.platform.hidden, vec![serial]);
+    }
+
+    /// #72 re-review: a change in the window closes an open question at once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn window_change_closes_an_open_question() {
+        for (field, reason) in [("remote", "remote_disabled"), ("discovery", "stale")] {
+            let (mut e, mut rx) = cmd_engine(Settings::default());
+            set_discovery(&mut e, 0, false, false);
+            let serial = e.platform.rich.last().unwrap().0;
+            let base = e.settings.clone();
+            let mut gui = base.clone();
+            if field == "remote" {
+                gui.remote_settings = false;
+            } else {
+                gui.ha_discovery = false;
+            }
+            let edits = ManagedEdits::between(&base, &gui);
+            e.on_cmd(
+                EngineCmd::ApplySettings {
+                    settings: Box::new(gui),
+                    edits,
+                },
+                &mut rx,
+            )
+            .await;
+            assert!(e.confirm.is_none());
+            assert_eq!(e.platform.hidden, vec![serial]);
+            let last = e.settings_results().last().unwrap().clone();
+            let key = if field == "remote" {
+                "request"
+            } else {
+                "revision"
+            };
+            assert_eq!(last["errors"][key], reason, "{field}");
+            // Not a refusal by the user.
+            assert_eq!(e.confirm_refusals, 0);
+        }
     }
 
     /// Notifications off: nobody can allow it, so it is declined at once.
@@ -2968,6 +3187,7 @@ mod tests {
                 revision: 6,
                 ha_discovery: true,
                 remote_settings: false,
+                by_home_assistant: false,
             })
         );
     }
