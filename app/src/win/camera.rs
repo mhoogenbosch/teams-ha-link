@@ -18,8 +18,7 @@ use teams_ha_link::core::engine::PlatformError;
 use windows::Win32::Media::MediaFoundation::{
     IMFSensorActivitiesReport, IMFSensorActivitiesReportCallback,
     IMFSensorActivitiesReportCallback_Impl, IMFSensorActivityMonitor, IMFSensorActivityReport,
-    IMFShutdown, MF_VERSION, MFCreateSensorActivityMonitor, MFSTARTUP_LITE, MFShutdown,
-    MFStartup,
+    IMFShutdown, MF_VERSION, MFCreateSensorActivityMonitor, MFSTARTUP_LITE, MFShutdown, MFStartup,
 };
 use windows::core::{Interface, Ref, implement};
 
