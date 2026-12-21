@@ -119,7 +119,8 @@ pub struct Settings {
     /// creates the entities itself, and the app clears its own configs.
     pub ha_discovery: bool,
     /// Home Assistant may change the managed settings over `settings/set` (#59 part 3):
-    /// only `home_gateway_macs` and `ha_discovery`, never broker or TLS settings.
+    /// only `ha_discovery`, and only after the user allows it on the PC; never home
+    /// networks, broker or TLS settings.
     pub remote_settings: bool,
     /// Revision of the managed settings, raised on every change from either side (#59).
     pub settings_revision: u64,

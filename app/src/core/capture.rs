@@ -83,6 +83,9 @@ pub fn evaluate_consent(entries: &[ConsentEntry], teams_package: &str) -> Consen
 pub struct ProcessActivity {
     pub pid: u32,
     pub streaming: bool,
+    /// Creation time of the process (FILETIME ticks) when the report came in, `None` when it
+    /// could not be read. Tells a reused process id apart (see [`CameraActivity::prune`]).
+    pub created: Option<u64>,
 }
 
 /// One camera in a sensor activity report.
@@ -101,14 +104,29 @@ pub struct DeviceReport {
 /// no report means no camera in use, as in Microsoft's example.
 pub const FIRST_REPORT_GRACE: Duration = Duration::from_secs(3);
 
+/// What the latest report said about one camera.
+#[derive(Clone, Debug)]
+struct CameraEntry {
+    procs: Vec<ProcessActivity>,
+    /// When that report was applied.
+    applied: Instant,
+    /// Windows once confirmed that this camera is plugged in. Only such a camera is dropped
+    /// when it is no longer there: a link that is no device interface at all (a sensor group,
+    /// for example) can never be confirmed, and must not be mistaken for an unplugged one.
+    seen_present: bool,
+}
+
 /// The latest known activity per camera, built from sensor activity reports.
 ///
 /// The documentation does not say whether a report lists every camera or only the ones that
 /// changed, so a report replaces the entries of the cameras it names and leaves the others.
+/// A camera that is unplugged while it streams may therefore never be reported again; it is
+/// dropped once it is gone or its processes no longer run ([`Self::prune`], pre-release
+/// review M1).
 #[derive(Clone, Debug)]
 pub struct CameraActivity {
-    /// Symbolic link of the camera -> its processes.
-    devices: BTreeMap<String, Vec<ProcessActivity>>,
+    /// Symbolic link of the camera -> its latest entry.
+    devices: BTreeMap<String, CameraEntry>,
     started: Instant,
     reported: bool,
 }
@@ -123,9 +141,9 @@ impl CameraActivity {
         }
     }
 
-    /// Applies one report. Returns how many cameras were skipped because their processes
-    /// could not be read.
-    pub fn apply<I>(&mut self, report: I) -> usize
+    /// Applies one report, received at `now`. Returns how many cameras were skipped because
+    /// their processes could not be read.
+    pub fn apply<I>(&mut self, report: I, now: Instant) -> usize
     where
         I: IntoIterator<Item = DeviceReport>,
     {
@@ -138,12 +156,73 @@ impl CameraActivity {
                     if procs.is_empty() {
                         self.devices.remove(&r.device);
                     } else {
-                        self.devices.insert(r.device, procs);
+                        let seen_present =
+                            self.devices.get(&r.device).is_some_and(|e| e.seen_present);
+                        self.devices.insert(
+                            r.device,
+                            CameraEntry {
+                                procs,
+                                applied: now,
+                                seen_present,
+                            },
+                        );
                     }
                 }
             }
         }
         skipped
+    }
+
+    /// Drops cameras that are gone and processes that no longer run, so a camera that was
+    /// unplugged while it streamed does not stay "in use" until the app restarts
+    /// (pre-release review M1). Windows may never report such a camera again.
+    ///
+    /// `present` tells whether a camera (by symbolic link) is still there: `Some(false)`
+    /// drops it with its processes once an earlier call said `Some(true)`; `None` (cannot
+    /// tell) keeps it.
+    ///
+    /// `running` is a process list taken at or after `listed_at`. Only entries applied
+    /// before `listed_at` are checked against it: a process in such a report existed before
+    /// the list was taken, so its absence means it ended. A newer report may name a process
+    /// that started after the list, and is left alone until the next list.
+    ///
+    /// Process ids are reused: a listed id whose creation time (`created`, asked only for
+    /// the processes still kept) differs from the one recorded with the report belongs to
+    /// another process, and is dropped too. When either time is unknown the entry stays,
+    /// as in [`super::proctree::teams_tree`]. Returns how many processes were dropped.
+    pub fn prune(
+        &mut self,
+        listed_at: Instant,
+        running: &HashSet<u32>,
+        mut created: impl FnMut(u32) -> Option<u64>,
+        mut present: impl FnMut(&str) -> Option<bool>,
+    ) -> usize {
+        let mut dropped = 0;
+        self.devices.retain(|device, entry| {
+            match present(device) {
+                Some(true) => entry.seen_present = true,
+                Some(false) if entry.seen_present => {
+                    dropped += entry.procs.len();
+                    return false;
+                }
+                _ => {}
+            }
+            let CameraEntry { procs, applied, .. } = entry;
+            if *applied >= listed_at {
+                return true;
+            }
+            let before = procs.len();
+            procs.retain(|p| {
+                running.contains(&p.pid)
+                    && match (p.created, created(p.pid)) {
+                        (Some(then), Some(now)) => then == now,
+                        _ => true,
+                    }
+            });
+            dropped += before - procs.len();
+            !procs.is_empty()
+        });
+        dropped
     }
 
     /// Any camera streams to any process; `teams` = to a process in `teams_pids`. `None`
@@ -153,7 +232,7 @@ impl CameraActivity {
             return None;
         }
         let mut u = Usage::default();
-        for p in self.devices.values().flatten().filter(|p| p.streaming) {
+        for p in self.processes().filter(|p| p.streaming) {
             u.any = true;
             if teams_pids.contains(&p.pid) {
                 u.teams = true;
@@ -164,11 +243,11 @@ impl CameraActivity {
 
     /// Number of streaming processes (for a log line without names).
     pub fn streaming_count(&self) -> usize {
-        self.devices
-            .values()
-            .flatten()
-            .filter(|p| p.streaming)
-            .count()
+        self.processes().filter(|p| p.streaming).count()
+    }
+
+    fn processes(&self) -> impl Iterator<Item = &ProcessActivity> {
+        self.devices.values().flat_map(|e| &e.procs)
     }
 }
 
@@ -351,7 +430,11 @@ mod tests {
     }
 
     fn pa(pid: u32, streaming: bool) -> ProcessActivity {
-        ProcessActivity { pid, streaming }
+        ProcessActivity {
+            pid,
+            streaming,
+            created: None,
+        }
     }
 
     fn dev(device: &str, procs: Vec<ProcessActivity>) -> DeviceReport {
@@ -374,12 +457,154 @@ mod tests {
         (CameraActivity::new(t0), t0 + FIRST_REPORT_GRACE)
     }
 
+    fn ap<I: IntoIterator<Item = DeviceReport>>(c: &mut CameraActivity, report: I) -> usize {
+        c.apply(report, Instant::now())
+    }
+
+    fn born(pid: u32, streaming: bool, created: u64) -> ProcessActivity {
+        ProcessActivity {
+            pid,
+            streaming,
+            created: Some(created),
+        }
+    }
+
+    /// Pre-release review M1: a USB camera unplugged while Teams streams is never reported
+    /// again; once Teams' process is gone the camera is no longer in use.
+    #[test]
+    fn processes_that_ended_are_dropped() {
+        let teams: HashSet<u32> = [100].into();
+        let (mut c, now) = settled();
+        let t = Instant::now();
+        c.apply([dev("usb-cam", vec![pa(100, true)])], t);
+        c.apply([dev("built-in", vec![pa(7, true), pa(8, false)])], t);
+        // Everything still runs: nothing changes.
+        let all: HashSet<u32> = [7, 8, 100].into();
+        assert_eq!(
+            c.prune(t + Duration::from_secs(1), &all, |_| None, |_| None),
+            0
+        );
+        assert_eq!(c.streaming_count(), 2);
+        // Teams (100) ended without a report for the unplugged camera.
+        let rest: HashSet<u32> = [7, 8].into();
+        assert_eq!(
+            c.prune(t + Duration::from_secs(2), &rest, |_| None, |_| None),
+            1
+        );
+        assert_eq!(
+            c.usage(&teams, now),
+            Some(Usage {
+                any: true,
+                teams: false
+            })
+        );
+        // The other app ends too: no camera in use.
+        assert_eq!(
+            c.prune(
+                t + Duration::from_secs(3),
+                &HashSet::new(),
+                |_| None,
+                |_| None
+            ),
+            2
+        );
+        assert_eq!(c.usage(&teams, now), Some(Usage::default()));
+    }
+
+    /// An unplugged camera is dropped while its app still runs; one whose presence cannot
+    /// be read is kept.
+    #[test]
+    fn a_removed_camera_is_dropped() {
+        let teams: HashSet<u32> = [100].into();
+        let (mut c, now) = settled();
+        let t = Instant::now();
+        c.apply([dev("usb-cam", vec![pa(100, true)])], t);
+        c.apply([dev("built-in", vec![pa(100, false)])], t);
+        let running: HashSet<u32> = [100].into();
+        let later = t + Duration::from_secs(1);
+        assert_eq!(c.prune(later, &running, |_| None, |_| None), 0);
+        // Never confirmed present (not a device interface?): "not there" is not trusted.
+        let gone = |d: &str| Some(d != "usb-cam");
+        assert_eq!(c.prune(later, &running, |_| None, gone), 0);
+        assert_eq!(c.prune(later, &running, |_| None, |_| Some(true)), 0);
+        assert!(c.usage(&teams, now).unwrap().teams);
+        assert_eq!(c.prune(later, &running, |_| None, gone), 1);
+        assert_eq!(c.usage(&teams, now), Some(Usage::default()));
+        assert_eq!(c.streaming_count(), 0);
+        // Also a report newer than the process list.
+        c.apply([dev("usb-cam", vec![pa(100, true)])], later);
+        assert_eq!(c.prune(t, &running, |_| None, |_| Some(true)), 0);
+        c.apply([dev("usb-cam", vec![pa(100, true)])], later);
+        assert_eq!(c.prune(t, &running, |_| None, gone), 1);
+        assert_eq!(c.streaming_count(), 0);
+    }
+
+    /// A report newer than the process list may name a process that started after it.
+    #[test]
+    fn a_report_newer_than_the_process_list_is_kept() {
+        let t = Instant::now();
+        let mut c = CameraActivity::new(t);
+        c.apply(
+            [dev("cam", vec![pa(200, true)])],
+            t + Duration::from_secs(5),
+        );
+        assert_eq!(
+            c.prune(
+                t + Duration::from_secs(5),
+                &HashSet::new(),
+                |_| None,
+                |_| None
+            ),
+            0
+        );
+        assert_eq!(
+            c.prune(
+                t + Duration::from_secs(4),
+                &HashSet::new(),
+                |_| None,
+                |_| None
+            ),
+            0
+        );
+        assert_eq!(c.streaming_count(), 1);
+        assert_eq!(
+            c.prune(
+                t + Duration::from_secs(6),
+                &HashSet::new(),
+                |_| None,
+                |_| None
+            ),
+            1
+        );
+        assert_eq!(c.streaming_count(), 0);
+    }
+
+    /// A process id that now belongs to another process (another creation time) is gone;
+    /// an unknown time keeps the entry, as in `proctree`.
+    #[test]
+    fn a_reused_process_id_is_dropped() {
+        let t = Instant::now();
+        let later = t + Duration::from_secs(1);
+        let running: HashSet<u32> = [100].into();
+        let mut c = CameraActivity::new(t);
+        c.apply([dev("cam", vec![born(100, true, 1_000)])], t);
+        assert_eq!(c.prune(later, &running, |_| Some(1_000), |_| None), 0);
+        assert_eq!(c.prune(later, &running, |_| None, |_| None), 0);
+        assert_eq!(c.streaming_count(), 1);
+        assert_eq!(c.prune(later, &running, |_| Some(2_000), |_| None), 1);
+        assert_eq!(c.streaming_count(), 0);
+        // Without a recorded time only the process list counts.
+        c.apply([dev("cam", vec![pa(100, true)])], t);
+        assert_eq!(c.prune(later, &running, |_| Some(2_000), |_| None), 0);
+        assert_eq!(c.streaming_count(), 1);
+    }
+
     #[test]
     fn camera_streaming_to_teams_tree() {
         let teams: HashSet<u32> = [100, 101].into();
         let (mut c, now) = settled();
         assert_eq!(c.usage(&teams, now), Some(Usage::default()));
-        c.apply([dev(r"\\?\usb#cam1", vec![pa(101, true)])]);
+        ap(&mut c, [dev(r"\\?\usb#cam1", vec![pa(101, true)])]);
         assert_eq!(
             c.usage(&teams, now),
             Some(Usage {
@@ -394,7 +619,7 @@ mod tests {
     fn camera_used_by_other_app_only() {
         let teams: HashSet<u32> = [100].into();
         let (mut c, now) = settled();
-        c.apply([dev("cam", vec![pa(100, false), pa(555, true)])]);
+        ap(&mut c, [dev("cam", vec![pa(100, false), pa(555, true)])]);
         assert_eq!(
             c.usage(&teams, now),
             Some(Usage {
@@ -408,14 +633,14 @@ mod tests {
     fn report_for_one_camera_keeps_the_other() {
         let teams: HashSet<u32> = [100].into();
         let (mut c, now) = settled();
-        c.apply([dev("cam1", vec![pa(100, true)])]);
-        c.apply([dev("ir", vec![pa(7, false)])]);
+        ap(&mut c, [dev("cam1", vec![pa(100, true)])]);
+        ap(&mut c, [dev("ir", vec![pa(7, false)])]);
         assert!(c.usage(&teams, now).unwrap().teams);
         // Teams stops: the process is still listed but no longer streams.
-        c.apply([dev("cam1", vec![pa(100, false)])]);
+        ap(&mut c, [dev("cam1", vec![pa(100, false)])]);
         assert_eq!(c.usage(&teams, now), Some(Usage::default()));
         // The process closed the camera.
-        c.apply([dev("cam1", vec![])]);
+        ap(&mut c, [dev("cam1", vec![])]);
         assert_eq!(c.streaming_count(), 0);
     }
 
@@ -424,11 +649,17 @@ mod tests {
         // M1: one camera that cannot be read must not throw away the whole report.
         let teams: HashSet<u32> = [100].into();
         let (mut c, now) = settled();
-        c.apply([
-            dev("cam1", vec![pa(100, true)]),
-            dev("cam2", vec![pa(9, true)]),
-        ]);
-        let skipped = c.apply([unreadable("cam1"), dev("cam2", vec![pa(9, false)])]);
+        ap(
+            &mut c,
+            [
+                dev("cam1", vec![pa(100, true)]),
+                dev("cam2", vec![pa(9, true)]),
+            ],
+        );
+        let skipped = ap(
+            &mut c,
+            [unreadable("cam1"), dev("cam2", vec![pa(9, false)])],
+        );
         assert_eq!(skipped, 1);
         // cam1 keeps Teams streaming; cam2's stop was applied.
         assert_eq!(
@@ -450,9 +681,9 @@ mod tests {
         assert_eq!(c.usage(&teams, t0), None);
         assert_eq!(c.usage(&teams, t0 + Duration::from_millis(2900)), None);
         // An unreadable entry is not a report yet.
-        c.apply([unreadable("cam1")]);
+        ap(&mut c, [unreadable("cam1")]);
         assert_eq!(c.usage(&teams, t0 + Duration::from_secs(1)), None);
-        c.apply([dev("cam1", vec![pa(100, true)])]);
+        ap(&mut c, [dev("cam1", vec![pa(100, true)])]);
         assert_eq!(
             c.usage(&teams, t0 + Duration::from_secs(1)),
             Some(Usage {

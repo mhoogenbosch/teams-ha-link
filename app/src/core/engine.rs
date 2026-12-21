@@ -3,6 +3,7 @@
 //! goes through the [`Platform`] trait, so this module stays platform-independent.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -360,6 +361,11 @@ const CONFIRM_COOLDOWN: Duration = Duration::from_secs(600);
 /// restarts, or until the user turns remote changes off and on again in the window.
 const MAX_CONFIRM_REFUSALS: u32 = 3;
 
+/// For this long after a confirmation question ends, rich toasts from Home Assistant are
+/// still not shown (`suppressed`), so a toast cannot take the place of the question on screen
+/// just when the user goes to click it (pre-release review L1).
+const CONFIRM_QUIET: Duration = Duration::from_secs(2);
+
 /// How a confirmation question ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConfirmAnswer {
@@ -369,8 +375,8 @@ enum ConfirmAnswer {
     DontAsk,
     /// Nobody answered in time.
     Timeout,
-    /// The app stops, or the user clicked the toast itself instead of a button: declined,
-    /// but not counted as a refusal (#72 re-review).
+    /// The app stops, the user clicked the toast itself instead of a button, or Windows
+    /// could not show it: declined, but not counted as a refusal (#72 re-review).
     Closed,
 }
 
@@ -378,12 +384,18 @@ impl ConfirmAnswer {
     /// Button 0 allows, button 2 is "Don't ask again", button 1 and the X decline. A click on
     /// the toast itself is no answer: Windows removes the toast, so the question ends
     /// without counting.
+    ///
+    /// `Failed` means Windows could not show the toast (notifications turned off, Focus
+    /// assist, a full notification queue). The user never saw the question, so it is not
+    /// their refusal: declined without counting, like a question that cannot be shown at all
+    /// (pre-release review). Counting it would start the cool-down and, after three, stop all
+    /// questions until a restart for something the user did not do.
     fn of(outcome: Outcome) -> Self {
         match outcome {
             Outcome::Activated(Some(0)) => Self::Allow,
             Outcome::Activated(Some(2)) => Self::DontAsk,
-            Outcome::Activated(None) => Self::Closed,
-            _ => Self::Decline,
+            Outcome::Activated(None) | Outcome::Failed => Self::Closed,
+            Outcome::Activated(Some(_)) | Outcome::Dismissed => Self::Decline,
         }
     }
 }
@@ -632,6 +644,34 @@ type Prepared = (u64, Result<Vec<u8>, toastimage::ImageError>);
 /// A rich-toast image waiting for the image thread: the toast's serial and the raw bytes.
 type ImageJob = (u64, Vec<u8>);
 
+/// The image thread: its queue, and the flags it shares with the engine.
+struct ImageThread {
+    jobs: std::sync::mpsc::Sender<ImageJob>,
+    /// Set when the engine gives the thread up: it takes no further job from its queue
+    /// (pre-release review L2).
+    cancelled: Arc<AtomicBool>,
+    /// Cleared by the thread itself when it ends.
+    alive: Arc<AtomicBool>,
+}
+
+/// Clears the image thread's `alive` flag when the thread ends, also by a panic.
+struct AliveGuard(Arc<AtomicBool>);
+
+impl Drop for AliveGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+/// Why a picture could not be handed to the image thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QueueError {
+    /// A given-up image thread still runs: no second one next to it (`suppressed`).
+    Busy,
+    /// No image thread could be started (`invalid`, as before).
+    NoThread,
+}
+
 /// The function that checks and re-encodes a received image ([`toastimage::sanitize`]; the
 /// tests put a stand-in here).
 type ImageDecode = fn(&[u8]) -> Result<Vec<u8>, toastimage::ImageError>;
@@ -686,10 +726,19 @@ pub struct Engine<P: Platform> {
     confirm_cooldown_until: Option<Instant>,
     /// Questions declined or unanswered since the start (#72 re-review).
     confirm_refusals: u32,
+    /// No rich toasts before this, after a confirmation question ended (pre-release review
+    /// L1).
+    confirm_quiet_until: Option<Instant>,
     /// Start of the meeting on the `meeting` topic, fixed once per meeting (#59 part 4).
     meeting_since: Option<jiff::Timestamp>,
     /// The last `meeting` payload sent, so it is only published when it changes.
     meeting_sent: Option<String>,
+    /// The `meeting` payload as last decided while in a meeting or not; kept while
+    /// `in_meeting` is unknown (pre-release review L3).
+    meeting_wanted: Option<String>,
+    /// Throttles the warning about failed `meeting` publishes, retried on the tick
+    /// (pre-release review L4).
+    meeting_log: LogThrottle,
     /// The UTC hour at which the full hourly statistics were last published (#59).
     hourly_published: Option<i64>,
     /// After a failed hourly publish: not again on the tick before this (#59).
@@ -706,7 +755,10 @@ pub struct Engine<P: Platform> {
     prepared_tx: UnboundedSender<Prepared>,
     /// The one image thread, started at the first picture: images are decoded one at a
     /// time and in order of arrival (#71 review).
-    image_jobs: Option<std::sync::mpsc::Sender<ImageJob>>,
+    image_thread: Option<ImageThread>,
+    /// The `alive` flag of an image thread that was given up because a check took too
+    /// long. While it still runs no new thread is started (pre-release review L2).
+    image_abandoned: Option<Arc<AtomicBool>>,
     /// What the image thread runs on each image.
     image_decode: ImageDecode,
     prepared_rx: Option<UnboundedReceiver<Prepared>>,
@@ -808,8 +860,11 @@ impl<P: Platform> Engine<P> {
             confirm: None,
             confirm_cooldown_until: None,
             confirm_refusals: 0,
+            confirm_quiet_until: None,
             meeting_since: None,
             meeting_sent: None,
+            meeting_wanted: None,
+            meeting_log: LogThrottle::new(HOURLY_LOG_WINDOW),
             hourly_published: None,
             hourly_retry_at: None,
             hourly_failures: 0,
@@ -818,7 +873,8 @@ impl<P: Platform> Engine<P> {
             preparing: std::collections::BTreeMap::new(),
             prepared_tx,
             prepared_rx: Some(prepared_rx),
-            image_jobs: None,
+            image_thread: None,
+            image_abandoned: None,
             image_decode: toastimage::sanitize,
             answer_limit: TokenBucket::toast_answers(),
             #[cfg(test)]
@@ -1035,6 +1091,7 @@ impl<P: Platform> Engine<P> {
         self.publish_timing_if_changed(false);
         self.update_log_health(now, false);
         self.publish_hourly_when_due(now);
+        self.retry_meeting();
         if self.stats_dirty
             && (!self.stats.in_meeting()
                 || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
@@ -1811,6 +1868,11 @@ impl<P: Platform> Engine<P> {
             self.answer_without_toast(&t.id, richtoast::Reason::Duplicate, now);
             return;
         }
+        if self.confirm_quiet(now) {
+            self.log_ignored(now, "rich toast: a confirmation question is open");
+            self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
+            return;
+        }
         if !self.toast_limit.try_take(now) {
             self.log_ignored(now, "rich toast: too many requests");
             self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
@@ -1827,56 +1889,84 @@ impl<P: Platform> Engine<P> {
             return;
         };
         // Decoding a picture of up to 4 MP takes a moment: not on the engine thread.
-        if self.queue_image((serial, bytes)) {
-            let deadline = now + PREPARE_TIMEOUT;
-            self.preparing
-                .insert(serial, Preparing { toast: t, deadline });
-        } else {
-            self.answer_without_toast(&t.id, richtoast::Reason::Invalid, now);
+        match self.queue_image((serial, bytes)) {
+            Ok(()) => {
+                let deadline = now + PREPARE_TIMEOUT;
+                self.preparing
+                    .insert(serial, Preparing { toast: t, deadline });
+            }
+            Err(QueueError::Busy) => {
+                self.log_ignored(now, "rich toast: the previous image check still runs");
+                self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
+            }
+            Err(QueueError::NoThread) => {
+                self.answer_without_toast(&t.id, richtoast::Reason::Invalid, now);
+            }
         }
     }
 
     /// Hands an image to the image thread. When that thread is gone, one new thread is
-    /// started and tried; false when that fails too (#71 re-review).
-    fn queue_image(&mut self, job: ImageJob) -> bool {
-        let job = match self.image_worker().map(|w| w.send(job)) {
-            Some(Ok(())) => return true,
-            Some(Err(std::sync::mpsc::SendError(job))) => job,
-            None => return false,
+    /// started and tried (#71 re-review).
+    fn queue_image(&mut self, job: ImageJob) -> Result<(), QueueError> {
+        let job = match self.image_worker()?.jobs.send(job) {
+            Ok(()) => return Ok(()),
+            Err(std::sync::mpsc::SendError(job)) => job,
         };
         tracing::warn!("the toast image thread is gone; starting a new one");
-        self.image_jobs = None;
-        self.image_worker().is_some_and(|w| w.send(job).is_ok())
+        self.image_thread = None;
+        self.image_worker()?
+            .jobs
+            .send(job)
+            .map_err(|_| QueueError::NoThread)
     }
 
-    /// The queue of the image thread; starts the thread on first use. One thread decodes
-    /// the images one by one, so a burst of pictures never takes more than one core and
-    /// the toasts appear in the order they were asked for (#71 review). `None` when the
-    /// thread cannot be started; the next image tries again.
-    fn image_worker(&mut self) -> Option<&std::sync::mpsc::Sender<ImageJob>> {
-        if self.image_jobs.is_none() {
+    /// The image thread; starts it on first use. One thread decodes the images one by one,
+    /// so a burst of pictures never takes more than one core and the toasts appear in the
+    /// order they were asked for (#71 review). While a given-up thread still runs, no new
+    /// one is started: two would decode side by side (pre-release review L2).
+    fn image_worker(&mut self) -> Result<&ImageThread, QueueError> {
+        if self.image_thread.is_none() {
+            if let Some(alive) = &self.image_abandoned {
+                if alive.load(Ordering::Acquire) {
+                    return Err(QueueError::Busy);
+                }
+                self.image_abandoned = None;
+            }
             let tx = self.prepared_tx.clone();
             let decode = self.image_decode;
             let (jobs, rx) = std::sync::mpsc::channel::<ImageJob>();
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let alive = Arc::new(AtomicBool::new(true));
+            let (stop, guard) = (cancelled.clone(), AliveGuard(alive.clone()));
             let spawned = std::thread::Builder::new()
                 .name("toast-images".into())
                 .spawn(move || {
-                    // Ends when the engine drops its sender.
+                    let _guard = guard;
+                    // Ends when the engine drops its sender, or gives the thread up.
                     for (serial, bytes) in rx {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         if tx.send((serial, decode_guarded(decode, &bytes))).is_err() {
                             break;
                         }
                     }
                 });
             match spawned {
-                Ok(_) => self.image_jobs = Some(jobs),
+                Ok(_) => {
+                    self.image_thread = Some(ImageThread {
+                        jobs,
+                        cancelled,
+                        alive,
+                    });
+                }
                 Err(e) => {
                     tracing::warn!(error = %e, "could not start the toast image thread");
-                    return None;
+                    return Err(QueueError::NoThread);
                 }
             }
         }
-        self.image_jobs.as_ref()
+        self.image_thread.as_ref().ok_or(QueueError::NoThread)
     }
 
     /// Whether a rich toast with this request id is waiting, shown or still being prepared.
@@ -1926,6 +2016,13 @@ impl<P: Platform> Engine<P> {
         image: Option<PathBuf>,
         now: Instant,
     ) {
+        if self.confirm_quiet(now) {
+            // Its image was checked while the question came up (pre-release review L1).
+            self.log_ignored(now, "rich toast: a confirmation question is open");
+            remove_file_quietly(image.as_deref());
+            self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
+            return;
+        }
         let uri = image.as_deref().map(toast::file_uri);
         let xml = toast::build_rich_toast_xml(&t.content, uri.as_deref(), &t.buttons);
         tracing::info!(
@@ -1962,6 +2059,34 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// A confirmation question is open, or ended less than [`CONFIRM_QUIET`] ago: rich
+    /// toasts from Home Assistant are not shown now (pre-release review L1).
+    fn confirm_quiet(&self, now: Instant) -> bool {
+        self.confirm.is_some() || self.confirm_quiet_until.is_some_and(|t| now < t)
+    }
+
+    /// Hides the rich toasts from Home Assistant that are on screen, answered `suppressed`,
+    /// so the confirmation question that comes next is the only toast of this app and
+    /// cannot be mistaken for one of them (pre-release review L1).
+    fn hide_rich_toasts_for_question(&mut self) {
+        let shown = self.rich.drain();
+        if !shown.is_empty() {
+            tracing::info!(
+                toasts = shown.len(),
+                "hiding rich toasts for a confirmation question"
+            );
+        }
+        for (serial, p) in shown {
+            self.platform.hide_rich_toast(serial);
+            remove_file_quietly(p.image.as_deref());
+            self.publish_toast_result(&richtoast::result_payload(
+                &p.id,
+                None,
+                richtoast::Reason::Suppressed,
+            ));
+        }
+    }
+
     /// Windows reported what happened to a rich toast (#59).
     fn on_rich_toast(&mut self, serial: u64, outcome: Outcome) {
         if let Some(c) = self.confirm.filter(|c| c.serial == serial) {
@@ -1982,35 +2107,34 @@ impl<P: Platform> Engine<P> {
 
     /// Rich toasts whose time is up disappear and are answered with `timeout` (#59).
     /// A toast whose image check takes longer than [`PREPARE_TIMEOUT`] is given up as
-    /// `suppressed`, and the next picture gets a new image thread: a hanging one keeps no
-    /// waiting slots (#71 re-review).
+    /// `suppressed`, together with the pictures queued behind it: a hanging thread keeps no
+    /// waiting slots (#71 re-review). That thread takes no further job, and the next picture
+    /// gets a new thread once it has ended (pre-release review L2).
     fn expire_rich_toasts(&mut self, now: Instant) {
         for (serial, p, payload) in self.rich.expire(now) {
             self.platform.hide_rich_toast(serial);
             remove_file_quietly(p.image.as_deref());
             self.publish_toast_result(&payload);
         }
-        let stuck: Vec<u64> = self
-            .preparing
-            .iter()
-            .filter(|(_, p)| now >= p.deadline)
-            .map(|(serial, _)| *serial)
-            .collect();
-        if !stuck.is_empty() {
-            tracing::warn!(
-                toasts = stuck.len(),
-                "the toast image check takes too long; giving up"
-            );
-            self.image_jobs = None;
+        if !self.preparing.values().any(|p| now >= p.deadline) {
+            return;
         }
-        for serial in stuck {
-            if let Some(p) = self.preparing.remove(&serial) {
-                self.publish_toast_result(&richtoast::result_payload(
-                    &p.toast.id,
-                    None,
-                    richtoast::Reason::Suppressed,
-                ));
-            }
+        // Every picture still waiting sits in the queue of the thread given up here.
+        let stuck = std::mem::take(&mut self.preparing);
+        tracing::warn!(
+            toasts = stuck.len(),
+            "the toast image check takes too long; giving up"
+        );
+        if let Some(t) = self.image_thread.take() {
+            t.cancelled.store(true, Ordering::Release);
+            self.image_abandoned = Some(t.alive);
+        }
+        for p in stuck.into_values() {
+            self.publish_toast_result(&richtoast::result_payload(
+                &p.toast.id,
+                None,
+                richtoast::Reason::Suppressed,
+            ));
         }
     }
 
@@ -2121,6 +2245,7 @@ impl<P: Platform> Engine<P> {
                 title: T::DontAskAgain.get(lang).into(),
             },
         ];
+        self.hide_rich_toasts_for_question();
         let serial = self.rich.next_serial();
         let xml = toast::build_rich_toast_xml(&content, None, &buttons);
         match self.platform.show_rich_toast(serial, &xml, CONFIRM_TIMEOUT) {
@@ -2136,6 +2261,7 @@ impl<P: Platform> Engine<P> {
             }
             Err(e) => {
                 // Nobody can say yes: not applied.
+                self.confirm_quiet_until = Some(now + CONFIRM_QUIET);
                 tracing::warn!(error = %e, "could not ask to confirm a settings change");
                 self.publish_settings_result(&managed::request_result(revision, "declined"));
             }
@@ -2145,6 +2271,7 @@ impl<P: Platform> Engine<P> {
     /// The user answered the confirmation toast, it timed out, or the app stops.
     fn on_confirmation(&mut self, c: Confirmation, answer: ConfirmAnswer, now: Instant) {
         self.platform.hide_rich_toast(c.serial);
+        self.confirm_quiet_until = Some(now + CONFIRM_QUIET);
         let revision = self.settings.settings_revision;
         match answer {
             ConfirmAnswer::Allow => {}
@@ -2169,7 +2296,8 @@ impl<P: Platform> Engine<P> {
                 if self.settings.remote_settings {
                     let old = self.settings.clone();
                     self.settings.remote_settings = false;
-                    self.settings.settings_revision += 1;
+                    self.settings.settings_revision =
+                        self.settings.settings_revision.saturating_add(1);
                     let stored = ManagedChange::of(&self.settings, false);
                     self.shared.update(|u| u.managed_change = Some(stored));
                     self.managed_changed(&old);
@@ -2194,7 +2322,7 @@ impl<P: Platform> Engine<P> {
         }
         let old = self.settings.clone();
         if c.change.apply(&mut self.settings) {
-            self.settings.settings_revision += 1;
+            self.settings.settings_revision = self.settings.settings_revision.saturating_add(1);
             tracing::info!(
                 revision = self.settings.settings_revision,
                 "settings changed by Home Assistant, allowed by the user"
@@ -2237,6 +2365,7 @@ impl<P: Platform> Engine<P> {
     fn window_changed_managed(&mut self, old: &Settings) {
         if let Some(c) = self.confirm.take() {
             self.platform.hide_rich_toast(c.serial);
+            self.confirm_quiet_until = Some(Instant::now() + CONFIRM_QUIET);
             let revision = self.settings.settings_revision;
             if self.settings.remote_settings {
                 let mut errors = std::collections::BTreeMap::new();
@@ -2411,7 +2540,7 @@ impl<P: Platform> Engine<P> {
                 new.settings_revision = self.settings.settings_revision;
                 let edited = edits.apply(&mut new);
                 if edited {
-                    new.settings_revision += 1;
+                    new.settings_revision = new.settings_revision.saturating_add(1);
                 }
                 let old = std::mem::replace(&mut self.settings, *new);
                 if edited {
@@ -2652,18 +2781,43 @@ impl<P: Platform> Engine<P> {
         self.publish_meeting(true);
     }
 
+    /// A `meeting` publish that failed is tried again on every tick (pre-release review L4);
+    /// nothing happens once it went out.
+    fn retry_meeting(&mut self) {
+        if self.meeting_wanted.is_some() && self.meeting_wanted != self.meeting_sent {
+            self.publish_meeting(false);
+        }
+    }
+
     /// Publishes the `meeting` topic (#59 part 4) when it changed, or always with `force`
     /// (after a connect, to replace whatever an earlier run left retained).
+    ///
+    /// While `in_meeting` is unknown (for example Teams' log cannot be read for a moment) the
+    /// topic keeps its last payload and the meeting its start: unknown is not "no meeting"
+    /// (pre-release review L3). Before anything is known, nothing is published.
     fn publish_meeting(&mut self, force: bool) {
         let snap = self.published.snapshot();
-        if snap.in_meeting.is_on() {
-            if self.meeting_since.is_none() {
-                self.meeting_since = Some(meeting::since(jiff::Timestamp::now()));
+        match snap.in_meeting {
+            Tri::On => {
+                if self.meeting_since.is_none() {
+                    self.meeting_since = Some(meeting::since(jiff::Timestamp::now()));
+                }
+                self.meeting_wanted = Some(meeting::payload(
+                    self.meeting_since,
+                    snap.video_on,
+                    snap.teams_mic_muted,
+                ));
             }
-        } else {
-            self.meeting_since = None;
+            Tri::Off => {
+                self.meeting_since = None;
+                self.meeting_wanted =
+                    Some(meeting::payload(None, snap.video_on, snap.teams_mic_muted));
+            }
+            Tri::Unknown => {}
         }
-        let payload = meeting::payload(self.meeting_since, snap.video_on, snap.teams_mic_muted);
+        let Some(payload) = self.meeting_wanted.clone() else {
+            return;
+        };
         if !force && self.meeting_sent.as_deref() == Some(payload.as_str()) {
             return;
         }
@@ -2685,7 +2839,12 @@ impl<P: Platform> Engine<P> {
             .publish(&conn.topics.meeting(), payload.as_bytes(), true)
         {
             Ok(()) => self.meeting_sent = Some(payload),
-            Err(e) => tracing::warn!(error = %e, "meeting publish failed"),
+            Err(e) => {
+                // Not marked as sent: the tick tries again (pre-release review L4).
+                if self.meeting_log.note(Instant::now()) {
+                    tracing::warn!(error = %e, "meeting publish failed; trying again");
+                }
+            }
         }
     }
 }
@@ -3244,6 +3403,130 @@ mod tests {
         }
     }
 
+    /// Pre-release review: Windows could not show the question, so nobody refused it.
+    #[test]
+    fn confirmation_failed_by_windows_is_not_a_refusal() {
+        let mut e = engine();
+        set_discovery(&mut e, 0, false, false);
+        let serial = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast(serial, Outcome::Failed);
+        assert!(e.confirm.is_none());
+        assert!(e.settings.ha_discovery);
+        assert_eq!(
+            e.settings_results().last().unwrap()["errors"]["request"],
+            "declined"
+        );
+        assert_eq!(e.confirm_refusals, 0);
+        assert_eq!(e.confirm_cooldown_until, None);
+    }
+
+    /// Pre-release review L1: no toast from Home Assistant next to the confirmation question.
+    #[tokio::test(flavor = "current_thread")]
+    async fn rich_toasts_stay_away_from_the_confirmation_question() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.answer_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.settings_limit = TokenBucket::new(100, Duration::from_millis(1));
+        let t = e.topics();
+        // A toast on screen, and a picture being checked.
+        e.on_message(&t.toast_rich(), br#"{"id":"shown","message":"m"}"#, false);
+        let shown = e.platform.rich[0].0;
+        let png = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let pic = format!(r#"{{"id":"pic","message":"m","image":"{png}"}}"#);
+        e.on_message(&t.toast_rich(), pic.as_bytes(), false);
+        assert_eq!(e.preparing.len(), 1);
+        // The question hides the shown toast before it appears.
+        set_discovery(&mut e, 0, false, false);
+        assert_eq!(e.platform.hidden, vec![shown]);
+        assert!(e.rich.is_empty());
+        let question = e.platform.rich.last().unwrap().0;
+        // While it is open: a new toast and the checked picture are not shown.
+        e.on_message(&t.toast_rich(), br#"{"id":"during","message":"m"}"#, false);
+        e.settle_images().await;
+        assert_eq!(e.platform.rich.len(), 2);
+        assert_eq!(
+            e.toast_answers(),
+            ["shown:suppressed", "during:suppressed", "pic:suppressed"]
+        );
+        // Answered: still quiet for a moment, then toasts are shown again.
+        e.on_rich_toast(question, Outcome::Activated(Some(1)));
+        e.on_message(&t.toast_rich(), br#"{"id":"after","message":"m"}"#, false);
+        assert_eq!(e.toast_answers().last().unwrap(), "after:suppressed");
+        assert_eq!(e.platform.rich.len(), 2);
+        e.confirm_quiet_until = Some(Instant::now());
+        e.on_message(&t.toast_rich(), br#"{"id":"later","message":"m"}"#, false);
+        assert_eq!(e.platform.rich.len(), 3);
+        assert!(e.rich.has_id("later"));
+    }
+
+    /// The payloads published on the `meeting` topic so far.
+    fn meeting_payloads(e: &Engine<Fake>) -> Vec<String> {
+        let topic = e.topics().meeting();
+        e.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == topic)
+            .map(|(_, p)| p.clone())
+            .collect()
+    }
+
+    /// Pre-release review L3: an unknown meeting state keeps the topic and the start.
+    #[test]
+    fn unknown_meeting_state_keeps_the_meeting_topic() {
+        let mut e = engine();
+        // Nothing known yet: nothing published, also not on a connect.
+        e.publish_meeting(true);
+        assert_eq!(meeting_payloads(&e), Vec::<String>::new());
+        e.published.in_meeting.force(Tri::On);
+        e.publish_meeting(false);
+        let since = e.meeting_since.expect("a meeting start");
+        let first = meeting_payloads(&e);
+        assert_eq!(first.len(), 1);
+        assert!(first[0].contains("since"));
+        // Unknown for a moment: no change, the start stays, a connect repeats the payload.
+        e.published.in_meeting.force(Tri::Unknown);
+        e.publish_meeting(false);
+        assert_eq!(meeting_payloads(&e).len(), 1);
+        e.publish_meeting(true);
+        assert_eq!(meeting_payloads(&e), [first[0].clone(), first[0].clone()]);
+        e.published.in_meeting.force(Tri::On);
+        e.publish_meeting(false);
+        assert_eq!(e.meeting_since, Some(since));
+        assert_eq!(meeting_payloads(&e).len(), 2);
+        // Known to be over: cleared.
+        e.published.in_meeting.force(Tri::Off);
+        e.publish_meeting(false);
+        assert_eq!(e.meeting_since, None);
+        assert_eq!(meeting_payloads(&e).last().map(String::as_str), Some(""));
+    }
+
+    /// Pre-release review L4: a failed `meeting` publish is tried again on the tick.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_meeting_publish_is_retried() {
+        let mut e = engine();
+        // Its event loop is gone: the publish fails to queue.
+        e.conn = Some(idle_connection(&e, 1));
+        e.published.in_meeting.force(Tri::On);
+        e.publish_meeting(false);
+        assert_eq!(e.meeting_sent, None);
+        let wanted = e.meeting_wanted.clone().expect("a payload");
+        e.retry_meeting();
+        assert_eq!(e.meeting_sent, None);
+        assert_eq!(meeting_payloads(&e).len(), 2);
+        // The broker takes publishes again: the next tick sends it, once.
+        let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
+        let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
+        let mut conn = idle_connection(&e, 2);
+        conn.client = MqttClient::v4(client);
+        e.conn = Some(conn);
+        e.retry_meeting();
+        assert_eq!(e.meeting_sent, Some(wanted));
+        e.retry_meeting();
+        assert_eq!(meeting_payloads(&e).len(), 3);
+    }
+
     /// Notifications off: nobody can allow it, so it is declined at once.
     #[test]
     fn confirmation_that_cannot_be_shown_is_declined() {
@@ -3553,7 +3836,11 @@ mod tests {
         // A queue whose thread is gone.
         let (dead, rx) = std::sync::mpsc::channel::<ImageJob>();
         drop(rx);
-        e.image_jobs = Some(dead);
+        e.image_thread = Some(ImageThread {
+            jobs: dead,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            alive: Arc::new(AtomicBool::new(false)),
+        });
         let t = e.topics();
         let png = b64(&png_of(4, 4, png::ColorType::Rgb));
         let p = format!(r#"{{"id":"r","message":"m","image":"{png}"}}"#);
@@ -3577,14 +3864,87 @@ mod tests {
         assert_eq!(e.preparing.len(), 1);
         e.expire_rich_toasts(Instant::now() + PREPARE_TIMEOUT + Duration::from_secs(1));
         assert_eq!(e.preparing.len(), 0);
-        assert!(e.image_jobs.is_none());
+        assert!(e.image_thread.is_none());
         assert_eq!(e.toast_answers(), vec!["slow:suppressed"]);
-        // The late result.
+        // The thread ends; a late result, if the check had already started, does nothing.
+        wait_until_ended(e.image_abandoned.as_ref().expect("given up"));
         let rx = e.prepared_rx.as_mut().expect("receiver");
-        let (serial, image) = rx.recv().await.expect("image");
-        e.on_image_ready(serial, image, Instant::now());
+        if let Ok((serial, image)) = rx.try_recv() {
+            e.on_image_ready(serial, image, Instant::now());
+        }
         assert_eq!(e.platform.rich.len(), 0);
         assert_eq!(e.toast_answers().len(), 1);
+    }
+
+    /// Waits (bounded) until an image thread has ended.
+    fn wait_until_ended(alive: &AtomicBool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while alive.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the image thread did not end");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Holds the image check of [`held`] until released.
+    static HOLD_IMAGES: AtomicBool = AtomicBool::new(true);
+    /// Set once [`held`] has started on an image.
+    static HELD_ENTERED: AtomicBool = AtomicBool::new(false);
+
+    /// A stand-in for an image check that hangs until the test lets it go.
+    fn held(bytes: &[u8]) -> Result<Vec<u8>, toastimage::ImageError> {
+        HELD_ENTERED.store(true, Ordering::Release);
+        while HOLD_IMAGES.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        toastimage::sanitize(bytes)
+    }
+
+    /// Pre-release review L2: a given-up image thread takes no further job, and no second
+    /// thread runs next to it; pictures meanwhile are `suppressed`, plain toasts still show.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_given_up_image_thread_is_not_doubled() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.answer_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.image_decode = held;
+        let t = e.topics();
+        let png = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let pic = |id: &str| format!(r#"{{"id":"{id}","message":"m","image":"{png}"}}"#);
+        e.on_message(&t.toast_rich(), pic("p1").as_bytes(), false);
+        e.on_message(&t.toast_rich(), pic("p2").as_bytes(), false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !HELD_ENTERED.load(Ordering::Acquire) {
+            assert!(Instant::now() < deadline, "the image check did not start");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // p1 hangs, p2 waits behind it: both are given up.
+        e.expire_rich_toasts(Instant::now() + PREPARE_TIMEOUT + Duration::from_secs(1));
+        assert!(e.preparing.is_empty());
+        assert!(e.image_thread.is_none());
+        let alive = e.image_abandoned.clone().expect("given up");
+        assert_eq!(e.toast_answers(), ["p1:suppressed", "p2:suppressed"]);
+        // While it still runs: no second thread for a picture, a plain toast is shown.
+        e.on_message(&t.toast_rich(), pic("p3").as_bytes(), false);
+        assert!(e.preparing.is_empty() && e.image_thread.is_none());
+        assert_eq!(e.toast_answers().last().unwrap(), "p3:suppressed");
+        e.on_message(&t.toast_rich(), br#"{"id":"plain","message":"m"}"#, false);
+        assert_eq!(e.platform.rich.len(), 1);
+        // Released: it finishes p1, does not start on p2, and ends.
+        HOLD_IMAGES.store(false, Ordering::Release);
+        wait_until_ended(&alive);
+        let rx = e.prepared_rx.as_mut().expect("receiver");
+        let mut late = 0;
+        while rx.try_recv().is_ok() {
+            late += 1;
+        }
+        assert_eq!(late, 1);
+        // The next picture gets a new thread.
+        e.on_message(&t.toast_rich(), pic("p4").as_bytes(), false);
+        assert_eq!(e.preparing.len(), 1);
+        e.settle_images().await;
+        assert_eq!(e.platform.rich.len(), 2);
+        assert!(e.image_abandoned.is_none());
     }
 
     #[test]

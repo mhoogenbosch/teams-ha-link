@@ -19,6 +19,8 @@ pub struct TeamsProcesses {
     pub main: HashSet<u32>,
     /// `ms-teams.exe` and all its descendants (WebView2 helpers etc.).
     pub tree: HashSet<u32>,
+    /// Every process id in the list.
+    pub all: HashSet<u32>,
 }
 
 impl TeamsProcesses {
@@ -28,7 +30,7 @@ impl TeamsProcesses {
 }
 
 /// Creation time of a process (FILETIME ticks), `None` when it cannot be read.
-fn created(pid: u32) -> Option<u64> {
+pub fn created(pid: u32) -> Option<u64> {
     use windows::Win32::Foundation::FILETIME;
     use windows::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -84,6 +86,7 @@ pub fn scan() -> Result<TeamsProcesses, PlatformError> {
     let out = TeamsProcesses {
         main: t.main,
         tree: t.tree,
+        all: entries.iter().map(|e| e.pid).collect(),
     };
     Ok(out)
 }

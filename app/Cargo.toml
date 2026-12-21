@@ -53,6 +53,9 @@ windows = { version = "=0.62.2", features = [
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
+  # Is a camera still plugged in (pre-release review M1).
+  "Win32_Devices_DeviceAndDriverInstallation",
+  "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Globalization",
   "Win32_Media_Audio",

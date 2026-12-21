@@ -85,10 +85,16 @@ impl WinPlatform {
 impl Platform for WinPlatform {
     fn sample(&mut self, full: bool) -> RawInputs {
         let mut raw = RawInputs::default();
+        // Before the scan: camera reports applied before this moment name processes that
+        // existed when the list was taken (pre-release review M1).
+        let listed_at = std::time::Instant::now();
         let processes_known = match process::scan() {
             Ok(p) => {
                 self.ok(Feature::ProcessList);
                 raw.teams_running = Tri::from_bool(p.running());
+                if let Some(c) = self.camera.as_ref() {
+                    c.prune(listed_at, &p.all);
+                }
                 self.teams_pids = p.tree;
                 true
             }

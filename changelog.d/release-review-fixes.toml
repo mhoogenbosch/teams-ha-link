@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "Notifications from Home Assistant no longer appear next to the question that asks you to allow a settings change."
+detail = "The meeting summary also keeps its last value while the meeting state is briefly unknown, and an update that could not be sent is tried again."
+
+[nl]
+summary = "Meldingen van Home Assistant verschijnen niet meer naast de vraag of je een instellingswijziging toestaat."
+detail = "De vergadersamenvatting houdt ook haar laatste waarde vast als de vergaderstatus even onbekend is, en een update die niet verstuurd kon worden wordt opnieuw geprobeerd."

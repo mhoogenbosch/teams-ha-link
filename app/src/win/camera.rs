@@ -151,9 +151,12 @@ fn processes(r: &IMFSensorActivityReport) -> Option<Vec<ProcessActivity>> {
         let mut procs = Vec::with_capacity(n as usize);
         for i in 0..n {
             let p = r.GetProcessActivity(i).ok()?;
+            let pid = p.GetProcessId().ok()?;
             procs.push(ProcessActivity {
-                pid: p.GetProcessId().ok()?,
+                pid,
                 streaming: p.GetStreamingState().ok()?.as_bool(),
+                // To tell a reused process id apart later (pre-release review M1).
+                created: super::process::created(pid),
             });
         }
         Some(procs)
@@ -188,7 +191,7 @@ impl IMFSensorActivitiesReportCallback_Impl for ReportCallback_Impl {
         }
         if let Ok(mut s) = self.state.lock() {
             let before = s.streaming_count();
-            skipped += s.apply(devices);
+            skipped += s.apply(devices, Instant::now());
             let after = s.streaming_count();
             if before != after {
                 tracing::debug!(streaming = after, "camera activity changed");
@@ -259,6 +262,65 @@ impl CameraMonitor {
             .lock()
             .ok()
             .and_then(|s| s.usage(teams_pids, Instant::now()))
+    }
+}
+
+/// Whether the camera with this symbolic link (a device interface path) is still there:
+/// `Some(false)` when Windows no longer knows the interface or reports it disabled, which
+/// happens when its device is removed; `None` when that cannot be read.
+///
+/// `CM_Get_Device_Interface_PropertyW` with `DEVPKEY_DeviceInterface_Enabled`
+/// (`DEVPROP_TYPE_BOOLEAN`), Windows Vista and later, cfgmgr32.dll; see
+/// <https://learn.microsoft.com/windows/win32/api/cfgmgr32/nf-cfgmgr32-cm_get_device_interface_propertyw>
+/// and <https://learn.microsoft.com/windows-hardware/drivers/install/devpkey-deviceinterface-enabled>.
+fn present(link: &str) -> Option<bool> {
+    use windows::Win32::Devices::DeviceAndDriverInstallation::{
+        CM_Get_Device_Interface_PropertyW, CR_NO_SUCH_DEVICE_INTERFACE, CR_SUCCESS,
+    };
+    use windows::Win32::Devices::Properties::{
+        DEVPKEY_DeviceInterface_Enabled, DEVPROP_TYPE_BOOLEAN, DEVPROPTYPE,
+    };
+    let wide: Vec<u16> = link.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut kind = DEVPROPTYPE::default();
+    let mut value = 0u8;
+    let mut size = 1u32;
+    // SAFETY: `wide` is NUL-terminated; the buffer is one writable byte and its size is
+    // passed with it (a DEVPROP_BOOLEAN is one byte); flags must be 0.
+    let cr = unsafe {
+        CM_Get_Device_Interface_PropertyW(
+            PCWSTR(wide.as_ptr()),
+            &DEVPKEY_DeviceInterface_Enabled,
+            &mut kind,
+            Some(std::ptr::from_mut(&mut value)),
+            &mut size,
+            0,
+        )
+    };
+    if cr == CR_NO_SUCH_DEVICE_INTERFACE {
+        Some(false)
+    } else if cr == CR_SUCCESS && kind == DEVPROP_TYPE_BOOLEAN && size == 1 {
+        // DEVPROP_TRUE is 0xFF, DEVPROP_FALSE 0.
+        Some(value != 0)
+    } else {
+        None
+    }
+}
+
+impl CameraMonitor {
+    /// Drops cameras that are gone and processes that are no longer in `running`, a process
+    /// list taken at or after `listed_at`, so an unplugged camera does not stay in use
+    /// (pre-release review M1).
+    pub fn prune(&self, listed_at: Instant, running: &HashSet<u32>) {
+        if let Ok(mut s) = self.state.lock() {
+            let dropped = s.prune(listed_at, running, super::process::created, present);
+            if dropped > 0 {
+                tracing::debug!(
+                    dropped,
+                    streaming = s.streaming_count(),
+                    "camera activity: ended processes dropped"
+                );
+            }
+        }
     }
 }
 
