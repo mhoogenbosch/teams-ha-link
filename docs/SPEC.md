@@ -160,10 +160,16 @@ Rules for all signals:
     `{"revision", "ok", "errors": {"<field>": "<reason>"}}` (`core/managed.rs`). Whitelist:
     only `ha_discovery`. Broker, credential, TLS and home-network settings are never in the
     state (no MACs on the broker) and refused as `not_allowed`. Every valid change is
-    confirmed on the PC first: a rich toast with Allow/Decline (120 s); meanwhile
-    `request: pending`, on Decline/close/timeout `request: declined`; after Allow it is
-    applied and a plain toast confirms it. One question at a time. All or nothing, only at
-    the current `revision`, checked again at Allow. Only the engine hands out revisions:
+    confirmed on the PC first: a rich toast (`duration="long"`) with Allow / Decline /
+    Don't ask again (120 s); meanwhile `request: pending`, on Decline/close/timeout
+    `request: declined`; after Allow it is applied and a plain toast confirms it. "Don't ask
+    again" declines and turns `remote_settings` off. One question at a time: another request
+    meanwhile gets `request: busy` (only the asked request gets a final answer). After a
+    declined or unanswered question every request is `request: declined` without a toast
+    for 10 minutes, and after 3 of them until the app restarts (or the user turns
+    `remote_settings` on again). A change of a managed setting in the window closes an open
+    question at once (`request: remote_disabled` or `revision: stale`). All or nothing, only
+    at the current `revision`, checked again at Allow. Only the engine hands out revisions:
     the window sends its edits of the managed fields, which the engine applies on top of its
     own state and reports back for storing in `settings.toml`. The user can refuse all
     changes (`remote_settings`, default on). With `ha_discovery` off the app clears its own

@@ -333,10 +333,14 @@ impl GuiApp {
         if c.revision <= self.settings.settings_revision {
             return;
         }
-        tracing::info!(
-            revision = c.revision,
-            "saving settings changed by Home Assistant"
-        );
+        if c.by_home_assistant {
+            tracing::info!(
+                revision = c.revision,
+                "saving settings changed by Home Assistant"
+            );
+        } else {
+            tracing::info!(revision = c.revision, "saving managed settings");
+        }
         // A field the user is still editing in the draft keeps the user's value; the next
         // save sends it to the engine as an edit (#72 review).
         if self.draft.ha_discovery == self.settings.ha_discovery {

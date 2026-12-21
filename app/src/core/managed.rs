@@ -61,7 +61,7 @@ pub fn result_payload(revision: u64, errors: &BTreeMap<String, &'static str>) ->
     json!({"revision": revision, "ok": errors.is_empty(), "errors": errors}).to_string()
 }
 
-/// A `settings/result` payload for a refusal of the whole request, such as `pending`,
+/// A `settings/result` payload for a refusal of the whole request, such as `pending`, `busy`,
 /// `declined` or `remote_disabled`.
 pub fn request_result(revision: u64, reason: &'static str) -> String {
     let mut errors = BTreeMap::new();

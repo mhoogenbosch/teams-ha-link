@@ -298,9 +298,15 @@ naar de broker. Zet bij **Instellingen** de optie **Home Assistant mag MQTT-disc
 uitzetten (vraagt het je eerst)** uit om elke wijziging te weigeren; standaard staat hij aan.
 
 **Elke wijziging vraagt het je eerst.** Een melding op de pc zegt wat Home Assistant wil
-wijzigen, met **Toestaan** en **Weigeren**. Pas na **Toestaan** wijzigt de app de instelling,
-en een tweede melding bevestigt dat. **Weigeren**, de melding wegklikken of geen antwoord
-binnen 2 minuten laat alles zoals het was. Eén vraag tegelijk.
+wijzigen, met **Toestaan**, **Weigeren** en **Niet meer vragen**. Pas na **Toestaan** wijzigt
+de app de instelling, en een tweede melding bevestigt dat. **Weigeren**, de melding
+wegklikken of geen antwoord binnen 2 minuten laat alles zoals het was. **Niet meer vragen**
+zet bovendien bij **Instellingen** de optie **Home Assistant mag MQTT-discovery aan- of
+uitzetten** uit. Eén vraag tegelijk. Zodat een stroom vragen je niet murw maakt: na een
+geweigerde of onbeantwoorde vraag weigert de app 10 minuten lang elk verzoek zonder te
+vragen, en na 3 daarvan tot de app opnieuw start of je de optie weer aanzet. Wijzig je zelf
+in het venster de optie of MQTT-discovery terwijl er een vraag openstaat, dan vervalt die
+vraag.
 
 - `settings/state` (retained) bevat `{"revision": 4, "remote_allowed": true,
   "ha_discovery": true}`.
@@ -313,8 +319,9 @@ binnen 2 minuten laat alles zoals het was. Eén vraag tegelijk.
   `"request": "declined"`. Een weigering noemt het veld en de reden: `revision: stale`,
   `changes: empty`, `changes: invalid` (een sleutel die geen instellingsnaam is),
   `<veld>: invalid` (verkeerd type), `<veld>: not_allowed` (elke andere instelling dan
-  `ha_discovery`), `request: invalid` (een onleesbaar verzoek), `request: pending` (er staat
-  nog een vraag open), `request: declined` of `request: remote_disabled`.
+  `ha_discovery`), `request: invalid` (een onleesbaar verzoek), `request: busy` (er staat
+  nog een vraag open; dit verzoek krijgt geen later antwoord), `request: declined` (ook
+  zonder vraag tijdens de afkoelperiode) of `request: remote_disabled`.
 - Met MQTT-discovery uit verwijdert de app bij elke verbinding zijn eigen discoveryberichten
   (alleen die van dit apparaat-id); de entiteiten komen dan van de integratie. Alles onder
   `teamshalink/<apparaat-id>/` blijft hetzelfde. Zet je hem weer aan, dan publiceert de app

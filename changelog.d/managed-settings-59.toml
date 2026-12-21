@@ -2,8 +2,8 @@ type = "new"
 
 [en]
 summary = "Home Assistant can now ask to turn MQTT discovery off or on, so the Teams HA Link integration can take over the entities."
-detail = "Each change waits for your Allow in a notification on the PC, and you can refuse all changes under Settings. Home networks, broker, password and TLS settings can never be read or changed this way."
+detail = "Each change waits for your Allow in a notification on the PC, and Don't ask again or an option under Settings refuses all changes. Home networks, broker, password and TLS settings can never be read or changed this way."
 
 [nl]
 summary = "Home Assistant kan nu vragen om MQTT-discovery uit of aan te zetten, zodat de integratie Teams HA Link de entiteiten kan overnemen."
-detail = "Elke wijziging wacht op jouw Toestaan in een melding op de pc, en bij Instellingen kun je alle wijzigingen weigeren. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen zijn zo nooit te lezen of te wijzigen."
+detail = "Elke wijziging wacht op jouw Toestaan in een melding op de pc, en met Niet meer vragen of een optie bij Instellingen weiger je alle wijzigingen. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen zijn zo nooit te lezen of te wijzigen."
