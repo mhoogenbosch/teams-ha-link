@@ -175,6 +175,7 @@ strings! {
     ConfirmDiscoveryOn => "Turn MQTT discovery back on?", "MQTT-discovery weer aanzetten?";
     Allow => "Allow", "Toestaan";
     Decline => "Decline", "Weigeren";
+    DontAskAgain => "Don't ask again", "Niet meer vragen";
     ChangedTitle => "Setting changed by Home Assistant", "Instelling gewijzigd door Home Assistant";
     ChangedDiscoveryOff => "MQTT discovery is now off.", "MQTT-discovery staat nu uit.";
     ChangedDiscoveryOn => "MQTT discovery is now on.", "MQTT-discovery staat nu aan.";
