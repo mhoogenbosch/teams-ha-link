@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "Camera in use and Video on no longer stay on after a USB or dock camera is unplugged during a call."
+detail = "The app now forgets a camera as soon as it is unplugged or the app that used it has closed, also when Windows sends no further report for it."
+
+[nl]
+summary = "Camera in use en Video on blijven niet meer aan staan als je tijdens een gesprek een USB- of dockcamera loskoppelt."
+detail = "De app vergeet een camera nu zodra hij is losgekoppeld of de app die hem gebruikte is gesloten, ook als Windows er geen nieuw bericht meer over stuurt."
