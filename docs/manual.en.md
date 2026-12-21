@@ -439,7 +439,8 @@ The answer on `teamshalink/laptop_1234/toast/result` is, for example,
 `{"id": "door-1", "button": "open", "reason": "clicked"}`. `reason` is `clicked` (a button,
 or the notification itself with `button` null), `dismissed` (closed), `timeout` (no answer
 in time; the notification then disappears), `suppressed` (not shown: notifications are off
-for the app, too many at once, or Windows refused it), `duplicate` (a notification with this
+for the app, too many at once, the picture check took longer than 30 seconds, or Windows
+refused it), `duplicate` (a notification with this
 `id` is still waiting and will answer itself; ignore this answer) or `invalid` (the request was
 refused, for example a picture that is not a PNG or JPEG).
 

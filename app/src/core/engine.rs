@@ -544,6 +544,29 @@ type Prepared = (u64, Result<Vec<u8>, toastimage::ImageError>);
 /// A rich-toast image waiting for the image thread: the toast's serial and the raw bytes.
 type ImageJob = (u64, Vec<u8>);
 
+/// The function that checks and re-encodes a received image ([`toastimage::sanitize`]; the
+/// tests put a stand-in here).
+type ImageDecode = fn(&[u8]) -> Result<Vec<u8>, toastimage::ImageError>;
+
+/// How long a rich toast may wait for its image check before it is given up as `suppressed`
+/// (#71 re-review): a hanging image thread must not hold the waiting slots.
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A rich toast whose image is being checked.
+struct Preparing {
+    toast: RichToast,
+    deadline: Instant,
+}
+
+/// Runs `decode` and turns a panic into [`toastimage::ImageError::Decode`], so a decoder bug
+/// costs one toast (`invalid`) and never the image thread (#71 re-review).
+fn decode_guarded(decode: ImageDecode, bytes: &[u8]) -> Result<Vec<u8>, toastimage::ImageError> {
+    std::panic::catch_unwind(|| decode(bytes)).unwrap_or_else(|_| {
+        tracing::warn!("the toast image check panicked; the image is refused");
+        Err(toastimage::ImageError::Decode)
+    })
+}
+
 /// The engine state.
 pub struct Engine<P: Platform> {
     cfg: EngineConfig,
@@ -578,12 +601,14 @@ pub struct Engine<P: Platform> {
     /// Rich toasts waiting for their outcome (#59).
     rich: Tracker,
     /// Rich toasts whose image is being checked on the image thread, by serial (#59).
-    preparing: std::collections::BTreeMap<u64, RichToast>,
+    preparing: std::collections::BTreeMap<u64, Preparing>,
     /// Checked images come back here.
     prepared_tx: UnboundedSender<Prepared>,
     /// The one image thread, started at the first picture: images are decoded one at a
     /// time and in order of arrival (#71 review).
     image_jobs: Option<std::sync::mpsc::Sender<ImageJob>>,
+    /// What the image thread runs on each image.
+    image_decode: ImageDecode,
     prepared_rx: Option<UnboundedReceiver<Prepared>>,
     /// Answers on `toast/result` without a shown toast (#71 review).
     answer_limit: TokenBucket,
@@ -688,6 +713,7 @@ impl<P: Platform> Engine<P> {
             prepared_tx,
             prepared_rx: Some(prepared_rx),
             image_jobs: None,
+            image_decode: toastimage::sanitize,
             answer_limit: TokenBucket::toast_answers(),
             #[cfg(test)]
             sent: Mutex::new(Vec::new()),
@@ -1676,41 +1702,61 @@ impl<P: Platform> Engine<P> {
             return;
         };
         // Decoding a picture of up to 4 MP takes a moment: not on the engine thread.
-        if self.image_worker().send((serial, bytes)).is_ok() {
-            self.preparing.insert(serial, t);
+        if self.queue_image((serial, bytes)) {
+            let deadline = now + PREPARE_TIMEOUT;
+            self.preparing
+                .insert(serial, Preparing { toast: t, deadline });
         } else {
-            tracing::warn!("the toast image thread is gone");
             self.answer_without_toast(&t.id, richtoast::Reason::Invalid, now);
         }
     }
 
+    /// Hands an image to the image thread. When that thread is gone, one new thread is
+    /// started and tried; false when that fails too (#71 re-review).
+    fn queue_image(&mut self, job: ImageJob) -> bool {
+        let job = match self.image_worker().map(|w| w.send(job)) {
+            Some(Ok(())) => return true,
+            Some(Err(std::sync::mpsc::SendError(job))) => job,
+            None => return false,
+        };
+        tracing::warn!("the toast image thread is gone; starting a new one");
+        self.image_jobs = None;
+        self.image_worker().is_some_and(|w| w.send(job).is_ok())
+    }
+
     /// The queue of the image thread; starts the thread on first use. One thread decodes
     /// the images one by one, so a burst of pictures never takes more than one core and
-    /// the toasts appear in the order they were asked for (#71 review).
-    fn image_worker(&mut self) -> &std::sync::mpsc::Sender<ImageJob> {
-        let tx = self.prepared_tx.clone();
-        self.image_jobs.get_or_insert_with(|| {
+    /// the toasts appear in the order they were asked for (#71 review). `None` when the
+    /// thread cannot be started; the next image tries again.
+    fn image_worker(&mut self) -> Option<&std::sync::mpsc::Sender<ImageJob>> {
+        if self.image_jobs.is_none() {
+            let tx = self.prepared_tx.clone();
+            let decode = self.image_decode;
             let (jobs, rx) = std::sync::mpsc::channel::<ImageJob>();
             let spawned = std::thread::Builder::new()
                 .name("toast-images".into())
                 .spawn(move || {
                     // Ends when the engine drops its sender.
                     for (serial, bytes) in rx {
-                        if tx.send((serial, toastimage::sanitize(&bytes))).is_err() {
+                        if tx.send((serial, decode_guarded(decode, &bytes))).is_err() {
                             break;
                         }
                     }
                 });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "could not start the toast image thread");
+            match spawned {
+                Ok(_) => self.image_jobs = Some(jobs),
+                Err(e) => {
+                    tracing::warn!(error = %e, "could not start the toast image thread");
+                    return None;
+                }
             }
-            jobs
-        })
+        }
+        self.image_jobs.as_ref()
     }
 
     /// Whether a rich toast with this request id is waiting, shown or still being prepared.
     fn rich_id_waiting(&self, id: &str) -> bool {
-        self.rich.has_id(id) || self.preparing.values().any(|p| p.id == id)
+        self.rich.has_id(id) || self.preparing.values().any(|p| p.toast.id == id)
     }
 
     /// The image of rich toast `serial` was checked: show the toast, or refuse it.
@@ -1720,8 +1766,8 @@ impl<P: Platform> Engine<P> {
         image: Result<Vec<u8>, toastimage::ImageError>,
         now: Instant,
     ) {
-        // Gone when the app is stopping.
-        let Some(t) = self.preparing.remove(&serial) else {
+        // Gone when the app is stopping, or given up because the check took too long.
+        let Some(Preparing { toast: t, .. }) = self.preparing.remove(&serial) else {
             return;
         };
         match image {
@@ -1804,11 +1850,36 @@ impl<P: Platform> Engine<P> {
     }
 
     /// Rich toasts whose time is up disappear and are answered with `timeout` (#59).
+    /// A toast whose image check takes longer than [`PREPARE_TIMEOUT`] is given up as
+    /// `suppressed`, and the next picture gets a new image thread: a hanging one keeps no
+    /// waiting slots (#71 re-review).
     fn expire_rich_toasts(&mut self, now: Instant) {
         for (serial, p, payload) in self.rich.expire(now) {
             self.platform.hide_rich_toast(serial);
             remove_file_quietly(p.image.as_deref());
             self.publish_toast_result(&payload);
+        }
+        let stuck: Vec<u64> = self
+            .preparing
+            .iter()
+            .filter(|(_, p)| now >= p.deadline)
+            .map(|(serial, _)| *serial)
+            .collect();
+        if !stuck.is_empty() {
+            tracing::warn!(
+                toasts = stuck.len(),
+                "the toast image check takes too long; giving up"
+            );
+            self.image_jobs = None;
+        }
+        for serial in stuck {
+            if let Some(p) = self.preparing.remove(&serial) {
+                self.publish_toast_result(&richtoast::result_payload(
+                    &p.toast.id,
+                    None,
+                    richtoast::Reason::Suppressed,
+                ));
+            }
         }
     }
 
@@ -1826,7 +1897,7 @@ impl<P: Platform> Engine<P> {
         }
         for t in std::mem::take(&mut self.preparing).into_values() {
             self.publish_toast_result(&richtoast::result_payload(
-                &t.id,
+                &t.toast.id,
                 None,
                 richtoast::Reason::Suppressed,
             ));
@@ -2586,6 +2657,84 @@ mod tests {
         let mut sorted = order.clone();
         sorted.sort_unstable();
         assert_eq!(order, sorted);
+    }
+
+    /// A stand-in for the image check that panics on a short image (#71 re-review).
+    fn panics_on_short(bytes: &[u8]) -> Result<Vec<u8>, toastimage::ImageError> {
+        assert!(bytes.len() > 8, "boom");
+        toastimage::sanitize(bytes)
+    }
+
+    #[test]
+    fn a_panicking_image_check_is_an_error() {
+        assert_eq!(
+            decode_guarded(panics_on_short, b"abc"),
+            Err(toastimage::ImageError::Decode)
+        );
+    }
+
+    /// #71 re-review: a panic in the image check refuses that toast, and the thread lives on.
+    #[tokio::test(flavor = "current_thread")]
+    async fn image_thread_survives_a_panic() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.image_decode = panics_on_short;
+        let t = e.topics();
+        e.on_message(
+            &t.toast_rich(),
+            br#"{"id":"bad","message":"m","image":"YWJj"}"#,
+            false,
+        );
+        e.settle_images().await;
+        let png = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let p = format!(r#"{{"id":"good","message":"m","image":"{png}"}}"#);
+        e.on_message(&t.toast_rich(), p.as_bytes(), false);
+        e.settle_images().await;
+        assert_eq!(e.toast_answers(), vec!["bad:invalid"]);
+        assert_eq!(e.platform.rich.len(), 1);
+    }
+
+    /// #71 re-review: a dead image thread is replaced once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_dead_image_thread_is_restarted() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        // A queue whose thread is gone.
+        let (dead, rx) = std::sync::mpsc::channel::<ImageJob>();
+        drop(rx);
+        e.image_jobs = Some(dead);
+        let t = e.topics();
+        let png = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let p = format!(r#"{{"id":"r","message":"m","image":"{png}"}}"#);
+        e.on_message(&t.toast_rich(), p.as_bytes(), false);
+        assert_eq!(e.preparing.len(), 1);
+        e.settle_images().await;
+        assert_eq!(e.platform.rich.len(), 1);
+        assert_eq!(e.toast_answers().len(), 0);
+    }
+
+    /// #71 re-review: an image check that takes too long frees its slot as `suppressed`, and
+    /// a late result for it does nothing.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_slow_image_check_is_given_up() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = engine();
+        let t = e.topics();
+        let png = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let p = format!(r#"{{"id":"slow","message":"m","image":"{png}"}}"#);
+        e.on_message(&t.toast_rich(), p.as_bytes(), false);
+        assert_eq!(e.preparing.len(), 1);
+        e.expire_rich_toasts(Instant::now() + PREPARE_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(e.preparing.len(), 0);
+        assert!(e.image_jobs.is_none());
+        assert_eq!(e.toast_answers(), vec!["slow:suppressed"]);
+        // The late result.
+        let rx = e.prepared_rx.as_mut().expect("receiver");
+        let (serial, image) = rx.recv().await.expect("image");
+        e.on_image_ready(serial, image, Instant::now());
+        assert_eq!(e.platform.rich.len(), 0);
+        assert_eq!(e.toast_answers().len(), 1);
     }
 
     #[test]

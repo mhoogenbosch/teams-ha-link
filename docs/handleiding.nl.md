@@ -454,7 +454,8 @@ Het antwoord op `teamshalink/laptop_1234/toast/result` is bijvoorbeeld
 `{"id": "deur-1", "button": "open", "reason": "clicked"}`. `reason` is `clicked` (een knop, of
 de melding zelf met `button` null), `dismissed` (weggeklikt), `timeout` (niet op tijd
 beantwoord; de melding verdwijnt dan), `suppressed` (niet getoond: meldingen staan uit voor de
-app, te veel tegelijk, of Windows weigerde), `duplicate` (een melding met deze `id` wacht nog en
+app, te veel tegelijk, de controle van de afbeelding duurde langer dan 30 seconden, of
+Windows weigerde), `duplicate` (een melding met deze `id` wacht nog en
 antwoordt zelf; negeer dit antwoord) of `invalid` (het verzoek is geweigerd, bijvoorbeeld een
 afbeelding die geen PNG of JPEG is).
 
