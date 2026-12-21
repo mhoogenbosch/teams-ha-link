@@ -147,7 +147,9 @@ Rules for all signals:
     is still waiting) or `invalid` (`core/richtoast.rs`, `core/toastimage.rs`). Answers
     without a shown toast are rate limited (5, then one per 2 s); a repeated waiting `id` is
     `duplicate` before the rate limit is checked. Images are checked one at a time, in order,
-    on one image thread; waiting toasts are answered `suppressed` at shutdown. Every rich
+    on one image thread (a panic in the check is `invalid` and the thread lives on; a dead
+    thread is replaced once; a check that takes over 30 s is `suppressed` and the next picture
+    gets a new thread); waiting toasts are answered `suppressed` at shutdown. Every rich
     toast uses `duration="long"`, never `scenario="reminder"` (that breaks through Do not
     disturb while presenting or sharing); without a COM activator a click from the
     notification centre may not reach the app, so the answer is then more often `timeout`.
