@@ -4,6 +4,27 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.2.0 — 2026-12-21
+
+**In short:** Home Assistant can now send notifications with a picture and buttons and ask to turn MQTT discovery off, so the Teams HA Link integration can take over the entities; camera and microphone detection works again on recent Windows builds.
+
+### ⚠️ Heads-up
+
+- The new option that lets Home Assistant turn MQTT discovery on or off is on by default, also after an update. It changes nothing else, and every change waits for your Allow in a notification on the PC. To refuse all changes, turn off "Home Assistant may turn MQTT discovery on or off" under Settings, Home Assistant, or click Don't ask again in the question.
+
+### ✨ New
+
+- Home Assistant can now ask to turn MQTT discovery off or on, so the Teams HA Link integration can take over the entities. Each change waits for your Allow in a notification on the PC, and Don't ask again or an option under Settings refuses all changes. Home networks, broker, password and TLS settings can never be read or changed this way.
+- The app now publishes since when you are in a meeting, and whether your camera is on and you are muted, for a future version of the Teams HA Link integration. It is kept on one retained MQTT topic while you are in a meeting and cleared afterwards and when the app quits normally. It holds no meeting title and no participants.
+- Home Assistant can now send a notification with a picture and up to three buttons, and hears back which button you clicked. The picture comes along in the message and the app shows its own clean copy, so it never fetches a link. A click only sends the button back to Home Assistant: nothing runs on the PC.
+- The app now also keeps your meeting time per hour for the last 14 days and sends it to Home Assistant for the companion integration. With it, the companion integration can put meeting minutes at the right hour in Home Assistant's statistics, also for days the PC was away from home. The existing sensors do not change.
+
+### 🐛 Fixed
+
+- Camera in use, Microphone in use and Video on work again on recent Windows builds such as 26300, which no longer keep usage times in the privacy registry. The app now asks Windows directly which apps use a camera or record audio, and uses the registry only as a fallback. When no source can tell, these sensors show unknown instead of a wrong "not in use".
+- Camera in use and Video on no longer stay on after a USB or dock camera is unplugged during a call. The app now forgets a camera as soon as it is unplugged or the app that used it has closed, also when Windows sends no further report for it.
+- Notifications from Home Assistant no longer appear next to the question that asks you to allow a settings change. The meeting summary also keeps its last value while the meeting state is briefly unknown, and an update that could not be sent is tried again.
+
 ## v0.1.4 — 2026-12-20
 
 **In short:** The first signed release: the exe now carries a Certum code signing signature, so Windows shows who published it.

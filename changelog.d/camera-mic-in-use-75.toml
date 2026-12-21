@@ -1,9 +1,0 @@
-type = "fixed"
-
-[en]
-summary = "Camera in use, Microphone in use and Video on work again on recent Windows builds such as 26300, which no longer keep usage times in the privacy registry."
-detail = "The app now asks Windows directly which apps use a camera or record audio, and uses the registry only as a fallback. When no source can tell, these sensors show unknown instead of a wrong \"not in use\"."
-
-[nl]
-summary = "Camera in use, Microphone in use en Video on werken weer op recente Windows-builds zoals 26300, die geen gebruikstijden meer in het privacyregister bijhouden."
-detail = "De app vraagt Windows nu rechtstreeks welke apps een camera gebruiken of geluid opnemen, en gebruikt het register alleen nog als terugval. Kan geen enkele bron het zien, dan staan deze sensoren op onbekend in plaats van een verkeerde \"niet in gebruik\"."

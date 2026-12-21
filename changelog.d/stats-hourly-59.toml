@@ -1,9 +1,0 @@
-type = "new"
-
-[en]
-summary = "The app now also keeps your meeting time per hour for the last 14 days and sends it to Home Assistant for the companion integration."
-detail = "With it, the companion integration can put meeting minutes at the right hour in Home Assistant's statistics, also for days the PC was away from home. The existing sensors do not change."
-
-[nl]
-summary = "De app houdt je vergadertijd nu ook per uur bij voor de laatste 14 dagen en stuurt die naar Home Assistant voor de companion-integratie."
-detail = "Daarmee kan de companion-integratie vergaderminuten op het juiste uur in de statistieken van Home Assistant zetten, ook voor dagen waarop de pc niet thuis was. De bestaande sensoren veranderen niet."

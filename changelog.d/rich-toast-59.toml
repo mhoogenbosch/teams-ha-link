@@ -1,9 +1,0 @@
-type = "new"
-
-[en]
-summary = "Home Assistant can now send a notification with a picture and up to three buttons, and hears back which button you clicked."
-detail = "The picture comes along in the message and the app shows its own clean copy, so it never fetches a link. A click only sends the button back to Home Assistant: nothing runs on the PC."
-
-[nl]
-summary = "Home Assistant kan nu een melding met een afbeelding en hooguit drie knoppen sturen, en hoort terug op welke knop je klikte."
-detail = "De afbeelding zit in het bericht zelf en de app toont een eigen schone kopie, dus hij haalt nooit een link op. Een klik stuurt alleen de knop terug naar Home Assistant: er start niets op de pc."
