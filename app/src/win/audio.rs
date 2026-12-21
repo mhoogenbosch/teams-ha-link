@@ -133,13 +133,11 @@ impl Audio {
         unsafe { vol.SetMute(muted, std::ptr::null()) }.map_err(|e| map_err(&e))
     }
 
-    /// Whether any process in `pids` (any process when `None`) has an active session on any
-    /// active endpoint of `flow`.
-    fn active_for(
-        &self,
-        flow: EDataFlow,
-        pids: Option<&HashSet<u32>>,
-    ) -> Result<bool, PlatformError> {
+    /// Active sessions on the active endpoints of `flow`, in one pass:
+    /// (a process in `pids` has one, any process has one). A session in state
+    /// `AudioSessionStateActive` has a running stream.
+    fn active_for(&self, flow: EDataFlow, pids: &HashSet<u32>) -> Result<Active, PlatformError> {
+        let mut out = Active::default();
         // SAFETY: standard Core Audio enumeration; all interfaces are owned wrappers.
         unsafe {
             let coll = self
@@ -160,41 +158,41 @@ impl Audio {
                     let Ok(ctl) = sessions.GetSession(j) else {
                         continue;
                     };
-                    if let Some(pids) = pids {
-                        let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
-                            continue;
-                        };
-                        let Ok(pid) = ctl2.GetProcessId() else {
-                            continue;
-                        };
-                        if !pids.contains(&pid) {
-                            continue;
-                        }
+                    if !ctl.GetState().is_ok_and(|s| s == AudioSessionStateActive) {
+                        continue;
                     }
-                    if ctl.GetState().is_ok_and(|s| s == AudioSessionStateActive) {
-                        return Ok(true);
+                    out.any = true;
+                    let pid = ctl
+                        .cast::<IAudioSessionControl2>()
+                        .and_then(|c| c.GetProcessId());
+                    if pid.is_ok_and(|p| pids.contains(&p)) {
+                        out.teams = true;
+                        return Ok(out);
                     }
                 }
             }
-            Ok(false)
+            Ok(out)
         }
     }
 
-    /// (capture active, render active) for the given process tree.
-    pub fn teams_sessions(
-        &self,
-        pids: &HashSet<u32>,
-    ) -> (Result<bool, PlatformError>, Result<bool, PlatformError>) {
-        (
-            self.active_for(eCapture, Some(pids)),
-            self.active_for(eRender, Some(pids)),
-        )
+    /// Capture sessions, in one pass over the microphones: Teams (`pids`) and any app.
+    /// "Any app" is the microphone-in-use signal (#75): documented Core Audio, unlike the
+    /// privacy registry, which recent builds no longer fill.
+    pub fn capture(&self, pids: &HashSet<u32>) -> Result<Active, PlatformError> {
+        self.active_for(eCapture, pids)
     }
 
-    /// Whether any process records from any active microphone (#75): an audio capture
-    /// session in state `AudioSessionStateActive` has a running stream. Documented Core
-    /// Audio, unlike the privacy registry, which recent builds no longer fill.
-    pub fn any_capture_active(&self) -> Result<bool, PlatformError> {
-        self.active_for(eCapture, None)
+    /// Whether a process in `pids` has an active render session.
+    pub fn teams_render(&self, pids: &HashSet<u32>) -> Result<bool, PlatformError> {
+        self.active_for(eRender, pids).map(|a| a.teams)
     }
+}
+
+/// Result of one pass over the sessions of one data flow.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Active {
+    /// A process of the given set has an active session.
+    pub teams: bool,
+    /// Any process has an active session.
+    pub any: bool,
 }

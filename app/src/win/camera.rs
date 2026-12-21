@@ -6,49 +6,158 @@
 //! <https://learn.microsoft.com/windows/win32/api/mfidl/nn-mfidl-imfsensoractivitymonitor>.
 //! The callback runs on a Media Foundation thread and only updates shared state; the engine
 //! reads it on its next evaluation. Only process ids are kept, no camera or app names.
+//!
+//! `mfplat.dll` and `mfsensorgroup.dll` are loaded at run time from System32, never imported
+//! statically: Windows N/KN without the Media Feature Pack has no Media Foundation, and a
+//! static import would stop the whole app from starting there (#76 review B1). Without them
+//! the registry fallback takes over.
 
 // `#[implement]` generates `#[inline(always)]` helpers we cannot annotate.
 #![allow(clippy::inline_always)]
 
 use std::collections::HashSet;
+use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use teams_ha_link::core::capture::{CameraActivity, ProcessActivity, Usage};
+use teams_ha_link::core::capture::{CameraActivity, DeviceReport, ProcessActivity, Usage};
 use teams_ha_link::core::engine::PlatformError;
+use windows::Win32::Foundation::{E_POINTER, ERROR_INSUFFICIENT_BUFFER, HMODULE};
 use windows::Win32::Media::MediaFoundation::{
     IMFSensorActivitiesReport, IMFSensorActivitiesReportCallback,
     IMFSensorActivitiesReportCallback_Impl, IMFSensorActivityMonitor, IMFSensorActivityReport,
-    IMFShutdown, MF_VERSION, MFCreateSensorActivityMonitor, MFSTARTUP_LITE, MFShutdown, MFStartup,
+    IMFShutdown, MF_E_BUFFERTOOSMALL, MF_VERSION, MFSTARTUP_LITE,
 };
-use windows::core::{Interface, Ref, implement};
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+};
+use windows::core::{HRESULT, Interface, PCSTR, PCWSTR, Ref, implement, s, w};
 
-use super::util::map_err;
+use super::util::{map_err, map_hresult};
+
+/// `HRESULT MFStartup(ULONG Version, DWORD dwFlags)` (mfapi.h, mfplat.dll).
+type MfStartupFn = unsafe extern "system" fn(u32, u32) -> HRESULT;
+/// `HRESULT MFShutdown()` (mfapi.h, mfplat.dll).
+type MfShutdownFn = unsafe extern "system" fn() -> HRESULT;
+/// `HRESULT MFCreateSensorActivityMonitor(IMFSensorActivitiesReportCallback*,
+/// IMFSensorActivityMonitor**)` (mfidl.h, mfsensorgroup.dll).
+type MfCreateMonitorFn = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+/// What `GetProcAddress` returns.
+type RawProc = unsafe extern "system" fn() -> isize;
+
+/// The three Media Foundation entry points, resolved at run time. The DLLs stay loaded for
+/// the life of the process: Media Foundation keeps worker threads in them.
+#[derive(Clone, Copy)]
+struct MfApi {
+    startup: MfStartupFn,
+    shutdown: MfShutdownFn,
+    create_monitor: MfCreateMonitorFn,
+}
+
+/// Error detail when a DLL or export is missing (for the log only).
+const MF_MISSING: &str = "Media Foundation not available (Windows N without Media Feature Pack?)";
+
+fn load(dll: PCWSTR) -> Option<HMODULE> {
+    // SAFETY: a constant NUL-terminated name; System32 only, so no DLL planting.
+    unsafe { LoadLibraryExW(dll, None, LOAD_LIBRARY_SEARCH_SYSTEM32) }.ok()
+}
+
+fn proc_addr(m: HMODULE, name: PCSTR) -> Option<RawProc> {
+    // SAFETY: `m` is a loaded module and `name` a constant NUL-terminated export name.
+    unsafe { GetProcAddress(m, name) }
+}
+
+impl MfApi {
+    fn load() -> Result<Self, PlatformError> {
+        let missing = || PlatformError::Other(MF_MISSING.into());
+        let plat = load(w!("mfplat.dll")).ok_or_else(missing)?;
+        let group = load(w!("mfsensorgroup.dll")).ok_or_else(missing)?;
+        let startup = proc_addr(plat, s!("MFStartup")).ok_or_else(missing)?;
+        let shutdown = proc_addr(plat, s!("MFShutdown")).ok_or_else(missing)?;
+        let create = proc_addr(group, s!("MFCreateSensorActivityMonitor")).ok_or_else(missing)?;
+        // SAFETY: the exports have exactly these documented signatures (see the type
+        // aliases); a function pointer becomes a function pointer of the same size.
+        unsafe {
+            Ok(Self {
+                startup: std::mem::transmute::<RawProc, MfStartupFn>(startup),
+                shutdown: std::mem::transmute::<RawProc, MfShutdownFn>(shutdown),
+                create_monitor: std::mem::transmute::<RawProc, MfCreateMonitorFn>(create),
+            })
+        }
+    }
+}
+
+/// At most one log line per this interval about unreadable report entries.
+const SKIP_LOG_EVERY: Duration = Duration::from_secs(600);
 
 #[implement(IMFSensorActivitiesReportCallback)]
 struct ReportCallback {
     state: Arc<Mutex<CameraActivity>>,
+    last_skip_log: Mutex<Option<Instant>>,
 }
 
-/// Reads one camera's entry from a report.
-fn device(r: &IMFSensorActivityReport) -> windows::core::Result<(String, Vec<ProcessActivity>)> {
-    let mut buf = [0u16; 512];
-    let mut written = 0u32;
-    // SAFETY: the buffer is writable and its length is passed with it; `written` receives
-    // the number of characters including the terminating NUL.
-    unsafe { r.GetSymbolicLink(&mut buf, &mut written) }?;
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let link = String::from_utf16_lossy(&buf[..len]);
-    // SAFETY: plain COM calls on a valid interface.
-    let n = unsafe { r.GetProcessCount() }?;
-    let mut procs = Vec::with_capacity(n as usize);
-    for i in 0..n {
-        // SAFETY: `i` is below the count the report gave.
-        let p = unsafe { r.GetProcessActivity(i) }?;
-        // SAFETY: plain COM calls on a valid interface.
-        let (pid, streaming) = unsafe { (p.GetProcessId()?, p.GetStreamingState()?.as_bool()) };
-        procs.push(ProcessActivity { pid, streaming });
+impl ReportCallback {
+    /// Logs skipped entries, throttled.
+    fn log_skipped(&self, skipped: usize) {
+        if skipped == 0 {
+            return;
+        }
+        let Ok(mut last) = self.last_skip_log.lock() else {
+            return;
+        };
+        let now = Instant::now();
+        if last.is_none_or(|t| now.saturating_duration_since(t) >= SKIP_LOG_EVERY) {
+            *last = Some(now);
+            tracing::info!(
+                skipped,
+                "camera activity: unreadable entries skipped, their previous state is kept"
+            );
+        }
     }
-    Ok((link, procs))
+}
+
+/// Largest symbolic-link buffer we try (characters).
+const MAX_LINK: usize = 32_768;
+
+/// The camera's symbolic link, retried with a larger buffer when 512 characters are not
+/// enough.
+fn symbolic_link(r: &IMFSensorActivityReport) -> windows::core::Result<String> {
+    let mut size = 512usize;
+    loop {
+        let mut buf = vec![0u16; size];
+        let mut written = 0u32;
+        // SAFETY: the buffer is writable and its length is passed with it; `written`
+        // receives a character count.
+        match unsafe { r.GetSymbolicLink(&mut buf, &mut written) } {
+            Ok(()) => return Ok(super::util::from_wide(&buf)),
+            Err(e)
+                if size < MAX_LINK
+                    && (e.code() == MF_E_BUFFERTOOSMALL
+                        || e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()) =>
+            {
+                // Use the size Windows asked for when it gave one, else grow.
+                size = (written as usize + 1).max(size * 4).min(MAX_LINK);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The processes of one camera; `None` when one of them cannot be read.
+fn processes(r: &IMFSensorActivityReport) -> Option<Vec<ProcessActivity>> {
+    // SAFETY: plain COM calls on a valid interface; indexes stay below the given count.
+    unsafe {
+        let n = r.GetProcessCount().ok()?;
+        let mut procs = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let p = r.GetProcessActivity(i).ok()?;
+            procs.push(ProcessActivity {
+                pid: p.GetProcessId().ok()?,
+                streaming: p.GetStreamingState().ok()?.as_bool(),
+            });
+        }
+        Some(procs)
+    }
 }
 
 impl IMFSensorActivitiesReportCallback_Impl for ReportCallback_Impl {
@@ -60,73 +169,113 @@ impl IMFSensorActivitiesReportCallback_Impl for ReportCallback_Impl {
         // SAFETY: plain COM calls on a valid interface.
         let count = unsafe { report.GetCount() }?;
         let mut devices = Vec::with_capacity(count as usize);
+        // Entries whose camera cannot even be named: nothing to keep or update.
+        let mut skipped = 0;
         for i in 0..count {
             // SAFETY: `i` is below the count the report gave.
-            let r = unsafe { report.GetActivityReport(i) }?;
-            devices.push(device(&r)?);
+            let Ok(r) = (unsafe { report.GetActivityReport(i) }) else {
+                skipped += 1;
+                continue;
+            };
+            let Ok(device) = symbolic_link(&r) else {
+                skipped += 1;
+                continue;
+            };
+            devices.push(DeviceReport {
+                device,
+                procs: processes(&r),
+            });
         }
         if let Ok(mut s) = self.state.lock() {
             let before = s.streaming_count();
-            s.apply(devices);
+            skipped += s.apply(devices);
             let after = s.streaming_count();
             if before != after {
                 tracing::debug!(streaming = after, "camera activity changed");
             }
         }
+        self.log_skipped(skipped);
         Ok(())
     }
 }
 
 /// A running sensor activity monitor. Stops and shuts down on drop.
 pub struct CameraMonitor {
-    monitor: IMFSensorActivityMonitor,
+    api: MfApi,
+    /// `Option` so Drop can release it before `MFShutdown`.
+    monitor: Option<IMFSensorActivityMonitor>,
     state: Arc<Mutex<CameraActivity>>,
 }
 
 impl CameraMonitor {
-    /// Starts Media Foundation and the monitor. Must be called on a COM-initialised thread.
+    /// Loads Media Foundation and starts the monitor. Must be called on a COM-initialised
+    /// thread. An error means: use the registry fallback.
     pub fn start() -> Result<Self, PlatformError> {
-        // SAFETY: balanced by MFShutdown in Drop, or below when creating the monitor fails.
-        unsafe { MFStartup(MF_VERSION, MFSTARTUP_LITE) }.map_err(|e| map_err(&e))?;
-        let state = Arc::new(Mutex::new(CameraActivity::default()));
+        let api = MfApi::load()?;
+        // SAFETY: documented signature; balanced by MFShutdown in Drop or below.
+        unsafe { (api.startup)(MF_VERSION, MFSTARTUP_LITE) }
+            .ok()
+            .map_err(|e| map_err(&e))?;
+        let state = Arc::new(Mutex::new(CameraActivity::new(Instant::now())));
         let cb: IMFSensorActivitiesReportCallback = ReportCallback {
             state: state.clone(),
+            last_skip_log: Mutex::new(None),
         }
         .into();
-        // SAFETY: the monitor holds its own reference to the callback.
-        let started = unsafe {
-            MFCreateSensorActivityMonitor(&cb).and_then(|m| {
-                m.Start()?;
-                Ok(m)
-            })
+        let mut raw: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `cb` is a valid callback the monitor AddRefs; `raw` receives an owned
+        // IMFSensorActivityMonitor pointer on success.
+        let hr = unsafe { (api.create_monitor)(cb.as_raw(), &mut raw) };
+        let monitor = if hr.is_err() {
+            Err(map_hresult(hr))
+        } else if raw.is_null() {
+            Err(map_hresult(E_POINTER))
+        } else {
+            // SAFETY: an owned interface pointer from the successful call above.
+            let m = unsafe { IMFSensorActivityMonitor::from_raw(raw) };
+            // SAFETY: plain COM call on a valid interface.
+            unsafe { m.Start() }.map(|()| m).map_err(|e| map_err(&e))
         };
-        match started {
-            Ok(monitor) => Ok(Self { monitor, state }),
+        match monitor {
+            Ok(m) => Ok(Self {
+                api,
+                monitor: Some(m),
+                state,
+            }),
             Err(e) => {
                 // SAFETY: balances the successful MFStartup above.
-                let _ = unsafe { MFShutdown() };
-                Err(map_err(&e))
+                let _ = unsafe { (api.shutdown)() };
+                Err(e)
             }
         }
     }
 
-    /// Current camera use; `teams` = a process in `teams_pids` streams. `None` when the
-    /// state cannot be read (a callback panicked while holding it).
+    /// Current camera use; `teams` = a process in `teams_pids` streams. `None` = unknown:
+    /// the first report has not come in yet (see `FIRST_REPORT_GRACE`), or the shared state
+    /// is unusable, which only a bug could cause (a panic inside the callback aborts the
+    /// process, it cannot poison the lock).
     pub fn usage(&self, teams_pids: &HashSet<u32>) -> Option<Usage> {
-        self.state.lock().ok().map(|s| s.usage(teams_pids))
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.usage(teams_pids, Instant::now()))
     }
 }
 
 impl Drop for CameraMonitor {
     fn drop(&mut self) {
-        // SAFETY: stops and shuts down the monitor started in `start`, then balances
-        // MFStartup.
-        unsafe {
-            let _ = self.monitor.Stop();
-            if let Ok(s) = self.monitor.cast::<IMFShutdown>() {
-                let _ = s.Shutdown();
+        if let Some(m) = self.monitor.take() {
+            // SAFETY: stops and shuts down the monitor started in `start`.
+            unsafe {
+                let _ = m.Stop();
+                if let Ok(s) = m.cast::<IMFShutdown>() {
+                    let _ = s.Shutdown();
+                }
             }
-            let _ = MFShutdown();
+            // Release our reference before Media Foundation shuts down.
+            drop(m);
         }
+        // SAFETY: balances MFStartup in `start`, after the monitor is gone.
+        let _ = unsafe { (self.api.shutdown)() };
     }
 }

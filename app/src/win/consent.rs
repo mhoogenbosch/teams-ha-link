@@ -6,7 +6,7 @@
 //! `NonPackaged`. Build 26300 lists the apps without those values (#75); the rules in
 //! [`teams_ha_link::core::capture`] then return "no timestamps" instead of "not in use".
 
-use teams_ha_link::core::capture::{ConsentEntry, ConsentReading, evaluate_consent};
+use teams_ha_link::core::capture::{ConsentEntry, ConsentReading, Usage, evaluate_consent};
 use teams_ha_link::core::engine::PlatformError;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -102,7 +102,12 @@ fn entry(k: &Key, app: String, non_packaged: bool) -> ConsentEntry {
 
 /// Reads usage for `capability` (`microphone` or `webcam`).
 pub fn usage(capability: &str) -> Result<ConsentReading, PlatformError> {
-    let root = open(HKEY_CURRENT_USER, &format!(r"{BASE}\{capability}"))?;
+    let root = match open(HKEY_CURRENT_USER, &format!(r"{BASE}\{capability}")) {
+        Ok(k) => k,
+        // No key: the device was never used.
+        Err(e) if is_not_found(&e) => return Ok(ConsentReading::Known(Usage::default())),
+        Err(e) => return Err(e),
+    };
     let mut entries = Vec::new();
     for name in subkeys(&root) {
         if name == "NonPackaged" {
@@ -123,6 +128,6 @@ pub fn usage(capability: &str) -> Result<ConsentReading, PlatformError> {
 }
 
 /// `true` when the error just means "no such key" (device never used).
-pub fn is_not_found(e: &PlatformError) -> bool {
+fn is_not_found(e: &PlatformError) -> bool {
     matches!(e, PlatformError::Other(s) if *s == format!("0x{:08x}", ERROR_FILE_NOT_FOUND.to_hresult().0))
 }
