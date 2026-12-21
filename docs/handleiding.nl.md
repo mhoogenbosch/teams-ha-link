@@ -300,11 +300,15 @@ uitzetten (vraagt het je eerst)** uit om elke wijziging te weigeren; standaard s
 **Elke wijziging vraagt het je eerst.** Een melding op de pc zegt wat Home Assistant wil
 wijzigen, met **Toestaan**, **Weigeren** en **Niet meer vragen**. Pas na **Toestaan** wijzigt
 de app de instelling, en een tweede melding bevestigt dat. **Weigeren**, de melding
-wegklikken of geen antwoord binnen 2 minuten laat alles zoals het was. **Niet meer vragen**
-zet bovendien bij **Instellingen** de optie **Home Assistant mag MQTT-discovery aan- of
-uitzetten** uit. Eén vraag tegelijk. Zodat een stroom vragen je niet murw maakt: na een
-geweigerde of onbeantwoorde vraag weigert de app 10 minuten lang elk verzoek zonder te
-vragen, en na 3 daarvan tot de app opnieuw start of je de optie weer aanzet. Wijzig je zelf
+wegklikken met het kruisje of geen antwoord zolang hij op het scherm staat (zo'n 25
+seconden) laat alles zoals het was. Een klik op de melding zelf, niet op een knop, laat ook
+alles zoals het was. **Niet meer vragen** zet bovendien bij **Instellingen** de optie **Home
+Assistant mag MQTT-discovery aan- of uitzetten** uit. Eén vraag tegelijk. Zodat een stroom
+vragen je niet murw maakt: na **Weigeren**, het kruisje of geen antwoord weigert de app 10
+minuten lang elke wijziging zonder te vragen, en na 3 daarvan tot de app opnieuw start. Wil
+je eerder weer vragen toestaan, zet **Home Assistant mag MQTT-discovery aan- of uitzetten**
+dan uit en weer aan. Een klik op de melding zelf en het afsluiten van de app tellen niet
+mee. Wijzig je zelf
 in het venster de optie of MQTT-discovery terwijl er een vraag openstaat, dan vervalt die
 vraag.
 
