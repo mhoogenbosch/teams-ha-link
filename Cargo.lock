@@ -3122,6 +3122,7 @@ dependencies = [
  "windows",
  "windows-core",
  "zeroize",
+ "zune-jpeg",
 ]
 
 [[package]]

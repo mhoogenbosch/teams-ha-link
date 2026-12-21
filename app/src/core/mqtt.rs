@@ -28,13 +28,15 @@ use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
 use super::backoff::{ReconnectPolicy, random_u64};
-use super::commands::MAX_PAYLOAD;
+use super::commands::payload_limit;
 use super::settings::{Protocol, Transport};
 
 /// Packet size limit for incoming packets. Larger packets make rumqttc drop the connection,
-/// so this is far above anything we accept; payloads over [`MAX_PAYLOAD`] and topics over
-/// [`MAX_TOPIC`] are ignored here instead.
-const MAX_INCOMING_PACKET: usize = 256 * 1024;
+/// so this is far above anything we accept; payloads over their topic's limit
+/// ([`MqttParams::payload_limits`], otherwise
+/// [`MAX_PAYLOAD`](super::commands::MAX_PAYLOAD)) and topics over [`MAX_TOPIC`] are ignored
+/// here instead. 1 MiB: room for a rich toast of 512 KiB (#59).
+const MAX_INCOMING_PACKET: usize = 1024 * 1024;
 /// Longest topic we look at.
 pub const MAX_TOPIC: usize = 512;
 const MAX_OUTGOING_PACKET: usize = 64 * 1024;
@@ -52,6 +54,8 @@ pub struct MqttParams {
     pub client_id: String,
     pub protocol: Protocol,
     pub availability_topic: String,
+    /// Topics that accept more than the default payload limit (#59).
+    pub payload_limits: Vec<(String, usize)>,
 }
 
 impl std::fmt::Debug for MqttParams {
@@ -302,7 +306,8 @@ pub fn spawn(
             let (client, eventloop) = rumqttc::AsyncClient::new(o, 256);
             let client = MqttClient::v4(client);
             let counter = Arc::clone(&client.counter);
-            let handle = tokio::spawn(run_v4(eventloop, generation, tx, counter));
+            let limits = p.payload_limits.clone();
+            let handle = tokio::spawn(run_v4(eventloop, generation, tx, counter, limits));
             Ok((client, handle))
         }
         Protocol::V5 => {
@@ -328,7 +333,8 @@ pub fn spawn(
                 counter: Arc::default(),
             };
             let counter = Arc::clone(&client.counter);
-            let handle = tokio::spawn(run_v5(eventloop, generation, tx, counter));
+            let limits = p.payload_limits.clone();
+            let handle = tokio::spawn(run_v5(eventloop, generation, tx, counter, limits));
             Ok((client, handle))
         }
     }
@@ -339,6 +345,7 @@ async fn run_v4(
     generation: u64,
     tx: MqttTx,
     counter: Arc<PublishCounter>,
+    limits: Vec<(String, usize)>,
 ) {
     use rumqttc::{ConnectReturnCode, Event, Outgoing, Packet};
     let mut dropped = 0u64;
@@ -360,7 +367,8 @@ async fn run_v4(
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= MAX_TOPIC {
+                if p.topic.len() <= MAX_TOPIC && p.payload.len() <= payload_limit(&limits, &p.topic)
+                {
                     let ev = MqttEvent::Message {
                         topic: p.topic,
                         payload: p.payload.to_vec(),
@@ -400,6 +408,7 @@ async fn run_v5(
     generation: u64,
     tx: MqttTx,
     counter: Arc<PublishCounter>,
+    limits: Vec<(String, usize)>,
 ) {
     use rumqttc::Outgoing;
     use rumqttc::v5::Event;
@@ -423,8 +432,11 @@ async fn run_v5(
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if p.payload.len() <= MAX_PAYLOAD && p.topic.len() <= MAX_TOPIC {
-                    if let Ok(topic) = String::from_utf8(p.topic.to_vec()) {
+                let topic = (p.topic.len() <= MAX_TOPIC)
+                    .then(|| String::from_utf8(p.topic.to_vec()).ok())
+                    .flatten();
+                match topic {
+                    Some(topic) if p.payload.len() <= payload_limit(&limits, &topic) => {
                         let ev = MqttEvent::Message {
                             topic,
                             payload: p.payload.to_vec(),
@@ -432,8 +444,8 @@ async fn run_v5(
                         };
                         offer(&tx, generation, ev, &mut dropped);
                     }
-                } else {
-                    tracing::warn!("ignored oversized inbound message");
+                    Some(_) => tracing::warn!("ignored oversized inbound message"),
+                    None => {}
                 }
             }
             Ok(Event::Incoming(Packet::PubAck(ack))) => {
@@ -525,6 +537,7 @@ mod tests {
             client_id: "x".into(),
             protocol: Protocol::V5,
             availability_topic: "a".into(),
+            payload_limits: Vec::new(),
         }
     }
 
@@ -672,6 +685,7 @@ mod tests {
                 client_id: "teamshalink-test-abcdef".into(),
                 protocol,
                 availability_topic: "teamshalink/test/availability".into(),
+                payload_limits: Vec::new(),
             };
             let (tx, mut rx) = channel();
             let (client, task) = spawn(&p, 7, tx).unwrap();
@@ -769,6 +783,7 @@ mod tests {
                             client_id: "teamshalink-test".into(),
                             protocol,
                             availability_topic: "teamshalink/test/availability".into(),
+                            payload_limits: Vec::new(),
                         };
                         let (tx, mut rx) = channel();
                         let (_client, task) = spawn(&p, generation, tx).unwrap();
@@ -848,6 +863,7 @@ mod tests {
                 client_id: "teamshalink-test-abcdef".into(),
                 protocol: Protocol::V5,
                 availability_topic: "teamshalink/test/availability".into(),
+                payload_limits: Vec::new(),
             };
             let (tx, mut rx) = channel();
             let (_client, task) = spawn(&p, 3, tx).unwrap();
