@@ -154,6 +154,37 @@ impl Default for Settings {
     }
 }
 
+/// The managed settings the user changed in the window, relative to what the window had
+/// stored (#72 review). The engine applies only these on top of its own managed settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManagedEdits {
+    pub ha_discovery: Option<bool>,
+    pub remote_settings: Option<bool>,
+}
+
+impl ManagedEdits {
+    /// The managed fields that differ between `base` (stored) and `edited` (the draft).
+    pub fn between(base: &Settings, edited: &Settings) -> Self {
+        Self {
+            ha_discovery: (edited.ha_discovery != base.ha_discovery).then_some(edited.ha_discovery),
+            remote_settings: (edited.remote_settings != base.remote_settings)
+                .then_some(edited.remote_settings),
+        }
+    }
+
+    /// Applies the edits; returns whether anything changed.
+    pub fn apply(&self, s: &mut Settings) -> bool {
+        let before = (s.ha_discovery, s.remote_settings);
+        if let Some(v) = self.ha_discovery {
+            s.ha_discovery = v;
+        }
+        if let Some(v) = self.remote_settings {
+            s.remote_settings = v;
+        }
+        before != (s.ha_discovery, s.remote_settings)
+    }
+}
+
 /// Settings fields, for inline error display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Field {
@@ -329,11 +360,9 @@ impl Settings {
         true
     }
 
-    /// Whether the settings Home Assistant may manage differ from `other`'s (#59 part 3).
+    /// Whether the managed settings (#59 part 3) differ from `other`'s.
     pub fn managed_differs(&self, other: &Settings) -> bool {
-        self.ha_discovery != other.ha_discovery
-            || self.remote_settings != other.remote_settings
-            || self.home_gateway_macs != other.home_gateway_macs
+        self.ha_discovery != other.ha_discovery || self.remote_settings != other.remote_settings
     }
 
     /// The random per-installation id, if valid (#19).

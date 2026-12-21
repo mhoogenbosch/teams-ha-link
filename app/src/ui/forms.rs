@@ -419,9 +419,6 @@ pub fn settings_form(
 
     theme::card(ui, T::HomeSection.get(lang), |ui| {
         theme::help(ui, T::HomeHelp.get(lang));
-        if st.draft.remote_settings {
-            theme::help(ui, T::HomeManaged.get(lang));
-        }
         let mut remove = None;
         for (i, m) in st.draft.home_gateway_macs.iter().enumerate() {
             ui.horizontal(|ui| {

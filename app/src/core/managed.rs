@@ -1,11 +1,10 @@
-//! Managed settings (#59 part 3): the few settings the companion integration may read and
-//! change over MQTT.
+//! Managed settings (#59 part 3): the one setting the companion integration may read and
+//! change over MQTT, `ha_discovery` (#70).
 //!
 //! Outbound on `teamshalink/<device_id>/settings/state` (retained):
 //!
 //! ```json
-//! {"revision": 4, "remote_allowed": true, "ha_discovery": true,
-//!  "home_gateways": ["aa:bb:cc:dd:ee:ff"]}
+//! {"revision": 4, "remote_allowed": true, "ha_discovery": true}
 //! ```
 //!
 //! Inbound on `teamshalink/<device_id>/settings/set` (live only, at most
@@ -21,11 +20,13 @@
 //! {"revision": 5, "ok": true, "errors": {}}
 //! ```
 //!
-//! Only [`MANAGED_KEYS`] can be changed. Broker, credential and TLS settings are not in the
-//! state and are refused like any other unknown key. A request is applied completely or not
-//! at all, and only when its `revision` is the current one, so the integration never
-//! overwrites a change it has not seen. `revision` in the result is the current revision
-//! after the request.
+//! Only [`MANAGED_KEYS`] can be changed. Broker, credential, TLS and home-network settings
+//! are not in the state and are refused like any other key (`not_allowed`). A valid request
+//! is only applied after the user allows it on the PC (a toast with "Allow" / "Decline");
+//! until then the answer is `pending`, afterwards `declined` or the applied result. It is
+//! applied completely or not at all, and only while its `revision` is still the current one,
+//! so the integration never overwrites a change it has not seen. `revision` in the result is
+//! the current revision after the request.
 
 use std::collections::BTreeMap;
 
@@ -33,13 +34,13 @@ use serde::Deserialize;
 use serde::de::{MapAccess, Visitor};
 use serde_json::{Value, json};
 
-use super::netgate::{self, normalize_mac};
-use super::settings::{MAX_MACS, Settings};
+use super::settings::Settings;
 
 /// Maximum `settings/set` payload (#59: 4 KiB).
 pub const MAX_SETTINGS_SET: usize = 4096;
-/// The settings Home Assistant may change.
-pub const MANAGED_KEYS: &[&str] = &["ha_discovery", "home_gateways"];
+/// The settings Home Assistant may change. The home networks are not among them, and their
+/// MAC addresses never go to the broker (#72 review).
+pub const MANAGED_KEYS: &[&str] = &["ha_discovery"];
 /// At most this many keys in `changes`; more is refused as a whole.
 const MAX_CHANGES: usize = 8;
 /// An unknown key is named in the answer only if it looks like a setting name.
@@ -51,7 +52,6 @@ pub fn state_payload(s: &Settings) -> String {
         "revision": s.settings_revision,
         "remote_allowed": s.remote_settings,
         "ha_discovery": s.ha_discovery,
-        "home_gateways": s.home_gateway_macs,
     })
     .to_string()
 }
@@ -59,6 +59,14 @@ pub fn state_payload(s: &Settings) -> String {
 /// The `settings/result` payload.
 pub fn result_payload(revision: u64, errors: &BTreeMap<String, &'static str>) -> String {
     json!({"revision": revision, "ok": errors.is_empty(), "errors": errors}).to_string()
+}
+
+/// A `settings/result` payload for a refusal of the whole request, such as `pending`,
+/// `declined` or `remote_disabled`.
+pub fn request_result(revision: u64, reason: &'static str) -> String {
+    let mut errors = BTreeMap::new();
+    errors.insert("request".to_owned(), reason);
+    result_payload(revision, &errors)
 }
 
 /// A syntactically valid `settings/set` request; the values are checked by [`validate`].
@@ -127,24 +135,25 @@ pub fn parse(payload: &[u8]) -> Result<SetRequest, Unreadable> {
     }
 }
 
-/// A validated change, ready to apply.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// A validated change, ready to confirm and apply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Change {
     pub ha_discovery: Option<bool>,
-    pub home_gateways: Option<Vec<String>>,
 }
 
 impl Change {
+    /// Whether applying it would change `s`.
+    pub fn differs(&self, s: &Settings) -> bool {
+        self.ha_discovery.is_some_and(|on| on != s.ha_discovery)
+    }
+
     /// Applies the change; returns whether anything differs.
     pub fn apply(&self, s: &mut Settings) -> bool {
-        let before = s.clone();
+        let differs = self.differs(s);
         if let Some(on) = self.ha_discovery {
             s.ha_discovery = on;
         }
-        if let Some(g) = &self.home_gateways {
-            s.home_gateway_macs.clone_from(g);
-        }
-        s.managed_differs(&before)
+        differs
     }
 }
 
@@ -155,14 +164,8 @@ fn is_key_like(k: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-/// Checks a request against the current settings. `current_gateways` are the gateways the
-/// PC sees now: a new home list must still contain one of them, or the app would drop the
-/// very connection Home Assistant needs to undo the change.
-pub fn validate(
-    req: &SetRequest,
-    s: &Settings,
-    current_gateways: &[String],
-) -> Result<Change, BTreeMap<String, &'static str>> {
+/// Checks a request against the current settings.
+pub fn validate(req: &SetRequest, s: &Settings) -> Result<Change, BTreeMap<String, &'static str>> {
     let mut errors = BTreeMap::new();
     if !s.remote_settings {
         errors.insert("request".to_owned(), "remote_disabled");
@@ -185,15 +188,6 @@ pub fn validate(
                     errors.insert(key.clone(), "invalid");
                 }
             },
-            "home_gateways" => match gateways(value) {
-                Ok(list) if !netgate::is_home(current_gateways, &list) => {
-                    errors.insert(key.clone(), "would_disconnect");
-                }
-                Ok(list) => change.home_gateways = Some(list),
-                Err(reason) => {
-                    errors.insert(key.clone(), reason);
-                }
-            },
             k if is_key_like(k) => {
                 errors.insert(key.clone(), "not_allowed");
             }
@@ -211,44 +205,16 @@ pub fn validate(
     }
 }
 
-/// A home-network list from Home Assistant: 1 to [`MAX_MACS`] valid MAC addresses,
-/// normalised and without duplicates. An empty list (connect on every network) is refused.
-fn gateways(v: &Value) -> Result<Vec<String>, &'static str> {
-    let Value::Array(items) = v else {
-        return Err("invalid");
-    };
-    if items.is_empty() {
-        return Err("empty");
-    }
-    if items.len() > MAX_MACS {
-        return Err("too_many");
-    }
-    let mut out: Vec<String> = Vec::with_capacity(items.len());
-    for item in items {
-        let mac = item.as_str().and_then(normalize_mac).ok_or("invalid")?;
-        if !out.contains(&mac) {
-            out.push(mac);
-        }
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const HOME: &str = "aa:bb:cc:dd:ee:ff";
-
     fn settings() -> Settings {
         Settings {
-            home_gateway_macs: vec![HOME.into()],
+            home_gateway_macs: vec!["aa:bb:cc:dd:ee:ff".into()],
             settings_revision: 4,
             ..Settings::default()
         }
-    }
-
-    fn here() -> Vec<String> {
-        vec![HOME.into()]
     }
 
     fn req(json: &str) -> SetRequest {
@@ -256,7 +222,7 @@ mod tests {
     }
 
     fn check(json: &str) -> Result<Change, BTreeMap<String, &'static str>> {
-        validate(&req(json), &settings(), &here())
+        validate(&req(json), &settings())
     }
 
     fn errs(pairs: &[(&str, &'static str)]) -> BTreeMap<String, &'static str> {
@@ -271,31 +237,22 @@ mod tests {
         s.password_protected = "abcdef".into();
         s.cert_pin = "ab".repeat(32);
         s.ca_file = r"C:\ca.pem".into();
-        let v: Value = serde_json::from_str(&state_payload(&s)).unwrap();
+        let p = state_payload(&s);
+        let v: Value = serde_json::from_str(&p).unwrap();
         assert_eq!(
             v,
-            json!({"revision": 4, "remote_allowed": true, "ha_discovery": true,
-                   "home_gateways": [HOME]})
+            json!({"revision": 4, "remote_allowed": true, "ha_discovery": true})
         );
+        // The home network's MAC address never goes to the broker.
+        assert!(!p.contains("aa:bb"));
     }
 
     #[test]
-    fn valid_changes() {
+    fn valid_change() {
         assert_eq!(
             check(r#"{"revision":4,"changes":{"ha_discovery":false}}"#),
             Ok(Change {
-                ha_discovery: Some(false),
-                home_gateways: None
-            })
-        );
-        // Normalised, duplicates removed, the current gateway still in the list.
-        assert_eq!(
-            check(
-                r#"{"revision":4,"changes":{"home_gateways":["AA-BB-CC-DD-EE-FF","11:22:33:44:55:66","aa:bb:cc:dd:ee:ff"]}}"#
-            ),
-            Ok(Change {
-                ha_discovery: None,
-                home_gateways: Some(vec![HOME.into(), "11:22:33:44:55:66".into()])
+                ha_discovery: Some(false)
             })
         );
     }
@@ -314,29 +271,11 @@ mod tests {
             check(r#"{"revision":4,"changes":{"ha_discovery":"false"}}"#),
             Err(errs(&[("ha_discovery", "invalid")]))
         );
-        assert_eq!(
-            check(r#"{"revision":4,"changes":{"home_gateways":[]}}"#),
-            Err(errs(&[("home_gateways", "empty")]))
-        );
-        assert_eq!(
-            check(r#"{"revision":4,"changes":{"home_gateways":["11:22:33:44:55:66"]}}"#),
-            Err(errs(&[("home_gateways", "would_disconnect")]))
-        );
-        assert_eq!(
-            check(r#"{"revision":4,"changes":{"home_gateways":["zz"]}}"#),
-            Err(errs(&[("home_gateways", "invalid")]))
-        );
-        assert_eq!(
-            check(r#"{"revision":4,"changes":{"home_gateways":"aa:bb:cc:dd:ee:ff"}}"#),
-            Err(errs(&[("home_gateways", "invalid")]))
-        );
-        let many: Vec<String> = (0..=MAX_MACS)
-            .map(|i| format!("aa:bb:cc:dd:ee:{i:02x}"))
-            .collect();
-        let j = json!({"revision": 4, "changes": {"home_gateways": many}}).to_string();
-        assert_eq!(check(&j), Err(errs(&[("home_gateways", "too_many")])));
-        // Broker, credentials and TLS are never manageable; one bad key refuses everything.
+        // Broker, credentials, TLS and the home networks are never manageable; one bad key
+        // refuses everything.
         for key in [
+            "home_gateways",
+            "home_gateway_macs",
             "broker_host",
             "broker_port",
             "username",
@@ -370,22 +309,9 @@ mod tests {
         assert_eq!(
             validate(
                 &req(r#"{"revision":4,"changes":{"ha_discovery":false}}"#),
-                &s,
-                &here()
+                &s
             ),
             Err(errs(&[("request", "remote_disabled")]))
-        );
-    }
-
-    #[test]
-    fn unknown_gateway_refuses_a_new_list() {
-        assert_eq!(
-            validate(
-                &req(r#"{"revision":4,"changes":{"home_gateways":["aa:bb:cc:dd:ee:ff"]}}"#),
-                &settings(),
-                &[]
-            ),
-            Err(errs(&[("home_gateways", "would_disconnect")]))
         );
     }
 
@@ -428,16 +354,16 @@ mod tests {
     #[test]
     fn apply_reports_a_difference() {
         let mut s = settings();
-        let c = Change {
+        let same = Change {
             ha_discovery: Some(true),
-            home_gateways: None,
         };
-        assert!(!c.apply(&mut s));
-        let c = Change {
+        assert!(!same.differs(&s));
+        assert!(!same.apply(&mut s));
+        let off = Change {
             ha_discovery: Some(false),
-            home_gateways: None,
         };
-        assert!(c.apply(&mut s));
+        assert!(off.differs(&s));
+        assert!(off.apply(&mut s));
         assert!(!s.ha_discovery);
     }
 
@@ -445,11 +371,10 @@ mod tests {
     fn result_layout() {
         let v: Value = serde_json::from_str(&result_payload(5, &BTreeMap::new())).unwrap();
         assert_eq!(v, json!({"revision": 5, "ok": true, "errors": {}}));
-        let v: Value =
-            serde_json::from_str(&result_payload(4, &errs(&[("revision", "stale")]))).unwrap();
+        let v: Value = serde_json::from_str(&request_result(4, "pending")).unwrap();
         assert_eq!(
             v,
-            json!({"revision": 4, "ok": false, "errors": {"revision": "stale"}})
+            json!({"revision": 4, "ok": false, "errors": {"request": "pending"}})
         );
     }
 }

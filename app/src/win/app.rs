@@ -353,6 +353,7 @@ pub fn main() -> ExitCode {
         data_dir: data_dir.clone(),
         machine_name: machine_name.clone(),
         teams_log_dir: paths::teams_log_dir(),
+        windows_dutch: windows_ui_is_dutch(),
     };
     spawn_engine(EngineStart {
         cfg,

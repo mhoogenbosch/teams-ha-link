@@ -154,15 +154,19 @@ Rules for all signals:
     disturb while presenting or sharing); without a COM activator a click from the
     notification centre may not reach the app, so the answer is then more often `timeout`.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
-    `{"revision", "remote_allowed", "ha_discovery", "home_gateways"}`, inbound `settings/set`
-    `{"revision", "changes": {"ha_discovery"?: bool, "home_gateways"?: [MAC, …]}}` (at most
-    4 KiB, at most 8 keys, no duplicates) and outbound `settings/result` (not retained)
-    `{"revision", "ok", "errors": {"<field>": "<reason>"}}` (`core/managed.rs`). Whitelist
-    only: broker, credential and TLS settings are never in the state and refused as
-    `not_allowed`. All or nothing, only at the current `revision` (raised by local and remote
-    changes, stored in `settings.toml`). A home list must be non-empty and contain the
-    current gateway (`would_disconnect`). The user can refuse all changes
-    (`remote_settings`, default on). With `ha_discovery` off the app clears its own
+    `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
+    `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
+    duplicates) and outbound `settings/result` (not retained)
+    `{"revision", "ok", "errors": {"<field>": "<reason>"}}` (`core/managed.rs`). Whitelist:
+    only `ha_discovery`. Broker, credential, TLS and home-network settings are never in the
+    state (no MACs on the broker) and refused as `not_allowed`. Every valid change is
+    confirmed on the PC first: a rich toast with Allow/Decline (120 s); meanwhile
+    `request: pending`, on Decline/close/timeout `request: declined`; after Allow it is
+    applied and a plain toast confirms it. One question at a time. All or nothing, only at
+    the current `revision`, checked again at Allow. Only the engine hands out revisions:
+    the window sends its edits of the managed fields, which the engine applies on top of its
+    own state and reports back for storing in `settings.toml`. The user can refuse all
+    changes (`remote_settings`, default on). With `ha_discovery` off the app clears its own
     discovery configs at every connect and publishes none.
 - Command topics accept only the exact expected payloads (`ON`/`OFF`); anything else is
   logged and ignored.
