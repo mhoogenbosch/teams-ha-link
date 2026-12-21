@@ -3,6 +3,7 @@
 pub mod backfill;
 pub mod backoff;
 pub mod brand;
+pub mod capture;
 pub mod commands;
 pub mod debounce;
 pub mod discovery;

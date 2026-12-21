@@ -133,8 +133,13 @@ impl Audio {
         unsafe { vol.SetMute(muted, std::ptr::null()) }.map_err(|e| map_err(&e))
     }
 
-    /// Whether any process in `pids` has an active session on any active endpoint of `flow`.
-    fn active_for(&self, flow: EDataFlow, pids: &HashSet<u32>) -> Result<bool, PlatformError> {
+    /// Whether any process in `pids` (any process when `None`) has an active session on any
+    /// active endpoint of `flow`.
+    fn active_for(
+        &self,
+        flow: EDataFlow,
+        pids: Option<&HashSet<u32>>,
+    ) -> Result<bool, PlatformError> {
         // SAFETY: standard Core Audio enumeration; all interfaces are owned wrappers.
         unsafe {
             let coll = self
@@ -155,16 +160,18 @@ impl Audio {
                     let Ok(ctl) = sessions.GetSession(j) else {
                         continue;
                     };
-                    let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
-                        continue;
-                    };
-                    let Ok(pid) = ctl2.GetProcessId() else {
-                        continue;
-                    };
-                    if !pids.contains(&pid) {
-                        continue;
+                    if let Some(pids) = pids {
+                        let Ok(ctl2) = ctl.cast::<IAudioSessionControl2>() else {
+                            continue;
+                        };
+                        let Ok(pid) = ctl2.GetProcessId() else {
+                            continue;
+                        };
+                        if !pids.contains(&pid) {
+                            continue;
+                        }
                     }
-                    if ctl2.GetState().is_ok_and(|s| s == AudioSessionStateActive) {
+                    if ctl.GetState().is_ok_and(|s| s == AudioSessionStateActive) {
                         return Ok(true);
                     }
                 }
@@ -179,8 +186,15 @@ impl Audio {
         pids: &HashSet<u32>,
     ) -> (Result<bool, PlatformError>, Result<bool, PlatformError>) {
         (
-            self.active_for(eCapture, pids),
-            self.active_for(eRender, pids),
+            self.active_for(eCapture, Some(pids)),
+            self.active_for(eRender, Some(pids)),
         )
+    }
+
+    /// Whether any process records from any active microphone (#75): an audio capture
+    /// session in state `AudioSessionStateActive` has a running stream. Documented Core
+    /// Audio, unlike the privacy registry, which recent builds no longer fill.
+    pub fn any_capture_active(&self) -> Result<bool, PlatformError> {
+        self.active_for(eCapture, None)
     }
 }

@@ -118,7 +118,7 @@ impl Feature {
             Feature::ProcessList => "process list",
             Feature::AudioSessions => "audio sessions",
             Feature::SystemMic => "system microphone",
-            Feature::PrivacyRegistry => "microphone/camera usage (privacy registry)",
+            Feature::PrivacyRegistry => "microphone/camera usage",
             Feature::UiAutomation => "Teams window (UI Automation)",
             Feature::Toasts => "notifications (toasts)",
             Feature::NetworkInfo => "network information",

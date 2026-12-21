@@ -54,7 +54,7 @@ Concreet:
 | Functie | Zo werkt het zonder beheerdersrechten |
 |---|---|
 | Teams-status lezen | Leest de logbestanden van Teams in je eigen gebruikersmap, alleen lezen |
-| Microfoon/camera in gebruik | Leest je eigen privacy-instellingen in `HKCU`, dezelfde plek waar Windows het privacy-icoontje op baseert |
+| Microfoon/camera in gebruik | Vraagt Windows welke apps geluid opnemen (de gewone audio-interface) en welke apps een camera gebruiken (het camera-activiteitsrapport van Media Foundation). Alleen als dat niet lukt, leest de app je eigen privacy-instellingen in `HKCU` |
 | Windows-microfoon dempen | De gewone volumeregeling van je eigen audioapparaat, net als de volumeschuif |
 | Dempknop in Teams | UI Automation van Windows (de toegankelijkheidslaag die ook schermlezers gebruiken) op je eigen Teams-venster |
 | Meldingen | Gewone Windows-meldingen, via een snelkoppeling in je eigen Startmenu |
@@ -241,9 +241,9 @@ met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg je bijvoor
 | Presence | sensor | Je Teams-status: `available` (beschikbaar), `busy` (bezet), `do_not_disturb` (niet storen), `away` (afwezig), `be_right_back` (ben zo terug), `in_a_meeting`, `in_a_call`, `presenting`, `offline`, of onbekend |
 | In meeting | binaire sensor | Je zit in een Teams-vergadering of -gesprek |
 | Teams microphone muted | binaire sensor | Gedempt in de Teams-vergadering; onbekend buiten een vergadering |
-| Video on | binaire sensor | Je camera staat aan in de vergadering |
-| Microphone in use | binaire sensor | Een app gebruikt de microfoon |
-| Camera in use | binaire sensor | Een app gebruikt de camera |
+| Video on | binaire sensor | Je camera staat aan in de vergadering: Teams zelf gebruikt de camera. Onbekend als de app het niet kan zien (zie hieronder) |
+| Microphone in use | binaire sensor | Een app neemt op met een microfoon |
+| Camera in use | binaire sensor | Een app gebruikt een camera |
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
 | System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
@@ -589,6 +589,13 @@ snelkoppeling in het Startmenu moet bestaan; de app maakt hem bij elke start opn
 **Er staat iets bij "Beperkte functies".**
 Windows heeft een functie geweigerd, vaak door een bedrijfsbeleid. De rest werkt door. De
 app vraagt nooit om beheerdersrechten om dit op te lossen.
+
+**"Gebruik van microfoon en camera" is beperkt, en Camera in use of Video on is onbekend.**
+De app vraagt Windows welke apps een microfoon of camera gebruiken. Kan Windows dat niet
+beantwoorden, dan valt de app terug op de privacy-instellingen in het register. Recente
+Windows-builds (gezien op build 26300) houden daar geen gebruikstijden meer bij. De app toont
+deze sensoren dan als onbekend in plaats van "niet in gebruik", zodat een automatisering
+nooit op een verkeerde "uit" reageert.
 
 **"De broker verbreekt de verbinding steeds direct na het verbinden".**
 Elke keer dat de app verbinding maakt, valt die binnen een paar seconden weer weg. Tot dat

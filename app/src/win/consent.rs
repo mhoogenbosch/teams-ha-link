@@ -1,9 +1,12 @@
-//! Microphone/camera usage from the privacy "ConsentStore" in HKCU (read-only).
+//! Microphone/camera usage from the privacy "ConsentStore" in HKCU (read-only). The fallback
+//! when the documented sources (sensor activity monitor, audio sessions) do not work.
 //!
-//! Each app that used the device has a subkey with `LastUsedTimeStart` and
-//! `LastUsedTimeStop` (FILETIME as QWORD). The device is in use while start > 0 and stop == 0.
-//! Desktop apps live one level deeper, under `NonPackaged`.
+//! On older builds each app that used the device has a subkey with `LastUsedTimeStart` and
+//! `LastUsedTimeStop` (FILETIME as QWORD). Desktop apps live one level deeper, under
+//! `NonPackaged`. Build 26300 lists the apps without those values (#75); the rules in
+//! [`teams_ha_link::core::capture`] then return "no timestamps" instead of "not in use".
 
+use teams_ha_link::core::capture::{ConsentEntry, ConsentReading, evaluate_consent};
 use teams_ha_link::core::engine::PlatformError;
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
@@ -18,13 +21,6 @@ const BASE: &str =
     r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore";
 /// Package family name of new Teams.
 pub const TEAMS_PACKAGE: &str = "MSTeams_8wekyb3d8bbwe";
-
-/// Usage of one capability.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct Usage {
-    pub any: bool,
-    pub teams: bool,
-}
 
 struct Key(HKEY);
 
@@ -95,37 +91,35 @@ fn qword(k: &Key, sub: &str, name: &str) -> Option<u64> {
     (rc == ERROR_SUCCESS).then_some(v)
 }
 
-fn in_use(k: &Key, sub: &str) -> bool {
-    let start = qword(k, sub, "LastUsedTimeStart").unwrap_or(0);
-    let stop = qword(k, sub, "LastUsedTimeStop").unwrap_or(1);
-    start > 0 && stop == 0
+fn entry(k: &Key, app: String, non_packaged: bool) -> ConsentEntry {
+    ConsentEntry {
+        start: qword(k, &app, "LastUsedTimeStart"),
+        stop: qword(k, &app, "LastUsedTimeStop"),
+        app,
+        non_packaged,
+    }
 }
 
 /// Reads usage for `capability` (`microphone` or `webcam`).
-pub fn usage(capability: &str) -> Result<Usage, PlatformError> {
+pub fn usage(capability: &str) -> Result<ConsentReading, PlatformError> {
     let root = open(HKEY_CURRENT_USER, &format!(r"{BASE}\{capability}"))?;
-    let mut u = Usage::default();
+    let mut entries = Vec::new();
     for name in subkeys(&root) {
         if name == "NonPackaged" {
             match open(root.0, "NonPackaged") {
                 Ok(np) => {
                     for app in subkeys(&np) {
-                        if in_use(&np, &app) {
-                            u.any = true;
-                        }
+                        entries.push(entry(&np, app, true));
                     }
                 }
                 Err(PlatformError::Other(_)) => {}
                 Err(e) => return Err(e),
             }
-        } else if in_use(&root, &name) {
-            u.any = true;
-            if name.eq_ignore_ascii_case(TEAMS_PACKAGE) {
-                u.teams = true;
-            }
+        } else {
+            entries.push(entry(&root, name, false));
         }
     }
-    Ok(u)
+    Ok(evaluate_consent(&entries, TEAMS_PACKAGE))
 }
 
 /// `true` when the error just means "no such key" (device never used).
