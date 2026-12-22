@@ -1,0 +1,9 @@
+type = "fixed"
+
+[en]
+summary = "With MQTT 5, a message from the broker on an over-long or unreadable topic is now noted in the log, as it already was with MQTT 3.1.1."
+detail = "The log line names only the kind of problem, never the topic itself, and uses the same limit as other ignored messages."
+
+[nl]
+summary = "Met MQTT 5 noteert de app een bericht van de broker met een te lang of onleesbaar topic nu in het logboek, zoals dat met MQTT 3.1.1 al gebeurde."
+detail = "De logregel noemt alleen het soort probleem, nooit het topic zelf, en gebruikt dezelfde begrenzing als andere genegeerde berichten."
