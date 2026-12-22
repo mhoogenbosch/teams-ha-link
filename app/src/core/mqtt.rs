@@ -17,6 +17,10 @@
 //! 64 MiB once per message before our limits apply. Accepted (#20): it is bounded, needs
 //! control of the broker or, without TLS, of the network, and rumqttc then rejects the
 //! oversized packet.
+//!
+//! The command topics `toast/rich`, `toast/send` and `settings/set` also have a token bucket
+//! here (#81): a flood is dropped before the payload is copied or parsed, so it never reaches
+//! the engine thread. The engine's own, stricter limits still decide in normal use.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +33,7 @@ use zeroize::Zeroizing;
 
 use super::backoff::{ReconnectPolicy, random_u64};
 use super::commands::payload_limit;
+use super::ratelimit::{Admit, PreLimiter, TokenBucket};
 use super::settings::{Protocol, Transport};
 
 /// Packet size limit for incoming packets. Larger packets make rumqttc drop the connection,
@@ -56,6 +61,8 @@ pub struct MqttParams {
     pub availability_topic: String,
     /// Topics that accept more than the default payload limit (#59).
     pub payload_limits: Vec<(String, usize)>,
+    /// Command topics with a pre-limit before parsing (#81).
+    pub pre_limits: Vec<(String, TokenBucket)>,
 }
 
 impl std::fmt::Debug for MqttParams {
@@ -98,6 +105,64 @@ fn offer(tx: &MqttTx, generation: u64, ev: MqttEvent, dropped: &mut u64) {
                 "inbound MQTT messages arrive faster than they can be handled; dropping"
             );
         }
+    }
+}
+
+/// The checks the connection task makes on an inbound message before it goes to the engine:
+/// its topic's payload limit and the pre-limit (#81). Both are cheap: no copy, no parsing.
+struct Gate {
+    limits: Vec<(String, usize)>,
+    pre: PreLimiter,
+    /// Messages dropped because the channel to the engine was full.
+    full: u64,
+}
+
+impl Gate {
+    fn new(p: &MqttParams) -> Self {
+        Self {
+            limits: p.payload_limits.clone(),
+            pre: PreLimiter::new(p.pre_limits.clone()),
+            full: 0,
+        }
+    }
+
+    /// Offers one inbound message to the engine, or drops it.
+    fn forward(
+        &mut self,
+        tx: &MqttTx,
+        generation: u64,
+        topic: String,
+        payload: &[u8],
+        retain: bool,
+        now: Instant,
+    ) {
+        if payload.len() > payload_limit(&self.limits, &topic) {
+            tracing::warn!("ignored oversized inbound message");
+            return;
+        }
+        if let Some(n) = self.pre.take_summary(now) {
+            tracing::warn!(
+                not_logged = n,
+                "more inbound commands were dropped before parsing in the last minute"
+            );
+        }
+        if let Admit::Dropped { dropped, log } = self.pre.admit(&topic, now) {
+            // Topic and count only: never anything from the payload.
+            if log {
+                tracing::warn!(
+                    topic = %topic,
+                    dropped,
+                    "too many inbound commands on this topic; dropping before parsing"
+                );
+            }
+            return;
+        }
+        let ev = MqttEvent::Message {
+            topic,
+            payload: payload.to_vec(),
+            retain,
+        };
+        offer(tx, generation, ev, &mut self.full);
     }
 }
 
@@ -306,8 +371,8 @@ pub fn spawn(
             let (client, eventloop) = rumqttc::AsyncClient::new(o, 256);
             let client = MqttClient::v4(client);
             let counter = Arc::clone(&client.counter);
-            let limits = p.payload_limits.clone();
-            let handle = tokio::spawn(run_v4(eventloop, generation, tx, counter, limits));
+            let gate = Gate::new(p);
+            let handle = tokio::spawn(run_v4(eventloop, generation, tx, counter, gate));
             Ok((client, handle))
         }
         Protocol::V5 => {
@@ -333,8 +398,8 @@ pub fn spawn(
                 counter: Arc::default(),
             };
             let counter = Arc::clone(&client.counter);
-            let limits = p.payload_limits.clone();
-            let handle = tokio::spawn(run_v5(eventloop, generation, tx, counter, limits));
+            let gate = Gate::new(p);
+            let handle = tokio::spawn(run_v5(eventloop, generation, tx, counter, gate));
             Ok((client, handle))
         }
     }
@@ -345,10 +410,9 @@ async fn run_v4(
     generation: u64,
     tx: MqttTx,
     counter: Arc<PublishCounter>,
-    limits: Vec<(String, usize)>,
+    mut gate: Gate,
 ) {
     use rumqttc::{ConnectReturnCode, Event, Outgoing, Packet};
-    let mut dropped = 0u64;
     let mut policy = ReconnectPolicy::default();
     let mut closing = false;
     loop {
@@ -367,14 +431,15 @@ async fn run_v4(
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                if p.topic.len() <= MAX_TOPIC && p.payload.len() <= payload_limit(&limits, &p.topic)
-                {
-                    let ev = MqttEvent::Message {
-                        topic: p.topic,
-                        payload: p.payload.to_vec(),
-                        retain: p.retain,
-                    };
-                    offer(&tx, generation, ev, &mut dropped);
+                if p.topic.len() <= MAX_TOPIC {
+                    gate.forward(
+                        &tx,
+                        generation,
+                        p.topic,
+                        &p.payload,
+                        p.retain,
+                        Instant::now(),
+                    );
                 } else {
                     tracing::warn!("ignored oversized inbound message");
                 }
@@ -408,12 +473,11 @@ async fn run_v5(
     generation: u64,
     tx: MqttTx,
     counter: Arc<PublishCounter>,
-    limits: Vec<(String, usize)>,
+    mut gate: Gate,
 ) {
     use rumqttc::Outgoing;
     use rumqttc::v5::Event;
     use rumqttc::v5::mqttbytes::v5::{ConnectReturnCode, Packet};
-    let mut dropped = 0u64;
     let mut policy = ReconnectPolicy::default();
     let mut closing = false;
     loop {
@@ -435,17 +499,8 @@ async fn run_v5(
                 let topic = (p.topic.len() <= MAX_TOPIC)
                     .then(|| String::from_utf8(p.topic.to_vec()).ok())
                     .flatten();
-                match topic {
-                    Some(topic) if p.payload.len() <= payload_limit(&limits, &topic) => {
-                        let ev = MqttEvent::Message {
-                            topic,
-                            payload: p.payload.to_vec(),
-                            retain: p.retain,
-                        };
-                        offer(&tx, generation, ev, &mut dropped);
-                    }
-                    Some(_) => tracing::warn!("ignored oversized inbound message"),
-                    None => {}
+                if let Some(topic) = topic {
+                    gate.forward(&tx, generation, topic, &p.payload, p.retain, Instant::now());
                 }
             }
             Ok(Event::Incoming(Packet::PubAck(ack))) => {
@@ -525,6 +580,74 @@ mod tests {
         assert_eq!(received, CHANNEL_CAPACITY);
     }
 
+    fn gate() -> Gate {
+        let topics = crate::core::discovery::Topics::new("pc", "homeassistant");
+        let mut p = params(Transport::Tcp, "h");
+        p.payload_limits = crate::core::commands::payload_limits(&topics);
+        p.pre_limits = crate::core::commands::pre_limits(&topics);
+        Gate::new(&p)
+    }
+
+    fn received(rx: &mut MqttRx) -> Vec<String> {
+        let mut topics = Vec::new();
+        while let Ok((_, ev)) = rx.try_recv() {
+            match ev {
+                MqttEvent::Message { topic, .. } => topics.push(topic),
+                other => panic!("{other:?}"),
+            }
+        }
+        topics
+    }
+
+    /// #81: a flood on a command topic is cut off in the connection task; the dropped
+    /// messages never reach the engine's channel, other topics are not affected.
+    #[test]
+    fn pre_limit_drops_a_flood_before_the_engine() {
+        let (tx, mut rx) = channel();
+        let mut g = gate();
+        let t0 = Instant::now();
+        let rich = "teamshalink/pc/toast/rich";
+        let big = vec![b'{'; 400 * 1024];
+        for _ in 0..50 {
+            g.forward(&tx, 1, rich.into(), &big, false, t0);
+        }
+        g.forward(&tx, 1, "teamshalink/pc/toast/send".into(), b"hi", false, t0);
+        g.forward(&tx, 1, "homeassistant/status".into(), b"online", false, t0);
+        let got = received(&mut rx);
+        assert_eq!(got.iter().filter(|t| *t == rich).count(), 10);
+        assert_eq!(got.len(), 12);
+        // Nothing was dropped for a full channel: the pre-limit did it.
+        assert_eq!(g.full, 0);
+        // One more a second later.
+        g.forward(
+            &tx,
+            1,
+            rich.into(),
+            &big,
+            false,
+            t0 + Duration::from_secs(1),
+        );
+        assert_eq!(received(&mut rx), vec![rich.to_owned()]);
+    }
+
+    /// #81: an oversized message is dropped by its size and does not use a token.
+    #[test]
+    fn oversized_messages_do_not_use_tokens() {
+        let (tx, mut rx) = channel();
+        let mut g = gate();
+        let t0 = Instant::now();
+        let topic = "teamshalink/pc/settings/set";
+        let too_big = vec![b'a'; crate::core::managed::MAX_SETTINGS_SET + 1];
+        for _ in 0..20 {
+            g.forward(&tx, 1, topic.into(), &too_big, false, t0);
+        }
+        assert_eq!(received(&mut rx), Vec::<String>::new());
+        for _ in 0..10 {
+            g.forward(&tx, 1, topic.into(), b"{}", false, t0);
+        }
+        assert_eq!(received(&mut rx).len(), 6);
+    }
+
     fn params(t: Transport, host: &str) -> MqttParams {
         MqttParams {
             host: host.into(),
@@ -538,6 +661,7 @@ mod tests {
             protocol: Protocol::V5,
             availability_topic: "a".into(),
             payload_limits: Vec::new(),
+            pre_limits: Vec::new(),
         }
     }
 
@@ -686,6 +810,7 @@ mod tests {
                 protocol,
                 availability_topic: "teamshalink/test/availability".into(),
                 payload_limits: Vec::new(),
+                pre_limits: Vec::new(),
             };
             let (tx, mut rx) = channel();
             let (client, task) = spawn(&p, 7, tx).unwrap();
@@ -784,6 +909,7 @@ mod tests {
                             protocol,
                             availability_topic: "teamshalink/test/availability".into(),
                             payload_limits: Vec::new(),
+                            pre_limits: Vec::new(),
                         };
                         let (tx, mut rx) = channel();
                         let (_client, task) = spawn(&p, generation, tx).unwrap();
@@ -864,6 +990,7 @@ mod tests {
                 protocol: Protocol::V5,
                 availability_topic: "teamshalink/test/availability".into(),
                 payload_limits: Vec::new(),
+                pre_limits: Vec::new(),
             };
             let (tx, mut rx) = channel();
             let (_client, task) = spawn(&p, 3, tx).unwrap();

@@ -327,6 +327,9 @@ vraag.
   `ha_discovery`), `request: invalid` (een onleesbaar verzoek), `request: busy` (er staat
   nog een vraag open; dit verzoek krijgt geen later antwoord), `request: declined` (ook
   zonder vraag tijdens de afkoelperiode) of `request: remote_disabled`.
+- Meer dan 3 wijzigingen binnen 10 seconden (daarna meer dan één per 10 seconden) krijgen
+  helemaal geen antwoord: de app gooit ze weg zonder ze te lezen. De afzender ziet dan alleen
+  zijn eigen time-out.
 - Met MQTT-discovery uit verwijdert de app bij elke verbinding zijn eigen discoveryberichten
   (alleen die van dit apparaat-id); de entiteiten komen dan van de integratie. Alles onder
   `teamshalink/<apparaat-id>/` blijft hetzelfde. Zet je hem weer aan, dan publiceert de app
@@ -523,6 +526,8 @@ afbeelding die geen PNG of JPEG is).
 Rijke meldingen delen de limiet van gewone meldingen, en er kunnen er hooguit 5 tegelijk op
 een antwoord wachten. Antwoorden zonder getoonde melding (`suppressed`, `duplicate`,
 `invalid`) zijn ook begrensd: een stroom foute verzoeken krijgt hooguit een paar antwoorden.
+Een stroom van meer dan 10 uitgebreide meldingen tegelijk (daarna meer dan één per seconde)
+gooit de app meteen weg, zonder antwoord: de afzender ziet dan alleen zijn eigen time-out.
 Het antwoord blijft niet op de broker staan: is de app op dat moment niet verbonden, dan gaat
 het verloren en ziet de afzender alleen zijn eigen time-out. Stopt de app, dan verdwijnen
 wachtende meldingen en krijgen ze het antwoord `suppressed`.

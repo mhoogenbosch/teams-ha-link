@@ -1490,6 +1490,7 @@ impl<P: Platform> Engine<P> {
             protocol: s.protocol,
             availability_topic: topics.availability(),
             payload_limits: commands::payload_limits(&topics),
+            pre_limits: commands::pre_limits(&topics),
         };
         self.generation += 1;
         match mqtt::spawn(&params, self.generation, self.mqtt_tx.clone()) {

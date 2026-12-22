@@ -313,6 +313,9 @@ discovery yourself in the window while a question is open closes that question.
   unreadable request), `request: busy` (another question is still open; this request gets
   no later answer), `request: declined` (also without a question during the cool-down) or
   `request: remote_disabled`.
+- More than 3 changes within 10 seconds (then more than one per 10 seconds) get no answer
+  at all: the app drops them without reading them. The sender then only sees its own
+  time-out.
 - With MQTT discovery off, the app removes its own discovery messages (only those of this
   device id) at every connection; the entities then come from the integration. Everything
   under `teamshalink/<device id>/` stays the same. Turning it back on publishes them again.
@@ -504,7 +507,9 @@ refused, for example a picture that is not a PNG or JPEG).
 
 Rich notifications share the limit of ordinary ones, and at most 5 can wait for an answer
 at the same time. Answers without a shown notification (`suppressed`, `duplicate`,
-`invalid`) are limited too: a flood of bad requests gets at most a few answers. The answer is
+`invalid`) are limited too: a flood of bad requests gets at most a few answers. A flood of
+more than 10 rich notifications at once (then more than one per second) is dropped
+straight away, without any answer: the sender then only sees its own time-out. The answer is
 not kept on the broker: when the app is not connected at that moment, it is lost and the
 sender only sees its own time-out. When the app quits, waiting notifications are removed and
 answered with `suppressed`.

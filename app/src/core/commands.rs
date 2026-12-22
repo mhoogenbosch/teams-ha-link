@@ -15,11 +15,14 @@
 //!   [`super::richtoast`]. Every other topic keeps [`MAX_PAYLOAD`].
 //! * A managed-settings change (#59) on `settings/set` may be up to
 //!   [`MAX_SETTINGS_SET`](super::managed::MAX_SETTINGS_SET); see [`super::managed`].
+//! * `toast/rich`, `toast/send` and `settings/set` also have a pre-limit in the connection
+//!   task ([`pre_limits`], #81): a flood is dropped there before it is parsed.
 
 use serde::Deserialize;
 
 use super::discovery::Topics;
 use super::managed;
+use super::ratelimit::TokenBucket;
 use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
 
@@ -143,6 +146,16 @@ pub fn payload_limits(topics: &Topics) -> Vec<(String, usize)> {
     vec![
         (topics.toast_rich(), MAX_RICH_TOAST_PAYLOAD),
         (topics.settings_set(), managed::MAX_SETTINGS_SET),
+    ]
+}
+
+/// Command topics with a pre-limit in the connection task (#81): excess messages are dropped
+/// there before they are parsed, without an answer. The engine's own limits stay in force.
+pub fn pre_limits(topics: &Topics) -> Vec<(String, TokenBucket)> {
+    vec![
+        (topics.toast_rich(), TokenBucket::pre_toasts()),
+        (topics.toast_command(), TokenBucket::pre_toasts()),
+        (topics.settings_set(), TokenBucket::pre_settings()),
     ]
 }
 
