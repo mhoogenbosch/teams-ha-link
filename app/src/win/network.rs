@@ -152,7 +152,7 @@ pub fn watch_routes(tx: UnboundedSender<PlatformEvent>) -> Result<(), PlatformEr
             AF_UNSPEC,
             Some(on_route_change),
             (ctx as *const UnboundedSender<PlatformEvent>).cast(),
-            false,
+            u8::from(false),
             &mut handle,
         )
     };

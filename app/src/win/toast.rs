@@ -69,7 +69,7 @@ fn expiration(timeout: Duration) -> windows::core::Result<IReference<DateTime>> 
         + timeout;
     let ticks = since_1970.as_nanos() / 100 + EPOCH_DIFF_TICKS;
     PropertyValue::CreateDateTime(DateTime {
-        UniversalTime: i64::try_from(ticks).unwrap_or(i64::MAX),
+        universal_time: i64::try_from(ticks).unwrap_or(i64::MAX),
     })?
     .cast()
 }
@@ -113,7 +113,7 @@ pub fn show_rich(
                     .as_ref()
                     .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
                     .and_then(|a| a.Arguments().ok())
-                    .map(|h| h.to_string())
+                    .map(|h| h.to_string_lossy())
                     .unwrap_or_default();
                 // Unknown arguments count as a click on the toast itself.
                 let button = parse_activation(&arguments).unwrap_or(None);

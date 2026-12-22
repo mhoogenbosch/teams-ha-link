@@ -58,6 +58,8 @@ windows = { version = "=0.101.0", features = [
   "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Globalization",
+  # RegisterClassW and WNDCLASSW need it since windows 0.101 (#27).
+  "Win32_Graphics_Gdi",
   "Win32_Media_Audio",
   "Win32_Media_Audio_Endpoints",
   # Sensor activity monitor: which process uses the camera (#75).
@@ -74,6 +76,8 @@ windows = { version = "=0.101.0", features = [
   "Win32_System_Com_StructuredStorage",
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_System_LibraryLoader",
+  # VARIANT (UI Automation conditions) needs it since windows 0.101 (#27).
+  "Win32_System_Ole",
   "Win32_System_Power",
   "Win32_System_Registry",
   "Win32_System_RemoteDesktop",
@@ -87,7 +91,7 @@ windows = { version = "=0.101.0", features = [
   "Win32_UI_Shell_PropertiesSystem",
   "Win32_UI_WindowsAndMessaging",
 ] }
-windows-core = "=0.62.2"
+windows-core = "=0.101.0"
 
 [dev-dependencies]
 # Test-only: a local TLS broker for the end-to-end connect tests. Same versions as already

@@ -3120,7 +3120,7 @@ dependencies = [
  "tray-icon",
  "wgpu",
  "windows 0.101.0",
- "windows-core 0.62.2",
+ "windows-core 0.101.0",
  "zeroize",
  "zune-jpeg",
 ]
