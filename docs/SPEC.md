@@ -132,6 +132,13 @@ Rules for all signals:
   does not change, and the companion v0.1.2 rejects any other number. Every inbound topic
   stays under `teamshalink/<device_id>/`, has its own size limit, exact validation
   (`deny_unknown_fields`, types and ranges), a rate limit, and ignores retained messages.
+  `toast/rich`, `toast/send` and `settings/set` also have a pre-limit in the connection task
+  (#81), before the payload is copied or parsed: `toast/rich` and `toast/send` each 10, then
+  one per second; `settings/set` 6, then one per 5 s. It is looser than the engine limits
+  behind it, so in normal use those decide and answer. A message over the pre-limit is
+  dropped without any answer (no `toast/result`, no `settings/result`: reading the `id` or
+  `revision` would mean parsing it), counted per topic and logged throttled with topic and
+  count only. A `settings/set` over the engine limit is also dropped without an answer.
   - `stats_hourly`: retained `stats/hourly` with `{"from", "to", "hours": [{"start",
     "minutes", "meetings"}], "reset_at"?}` for the last 14 days of finished UTC hours
     (`core/backfill.rs`; one message, at most 32 KiB, no chunks), and inbound
@@ -233,7 +240,8 @@ The app runs on managed company laptops. Treat every input as hostile.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or
-   URLs from MQTT are opened. Toast text is escaped.
+   URLs from MQTT are opened. Toast text is escaped. Command floods are dropped in the
+   connection task before parsing (§4, #81).
 4. **No arbitrary execution**: the app never launches other programs except Explorer to open
    its own log folder and the default browser for the fixed repository/manual URLs.
 5. **Files**: all paths are fixed under `%LOCALAPPDATA%\TeamsHaLink`; settings and stats are

@@ -1,0 +1,9 @@
+type = "security"
+
+[en]
+summary = "A flood of notification or settings requests from the broker is now dropped before the app reads it, so it can no longer keep the app busy."
+detail = "Normal use from Home Assistant, such as a few notifications at once, is not affected; requests over the limit get no answer and are counted in the log."
+
+[nl]
+summary = "Een stroom meldings- of instellingsverzoeken via de broker gooit de app nu weg voordat hij ze leest, zodat die hem niet meer bezig kan houden."
+detail = "Gewoon gebruik vanuit Home Assistant, zoals een paar meldingen tegelijk, merkt hier niets van; verzoeken boven de limiet krijgen geen antwoord en worden in het logboek geteld."

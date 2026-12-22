@@ -5,7 +5,7 @@
 use std::time::{Duration, Instant};
 
 /// Token bucket: holds at most `burst` tokens and gains one every `every`.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TokenBucket {
     burst: u32,
     every: Duration,
@@ -47,6 +47,20 @@ impl TokenBucket {
     /// Microphone commands: two per second.
     pub const fn mic_commands() -> Self {
         Self::new(2, Duration::from_millis(500))
+    }
+
+    /// Pre-limit in the connection task for `toast/rich` and `toast/send`, each on its own
+    /// (#81): bursts of up to 10, then one per second. Twice as loose as
+    /// [`TokenBucket::toasts`], so in normal use the engine decides (and answers
+    /// `suppressed`); only a flood is cut off here, before any parsing.
+    pub const fn pre_toasts() -> Self {
+        Self::new(10, Duration::from_secs(1))
+    }
+
+    /// Pre-limit in the connection task for `settings/set` (#81): bursts of up to 6, then one
+    /// per 5 s. Twice as loose as [`TokenBucket::settings_requests`].
+    pub const fn pre_settings() -> Self {
+        Self::new(6, Duration::from_secs(5))
     }
 
     fn refill(&mut self, now: Instant) {
@@ -196,6 +210,55 @@ impl LogThrottle {
     }
 }
 
+/// What the connection task does with one inbound message (see [`PreLimiter::admit`]).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Admit {
+    /// Hand it to the engine.
+    Pass,
+    /// Drop it without parsing. `dropped` counts this topic's drops on this connection;
+    /// `log` says whether this one should be logged.
+    Dropped { dropped: u64, log: bool },
+}
+
+/// Cheap per-topic pre-limit in the MQTT connection task (#81). Excess command messages are
+/// dropped before they are copied, parsed or reach the engine, so a flood of large rich
+/// toasts cannot keep the engine thread busy. Topics without a bucket always pass. The
+/// engine's own limits stay in force behind it and decide in normal use.
+#[derive(Debug)]
+pub struct PreLimiter {
+    topics: Vec<(String, TokenBucket, u64)>,
+    log: LogThrottle,
+}
+
+impl PreLimiter {
+    pub fn new(limits: Vec<(String, TokenBucket)>) -> Self {
+        Self {
+            topics: limits.into_iter().map(|(t, b)| (t, b, 0)).collect(),
+            log: LogThrottle::inbound(),
+        }
+    }
+
+    /// Takes a token for `topic`, if it has a bucket.
+    pub fn admit(&mut self, topic: &str, now: Instant) -> Admit {
+        let Some((_, bucket, dropped)) = self.topics.iter_mut().find(|(t, _, _)| t == topic) else {
+            return Admit::Pass;
+        };
+        if bucket.try_take(now) {
+            return Admit::Pass;
+        }
+        *dropped = dropped.saturating_add(1);
+        Admit::Dropped {
+            dropped: *dropped,
+            log: self.log.note(now),
+        }
+    }
+
+    /// See [`LogThrottle::take_summary`].
+    pub fn take_summary(&mut self, now: Instant) -> Option<u64> {
+        self.log.take_summary(now)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,6 +320,112 @@ mod tests {
         assert!(l.note(t1));
         assert_eq!(l.take_summary(t1 + Duration::from_secs(60)), None);
         assert_eq!(l.take_summary(t1 + Duration::from_secs(120)), None);
+    }
+
+    /// #81: the pre-limit must never be stricter than the engine's limit behind it, so in
+    /// normal use the engine decides and answers.
+    #[test]
+    fn pre_limits_are_looser_than_the_engine_limits() {
+        for (pre, engine) in [
+            (TokenBucket::pre_toasts(), TokenBucket::toasts()),
+            (
+                TokenBucket::pre_settings(),
+                TokenBucket::settings_requests(),
+            ),
+        ] {
+            assert!(pre.burst >= 2 * engine.burst, "{pre:?} vs {engine:?}");
+            assert!(pre.every * 2 <= engine.every, "{pre:?} vs {engine:?}");
+        }
+    }
+
+    fn limiter() -> PreLimiter {
+        PreLimiter::new(vec![
+            ("p/toast/rich".into(), TokenBucket::pre_toasts()),
+            ("p/settings/set".into(), TokenBucket::pre_settings()),
+        ])
+    }
+
+    #[test]
+    fn pre_limit_allows_a_burst_and_drops_the_excess() {
+        let mut l = limiter();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            assert_eq!(l.admit("p/toast/rich", t0), Admit::Pass);
+        }
+        assert_eq!(
+            l.admit("p/toast/rich", t0),
+            Admit::Dropped {
+                dropped: 1,
+                log: true
+            }
+        );
+        assert_eq!(
+            l.admit("p/toast/rich", t0),
+            Admit::Dropped {
+                dropped: 2,
+                log: true
+            }
+        );
+        assert_eq!(
+            l.admit("p/toast/rich", t0),
+            Admit::Dropped {
+                dropped: 3,
+                log: false
+            }
+        );
+        // Each topic has its own bucket; topics without one always pass.
+        for _ in 0..6 {
+            assert_eq!(l.admit("p/settings/set", t0), Admit::Pass);
+        }
+        assert!(matches!(
+            l.admit("p/settings/set", t0),
+            Admit::Dropped { dropped: 1, .. }
+        ));
+        for _ in 0..1000 {
+            assert_eq!(l.admit("p/stats/request", t0), Admit::Pass);
+        }
+    }
+
+    #[test]
+    fn pre_limit_refills_over_time() {
+        let mut l = limiter();
+        let t0 = Instant::now();
+        while l.admit("p/toast/rich", t0) == Admit::Pass {}
+        assert_ne!(l.admit("p/toast/rich", t0 + ms(999)), Admit::Pass);
+        assert_eq!(l.admit("p/toast/rich", t0 + ms(1000)), Admit::Pass);
+        assert_ne!(l.admit("p/toast/rich", t0 + ms(1500)), Admit::Pass);
+        // A flood at 100 per second for 10 s gets through only one per second.
+        let mut passed = 0;
+        for i in 0..1000 {
+            if l.admit("p/toast/rich", t0 + ms(2000 + i * 10)) == Admit::Pass {
+                passed += 1;
+            }
+        }
+        assert!((10..=11).contains(&passed), "{passed}");
+        // A long pause refills up to the burst only.
+        let later = t0 + Duration::from_secs(3600);
+        for _ in 0..10 {
+            assert_eq!(l.admit("p/toast/rich", later), Admit::Pass);
+        }
+        assert_ne!(l.admit("p/toast/rich", later), Admit::Pass);
+    }
+
+    #[test]
+    fn pre_limit_summarises_unlogged_drops() {
+        let mut l = limiter();
+        let t0 = Instant::now();
+        let logged = (0..110)
+            .filter(|_| {
+                matches!(
+                    l.admit("p/toast/rich", t0),
+                    Admit::Dropped { log: true, .. }
+                )
+            })
+            .count();
+        // 10 pass, 100 dropped: the 1st, 2nd, 4th, ..., 64th drop are logged.
+        assert_eq!(logged, 7);
+        assert_eq!(l.take_summary(t0 + Duration::from_secs(59)), None);
+        assert_eq!(l.take_summary(t0 + Duration::from_secs(60)), Some(93));
     }
 
     #[test]
