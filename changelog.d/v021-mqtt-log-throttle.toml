@@ -1,9 +1,0 @@
-type = "fixed"
-
-[en]
-summary = "A stream of oversized or stored (retained) command messages from the broker can no longer push older lines out of the log."
-detail = "The app now notes such messages in the log with the same limit as other ignored messages, and stored commands no longer count against the limit for live ones."
-
-[nl]
-summary = "Een stroom te grote of opgeslagen (retained) commandoberichten via de broker kan geen oudere regels meer uit het logboek duwen."
-detail = "De app noteert zulke berichten nu in het logboek met dezelfde begrenzing als andere genegeerde berichten, en opgeslagen commando's tellen niet meer mee voor de limiet van live verzoeken."

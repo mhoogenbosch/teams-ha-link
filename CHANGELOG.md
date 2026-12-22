@@ -4,6 +4,18 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.2.1 — 2026-12-22
+
+**In short:** A security update: floods of notification or settings requests over MQTT are now dropped before the app reads them, and can no longer fill the log.
+
+### 🐛 Fixed
+
+- A stream of oversized or stored (retained) command messages from the broker can no longer push older lines out of the log. The app now notes such messages in the log with the same limit as other ignored messages, and stored commands no longer count against the limit for live ones.
+
+### 🔒 Security
+
+- A flood of notification or settings requests from the broker is now dropped before the app reads it, so it can no longer keep the app busy. Normal use from Home Assistant, such as a few notifications at once, is not affected; requests over the limit get no answer and are counted in the log.
+
 ## v0.2.0 — 2026-12-21
 
 **In short:** Home Assistant can now send notifications with a picture and buttons and ask to turn MQTT discovery off, so the Teams HA Link integration can take over the entities; camera and microphone detection works again on recent Windows builds.

@@ -4,6 +4,18 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.2.1 — 2026-12-22
+
+**In het kort:** Een beveiligingsupdate: een stroom meldings- of instellingsverzoeken via MQTT gooit de app nu weg voordat hij ze leest, en die kan het logboek niet meer volschrijven.
+
+### 🐛 Opgelost
+
+- Een stroom te grote of opgeslagen (retained) commandoberichten via de broker kan geen oudere regels meer uit het logboek duwen. De app noteert zulke berichten nu in het logboek met dezelfde begrenzing als andere genegeerde berichten, en opgeslagen commando's tellen niet meer mee voor de limiet van live verzoeken.
+
+### 🔒 Beveiliging
+
+- Een stroom meldings- of instellingsverzoeken via de broker gooit de app nu weg voordat hij ze leest, zodat die hem niet meer bezig kan houden. Gewoon gebruik vanuit Home Assistant, zoals een paar meldingen tegelijk, merkt hier niets van; verzoeken boven de limiet krijgen geen antwoord en worden in het logboek geteld.
+
 ## v0.2.0 — 2026-12-21
 
 **In het kort:** Home Assistant kan nu meldingen met een afbeelding en knoppen sturen en vragen om MQTT-discovery uit te zetten, zodat de integratie Teams HA Link de entiteiten kan overnemen; camera- en microfoonherkenning werkt weer op recente Windows-builds.
