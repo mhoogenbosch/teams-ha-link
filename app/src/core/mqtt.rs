@@ -138,6 +138,13 @@ impl Gate {
         }
     }
 
+    /// A message whose topic is longer than [`MAX_TOPIC`]: ignored, logged throttled. Closes
+    /// a passed log window first, so a stream of only such messages still gets its summary.
+    fn ignore_long_topic(&mut self, now: Instant) {
+        self.summarise(now);
+        self.log_ignored(now, "topic too long");
+    }
+
     /// Writes the summary lines of both log throttles once their window has passed.
     fn summarise(&mut self, now: Instant) {
         if let Some(n) = self.ignored.take_summary(now) {
@@ -470,7 +477,7 @@ async fn run_v4(
                         Instant::now(),
                     );
                 } else {
-                    gate.log_ignored(Instant::now(), "topic too long");
+                    gate.ignore_long_topic(Instant::now());
                 }
             }
             Ok(Event::Incoming(Packet::PubAck(_))) => counter.acked(),
@@ -696,6 +703,22 @@ mod tests {
         assert_eq!(received(&mut rx).len(), 10);
     }
 
+    /// v0.2.0 delta review: a stream of only over-long topics still closes the log window
+    /// (and writes its summary) instead of counting on forever in the first one.
+    #[test]
+    fn long_topics_close_the_log_window() {
+        let mut g = gate();
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            g.ignore_long_topic(t0);
+        }
+        let t1 = t0 + Duration::from_secs(61);
+        g.ignore_long_topic(t1);
+        // The first window was closed at t1 and a new one started there.
+        assert_eq!(g.ignored.take_summary(t1), None);
+        assert_eq!(g.ignored.take_summary(t1 + Duration::from_secs(60)), None);
+    }
+
     /// One QoS-0 PUBLISH packet for protocol `level` (4 or 5).
     fn publish_packet(level: u8, topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
         let mut body = u16::try_from(topic.len()).unwrap().to_be_bytes().to_vec();
@@ -773,9 +796,13 @@ mod tests {
                     other => panic!("unexpected {other:?}"),
                 }
             }
-            assert_eq!(got.iter().filter(|t| **t == rich).count(), 10);
+            // 10 is the burst; an 11th is possible when the task stalls for over a second
+            // while the flood comes in (a token is refilled per second). Without the
+            // pre-limit all 30 would arrive.
+            let rich_count = got.iter().filter(|t| **t == rich).count();
+            assert!((10..=11).contains(&rich_count), "{rich_count}");
             assert_eq!(got.iter().filter(|t| **t == send).count(), 1);
-            assert_eq!(got.len(), 11);
+            assert_eq!(got.len(), rich_count + 1);
             client.disconnect().unwrap();
             task.abort();
             broker.abort();
