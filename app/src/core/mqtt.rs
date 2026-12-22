@@ -33,7 +33,7 @@ use zeroize::Zeroizing;
 
 use super::backoff::{ReconnectPolicy, random_u64};
 use super::commands::payload_limit;
-use super::ratelimit::{Admit, PreLimiter, TokenBucket};
+use super::ratelimit::{Admit, LogThrottle, PreLimiter, TokenBucket};
 use super::settings::{Protocol, Transport};
 
 /// Packet size limit for incoming packets. Larger packets make rumqttc drop the connection,
@@ -109,12 +109,16 @@ fn offer(tx: &MqttTx, generation: u64, ev: MqttEvent, dropped: &mut u64) {
 }
 
 /// The checks the connection task makes on an inbound message before it goes to the engine:
-/// its topic's payload limit and the pre-limit (#81). Both are cheap: no copy, no parsing.
+/// its topic's payload limit, retained commands and the pre-limit (#81). All cheap: no copy,
+/// no parsing.
 struct Gate {
     limits: Vec<(String, usize)>,
     pre: PreLimiter,
     /// Messages dropped because the channel to the engine was full.
     full: u64,
+    /// Oversized messages and retained commands: logged throttled, so a stream of them
+    /// cannot rotate the log away (v0.2.0 review).
+    ignored: LogThrottle,
 }
 
 impl Gate {
@@ -123,6 +127,30 @@ impl Gate {
             limits: p.payload_limits.clone(),
             pre: PreLimiter::new(p.pre_limits.clone()),
             full: 0,
+            ignored: LogThrottle::inbound(),
+        }
+    }
+
+    /// Logs an ignored inbound message, throttled. Never anything from the payload.
+    fn log_ignored(&mut self, now: Instant, reason: &str) {
+        if self.ignored.note(now) {
+            tracing::warn!(reason, "ignored inbound MQTT message");
+        }
+    }
+
+    /// Writes the summary lines of both log throttles once their window has passed.
+    fn summarise(&mut self, now: Instant) {
+        if let Some(n) = self.ignored.take_summary(now) {
+            tracing::warn!(
+                not_logged = n,
+                "more inbound MQTT messages were ignored before parsing in the last minute"
+            );
+        }
+        if let Some(n) = self.pre.take_summary(now) {
+            tracing::warn!(
+                not_logged = n,
+                "more inbound commands were dropped before parsing in the last minute"
+            );
         }
     }
 
@@ -136,15 +164,16 @@ impl Gate {
         retain: bool,
         now: Instant,
     ) {
+        self.summarise(now);
         if payload.len() > payload_limit(&self.limits, &topic) {
-            tracing::warn!("ignored oversized inbound message");
+            self.log_ignored(now, "oversized");
             return;
         }
-        if let Some(n) = self.pre.take_summary(now) {
-            tracing::warn!(
-                not_logged = n,
-                "more inbound commands were dropped before parsing in the last minute"
-            );
+        // The engine refuses retained commands anyway (`Reject::Retained`): they must not
+        // use a token of the pre-limit.
+        if retain && self.pre.covers(&topic) {
+            self.log_ignored(now, "retained command");
+            return;
         }
         if let Admit::Dropped { dropped, log } = self.pre.admit(&topic, now) {
             // Topic and count only: never anything from the payload.
@@ -441,7 +470,7 @@ async fn run_v4(
                         Instant::now(),
                     );
                 } else {
-                    tracing::warn!("ignored oversized inbound message");
+                    gate.log_ignored(Instant::now(), "topic too long");
                 }
             }
             Ok(Event::Incoming(Packet::PubAck(_))) => counter.acked(),
@@ -648,6 +677,121 @@ mod tests {
         assert_eq!(received(&mut rx).len(), 6);
     }
 
+    /// v0.2.0 review: a retained message on a command topic uses no pre-limit token; on
+    /// other topics (HA's retained birth message) it still goes to the engine.
+    #[test]
+    fn retained_commands_do_not_use_tokens() {
+        let (tx, mut rx) = channel();
+        let mut g = gate();
+        let t0 = Instant::now();
+        let rich = "teamshalink/pc/toast/rich";
+        for _ in 0..20 {
+            g.forward(&tx, 1, rich.into(), b"{}", true, t0);
+        }
+        g.forward(&tx, 1, "homeassistant/status".into(), b"online", true, t0);
+        assert_eq!(received(&mut rx), vec!["homeassistant/status".to_owned()]);
+        for _ in 0..20 {
+            g.forward(&tx, 1, rich.into(), b"{}", false, t0);
+        }
+        assert_eq!(received(&mut rx).len(), 10);
+    }
+
+    /// One QoS-0 PUBLISH packet for protocol `level` (4 or 5).
+    fn publish_packet(level: u8, topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
+        let mut body = u16::try_from(topic.len()).unwrap().to_be_bytes().to_vec();
+        body.extend_from_slice(topic.as_bytes());
+        if level == 5 {
+            body.push(0); // no properties
+        }
+        body.extend_from_slice(payload);
+        let mut packet = vec![0x30 | u8::from(retain)];
+        let mut len = body.len();
+        loop {
+            let mut b = u8::try_from(len % 128).unwrap();
+            len /= 128;
+            if len > 0 {
+                b |= 0x80;
+            }
+            packet.push(b);
+            if len == 0 {
+                break;
+            }
+        }
+        packet.extend_from_slice(&body);
+        packet
+    }
+
+    /// v0.2.0 review: the limits reach the connection task through `spawn`, built from the
+    /// topics the way the engine builds them. A broker floods `toast/rich` (30 live, one
+    /// retained) and sends an oversized `toast/send`; only the burst of 10, one valid
+    /// `toast/send` and the end marker arrive.
+    fn limits_are_wired_through_spawn(protocol: Protocol) {
+        let rt = crate::core::runtime::engine_runtime().unwrap();
+        rt.block_on(async move {
+            let topics = crate::core::discovery::Topics::new("pc", "homeassistant");
+            let rich = topics.toast_rich();
+            let send = topics.toast_command();
+            let (r, s) = (rich.clone(), send.clone());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (level_tx, _level_rx) = tokio::sync::oneshot::channel();
+            let broker = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                fake_broker_sending(tcp, level_tx, move |level| {
+                    let mut out = publish_packet(level, &r, b"{}", true);
+                    for _ in 0..30 {
+                        out.extend(publish_packet(level, &r, b"{}", false));
+                    }
+                    let big = vec![b'a'; crate::core::commands::MAX_PAYLOAD + 1];
+                    out.extend(publish_packet(level, &s, &big, false));
+                    out.extend(publish_packet(level, &s, b"hi", false));
+                    out.extend(publish_packet(level, "end", b"", false));
+                    out
+                })
+                .await;
+            });
+            let mut p = params(Transport::Tcp, "127.0.0.1");
+            p.port = port;
+            p.protocol = protocol;
+            p.payload_limits = crate::core::commands::payload_limits(&topics);
+            p.pre_limits = crate::core::commands::pre_limits(&topics);
+            let (tx, mut rx) = channel();
+            let (client, task) = spawn(&p, 5, tx).unwrap();
+            let mut got = Vec::new();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("no MQTT event within 10 s")
+                    .expect("channel closed");
+                match ev {
+                    (5, MqttEvent::Connected) => {}
+                    (5, MqttEvent::Message { topic, .. }) if topic == "end" => break,
+                    (5, MqttEvent::Message { topic, retain, .. }) => {
+                        assert!(!retain);
+                        got.push(topic);
+                    }
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(got.iter().filter(|t| **t == rich).count(), 10);
+            assert_eq!(got.iter().filter(|t| **t == send).count(), 1);
+            assert_eq!(got.len(), 11);
+            client.disconnect().unwrap();
+            task.abort();
+            broker.abort();
+        });
+    }
+
+    #[test]
+    fn limits_are_wired_through_spawn_v311() {
+        limits_are_wired_through_spawn(Protocol::V311);
+    }
+
+    #[test]
+    fn limits_are_wired_through_spawn_v5() {
+        limits_are_wired_through_spawn(Protocol::V5);
+    }
+
     fn params(t: Transport, host: &str) -> MqttParams {
         MqttParams {
             host: host.into(),
@@ -726,8 +870,17 @@ mod tests {
     /// Reads one CONNECT packet, answers with a successful CONNACK for the same protocol
     /// level, reports the level and then keeps the connection open until the client leaves.
     async fn fake_broker<S: AsyncRead + AsyncWrite + Unpin>(
+        s: S,
+        level_tx: tokio::sync::oneshot::Sender<u8>,
+    ) {
+        fake_broker_sending(s, level_tx, |_| Vec::new()).await;
+    }
+
+    /// [`fake_broker`] that also sends `extra(level)` right after the CONNACK.
+    async fn fake_broker_sending<S: AsyncRead + AsyncWrite + Unpin>(
         mut s: S,
         level_tx: tokio::sync::oneshot::Sender<u8>,
+        extra: impl FnOnce(u8) -> Vec<u8>,
     ) {
         let first = s.read_u8().await.unwrap();
         assert_eq!(first >> 4, 1, "first packet must be CONNECT");
@@ -749,6 +902,7 @@ mod tests {
             other => panic!("unexpected protocol level {other}"),
         };
         s.write_all(connack).await.unwrap();
+        s.write_all(&extra(level)).await.unwrap();
         s.flush().await.unwrap();
         let _ = level_tx.send(level);
         let mut sink = [0u8; 1024];

@@ -139,6 +139,9 @@ Rules for all signals:
   dropped without any answer (no `toast/result`, no `settings/result`: reading the `id` or
   `revision` would mean parsing it), counted per topic and logged throttled with topic and
   count only. A `settings/set` over the engine limit is also dropped without an answer.
+  Retained messages on these three topics are dropped there too, before the pre-limit (they
+  use no token; the engine would refuse them anyway). Oversized and retained drops in the
+  connection task are logged through the same kind of throttle.
   - `stats_hourly`: retained `stats/hourly` with `{"from", "to", "hours": [{"start",
     "minutes", "meetings"}], "reset_at"?}` for the last 14 days of finished UTC hours
     (`core/backfill.rs`; one message, at most 32 KiB, no chunks), and inbound

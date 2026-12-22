@@ -253,6 +253,11 @@ impl PreLimiter {
         }
     }
 
+    /// Whether `topic` has a bucket.
+    pub fn covers(&self, topic: &str) -> bool {
+        self.topics.iter().any(|(t, _, _)| t == topic)
+    }
+
     /// See [`LogThrottle::take_summary`].
     pub fn take_summary(&mut self, now: Instant) -> Option<u64> {
         self.log.take_summary(now)
@@ -384,6 +389,8 @@ mod tests {
         for _ in 0..1000 {
             assert_eq!(l.admit("p/stats/request", t0), Admit::Pass);
         }
+        assert!(l.covers("p/toast/rich"));
+        assert!(!l.covers("p/stats/request"));
     }
 
     #[test]
