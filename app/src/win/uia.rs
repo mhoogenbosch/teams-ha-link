@@ -115,7 +115,7 @@ impl Uia {
                     &VARIANT::from(BSTR::from(id)),
                 )?;
                 if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
-                    let name = el.CurrentName().unwrap_or_default().to_string();
+                    let name = String::from_utf16_lossy(&el.CurrentName().unwrap_or_default());
                     if let Some(m) = muted_from_label(&name) {
                         return Ok(Some(m));
                     }
@@ -127,7 +127,7 @@ impl Uia {
                 let Ok(el) = buttons.GetElement(i) else {
                     continue;
                 };
-                let name = el.CurrentName().unwrap_or_default().to_string();
+                let name = String::from_utf16_lossy(&el.CurrentName().unwrap_or_default());
                 if name.len() > 80 {
                     continue;
                 }

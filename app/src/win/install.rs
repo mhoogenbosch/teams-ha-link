@@ -619,7 +619,9 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
         Err(e) if posix_delete_unsupported(Some(e.code().0 & 0xffff)) => {
             // FAT32, exFAT and many network drives do not offer POSIX semantics (review
             // N2): fall back to the plain delete-on-close disposition on the same handle.
-            let plain = FILE_DISPOSITION_INFO { DeleteFile: true };
+            let plain = FILE_DISPOSITION_INFO {
+                DeleteFile: u8::from(true),
+            };
             // SAFETY: the same valid handle with DELETE access and a correctly sized
             // FILE_DISPOSITION_INFO. The name goes when the last handle closes.
             unsafe {
