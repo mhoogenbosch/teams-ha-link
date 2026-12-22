@@ -138,11 +138,12 @@ impl Gate {
         }
     }
 
-    /// A message whose topic is longer than [`MAX_TOPIC`]: ignored, logged throttled. Closes
-    /// a passed log window first, so a stream of only such messages still gets its summary.
-    fn ignore_long_topic(&mut self, now: Instant) {
+    /// A message whose topic we do not look at (see [`BadTopic`]): ignored, logged throttled
+    /// with a fixed reason, never the topic itself. Closes a passed log window first, so a
+    /// stream of only such messages still gets its summary.
+    fn ignore_topic(&mut self, now: Instant, bad: BadTopic) {
         self.summarise(now);
-        self.log_ignored(now, "topic too long");
+        self.log_ignored(now, bad.reason());
     }
 
     /// Writes the summary lines of both log throttles once their window has passed.
@@ -200,6 +201,34 @@ impl Gate {
         };
         offer(tx, generation, ev, &mut self.full);
     }
+}
+
+/// Why an inbound topic is not looked at. The app subscribes to exact topics only, so these
+/// can only come from a misbehaving broker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BadTopic {
+    /// Longer than [`MAX_TOPIC`].
+    TooLong,
+    /// Not valid UTF-8 (MQTT 5 only: rumqttc hands over the raw bytes there).
+    NotUtf8,
+}
+
+impl BadTopic {
+    /// The fixed reason for the log line.
+    const fn reason(self) -> &'static str {
+        match self {
+            Self::TooLong => "topic too long",
+            Self::NotUtf8 => "topic not UTF-8",
+        }
+    }
+}
+
+/// Checks a raw MQTT 5 topic: the length first, so an over-long topic is never copied.
+fn v5_topic(raw: &[u8]) -> Result<String, BadTopic> {
+    if raw.len() > MAX_TOPIC {
+        return Err(BadTopic::TooLong);
+    }
+    String::from_utf8(raw.to_vec()).map_err(|_| BadTopic::NotUtf8)
 }
 
 /// Events from the connection task.
@@ -477,7 +506,7 @@ async fn run_v4(
                         Instant::now(),
                     );
                 } else {
-                    gate.ignore_long_topic(Instant::now());
+                    gate.ignore_topic(Instant::now(), BadTopic::TooLong);
                 }
             }
             Ok(Event::Incoming(Packet::PubAck(_))) => counter.acked(),
@@ -532,11 +561,12 @@ async fn run_v5(
                 }
             }
             Ok(Event::Incoming(Packet::Publish(p))) => {
-                let topic = (p.topic.len() <= MAX_TOPIC)
-                    .then(|| String::from_utf8(p.topic.to_vec()).ok())
-                    .flatten();
-                if let Some(topic) = topic {
-                    gate.forward(&tx, generation, topic, &p.payload, p.retain, Instant::now());
+                // #87: logged like the v3.1.1 loop does, never the topic bytes themselves.
+                match v5_topic(&p.topic) {
+                    Ok(topic) => {
+                        gate.forward(&tx, generation, topic, &p.payload, p.retain, Instant::now());
+                    }
+                    Err(bad) => gate.ignore_topic(Instant::now(), bad),
                 }
             }
             Ok(Event::Incoming(Packet::PubAck(ack))) => {
@@ -710,19 +740,95 @@ mod tests {
         let mut g = gate();
         let t0 = Instant::now();
         for _ in 0..10 {
-            g.ignore_long_topic(t0);
+            g.ignore_topic(t0, BadTopic::TooLong);
         }
         let t1 = t0 + Duration::from_secs(61);
-        g.ignore_long_topic(t1);
+        g.ignore_topic(t1, BadTopic::NotUtf8);
         // The first window was closed at t1 and a new one started there.
         assert_eq!(g.ignored.take_summary(t1), None);
         assert_eq!(g.ignored.take_summary(t1 + Duration::from_secs(60)), None);
     }
 
+    /// #87: an MQTT 5 topic is checked on length before UTF-8, and both kinds go through
+    /// the log throttle like the v3.1.1 loop's over-long topics.
+    #[test]
+    fn v5_topics_are_checked_and_logged_throttled() {
+        assert_eq!(
+            v5_topic(b"teamshalink/pc/toast/send").unwrap(),
+            "teamshalink/pc/toast/send"
+        );
+        assert_eq!(v5_topic(&[b'a'; MAX_TOPIC]).unwrap().len(), MAX_TOPIC);
+        assert_eq!(v5_topic(&[b'a'; MAX_TOPIC + 1]), Err(BadTopic::TooLong));
+        assert_eq!(v5_topic(b"t/\xff\xfe"), Err(BadTopic::NotUtf8));
+        // Over-long and not UTF-8: the length wins, nothing is copied.
+        assert_eq!(v5_topic(&[0xff; MAX_TOPIC + 1]), Err(BadTopic::TooLong));
+        assert_ne!(BadTopic::TooLong.reason(), BadTopic::NotUtf8.reason());
+
+        let mut g = gate();
+        let t0 = Instant::now();
+        // Logged: 1st, 2nd and 4th; the 3rd and 5th only counted.
+        for bad in [BadTopic::NotUtf8, BadTopic::TooLong, BadTopic::NotUtf8] {
+            g.ignore_topic(t0, bad);
+        }
+        g.ignore_topic(t0, BadTopic::NotUtf8);
+        g.ignore_topic(t0, BadTopic::NotUtf8);
+        assert_eq!(
+            g.ignored.take_summary(t0 + Duration::from_secs(61)),
+            Some(2)
+        );
+    }
+
+    /// #87: an MQTT 5 broker sends an over-long and a non-UTF-8 topic; both are ignored and
+    /// the connection keeps going, so the next message still arrives.
+    #[test]
+    fn v5_bad_topics_are_ignored_end_to_end() {
+        let rt = crate::core::runtime::engine_runtime().unwrap();
+        rt.block_on(async move {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (level_tx, _level_rx) = tokio::sync::oneshot::channel();
+            let broker = tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                fake_broker_sending(tcp, level_tx, |level| {
+                    assert_eq!(level, 5);
+                    let mut out = publish_packet_raw(level, &[b'a'; MAX_TOPIC + 1], b"x", false);
+                    out.extend(publish_packet_raw(level, b"t/\xff\xfe", b"x", false));
+                    out.extend(publish_packet(level, "end", b"", false));
+                    out
+                })
+                .await;
+            });
+            let mut p = params(Transport::Tcp, "127.0.0.1");
+            p.port = port;
+            p.protocol = Protocol::V5;
+            let (tx, mut rx) = channel();
+            let (client, task) = spawn(&p, 6, tx).unwrap();
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("no MQTT event within 10 s")
+                    .expect("channel closed");
+                match ev {
+                    (6, MqttEvent::Connected) => {}
+                    (6, MqttEvent::Message { topic, .. }) if topic == "end" => break,
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            client.disconnect().unwrap();
+            task.abort();
+            broker.abort();
+        });
+    }
+
     /// One QoS-0 PUBLISH packet for protocol `level` (4 or 5).
     fn publish_packet(level: u8, topic: &str, payload: &[u8], retain: bool) -> Vec<u8> {
+        publish_packet_raw(level, topic.as_bytes(), payload, retain)
+    }
+
+    /// [`publish_packet`] with the topic as raw bytes, which need not be valid UTF-8.
+    fn publish_packet_raw(level: u8, topic: &[u8], payload: &[u8], retain: bool) -> Vec<u8> {
         let mut body = u16::try_from(topic.len()).unwrap().to_be_bytes().to_vec();
-        body.extend_from_slice(topic.as_bytes());
+        body.extend_from_slice(topic);
         if level == 5 {
             body.push(0); // no properties
         }
