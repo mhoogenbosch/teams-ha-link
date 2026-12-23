@@ -93,13 +93,22 @@ pausing music during meetings, or knowing whether someone is at their desk.
   in the built-in pin list (one per `docs/codesign/*.pem`), the signature has an RFC 3161
   timestamp from Certum, the PE Machine equals the running architecture and
   `DependentLoadFlags` is `0x800`; (4) the version resource equals the release version, which
-  is newer than the running one. A refused version is not retried automatically until the
-  app restarts.
+  is newer than the running one, and the ProductName is `Teams HA Link`. The release must be
+  published, not a prerelease and `immutable: true`. A version that fails verification is
+  not retried automatically until the app restarts; a failed download or install is retried
+  with the check's back-off, at most 3 attempts per version, then likewise refused. A manual
+  check ignores the refusal; while an update waits for a quiet moment it reports "waiting"
+  again.
 - Install: the same path as "Install for this user" (temp file, read back and compare,
   rename). The running exe is renamed to `teams-ha-link.previous.exe` first (kept until the
   next update replaces it, for a manual rollback), then the new exe takes its place; on a
-  failure the old name is restored. The new exe starts with `--handover <pid> --updated`,
-  the old one quits after flushing its state.
+  failure the old name is restored. The new exe starts with `--handover <pid> --updated`;
+  the old one quits after flushing its state, but only once the new process is still running
+  after 3 seconds. If it exits sooner (or does not start), the new exe is deleted, the
+  previous one renamed back, the version refused for the session, and the old one keeps
+  running. At start, a missing installed exe next to a plain-file
+  `teams-ha-link.previous.exe` (an interrupted update) is recovered by renaming it back;
+  "Remove app data" deletes the previous exe as well.
 - Certificate renewal: the release before the first one signed with a new certificate,
   still signed with the old one, adds the new pin (`docs/CODESIGNING.md`).
 

@@ -165,8 +165,10 @@ Bij elke keuze kijkt **Zoeken naar updates** op het tabblad Over meteen. Bij **A
 installeren** wacht een gevonden update dan nog steeds op een rustig moment; bij de andere
 twee keuzes krijg je de vraag. Home Assistant kan deze instelling niet wijzigen.
 
-**Alleen ondertekende releases.** Voordat er iets geïnstalleerd wordt, controleert de app
-de download in deze volgorde, en stopt bij de eerste controle die faalt:
+**Alleen ondertekende releases.** Alleen een release die GitHub als onveranderlijk (immutable)
+markeert, komt in aanmerking: de bestanden ervan kunnen na publicatie niet meer worden
+gewijzigd. Voordat er iets geïnstalleerd wordt, controleert de app de download in deze
+volgorde, en stopt bij de eerste controle die faalt:
 
 1. de SHA-256-controlesom uit het `.sha256`-bestand van de release;
 2. de handtekeningcontrole van Windows (dezelfde controle die Windows zelf gebruikt);
@@ -175,7 +177,8 @@ de download in deze volgorde, en stopt bij de eerste controle die faalt:
    geldig certificaat is niet genoeg;
 4. de tijdstempel van de handtekening;
 5. de architectuur (x64 of ARM64, dezelfde als de draaiende app) en de build-instellingen;
-6. de versie in de exe, die moet kloppen met de release.
+6. de versie in de exe, die moet kloppen met de release, en de productnaam, die Teams HA
+   Link moet zijn.
 
 De download is hoogstens 64 MB, staat onder een willekeurige naam in
 `%LOCALAPPDATA%\TeamsHaLink\update\`, en zit op slot zolang hij gecontroleerd en
@@ -184,9 +187,21 @@ geïnstalleerd wordt.
 **Een geweigerde update.** Faalt een controle, of gaat de download of de installatie mis,
 dan verwijdert de app de download, blijft de versie draaien die je hebt, en schrijft de
 reden in het logboek (Over → **Logmap openen**). Op het tabblad Over staat dan "De update is
-niet gelukt". De app probeert die versie uit zichzelf pas opnieuw na een herstart; **Zoeken
-naar updates** probeert het meteen opnieuw. Er wordt nooit half geïnstalleerd: de oude exe
-wordt pas vervangen als de nieuwe helemaal is weggeschreven en teruggelezen.
+niet gelukt". Een download of installatie die misging (een weggevallen verbinding, een
+virusscanner die het bestand vasthoudt) probeert de app later opnieuw, hoogstens drie keer
+per versie; een download die een controle niet doorstaat, probeert hij niet opnieuw. Daarna
+probeert de app die versie uit zichzelf pas opnieuw na een herstart; **Zoeken naar updates**
+probeert het meteen opnieuw. Er wordt nooit half geïnstalleerd: de oude exe wordt pas
+vervangen als de nieuwe helemaal is weggeschreven en teruggelezen.
+
+**Als de nieuwe versie niet start.** Na het installeren wacht de oude versie een paar
+seconden, en stopt pas als de nieuwe draait. Start de nieuwe niet, of stopt hij meteen, dan
+zet de app de oude exe terug, blijft hij draaien, en probeert hij die versie pas na een
+herstart opnieuw. Ging de pc midden in een update uit, dan zet de volgende start de vorige
+versie terug als de geïnstalleerde exe ontbreekt.
+
+**Zoeken terwijl een update wacht.** Met **Automatisch installeren** laat **Zoeken naar
+updates** zien dat een gedownloade update nog op een rustig moment wacht.
 
 **Terug naar de vorige versie.** Bij elke update bewaart de app de versie die hij vervangt
 als `teams-ha-link.previous.exe` in de installatiemap (tot de volgende update hem

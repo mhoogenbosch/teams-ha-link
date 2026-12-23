@@ -33,7 +33,9 @@ transport between the app and the broker.
   leaves the PC, and only to your own MQTT broker.
 - **Automatic updates, only signed releases.** The installed app updates itself, never
   during a meeting or call, and only installs an exe signed with the project's own
-  certificate (checksum, Windows signature check, pinned signer, architecture, version).
+  certificate (checksum, Windows signature check, pinned signer, architecture, version,
+  product name) from an immutable release, and puts the previous version back if the new
+  one does not start.
   You can choose to be asked first, or to turn it off. The update check is one anonymous
   request a day to the GitHub API; its User-Agent holds only the app name and version, no
   user or PC data, and there is no telemetry.

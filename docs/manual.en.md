@@ -160,8 +160,9 @@ With every choice, **Check for updates** on the About tab looks right away. With
 automatically** a found update then still waits for a quiet moment; with the other two
 choices you get the question. Home Assistant cannot change this setting.
 
-**Only signed releases.** Before anything is installed, the app checks the download in this
-order, and stops at the first check that fails:
+**Only signed releases.** Only a release that GitHub marks as immutable (its files can no
+longer be changed after publishing) is considered. Before anything is installed, the app
+checks the download in this order, and stops at the first check that fails:
 
 1. the SHA-256 checksum from the release's `.sha256` file;
 2. the Windows signature check (the same check Windows itself uses);
@@ -170,17 +171,29 @@ order, and stops at the first check that fails:
    not enough;
 4. the timestamp of the signature;
 5. the architecture (x64 or ARM64, the same as the running app) and the build settings;
-6. the version inside the exe, which must match the release.
+6. the version inside the exe, which must match the release, and the product name, which
+   must be Teams HA Link.
 
 The download is at most 64 MB, is kept in `%LOCALAPPDATA%\TeamsHaLink\update\` under a
 random name, and is locked while it is checked and installed.
 
 **A refused update.** If a check fails, or the download or the install goes wrong, the app
 deletes the download, keeps running the version you have, and writes the reason in the log
-(About → **Open log folder**). The About tab shows "The update did not work out". It does not
-try that version again by itself until the app restarts; **Check for updates** tries again
-right away. Nothing is ever installed half-way: the old exe is only replaced once the new
-one has been written and read back completely.
+(About → **Open log folder**). The About tab shows "The update did not work out". A download
+or install that went wrong (a dropped connection, a virus scanner holding the file) is tried
+again later, at most three times per version; a download that fails a check is not tried
+again. Either way the app does not try that version again by itself until it restarts;
+**Check for updates** tries again right away. Nothing is ever installed half-way: the old
+exe is only replaced once the new one has been written and read back completely.
+
+**When the new version does not start.** After installing, the old version waits a few
+seconds and only quits once the new one is running. If the new one does not start or stops
+at once, the app puts the old exe back, keeps running, and does not try that version again
+until it restarts. If the PC was switched off in the middle of an update, the next start
+puts the previous version back in place when the installed exe is missing.
+
+**Checking while an update waits.** With **Install automatically**, **Check for updates**
+while a downloaded update waits for a quiet moment shows that it is still waiting.
 
 **Going back to the previous version.** At every update the app keeps the version it
 replaces as `teams-ha-link.previous.exe` in the install folder (until the next update

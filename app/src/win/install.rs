@@ -218,6 +218,11 @@ pub fn exe_version(path: &Path) -> Option<Version> {
     fixed_version(&version_block(path)?)
 }
 
+/// The product name from an exe's version resource (#93 review L1).
+pub fn exe_product_name(path: &Path) -> Option<String> {
+    version_string(&version_block(path)?, "ProductName")
+}
+
 /// Older copies of the app in the install folder that may be offered for removal (#44).
 /// Only `teams-ha-link*.exe` files whose version resource says Teams HA Link, that are not
 /// the running exe and not running; see `core::install::select_leftovers` for `newest`.
@@ -395,16 +400,87 @@ fn move_to_previous(target: &Path, previous: &Path) -> Result<(), String> {
 }
 
 /// Starts the updated installed copy (#2); it waits for this process to exit and then
-/// shows one toast that it was updated.
-pub fn relaunch_update(installed: &Path) -> Result<(), String> {
+/// shows one toast that it was updated. The caller watches the returned process for a
+/// moment and rolls back when it exits (#93 review M2).
+pub fn relaunch_update(installed: &Path) -> Result<std::process::Child, String> {
     std::process::Command::new(installed)
         .arg(HANDOVER_FLAG)
         .arg(std::process::id().to_string())
         .arg(UPDATED_FLAG)
         .current_dir(installed.parent().unwrap_or(installed))
         .spawn()
-        .map(|_| ())
         .map_err(|e| format!("start the updated copy: {e}"))
+}
+
+/// Puts the previous exe back after the updated copy did not start (#93 review M2): the
+/// new installed exe is deleted and [`PREVIOUS_EXE`] (normally this running process) is
+/// renamed back to the installed name.
+pub fn roll_back_update() -> Result<(), String> {
+    let dir = target()
+        .and_then(|t| t.parent().map(Path::to_path_buf))
+        .ok_or("install folder not found")?;
+    roll_back_in(&dir)
+}
+
+fn roll_back_in(dir: &Path) -> Result<(), String> {
+    if is_reparse_point(dir) {
+        return Err("the install folder is a link; not rolling back".into());
+    }
+    let target = dir.join(INSTALLED_EXE);
+    let previous = dir.join(PREVIOUS_EXE);
+    if !is_plain_file(&previous) {
+        return Err("there is no previous exe to go back to".into());
+    }
+    // The new copy has just exited; Windows may hold the file for a moment longer.
+    let mut tries = 0;
+    loop {
+        match fs::remove_file(&target) {
+            Ok(()) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+            Err(e) if tries >= 20 => return Err(format!("remove the new exe: {e}")),
+            Err(_) => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    fs::rename(&previous, &target).map_err(|e| format!("put the previous exe back: {e}"))
+}
+
+/// At startup: when an update was interrupted between moving the installed exe aside and
+/// putting the new one in place, the installed exe is missing while [`PREVIOUS_EXE`]
+/// exists. Renames it back so the shortcut and Autostart work again (#93 review L2).
+/// Returns true when it did.
+pub fn recover_interrupted_update() -> bool {
+    let Some(dir) = target().and_then(|t| t.parent().map(Path::to_path_buf)) else {
+        return false;
+    };
+    match recover_in(&dir) {
+        Ok(done) => done,
+        Err(e) => {
+            tracing::warn!(error = %e, "could not put the previous exe back after an interrupted update");
+            false
+        }
+    }
+}
+
+fn recover_in(dir: &Path) -> Result<bool, String> {
+    let target = dir.join(INSTALLED_EXE);
+    let previous = dir.join(PREVIOUS_EXE);
+    if !dir.is_dir() || is_reparse_point(dir) || fs::symlink_metadata(&target).is_ok() {
+        return Ok(false);
+    }
+    if !is_plain_file(&previous) {
+        return Ok(false);
+    }
+    fs::rename(&previous, &target).map_err(|e| e.to_string())?;
+    Ok(true)
+}
+
+/// A regular file, not a link or folder; the link itself is checked, not its target.
+fn is_plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
 }
 
 /// Removes temporary copies an interrupted install left in the install folder (review L2):
@@ -738,6 +814,15 @@ pub fn remove_installed_copy(current_exe: &Path) -> Removal {
     {
         result = Removal::Failed(target.clone(), e.to_string());
     }
+    // The rollback copy of an update (#2) goes too; otherwise the next start would put it
+    // back as the installed copy (#93 review L2).
+    let previous = dir.join(PREVIOUS_EXE);
+    if is_plain_file(&previous)
+        && !same_file(&previous, current_exe)
+        && let Err(e) = fs::remove_file(&previous)
+    {
+        tracing::warn!(error = %e, "could not remove the previous exe of an update");
+    }
     // Leftover temporary copies from an interrupted install, then the folder if empty.
     remove_stale_tmps(&dir);
     let _ = fs::remove_dir(&dir);
@@ -772,6 +857,53 @@ mod tests {
         let missing = dir.join("missing.exe");
         assert!(same_file(&missing, &dir.join("MISSING.exe")));
         assert!(!same_file(&missing, &a));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("thl-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn an_interrupted_update_is_recovered_at_startup() {
+        let dir = scratch("recover");
+        let target = dir.join(INSTALLED_EXE);
+        let previous = dir.join(PREVIOUS_EXE);
+        // Nothing to do: no previous copy, or the installed copy is there.
+        assert_eq!(recover_in(&dir), Ok(false));
+        fs::write(&previous, b"old").unwrap();
+        fs::write(&target, b"new").unwrap();
+        assert_eq!(recover_in(&dir), Ok(false));
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        // The installed copy is missing: the previous one comes back.
+        fs::remove_file(&target).unwrap();
+        assert_eq!(recover_in(&dir), Ok(true));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!previous.exists());
+        // A folder under the previous name is not moved.
+        fs::remove_file(&target).unwrap();
+        fs::create_dir(&previous).unwrap();
+        assert_eq!(recover_in(&dir), Ok(false));
+        assert!(!target.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_failed_handover_rolls_back_to_the_previous_exe() {
+        let dir = scratch("rollback");
+        let target = dir.join(INSTALLED_EXE);
+        let previous = dir.join(PREVIOUS_EXE);
+        assert!(roll_back_in(&dir).is_err());
+        fs::write(&target, b"new").unwrap();
+        assert!(roll_back_in(&dir).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::write(&previous, b"old").unwrap();
+        assert_eq!(roll_back_in(&dir), Ok(()));
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert!(!previous.exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

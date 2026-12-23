@@ -59,7 +59,8 @@ automatically, the default; ask first; or do not check). It talks to GitHub only
   with the User-Agent `TeamsHaLink/<version>` and nothing else that identifies the user or
   the PC. No telemetry. GitHub's rate-limit answers (`Retry-After`, `X-RateLimit-*`) are
   respected; failures back off from 15 minutes up to a day.
-- From that answer only the tag is used, parsed strictly as `vMAJOR.MINOR.PATCH`. The
+- Only a published, non-prerelease release that GitHub marks `immutable` is accepted (its
+  assets cannot be replaced after publishing). From that answer only the tag is used, parsed strictly as `vMAJOR.MINOR.PATCH`. The
   download URLs are built from the tag and the fixed asset names
   (`teams-ha-link-x64.exe` or `teams-ha-link-arm64.exe`, and its `.sha256`); no URL, path or file name is taken
   from the answer.
@@ -85,11 +86,18 @@ The download is verified in this order; the first failure deletes it and stops:
 5. the PE Machine field matches the running app (x64 or ARM64), and `DependentLoadFlags`
    is `0x800` (load DLLs from System32 only);
 6. the version resource equals the release version, which must be newer than the running
-   one.
+   one, and its ProductName is `Teams HA Link`.
 
 Only then is the file installed: through the same path as **Install for this user**
 (written to a temporary file, read back and compared, then renamed into place). The
-replaced exe is kept as `teams-ha-link.previous.exe` for a manual rollback. In the
+replaced exe is kept as `teams-ha-link.previous.exe` for a manual rollback. The old
+process quits only after the new one has kept running for 3 seconds; if it does not start
+or exits sooner, the new exe is deleted, the previous one renamed back, and that version is
+refused until the app restarts. At start, if the installed exe is missing while
+`teams-ha-link.previous.exe` exists (an update interrupted between the two renames), the
+previous exe is renamed back; **Remove app data** deletes it too. A download or install
+error is retried with the check's back-off, at most 3 times per version; a failed check is
+not retried. In the
 automatic mode the install waits until the user is known not to be in a meeting or call
 and the camera and microphone are known not to be in use (unknown counts as busy); only when
 there was no such moment for 24 hours does it install at the first moment without a known
