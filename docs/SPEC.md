@@ -29,6 +29,16 @@ pausing music during meetings, or knowing whether someone is at their desk.
   manual explains this, and Settings has a "Remove app data" button that does all but
   deleting the exe).
 - Single instance: a second launch brings the existing window to the front and exits.
+  The mutex and the Show/ShowAck events live in a private namespace (alias `TeamsHaLink`,
+  boundary: the user's SID, the medium integrity label and the session id in its name;
+  security descriptor: only that user, medium no-write-up label). If the namespace exists it
+  is opened; if it cannot be created or opened, the session-wide names
+  `Local\TeamsHaLink.Instance/Show/ShowAck` are used instead (with a warning in the log).
+  Every instance also holds and answers the session-wide names, and a launch also asks
+  there, so versions up to v0.2.x and newer ones find each other in both directions. Only an
+  answer on `ShowAck` makes a launch give way, and only from an event at the launch's own
+  integrity level or higher (capped at medium); the first instance does not use events that
+  existed before it with a lower label.
 - No auto-updater in v0.x/v1.0 (planned later, with signed releases).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource
   (ProductName "Teams HA Link", CompanyName "Martijn Hoogenbosch", FileVersion from Cargo),

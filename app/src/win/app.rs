@@ -276,6 +276,12 @@ pub fn main() -> ExitCode {
             "the copy that installed this one took longer than usual to quit; started after waiting for it"
         );
     }
+    if let Some(reason) = instance.namespace_error() {
+        tracing::warn!(
+            reason,
+            "the private namespace for the single-instance check is not available; using the session-wide names instead"
+        );
+    }
     if instance.squatted() {
         tracing::warn!(
             "another process holds the single-instance lock but does not answer; starting anyway without the single-instance check"

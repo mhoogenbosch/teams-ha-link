@@ -1,6 +1,7 @@
 //! Single-instance helpers that do not need Windows: judging the integrity label of the
 //! running instance's answer event (#47), and of events that existed before the first
-//! instance made them (#52).
+//! instance made them (#52), and the names and security descriptor of the private
+//! namespace the objects live in.
 //!
 //! Windows gives every process and kernel object an integrity level. An object without a
 //! label counts as medium; a process below medium (for example a sandboxed one at Low)
@@ -72,6 +73,60 @@ pub fn answer_trusted(object_rid: u32, own_rid: Option<u32>) -> bool {
 /// a lower level made it and could answer or consume the signals in the app's place.
 pub fn existing_event_usable(created_new: bool, sddl: Option<&str>, own_rid: Option<u32>) -> bool {
     created_new || sddl.is_some_and(|s| answer_trusted(object_integrity_rid(s), own_rid))
+}
+
+/// The alias of the private namespace. Objects in it are named `TeamsHaLink\<name>`.
+pub const NAMESPACE_ALIAS: &str = "TeamsHaLink";
+
+/// The names of the single-instance objects: the mutex, the `Show` event a second launch
+/// signals, and the `ShowAck` event the running instance answers on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Names {
+    pub mutex: &'static str,
+    pub show: &'static str,
+    pub ack: &'static str,
+}
+
+/// Inside the private namespace (since the namespace change): only processes of this user
+/// at medium integrity or higher can create the namespace, and only this user can open it.
+pub const NAMESPACED: Names = Names {
+    mutex: "TeamsHaLink\\Instance",
+    show: "TeamsHaLink\\Show",
+    ack: "TeamsHaLink\\ShowAck",
+};
+
+/// The session-wide names used up to v0.2.x, and as the fallback when the namespace is not
+/// available. Every instance also holds and answers these, so an older version still finds
+/// a newer one, and a newer one finds an older one.
+pub const SESSION_WIDE: Names = Names {
+    mutex: "Local\\TeamsHaLink.Instance",
+    show: "Local\\TeamsHaLink.Show",
+    ack: "Local\\TeamsHaLink.ShowAck",
+};
+
+/// The boundary descriptor's name. It carries the session id: private namespaces are not
+/// tied to a session, and the single-instance check stays per session as with `Local\`.
+pub fn boundary_name(session: u32) -> String {
+    format!("TeamsHaLink.Boundary.{session}")
+}
+
+/// Whether `sid` looks like a user account SID in string form (`S-1-5-…`, digits and dashes
+/// only). Anything else is refused before it goes into an SDDL string.
+pub fn is_user_sid(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-5-") else {
+        return false;
+    };
+    sid.len() <= 184
+        && rest.split('-').all(|part| {
+            !part.is_empty() && part.len() <= 10 && part.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// The security descriptor of the private namespace, as SDDL: only this user may open it
+/// (protected DACL, no inherited entries), and its label is medium with no-write-up, so a
+/// process below medium cannot create objects in it.
+pub fn namespace_sddl(user_sid: &str) -> Option<String> {
+    is_user_sid(user_sid).then(|| format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"))
 }
 
 #[cfg(test)]
@@ -154,5 +209,39 @@ mod tests {
         // Own level unknown: medium is assumed.
         assert!(answer_trusted(MEDIUM_RID, None));
         assert!(!answer_trusted(LOW_RID, None));
+    }
+
+    #[test]
+    fn namespace_names_and_descriptor() {
+        assert_eq!(boundary_name(1), "TeamsHaLink.Boundary.1");
+        assert_ne!(boundary_name(1), boundary_name(2));
+        for n in [NAMESPACED.mutex, NAMESPACED.show, NAMESPACED.ack] {
+            assert!(n.starts_with(&format!("{NAMESPACE_ALIAS}\\")), "{n}");
+        }
+        // The names up to v0.2.x must not change: older versions look for exactly these.
+        assert_eq!(SESSION_WIDE.mutex, "Local\\TeamsHaLink.Instance");
+        assert_eq!(SESSION_WIDE.show, "Local\\TeamsHaLink.Show");
+        assert_eq!(SESSION_WIDE.ack, "Local\\TeamsHaLink.ShowAck");
+
+        let sid = "S-1-5-21-1004336348-1177238915-682003330-512";
+        assert_eq!(
+            namespace_sddl(sid).as_deref(),
+            Some("D:P(A;;GA;;;S-1-5-21-1004336348-1177238915-682003330-512)S:(ML;;NW;;;ME)")
+        );
+        // Nothing but a plain user SID gets into the descriptor.
+        for bad in [
+            "",
+            "S-1-5-",
+            "S-1-5-21-",
+            "S-1-5-21--1",
+            "S-1-16-8192",
+            "WD",
+            "S-1-5-21)(A;;GA;;;WD",
+            "S-1-5-21-1 ",
+            "S-1-5-21-12345678901",
+        ] {
+            assert_eq!(namespace_sddl(bad), None, "{bad:?}");
+        }
+        assert!(!is_user_sid(&format!("S-1-5{}", "-1".repeat(100))));
     }
 }
