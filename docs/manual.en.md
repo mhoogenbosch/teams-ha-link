@@ -147,7 +147,7 @@ has three choices:
 | Choice | What happens |
 |---|---|
 | **Install automatically** (default) | Checks once a day and installs at a quiet moment, as described above |
-| **Ask before installing** | Checks once a day. When a checked update is ready, a notification asks **Install** or **Later**. Nothing happens until you click **Install**; **Later** (or closing the notification) skips this version until the app restarts |
+| **Ask before installing** | Checks once a day. When a checked update is ready, a notification asks **Install** or **Later**. Nothing happens until you click **Install**. **Later** skips this version until the app restarts; after closing the notification, **Check for updates** shows the question again |
 | **Do not check** | The app never contacts GitHub by itself |
 
 With every choice, **Check for updates** on the About tab looks right away. With **Install
