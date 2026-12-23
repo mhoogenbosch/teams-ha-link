@@ -81,6 +81,20 @@ pub enum LanguagePref {
     Dutch,
 }
 
+/// What the auto-updater does (#2, decision 2026-12-23).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateMode {
+    /// Check, download, verify and install by itself at a quiet moment (no meeting or call,
+    /// camera and microphone free), then say so in one toast.
+    #[default]
+    Auto,
+    /// Check, download and verify, then ask with a toast (Install / Later).
+    Ask,
+    /// No automatic check; "Check for updates" still works and then asks.
+    Off,
+}
+
 /// Persistent settings (`settings.toml`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -124,9 +138,9 @@ pub struct Settings {
     pub remote_settings: bool,
     /// Revision of the managed settings, raised on every change from either side (#59).
     pub settings_revision: u64,
-    /// Look for a new release on GitHub at start and once a day (#2). Sends nothing about
-    /// the user or the PC; installing always needs the user's OK.
-    pub update_check: bool,
+    /// The auto-updater (#2): looks for a new release on GitHub at start and once a day.
+    /// Sends nothing about the user or the PC.
+    pub update_mode: UpdateMode,
 }
 
 impl Default for Settings {
@@ -154,7 +168,7 @@ impl Default for Settings {
             ha_discovery: true,
             remote_settings: true,
             settings_revision: 0,
-            update_check: true,
+            update_mode: UpdateMode::Auto,
         }
     }
 }
@@ -571,10 +585,16 @@ mod tests {
         assert_eq!(s.broker_host, "ha.local");
         assert_eq!(s.transport, Transport::Wss);
         assert_eq!(s.discovery_prefix, "homeassistant");
-        // A settings file from before the updater (#2) checks for updates.
-        assert!(s.update_check);
-        let off = Settings::from_toml("update_check = false\n").unwrap();
-        assert!(!off.update_check);
+        // A settings file from before the updater (#2) updates automatically.
+        assert_eq!(s.update_mode, UpdateMode::Auto);
+        for (text, mode) in [
+            ("auto", UpdateMode::Auto),
+            ("ask", UpdateMode::Ask),
+            ("off", UpdateMode::Off),
+        ] {
+            let s = Settings::from_toml(&format!("update_mode = \"{text}\"\n")).unwrap();
+            assert_eq!(s.update_mode, mode);
+        }
     }
 
     #[test]

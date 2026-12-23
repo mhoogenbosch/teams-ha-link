@@ -18,7 +18,8 @@ use std::path::{Path, PathBuf};
 
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
-    DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, Version,
+    DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, PREVIOUS_EXE,
+    UPDATED_FLAG, Version,
     download_retry_outcome, file_id_known, file_index_id, handover_image_plausible,
     handover_process_plausible, install_dir, installed_exe, is_install_tmp_name, is_leftover_name,
     is_running, posix_delete_unsupported, removed_name, same_path, select_leftovers,
@@ -295,6 +296,21 @@ pub fn remove_leftovers(
 
 /// Copies our own running image to the install folder and returns the installed path.
 pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
+    let t = std::time::Instant::now();
+    let image = read_exe(current_exe).map_err(|e| format!("read own exe: {e}"))?;
+    let read_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
+    install_image(&image, read_ms, false)
+}
+
+/// Installs a verified update (#2): the same copy, read-back and rename as [`install`],
+/// but the running installed exe is first renamed to [`PREVIOUS_EXE`] (Windows lets a
+/// running exe be renamed, not replaced), which stays for a manual rollback. Returns the
+/// installed path.
+pub fn install_update(image: &[u8]) -> Result<PathBuf, String> {
+    install_image(image, 0, true)
+}
+
+fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<PathBuf, String> {
     let lad = paths::local_app_data().ok_or("local app data folder not found")?;
     let dir = install_dir(&lad);
     let programs = lad.join("Programs");
@@ -309,10 +325,7 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
     // Each part is timed: a slow one shows in the log (#54). Writing a new exe and reading
     // it back are where a virus scanner usually scans it.
     let ms = |t: std::time::Instant| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let t = std::time::Instant::now();
-    let image = read_exe(current_exe).map_err(|e| format!("read own exe: {e}"))?;
-    let hash = sha256(&image);
-    let read_ms = ms(t);
+    let hash = sha256(image);
     let target = dir.join(INSTALLED_EXE);
     let tmp = dir.join(format!(
         "{INSTALLED_EXE}.{:08x}.tmp",
@@ -324,7 +337,7 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
-        f.write_all(&image)?;
+        f.write_all(image)?;
         f.sync_all()
     })();
     let write_ms = ms(t);
@@ -345,10 +358,22 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
         return Err(e);
     }
     let t = std::time::Instant::now();
-    fs::rename(&tmp, &target).map_err(|e| {
+    let previous = dir.join(PREVIOUS_EXE);
+    let moved = keep_previous && target.exists();
+    if moved {
+        if let Err(e) = move_to_previous(&target, &previous) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);
-        format!("replace installed exe: {e}")
-    })?;
+        // Put the running exe back under its own name, so nothing changed.
+        if moved && let Err(back) = fs::rename(&previous, &target) {
+            tracing::warn!(error = %back, "could not move the previous exe back");
+        }
+        return Err(format!("replace installed exe: {e}"));
+    }
     tracing::info!(
         bytes = image.len(),
         read_ms,
@@ -358,6 +383,31 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
         "installed for this user"
     );
     Ok(target)
+}
+
+/// Renames the installed exe (which may be running) to [`PREVIOUS_EXE`], replacing an older
+/// rollback copy. Only a plain file is replaced, never a link.
+fn move_to_previous(target: &Path, previous: &Path) -> Result<(), String> {
+    if let Ok(m) = fs::symlink_metadata(previous) {
+        if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("the rollback copy is not a plain file; not updating".into());
+        }
+        fs::remove_file(previous).map_err(|e| format!("remove the old rollback copy: {e}"))?;
+    }
+    fs::rename(target, previous).map_err(|e| format!("keep the previous exe: {e}"))
+}
+
+/// Starts the updated installed copy (#2); it waits for this process to exit and then
+/// shows one toast that it was updated.
+pub fn relaunch_update(installed: &Path) -> Result<(), String> {
+    std::process::Command::new(installed)
+        .arg(HANDOVER_FLAG)
+        .arg(std::process::id().to_string())
+        .arg(UPDATED_FLAG)
+        .current_dir(installed.parent().unwrap_or(installed))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("start the updated copy: {e}"))
 }
 
 /// Removes temporary copies an interrupted install left in the install folder (review L2):

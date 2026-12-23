@@ -13,7 +13,7 @@ use crate::core::i18n::{Lang, T, problem_text};
 use crate::core::netgate::{MAX_MAC_TEXT, normalize_mac};
 use crate::core::settings::{
     Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
-    Protocol, Settings, Theme, Transport, sanitize_device_id, valid_host,
+    Protocol, Settings, Theme, Transport, UpdateMode, sanitize_device_id, valid_host,
 };
 use crate::core::tls;
 use crate::core::{APP_VERSION, arch_name};
@@ -524,6 +524,26 @@ pub fn settings_form(
                 .response
                 .labelled_by(label);
         });
+        let update_label = |m: UpdateMode| match m {
+            UpdateMode::Auto => T::UpdateModeAuto.get(lang),
+            UpdateMode::Ask => T::UpdateModeAsk.get(lang),
+            UpdateMode::Off => T::UpdateModeOff.get(lang),
+        };
+        form.row(ui, T::UpdateMode.get(lang), |ui, label| {
+            egui::ComboBox::from_id_salt("update_mode")
+                .width(w)
+                .selected_text(update_label(st.draft.update_mode))
+                .show_ui(ui, |ui| {
+                    for m in [UpdateMode::Auto, UpdateMode::Ask, UpdateMode::Off] {
+                        out.changed |= ui
+                            .selectable_value(&mut st.draft.update_mode, m, update_label(m))
+                            .changed();
+                    }
+                })
+                .response
+                .labelled_by(label);
+            theme::help(ui, T::UpdateModeHelp.get(lang));
+        });
     });
 
     theme::card(ui, T::DataSection.get(lang), |ui| {
@@ -586,6 +606,10 @@ pub struct AboutView<'a> {
     pub installing: Option<InstallProgressView<'a>>,
     /// "Copied" confirmation after Copy diagnostics.
     pub copied: bool,
+    /// The updater (#2): offer "Check for updates" (only on the installed copy).
+    pub can_check_updates: bool,
+    /// What the updater is doing, already in the right language.
+    pub update_status: Option<&'a str>,
 }
 
 /// A running install, as shown in the window (#54).
@@ -616,6 +640,7 @@ pub enum AboutAction {
     OpenLogFolder,
     CopyDiagnostics,
     Install,
+    CheckForUpdates,
 }
 
 /// The About tab.
@@ -667,7 +692,15 @@ pub fn about_tab(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<Abo
             {
                 action = Some(AboutAction::Install);
             }
+            if v.can_check_updates
+                && theme::secondary_button(ui, T::CheckForUpdates.get(lang)).clicked()
+            {
+                action = Some(AboutAction::CheckForUpdates);
+            }
         });
+        if let Some(text) = v.update_status {
+            ui.add(egui::Label::new(RichText::new(text).color(p.weak)).wrap());
+        }
         if let Some(progress) = &v.installing {
             ui.add_space(UNIT / 2.0);
             install_progress(ui, progress);
