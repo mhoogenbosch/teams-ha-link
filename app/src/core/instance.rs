@@ -1,5 +1,6 @@
 //! Single-instance helpers that do not need Windows: judging the integrity label of the
-//! running instance's answer event (#47).
+//! running instance's answer event (#47), and of events that existed before the first
+//! instance made them (#52).
 //!
 //! Windows gives every process and kernel object an integrity level. An object without a
 //! label counts as medium; a process below medium (for example a sandboxed one at Low)
@@ -64,9 +65,52 @@ pub fn answer_trusted(object_rid: u32, own_rid: Option<u32>) -> bool {
     object_rid >= own_rid.unwrap_or(MEDIUM_RID).min(MEDIUM_RID)
 }
 
+/// Whether the first instance may use one of its named events (#52). A new event is its
+/// own. An event that already existed was made by someone else first: it is only used when
+/// its label (`sddl`, `None` when unreadable) is at least the instance's own level, capped
+/// at medium, the same rule a second launch applies to the answer. Otherwise a process at
+/// a lower level made it and could answer or consume the signals in the app's place.
+pub fn existing_event_usable(created_new: bool, sddl: Option<&str>, own_rid: Option<u32>) -> bool {
+    created_new || sddl.is_some_and(|s| answer_trusted(object_integrity_rid(s), own_rid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pre_created_events_need_a_trusted_label() {
+        // Our own new event: always.
+        assert!(existing_event_usable(true, None, Some(MEDIUM_RID)));
+        // Made first by a normal process of the same user (no label): inside the trust
+        // boundary, used.
+        assert!(existing_event_usable(false, Some(""), Some(MEDIUM_RID)));
+        assert!(existing_event_usable(false, Some("S:"), Some(HIGH_RID)));
+        // Made first by a sandboxed process (#52): not used.
+        assert!(!existing_event_usable(
+            false,
+            Some("S:(ML;;NW;;;LW)"),
+            Some(MEDIUM_RID)
+        ));
+        assert!(!existing_event_usable(
+            false,
+            Some("S:(ML;;NW;;;S-1-16-4096)"),
+            None
+        ));
+        // A label that cannot be read is not trusted.
+        assert!(!existing_event_usable(false, None, Some(MEDIUM_RID)));
+        assert!(!existing_event_usable(
+            false,
+            Some("S:(ML;;NW;;;XX)"),
+            Some(MEDIUM_RID)
+        ));
+        // A low instance may use a low event.
+        assert!(existing_event_usable(
+            false,
+            Some("S:(ML;;NW;;;LW)"),
+            Some(LOW_RID)
+        ));
+    }
 
     #[test]
     fn sid_strings() {

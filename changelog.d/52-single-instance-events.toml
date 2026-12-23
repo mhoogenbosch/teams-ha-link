@@ -1,0 +1,9 @@
+type = "security"
+
+[en]
+summary = "A sandboxed program can no longer take over the signals the app uses to bring its running window to the front by creating them before the app starts."
+detail = "The app then ignores those signals and notes this in the log; a second launch starts a second copy instead of being answered by that program."
+
+[nl]
+summary = "Een programma in een sandbox kan de signalen waarmee de app zijn open venster naar voren haalt niet meer overnemen door ze vóór de start van de app aan te maken."
+detail = "De app negeert die signalen dan en noteert dat in het logboek; een tweede start opent dan een tweede exemplaar in plaats van door dat programma beantwoord te worden."

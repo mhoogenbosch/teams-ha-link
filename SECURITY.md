@@ -56,7 +56,10 @@ files. For example, such a program can answer the single-instance check in the a
 The app does check that something really answers, and only believes an answer at its own
 integrity level (capped at medium). So merely holding the instance lock does not stop it
 from starting, and neither does a program at a lower integrity level, such as a sandboxed
-process at Low.
+process at Low. The running app applies the same rule to its own single-instance events:
+when such a program created them first, the app does not use them and logs a warning. It
+then runs without the single-instance guarantee for that session, but the program cannot
+answer or intercept the app's signals.
 
 ## Beveiligingsproblemen melden (NL)
 
