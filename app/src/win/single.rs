@@ -817,7 +817,9 @@ mod tests {
             )
         };
         // SAFETY: `out`, when set, is a NUL-terminated string from the call above.
-        let label = converted.ok().and_then(|()| unsafe { out.to_string().ok() });
+        let label = converted
+            .ok()
+            .and_then(|()| unsafe { out.to_string().ok() });
         // SAFETY: both were allocated by the system with LocalAlloc; null is accepted.
         unsafe {
             let _ = LocalFree(Some(HLOCAL(out.0.cast())));
