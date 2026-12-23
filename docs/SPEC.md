@@ -126,16 +126,21 @@ pausing music during meetings, or knowing whether someone is at their desk.
   (`EXIT_ALREADY_RUNNING`). The watch holds a handle to the old copy: when the new exe
   exits with code 3, it waits for the old copy to quit (within the same 120 s) and starts
   the new exe once more, because the copy it found may have been the old one quitting
-  slowly; if the old copy does not quit in time, that is a rollback (the old copy keeps
-  running); if the second start finds another copy again, the watch records
+  slowly (one wait decides: gone → start again, not gone → `old-stayed` below); if the
+  second start finds another copy again, the watch records
   `already-running` and leaves it alone. The watch waits for the old
   copy to quit (at most 120 s), then 30 s for the event; the new process exiting, a timeout
   or the old copy not quitting ends in a rollback: stop the new process, delete the new exe
   (or rename it to `teams-ha-link.failed.exe`, deleted at the next start), rename the
   previous exe back, start the installed exe (or, if missing, the previous exe) with
   `--autostart --handover <old pid>` in every case, write `update\rolled-back.txt`
-  (`vX.Y.Z <seconds>`) after a successful rollback, and write `update\watch-result.txt`
-  (`vX.Y.Z <seconds>` + `rolled-back|rollback-failed|already-running|unwatched <reason>`).
+  (`vX.Y.Z <seconds>`) after a successful rollback of a version that ran (not when only
+  the old copy did not quit: that is `old-stayed`, logged without a toast, and the version
+  is tried again at a later check; the watch then waits up to 30 minutes more for the old
+  copy, which quits once its menu or dialog is closed, before it starts the previous exe), and write `update\watch-result.txt` (`vX.Y.Z <seconds>`
+  + `rolled-back|rollback-failed|already-running|unwatched|old-stayed <reason>`). The old
+  process is opened once (SYNCHRONIZE + limited query): the handle whose image folder is
+  checked is the one the watch waits on.
   Every later start refuses the rolled-back version for its session (until a newer
   release); the next start logs the watch result once, deletes it, and after a rollback
   shows a toast and status that the update did not start. If the watch is killed (sign-out,

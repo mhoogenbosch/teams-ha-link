@@ -954,6 +954,7 @@ impl GuiApp {
         if !text.is_empty() {
             super::shell::message_box("Teams HA Link", &text.join("\n\n"));
         }
+        super::single::stop_showing();
         std::process::exit(0);
     }
 }

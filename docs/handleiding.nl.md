@@ -209,7 +209,9 @@ Assistant praat) loopt; hij hoeft daarvoor niets te tekenen, dus dit werkt ook a
 vergrendeld is. Meldt hij zich niet binnen 30 seconden, of stopt hij eerder, dan stopt de
 bewaker hem, zet de vorige exe terug en start die in het systeemvak. Een melding zegt dan dat
 de update niet startte; de app installeert die versie niet vanzelf opnieuw (**Zoeken naar
-updates** probeert het nog wel). Versies tot en met 0.2.1 kunnen zich niet melden: bij een
+updates** probeert het nog wel). Stopt in plaats daarvan de oude versie niet binnen 2 minuten
+(bijvoorbeeld omdat er een menu of venster van open staat), dan wordt de update op dezelfde
+manier teruggedraaid, zonder melding, en later opnieuw geprobeerd. Versies tot en met 0.2.1 kunnen zich niet melden: bij een
 update naar zo'n versie kijkt de app alleen of hij 3 seconden blijft draaien. Wordt de
 bewaker zelf in die eerste minuten gestopt (afmelden, afsluiten, of beëindigen in
 Taakbeheer), dan wordt er niets vanzelf teruggezet: werkt de nieuwe versie niet, start dan
