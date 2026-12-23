@@ -92,13 +92,23 @@ Only then is the file installed: through the same path as **Install for this use
 (written to a temporary file, read back and compared, then renamed into place). The
 replaced exe is kept as `teams-ha-link.previous.exe` for a manual rollback. The old
 process then starts a watch from the previous exe (`--watch-update`, no window or lock)
-and quits. The watch starts the new version with a random token; the new version sets the
-event `Local\TeamsHaLink-start-<token>` once its window loop runs and it has run for 5
-seconds. If that does not happen within 30 seconds after the old process quit, or the new
-process exits first, the watch stops it, deletes the new exe (or, if Windows still holds
+and quits. The watch only acts when it is itself the previous exe of the install folder
+(by file identity) and the old process, if still running, runs from that folder; the old
+process only starts a watch from a previous exe that is its own file. The watch creates
+the event `Local\TeamsHaLink-start-<token>` (64-bit token from the system's secure random
+source; if the event already exists or cannot be made, the new version is started without
+a watch) and only then starts the new version, in the tray. The new version sets the event
+once it has run for 5 seconds, its event loop has started and its engine thread runs; it
+does not wait for a painted frame. If that does not happen within 30 seconds after the old
+process quit, or the new process exits first, the watch stops it, deletes the new exe (or, if Windows still holds
 it, renames it to `teams-ha-link.failed.exe`, deleted at the next start), renames the
-previous exe back, starts it, and records the version in `update\rolled-back.txt` so it is
-not installed again by itself. An update to a version up to 0.2.1 (which cannot report) is
+previous exe back, starts it (or, if that fails, whichever exe is left), and records the
+version in `update\rolled-back.txt` so it is not installed again by itself; the reason goes
+to `update\watch-result.txt`, which the next run logs once and deletes. A new process that
+finds another copy running exits with code 3, which the watch does not treat as a failed
+start. If the watch itself is killed (sign-out, shutdown, Task Manager) within about 150
+seconds, there is no automatic rollback; recovery is manual via
+`teams-ha-link.previous.exe`. An update to a version up to 0.2.1 (which cannot report) is
 watched for 3 seconds by the old process instead. While the installed exe is renamed aside,
 a marker `teams-ha-link.updating` exists; a start that finds the marker and no installed
 exe renames the previous exe back (only a start of some copy does this; the shortcut and

@@ -53,6 +53,24 @@ pub fn is_installed(exe: &Path) -> bool {
     target().is_some_and(|t| same_file(&t, exe))
 }
 
+/// The identity of this process's exe, taken at the very start, before an update renames
+/// it (#93 review L-A).
+static OWN_EXE: std::sync::OnceLock<Option<(u64, [u8; 16])>> = std::sync::OnceLock::new();
+
+/// Remembers which file this process runs from. Call first thing in `main`.
+pub fn remember_own_exe() {
+    let _ = OWN_EXE.get_or_init(|| std::env::current_exe().ok().and_then(|p| file_id(&p)));
+}
+
+/// Whether `path` is the file this process runs from (by file identity; false when
+/// either is unknown).
+fn is_own_exe(path: &Path) -> bool {
+    match (OWN_EXE.get().copied().flatten(), file_id(path)) {
+        (Some(own), Some(id)) => own == id,
+        _ => false,
+    }
+}
+
 /// Whether two paths name the same file. By file identity (volume serial number and file
 /// id) when both can be opened and report a usable id, so a short 8.3 name, a `\\?\`
 /// prefix or a hard link is recognised; otherwise by text (review, #49).
@@ -422,7 +440,9 @@ pub fn relaunch_update(
     token: Option<&str>,
 ) -> Result<std::process::Child, String> {
     let mut cmd = std::process::Command::new(installed);
-    cmd.arg(HANDOVER_FLAG)
+    // In the tray, like a start with Windows: an update never opens the window.
+    cmd.arg(super::autostart::AUTOSTART_FLAG)
+        .arg(HANDOVER_FLAG)
         .arg(old_pid.to_string())
         .arg(UPDATED_FLAG);
     if let Some(t) = token {
@@ -438,8 +458,10 @@ pub fn relaunch_update(
 pub fn start_update_watch(version: Version) -> Result<(), String> {
     let dir = install_folder().ok_or("install folder not found")?;
     let previous = dir.join(PREVIOUS_EXE);
-    if !is_plain_file(&previous) {
-        return Err("there is no previous exe to watch from".into());
+    // The previous exe must be this very program (renamed by the install), so a watch is
+    // never started from an older copy that does not know it (#93 review L-A).
+    if !is_plain_file(&previous) || !is_own_exe(&previous) {
+        return Err("the previous exe is not this program".into());
     }
     std::process::Command::new(&previous)
         .arg(WATCH_FLAG)
@@ -451,10 +473,38 @@ pub fn start_update_watch(version: Version) -> Result<(), String> {
         .map_err(|e| format!("start the update watch: {e}"))
 }
 
+/// The watch's own check (#93 review L-A): it runs from [`PREVIOUS_EXE`] in the install
+/// folder, and `old_pid`, if it still runs, runs from that folder too. Returns the folder.
+pub fn watch_context(old_pid: u32) -> Result<PathBuf, &'static str> {
+    let dir = install_folder().ok_or("install folder not found")?;
+    if !is_own_exe(&dir.join(PREVIOUS_EXE)) {
+        return Err("not started as the previous exe of the install folder");
+    }
+    // SAFETY: limited query rights only; the handle is closed by `Handover`'s Drop.
+    if let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, old_pid) } {
+        let process = Handover(h);
+        let image = image_name(process.0).ok_or("the old process cannot be read")?;
+        let folder = Path::new(&image)
+            .parent()
+            .ok_or("the old process has no folder")?;
+        if !same_file(folder, &dir) {
+            return Err("the old process does not run from the install folder");
+        }
+    }
+    // Not running any more: it has already quit, which is what the watch waits for.
+    Ok(dir)
+}
+
 /// After a rollback: starts the installed exe (the previous version again) in the tray,
-/// after `old_pid` (the copy that installed the update) has quit.
+/// after `old_pid` (the copy that installed the update) has quit. When there is no
+/// installed exe (the rollback failed half-way), the previous exe is started instead, so
+/// there is always a copy running (#93 review L-C).
 pub fn start_after_rollback(old_pid: u32) -> Result<(), String> {
-    let target = target().ok_or("install folder not found")?;
+    let dir = install_folder().ok_or("install folder not found")?;
+    let target = [dir.join(INSTALLED_EXE), dir.join(PREVIOUS_EXE)]
+        .into_iter()
+        .find(|p| is_plain_file(p))
+        .ok_or("no exe to start")?;
     std::process::Command::new(&target)
         .arg(super::autostart::AUTOSTART_FLAG)
         .arg(HANDOVER_FLAG)

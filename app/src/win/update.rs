@@ -830,28 +830,14 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
         tracing::info!("automatic update check is turned off");
     }
     let mut updater = Updater::new(running, init.mode);
-    if let Some((v, since)) = read_marker(&init.data_dir, upd::ROLLED_BACK_MARKER)
+    if let Some((v, _)) = read_marker(&init.data_dir, upd::ROLLED_BACK_MARKER)
         && upd::is_upgrade(running, v)
     {
-        // The previous run installed this version and it did not start (#93 review M-1):
-        // not again by itself; a manual check still may.
+        // An earlier run installed this version and it did not start (#93 review M-1): not
+        // again by itself; a manual check still may.
         updater.refuse(v);
-        if upd::rollback_is_news(since, unix_now()) {
-            tracing::warn!(version = %v, "the update did not start completely; the previous version was put back, and this version is not installed again by itself");
-            if let Ok(mut st) = status.lock() {
-                *st = UpdateStatus::RolledBack(v);
-            }
-            let content = teams_ha_link::core::toast::ToastContent {
-                title: None,
-                message: teams_ha_link::core::i18n::T::UpdateRolledBack
-                    .get(init.lang)
-                    .replace("{}", &v.to_string()),
-            };
-            if let Err(e) = super::toast::show(&content, random_u64()) {
-                tracing::warn!(error = %e, "could not show the rollback notification");
-            }
-        }
     }
+    report_watch_result(&init, &status);
     let (tx, rx) = mpsc::channel();
     let driver = Driver {
         updater,
@@ -901,14 +887,58 @@ fn unix_now() -> u64 {
 /// The file that keeps when a version was first downloaded and verified.
 const READY_MARKER: &str = "ready-since.txt";
 
+/// Reads a small text file from the update folder: the size is checked before reading.
+fn read_small(data_dir: &Path, name: &str, max: u64) -> Option<String> {
+    let path = update_dir(data_dir).ok()?.join(name);
+    let f = fs::File::open(path).ok()?;
+    if f.metadata().ok()?.len() > max {
+        return None;
+    }
+    let mut text = String::new();
+    f.take(max).read_to_string(&mut text).ok()?;
+    Some(text)
+}
+
 /// Reads a `vX.Y.Z <seconds>` marker from the update folder.
 fn read_marker(data_dir: &Path, name: &str) -> Option<(Version, u64)> {
-    let path = update_dir(data_dir).ok()?.join(name);
-    fs::read(path)
-        .ok()
-        .filter(|b| b.len() <= 64)
-        .and_then(|b| String::from_utf8(b).ok())
-        .and_then(|t| upd::parse_ready_marker(&t))
+    upd::parse_ready_marker(&read_small(data_dir, name, 64)?)
+}
+
+/// Logs what the update watch of the previous run reported, once: the file is deleted.
+/// A rollback also shows a notification and the About status (#93 review M-1, nit).
+fn report_watch_result(init: &UpdaterInit, status: &Arc<Mutex<UpdateStatus>>) {
+    let Some(text) = read_small(&init.data_dir, upd::WATCH_RESULT, 1024) else {
+        return;
+    };
+    if let Ok(dir) = update_dir(&init.data_dir) {
+        let _ = fs::remove_file(dir.join(upd::WATCH_RESULT));
+    }
+    let Some((v, _, outcome, reason)) = upd::parse_watch_result(&text) else {
+        return;
+    };
+    match outcome {
+        upd::WatchOutcome::RolledBack | upd::WatchOutcome::RollbackFailed => {
+            tracing::warn!(version = %v, ?outcome, reason = %reason, "the update did not start completely; the previous version was put back, and this version is not installed again by itself");
+            if let Ok(mut st) = status.lock() {
+                *st = UpdateStatus::RolledBack(v);
+            }
+            let content = teams_ha_link::core::toast::ToastContent {
+                title: None,
+                message: teams_ha_link::core::i18n::T::UpdateRolledBack
+                    .get(init.lang)
+                    .replace("{}", &v.to_string()),
+            };
+            if let Err(e) = super::toast::show(&content, random_u64()) {
+                tracing::warn!(error = %e, "could not show the rollback notification");
+            }
+        }
+        upd::WatchOutcome::AlreadyRunning => {
+            tracing::info!(version = %v, reason = %reason, "the updated copy found another copy running; the update watch left it as it was");
+        }
+        upd::WatchOutcome::Unwatched => {
+            tracing::warn!(version = %v, reason = %reason, "the update was started without a start report");
+        }
+    }
 }
 
 impl Driver {
@@ -1211,139 +1241,248 @@ enum InstallError {
 /// the old copy does not quit, the new version is stopped, the previous exe put back and
 /// started in the tray, and the version written to [`upd::ROLLED_BACK_MARKER`] so it is
 /// not installed again by itself. Runs without the single-instance lock, a window or the
-/// log (the new version owns those); the restarted previous version logs the outcome.
+/// log (the new version owns those); [`upd::WATCH_RESULT`] tells the next run what
+/// happened. In every outcome some copy is left running.
 pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
     use std::os::windows::io::AsRawHandle as _;
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
-    use windows::Win32::System::Threading::{
-        CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
-    };
-    let Some(installed) = super::install::target() else {
-        return std::process::ExitCode::FAILURE;
-    };
-    let token = format!("{:016x}", random_u64());
-    let Some(name) = upd::start_event_name(&token) else {
-        return std::process::ExitCode::FAILURE;
-    };
-    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: a NUL-terminated name; manual reset, not signalled. Closed below.
-    let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) };
-    let ok = match (
-        event,
-        super::install::relaunch_update(&installed, old_pid, Some(&token)),
-    ) {
-        (Ok(event), Ok(mut child)) => {
-            let child_h = HANDLE(child.as_raw_handle());
-            let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
-            // SAFETY: SYNCHRONIZE only; closed below. None when it already quit.
-            let old = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) }.ok();
-            // First until the old copy quits (or the new one reports or exits early), then
-            // the time the new one has to start completely.
-            let mut confirmed = None;
-            if let Some(old) = old {
-                // SAFETY: valid handles that live until after the wait.
-                let r = unsafe {
-                    WaitForMultipleObjects(&[event, child_h, old], false, ms(upd::OLD_EXIT_WAIT))
-                };
-                confirmed = match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
-                    0 => Some(true),
-                    2 => None,
-                    _ => Some(false),
-                };
-                // SAFETY: opened above.
-                let _ = unsafe { CloseHandle(old) };
-            }
-            let confirmed = confirmed.unwrap_or_else(|| {
-                // SAFETY: valid handles that live until after the wait.
-                let r = unsafe {
-                    WaitForMultipleObjects(&[event, child_h], false, ms(upd::START_CONFIRM_WAIT))
-                };
-                r == WAIT_OBJECT_0
-            });
-            if !confirmed {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-            // SAFETY: created above.
-            let _ = unsafe { CloseHandle(event) };
-            confirmed
-        }
-        (event, _) => {
-            if let Ok(e) = event {
-                // SAFETY: created above.
-                let _ = unsafe { CloseHandle(e) };
-            }
-            false
-        }
-    };
-    if ok {
-        return std::process::ExitCode::SUCCESS;
-    }
-    if super::install::roll_back_update().is_ok() {
+    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError};
+    use windows::Win32::System::Threading::CreateEventW;
+    let report = |outcome: upd::WatchOutcome, reason: &str| {
         if let Some(data_dir) = super::paths::data_dir()
             && let Ok(dir) = update_dir(&data_dir)
         {
             let _ = fs::write(
-                dir.join(upd::ROLLED_BACK_MARKER),
-                upd::format_ready_marker(version, unix_now()),
+                dir.join(upd::WATCH_RESULT),
+                upd::format_watch_result(version, unix_now(), outcome, reason),
             );
         }
-        let _ = super::install::start_after_rollback(old_pid);
+    };
+    // Only as the previous exe of the install folder, for a copy from that folder (L-A).
+    let Ok(dir) = super::install::watch_context(old_pid) else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let installed = dir.join(teams_ha_link::core::install::INSTALLED_EXE);
+    // The event first, so the new copy is only started once it can report (L-C).
+    let event = upd::confirm_token().and_then(|token| {
+        let name = upd::start_event_name(&token)?;
+        let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: a NUL-terminated name; manual reset, not signalled. GetLastError is read
+        // right after the call. Closed below.
+        let (event, existed) = unsafe {
+            let e = CreateEventW(None, true, false, PCWSTR(wide.as_ptr()));
+            (e, GetLastError() == ERROR_ALREADY_EXISTS)
+        };
+        match event {
+            Ok(e) if existed => {
+                // Someone made it first: it cannot be trusted (nit).
+                // SAFETY: opened above.
+                let _ = unsafe { CloseHandle(e) };
+                None
+            }
+            Ok(e) => Some((e, token)),
+            Err(_) => None,
+        }
+    });
+    let Some((event, token)) = event else {
+        // No way to hear back: start it as before, unwatched, rather than not at all.
+        let started = super::install::relaunch_update(&installed, old_pid, None);
+        let why = match &started {
+            Ok(_) => "no start report could be set up".to_owned(),
+            Err(e) => format!("no start report could be set up; {e}"),
+        };
+        report(upd::WatchOutcome::Unwatched, &why);
+        if started.is_err() {
+            let _ = super::install::start_after_rollback(old_pid);
+        }
+        return std::process::ExitCode::FAILURE;
+    };
+    let reason = match super::install::relaunch_update(&installed, old_pid, Some(&token)) {
+        Ok(mut child) => {
+            let end = wait_for_start(event, HANDLE(child.as_raw_handle()), old_pid);
+            match end {
+                StartEnd::Confirmed => None,
+                StartEnd::Exited => match child.try_wait() {
+                    Ok(Some(st)) if st.code() == Some(i32::from(upd::EXIT_ALREADY_RUNNING)) => {
+                        // Another copy runs (L-B): not a failed start; leave it as it is.
+                        report(upd::WatchOutcome::AlreadyRunning, "");
+                        // SAFETY: created above.
+                        let _ = unsafe { CloseHandle(event) };
+                        return std::process::ExitCode::SUCCESS;
+                    }
+                    Ok(Some(st)) => Some(format!("the new version exited early ({st})")),
+                    _ => Some("the new version exited early".to_owned()),
+                },
+                StartEnd::TimedOut => Some(format!(
+                    "no start report within {} s",
+                    upd::START_CONFIRM_WAIT.as_secs()
+                )),
+                StartEnd::OldStayed => Some(format!(
+                    "the old copy did not quit within {} s",
+                    upd::OLD_EXIT_WAIT.as_secs()
+                )),
+            }
+            .inspect(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+            })
+        }
+        Err(e) => Some(e),
+    };
+    // SAFETY: created above.
+    let _ = unsafe { CloseHandle(event) };
+    let Some(reason) = reason else {
+        return std::process::ExitCode::SUCCESS;
+    };
+    match super::install::roll_back_update() {
+        Ok(()) => {
+            if let Some(data_dir) = super::paths::data_dir()
+                && let Ok(dir) = update_dir(&data_dir)
+            {
+                let _ = fs::write(
+                    dir.join(upd::ROLLED_BACK_MARKER),
+                    upd::format_ready_marker(version, unix_now()),
+                );
+            }
+            report(upd::WatchOutcome::RolledBack, &reason);
+        }
+        Err(e) => report(
+            upd::WatchOutcome::RollbackFailed,
+            &format!("{reason}; putting the previous exe back failed: {e}"),
+        ),
     }
+    // Whatever happened, leave a copy running (L-C).
+    let _ = super::install::start_after_rollback(old_pid);
     std::process::ExitCode::FAILURE
 }
 
-/// Set by the window's first frame: the window exists and its loop runs.
-static GUI_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// How the wait for the new version's start ended.
+enum StartEnd {
+    Confirmed,
+    Exited,
+    TimedOut,
+    OldStayed,
+}
 
-/// Called on every frame of the window.
+/// Waits for the old copy to quit (at most [`upd::OLD_EXIT_WAIT`]), then for the start
+/// report (at most [`upd::START_CONFIRM_WAIT`]); the new process exiting ends it early.
+fn wait_for_start(event: HANDLE, child: HANDLE, old_pid: u32) -> StartEnd {
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+    };
+    let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: SYNCHRONIZE only; closed below. An error means it already quit.
+    if let Ok(old) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) } {
+        // SAFETY: valid handles that live until after the wait.
+        let r =
+            unsafe { WaitForMultipleObjects(&[event, child, old], false, ms(upd::OLD_EXIT_WAIT)) };
+        // SAFETY: opened above.
+        let _ = unsafe { CloseHandle(old) };
+        match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
+            0 => return StartEnd::Confirmed,
+            1 => return StartEnd::Exited,
+            2 => {}
+            _ if r == WAIT_TIMEOUT => return StartEnd::OldStayed,
+            _ => return StartEnd::TimedOut,
+        }
+    }
+    // SAFETY: valid handles that live until after the wait.
+    let r = unsafe { WaitForMultipleObjects(&[event, child], false, ms(upd::START_CONFIRM_WAIT)) };
+    match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
+        0 => StartEnd::Confirmed,
+        1 => StartEnd::Exited,
+        _ => StartEnd::TimedOut,
+    }
+}
+
+/// Set when the window's event loop has started (the app was created by eframe), which
+/// does not need a painted frame: a locked session may paint nothing.
+static GUI_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set while the engine thread runs.
+static ENGINE_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called when eframe creates the app, i.e. its event loop runs.
 pub fn note_gui_running() {
     GUI_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Called by the engine thread when it starts (`true`) and ends (`false`, also on a panic).
+pub fn note_engine_running(running: bool) {
+    ENGINE_RUNNING.store(running, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Started with `--confirm-start` (#93 review M-1): once this process has run for
-/// [`upd::START_CONFIRM_DELAY`] and its window loop runs, tells the watch that this
-/// version started completely. A thread, so it does not depend on the hidden window
-/// being repainted; a crash before then means no report, and the watch rolls back.
-pub fn expect_start_confirmation(token: String) {
+/// [`upd::START_CONFIRM_DELAY`], the window's event loop has started and the engine
+/// thread runs, tells the watch that this version started completely, and then shows the
+/// "updated" notification. Nothing here waits for a painted frame, so a locked session
+/// confirms too. A crash or a stopped engine before then means no report, and the watch
+/// rolls back.
+pub fn expect_start_confirmation(
+    token: String,
+    updated: Option<teams_ha_link::core::toast::ToastContent>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
     let spawned = std::thread::Builder::new()
         .name("start-confirm".into())
         .spawn(move || {
             std::thread::sleep(upd::START_CONFIRM_DELAY);
             // The watch waits START_CONFIRM_WAIT in all; leave it some margin.
             let deadline = Instant::now() + upd::START_CONFIRM_WAIT / 2;
-            while !GUI_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+            while !(GUI_RUNNING.load(Relaxed) && ENGINE_RUNNING.load(Relaxed)) {
                 if Instant::now() >= deadline {
-                    tracing::warn!("the window did not start; not reporting a complete start");
+                    tracing::warn!(
+                        window = GUI_RUNNING.load(Relaxed),
+                        engine = ENGINE_RUNNING.load(Relaxed),
+                        "the app did not start completely; not reporting the start"
+                    );
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(250));
             }
-            report_start(&token);
+            if report_start(&token)
+                && let Some(content) = updated
+            {
+                use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+                // SAFETY: initialises COM (multithreaded) for this thread only.
+                let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+                if let Err(e) = super::toast::show(&content, random_u64()) {
+                    tracing::warn!(error = %e, "could not show the update toast");
+                }
+            }
         });
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "could not start reporting the start to the update watch");
     }
 }
 
-fn report_start(token: &str) {
+/// Sets the watch's event; true when it was set.
+fn report_start(token: &str) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
     let Some(name) = upd::start_event_name(token) else {
-        return;
+        return false;
     };
     let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
     // SAFETY: a NUL-terminated name; the handle is closed right after use.
     match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) } {
         Ok(h) => {
             // SAFETY: a valid event handle with EVENT_MODIFY_STATE.
-            unsafe {
-                let _ = SetEvent(h);
+            let set = unsafe {
+                let set = SetEvent(h).is_ok();
                 let _ = CloseHandle(h);
+                set
+            };
+            if set {
+                tracing::info!("reported a complete start to the update watch");
+            } else {
+                tracing::warn!("could not report the start to the update watch");
             }
-            tracing::info!("reported a complete start to the update watch");
+            set
         }
-        Err(e) => tracing::warn!(error = %e, "could not report the start to the update watch"),
+        Err(e) => {
+            tracing::warn!(error = %e, "could not report the start to the update watch");
+            false
+        }
     }
 }
 

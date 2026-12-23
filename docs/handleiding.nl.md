@@ -148,8 +148,9 @@ op het eerstvolgende moment dat je niet in een bekende Teams-vergadering of -ges
 Die 24 uur tellen ook door als de app tussendoor opnieuw start. Midden in een vergadering of
 gesprek waarvan de app weet, installeert hij nooit.
 
-**Wat je daarna ziet.** Eén melding: "Teams HA Link is bijgewerkt naar versie …". Je
-instellingen, statistieken en verbinding blijven zoals ze waren. In Home Assistant zijn de
+**Wat je daarna ziet.** De nieuwe versie start in het systeemvak, zonder het venster te
+openen, en geeft één melding zodra hij gestart is: "Teams HA Link is bijgewerkt naar versie
+…". Je instellingen, statistieken en verbinding blijven zoals ze waren. In Home Assistant zijn de
 entiteiten een paar seconden niet beschikbaar terwijl de app opnieuw start.
 
 **Jouw keuze: de instelling Updates.** Onder **Instellingen**, naast de taal, heeft
@@ -203,12 +204,16 @@ updates** met **Niet zoeken**) werkt de knop als **Installeren** in de vraag.
 
 **Als de nieuwe versie niet start.** Na het installeren stopt de oude versie, en een kleine
 bewaker (de vorige exe, zonder venster) start de nieuwe. De nieuwe versie meldt zich zodra
-zijn venster en verbinding gestart zijn en hij een paar seconden draait. Meldt hij zich niet
-binnen 30 seconden, of stopt hij eerder, dan stopt de bewaker hem, zet de vorige exe terug en
-start die in het systeemvak. Een melding zegt dan dat de update niet startte; de app
-installeert die versie niet vanzelf opnieuw (**Zoeken naar updates** probeert het nog wel).
-Versies tot en met 0.2.1 kunnen zich niet melden: bij een update naar zo'n versie kijkt de
-app alleen of hij 3 seconden blijft draaien.
+hij 5 seconden draait, zijn venster is opgezet en zijn achtergronddeel (dat met Home
+Assistant praat) loopt; hij hoeft daarvoor niets te tekenen, dus dit werkt ook als de pc
+vergrendeld is. Meldt hij zich niet binnen 30 seconden, of stopt hij eerder, dan stopt de
+bewaker hem, zet de vorige exe terug en start die in het systeemvak. Een melding zegt dan dat
+de update niet startte; de app installeert die versie niet vanzelf opnieuw (**Zoeken naar
+updates** probeert het nog wel). Versies tot en met 0.2.1 kunnen zich niet melden: bij een
+update naar zo'n versie kijkt de app alleen of hij 3 seconden blijft draaien. Wordt de
+bewaker zelf in die eerste minuten gestopt (afmelden, afsluiten, of beëindigen in
+Taakbeheer), dan wordt er niets vanzelf teruggezet: werkt de nieuwe versie niet, start dan
+`teams-ha-link.previous.exe` zoals beschreven onder "Terug naar de vorige versie".
 
 **Als de pc uitgaat tijdens een update.** Tijdens het installeren wordt de geïnstalleerde exe
 heel even opzij gezet voordat de nieuwe zijn plaats inneemt. Gaat de pc precies dan uit, dan
