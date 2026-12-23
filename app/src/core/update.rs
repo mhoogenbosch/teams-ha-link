@@ -869,6 +869,9 @@ pub const START_CONFIRM_DELAY: Duration = Duration::from_secs(5);
 pub const START_CONFIRM_WAIT: Duration = Duration::from_secs(30);
 /// How long the watch waits for the old copy to quit (it saves its state first).
 pub const OLD_EXIT_WAIT: Duration = Duration::from_secs(120);
+/// After an old copy did not quit within [`OLD_EXIT_WAIT`] (busy GUI thread), how long the
+/// watch still waits for it before it starts the previous version again.
+pub const OLD_STAYED_WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// A fresh token for `--confirm-start`: 64 bits from the system's secure random source.
 pub fn confirm_token() -> Option<String> {
@@ -908,6 +911,9 @@ pub enum WatchOutcome {
     AlreadyRunning,
     /// The new version was started without a start report (the watch could not set one up).
     Unwatched,
+    /// The old copy did not quit in time (busy, e.g. an open menu or dialog): the previous
+    /// version was put back, but the new one never ran, so it is tried again later.
+    OldStayed,
 }
 
 impl WatchOutcome {
@@ -917,7 +923,28 @@ impl WatchOutcome {
             Self::RollbackFailed => "rollback-failed",
             Self::AlreadyRunning => "already-running",
             Self::Unwatched => "unwatched",
+            Self::OldStayed => "old-stayed",
         }
+    }
+}
+
+/// Why a watched start did not end in a confirmed start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartFailure {
+    /// The new version exited, crashed or did not report its start.
+    NewFailed,
+    /// The old copy did not quit within [`OLD_EXIT_WAIT`]; the new one never got to run.
+    OldStayed,
+}
+
+/// What the watch records after a failed start, given whether putting the previous
+/// version back worked: the outcome, and whether the version is refused from then on
+/// (written to [`ROLLED_BACK_MARKER`]). Only a version that ran and failed is refused.
+pub fn watch_failure_outcome(failure: StartFailure, rolled_back: bool) -> (WatchOutcome, bool) {
+    match (failure, rolled_back) {
+        (_, false) => (WatchOutcome::RollbackFailed, false),
+        (StartFailure::NewFailed, true) => (WatchOutcome::RolledBack, true),
+        (StartFailure::OldStayed, true) => (WatchOutcome::OldStayed, false),
     }
 }
 
@@ -956,6 +983,7 @@ pub fn parse_watch_result(text: &str) -> Option<(Version, u64, WatchOutcome, Str
         WatchOutcome::RollbackFailed,
         WatchOutcome::AlreadyRunning,
         WatchOutcome::Unwatched,
+        WatchOutcome::OldStayed,
     ]
     .into_iter()
     .find(|o| o.as_str() == word)?;
@@ -2441,9 +2469,38 @@ mod tests {
             parse_watch_result("v0.3.0 1\nalready-running\n"),
             Some((v, 1, WatchOutcome::AlreadyRunning, String::new()))
         );
+        assert_eq!(
+            parse_watch_result("v0.3.0 1\nold-stayed the old copy did not quit\n"),
+            Some((
+                v,
+                1,
+                WatchOutcome::OldStayed,
+                "the old copy did not quit".into()
+            ))
+        );
         let t = confirm_token().expect("system random");
         assert!(crate::core::install::is_confirm_token(&t));
         assert_ne!(Some(t), confirm_token());
+    }
+
+    /// Only a version that ran and failed is refused; an old copy that did not quit in
+    /// time puts the previous version back without refusing the new one (#93 review L2).
+    #[test]
+    fn watch_failure_outcomes() {
+        assert_eq!(
+            watch_failure_outcome(StartFailure::NewFailed, true),
+            (WatchOutcome::RolledBack, true)
+        );
+        assert_eq!(
+            watch_failure_outcome(StartFailure::OldStayed, true),
+            (WatchOutcome::OldStayed, false)
+        );
+        for f in [StartFailure::NewFailed, StartFailure::OldStayed] {
+            assert_eq!(
+                watch_failure_outcome(f, false),
+                (WatchOutcome::RollbackFailed, false)
+            );
+        }
     }
 
     #[test]

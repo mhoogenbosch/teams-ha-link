@@ -474,25 +474,35 @@ pub fn start_update_watch(version: Version) -> Result<(), String> {
 }
 
 /// The watch's own check (#93 review L-A): it runs from [`PREVIOUS_EXE`] in the install
-/// folder, and `old_pid`, if it still runs, runs from that folder too. Returns the folder.
-pub fn watch_context(old_pid: u32) -> Result<PathBuf, &'static str> {
+/// folder, and `old_pid`, if it still runs, runs from that folder too. Returns the folder
+/// and the old process, opened once: the handle that was checked is the one the watch waits
+/// on, so the PID cannot be reused in between (#93 review L4). `None` when it has quit.
+pub fn watch_context(old_pid: u32) -> Result<(PathBuf, Option<Handover>), &'static str> {
     let dir = install_folder().ok_or("install folder not found")?;
     if !is_own_exe(&dir.join(PREVIOUS_EXE)) {
         return Err("not started as the previous exe of the install folder");
     }
-    // SAFETY: limited query rights only; the handle is closed by `Handover`'s Drop.
-    if let Ok(h) = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, old_pid) } {
-        let process = Handover(h);
-        let image = image_name(process.0).ok_or("the old process cannot be read")?;
-        let folder = Path::new(&image)
-            .parent()
-            .ok_or("the old process has no folder")?;
-        if !same_file(folder, &dir) {
-            return Err("the old process does not run from the install folder");
-        }
+    // SAFETY: SYNCHRONIZE and limited query rights only; closed by `Handover`'s Drop.
+    let opened = unsafe {
+        OpenProcess(
+            PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            false,
+            old_pid,
+        )
+    };
+    let Ok(h) = opened else {
+        // Not running any more: it has already quit, which is what the watch waits for.
+        return Ok((dir, None));
+    };
+    let process = Handover(h);
+    let image = image_name(process.0).ok_or("the old process cannot be read")?;
+    let folder = Path::new(&image)
+        .parent()
+        .ok_or("the old process has no folder")?;
+    if !same_file(folder, &dir) {
+        return Err("the old process does not run from the install folder");
     }
-    // Not running any more: it has already quit, which is what the watch waits for.
-    Ok(dir)
+    Ok((dir, Some(process)))
 }
 
 /// After a rollback: starts the installed exe (the previous version again) in the tray,
@@ -666,6 +676,11 @@ pub fn relaunch(installed: &Path, from: &Path) -> Result<(), String> {
 pub struct Handover(HANDLE);
 
 impl Handover {
+    /// The process handle (SYNCHRONIZE), valid while this value lives.
+    pub fn handle(&self) -> HANDLE {
+        self.0
+    }
+
     /// Waits up to `ms` for the process to exit. True when it has exited.
     pub fn wait_for_exit(&self, ms: u32) -> bool {
         // SAFETY: waits on a process handle with SYNCHRONIZE rights that we own.
