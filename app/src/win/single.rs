@@ -25,8 +25,9 @@
 //! process of the same user at the same level can still fake the answer; that is inside the
 //! trust boundary (it could just as well end or debug the app), see `SECURITY.md`.
 
+use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use teams_ha_link::core::instance::{
@@ -100,6 +101,7 @@ impl Drop for Namespace {
 pub struct Instance {
     _namespace: Option<Namespace>,
     _mutexes: Handles,
+    _answerers: Vec<Answerer>,
     shows: Mutex<Option<Receiver<()>>>,
     squatted: bool,
     events_squatted: bool,
@@ -165,7 +167,10 @@ pub fn acquire() -> Acquire {
     } else {
         SESSION_WIDE
     };
+    let own = own_integrity_rid();
+    let (tx, rx) = channel();
     let mut mutexes = Handles(Vec::new());
+    let mut answerers = Vec::new();
     let mut squatted = false;
     match create_mutex(primary.mutex) {
         Created::Ours(h) => mutexes.0.push(h),
@@ -176,13 +181,30 @@ pub fn acquire() -> Acquire {
         // Cannot tell: behave as the first instance rather than refusing to start.
         Created::Failed => {}
     }
+    // Answer on the primary events before anything slow (the check of the session-wide
+    // names below can wait up to `OWNER_WAIT`), so a launch right after this one finds us.
+    let mut events_squatted = false;
+    match event_pair(&primary, own) {
+        Ok(pair) => answerers.extend(answer(pair, tx.clone())),
+        Err(EventError::Squatted) => events_squatted = true,
+        Err(EventError::Failed) => {}
+    }
     // The session-wide names too: a running v0.2.x (or an instance that fell back) holds
-    // them, and an older launch looks for them.
+    // them, and an older launch looks for them. Their events are only served while this
+    // instance holds their mutex, never next to another instance that answers on them.
     if namespace.is_some() {
         match create_mutex(SESSION_WIDE.mutex) {
-            Created::Ours(h) => mutexes.0.push(h),
+            Created::Ours(h) => {
+                mutexes.0.push(h);
+                // Squatted or refused session-wide events only cost older versions the way
+                // to this instance; they are simply not served.
+                if let Ok(pair) = event_pair(&SESSION_WIDE, own) {
+                    answerers.extend(answer(pair, tx.clone()));
+                }
+            }
             Created::Exists => {
                 if matches!(ask_owner(&SESSION_WIDE), Owner::Answered) {
+                    // Dropping the answerers stops them and closes the primary events.
                     return Acquire::AlreadyRunning;
                 }
                 // Held but silent: squatted session-wide names do not matter to this
@@ -191,11 +213,11 @@ pub fn acquire() -> Acquire {
             Created::Failed => {}
         }
     }
-    let legacy = namespace.is_some().then_some(SESSION_WIDE);
-    let (shows, events_squatted) = answer_shows(&primary, legacy.as_ref());
+    let shows = (!answerers.is_empty()).then_some(rx);
     Acquire::First(Instance {
         _namespace: namespace,
         _mutexes: mutexes,
+        _answerers: answerers,
         shows: Mutex::new(shows),
         squatted,
         events_squatted,
@@ -353,51 +375,76 @@ fn event_pair(names: &Names, own_rid: Option<u32>) -> Result<(HANDLE, HANDLE), E
     }
 }
 
-/// Creates the events and starts the thread that answers every `Show` at once (before the
-/// window exists), so a second launch never waits on a slow start-up. `legacy` are the
-/// session-wide names served next to the namespace, best effort. Returns the receiver
-/// (none when no events could be used) and whether the primary events were squatted.
-fn answer_shows(primary: &Names, legacy: Option<&Names>) -> (Option<Receiver<()>>, bool) {
-    let own = own_integrity_rid();
-    let mut pairs = Vec::new();
-    let mut squatted = false;
-    match event_pair(primary, own) {
-        Ok(p) => pairs.push(p),
-        Err(EventError::Squatted) => squatted = true,
-        Err(EventError::Failed) => {}
+/// One kernel handle, closed on drop.
+struct Owned(HANDLE);
+
+impl Drop for Owned {
+    fn drop(&mut self) {
+        // SAFETY: a handle owned by this value, closed once.
+        unsafe {
+            let _ = CloseHandle(self.0);
+        }
     }
-    // Squatted or refused session-wide events only cost older versions the way to this
-    // instance; they are simply not served.
-    if let Some(Ok(p)) = legacy.map(|l| event_pair(l, own)) {
-        pairs.push(p);
+}
+
+// SAFETY: kernel handles may be used and closed from any thread.
+unsafe impl Send for Owned {}
+// SAFETY: as above; the handle value is only read.
+unsafe impl Sync for Owned {}
+
+/// A thread that answers one `Show`/`ShowAck` pair; stopped on drop. The thread closes the
+/// events when it ends; the stop event is shared and closed by whoever drops it last.
+struct Answerer {
+    stop: Arc<Owned>,
+}
+
+impl Drop for Answerer {
+    fn drop(&mut self) {
+        // SAFETY: the stop event is still open: this value holds a reference to it.
+        unsafe {
+            let _ = SetEvent(self.stop.0);
+        }
     }
-    if pairs.is_empty() {
-        return (None, squatted);
-    }
-    let raw: Vec<(usize, usize)> = pairs
-        .iter()
-        .map(|(s, a)| (s.0 as usize, a.0 as usize))
-        .collect();
-    let (tx, rx) = channel();
+}
+
+/// Starts the thread that answers every `Show` of `pair` at once (before the window
+/// exists), so a second launch never waits on a slow start-up.
+fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
+    let (show, ack) = (Owned(pair.0), Owned(pair.1));
+    // SAFETY: an unnamed manual-reset event, owned by `Owned`.
+    let stop = Arc::new(Owned(
+        unsafe { CreateEventW(None, true, false, PCWSTR::null()) }.ok()?,
+    ));
+    let thread_stop = stop.clone();
     std::thread::spawn(move || {
-        let shows: Vec<HANDLE> = raw.iter().map(|&(s, _)| HANDLE(s as *mut _)).collect();
-        let acks: Vec<HANDLE> = raw.iter().map(|&(_, a)| HANDLE(a as *mut _)).collect();
+        // Move the owners themselves (not only their handle fields) into the thread.
+        let (show, ack, thread_stop) = (show, ack, thread_stop);
+        let handles = [show.0, thread_stop.0];
         loop {
-            // SAFETY: waits on and signals event handles that stay open for the life of the
-            // process (never closed); at most two handles.
-            let answered = unsafe {
-                let r = WaitForMultipleObjects(&shows, false, INFINITE);
-                let i = r.0.wrapping_sub(WAIT_OBJECT_0.0) as usize;
-                acks.get(i).is_some_and(|&ack| SetEvent(ack).is_ok())
-            };
-            if !answered {
+            // SAFETY: waits on two handles that this thread keeps open.
+            let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
+            if r == WAIT_OBJECT_0 {
+                // SAFETY: the ack event is open for the life of this thread.
+                if unsafe { SetEvent(ack.0) }.is_err() {
+                    tracing::warn!(
+                        "could not answer a second launch; the single-instance answer stops"
+                    );
+                    break;
+                }
+                // Nobody listening yet is fine: the window opens on start anyway.
+                let _ = tx.send(());
+            } else if r.0 == WAIT_OBJECT_0.0 + 1 {
+                break;
+            } else {
+                tracing::warn!(
+                    result = r.0,
+                    "waiting for a second launch failed; the single-instance answer stops"
+                );
                 break;
             }
-            // Nobody listening yet is fine: the window opens on start anyway.
-            let _ = tx.send(());
         }
     });
-    (Some(rx), squatted)
+    Some(Answerer { stop })
 }
 
 /// Opens a named event, retrying until `deadline`.
@@ -615,11 +662,72 @@ impl Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Security::{
+        DuplicateTokenEx, RevertToSelf, SID_AND_ATTRIBUTES, SecurityImpersonation,
+        SetTokenInformation, TOKEN_ADJUST_DEFAULT, TOKEN_DUPLICATE, TOKEN_IMPERSONATE,
+        TOKEN_MANDATORY_LABEL, TokenImpersonation,
+    };
+    use windows::Win32::System::Threading::SetThreadToken;
+
+    /// The tests below use the same named objects, so they run one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// Runs `f` on a new thread that impersonates this process's own token lowered to Low
+    /// integrity, as a sandboxed process of the same user would run.
+    fn as_low_integrity<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        std::thread::spawn(move || {
+            let mut process = HANDLE::default();
+            // SAFETY: our own process token, closed below.
+            unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE, &raw mut process) }
+                .expect("open the process token");
+            let mut token = HANDLE::default();
+            // SAFETY: duplicates the token opened above into an impersonation token.
+            unsafe {
+                DuplicateTokenEx(
+                    process,
+                    TOKEN_IMPERSONATE | TOKEN_QUERY | TOKEN_ADJUST_DEFAULT,
+                    None,
+                    SecurityImpersonation,
+                    TokenImpersonation,
+                    &raw mut token,
+                )
+            }
+            .expect("duplicate the token");
+            let low = LocalSid::parse("S-1-16-4096").expect("the Low label SID");
+            let label = TOKEN_MANDATORY_LABEL {
+                Label: SID_AND_ATTRIBUTES {
+                    Sid: low.0,
+                    // SE_GROUP_INTEGRITY
+                    Attributes: 0x20,
+                },
+            };
+            // The Low SID (S-1-16-4096) is 12 bytes.
+            let len = u32::try_from(size_of::<TOKEN_MANDATORY_LABEL>()).unwrap_or(0) + 12;
+            // SAFETY: a valid token and label; the SID outlives the call.
+            unsafe {
+                SetTokenInformation(token, TokenIntegrityLevel, (&raw const label).cast(), len)
+            }
+            .expect("lower the token to Low");
+            // SAFETY: this thread impersonates the Low token until RevertToSelf.
+            unsafe { SetThreadToken(None, Some(token)) }.expect("impersonate");
+            let result = f();
+            // SAFETY: ends the impersonation and closes both tokens.
+            unsafe {
+                let _ = RevertToSelf();
+                let _ = CloseHandle(token);
+                let _ = CloseHandle(process);
+            }
+            result
+        })
+        .join()
+        .expect("the Low thread")
+    }
 
     /// A second launch finds the first through the private namespace, and an older version
     /// (which only knows the session-wide names) finds it too. Runs on the Windows CI.
     #[test]
     fn a_second_launch_finds_the_first() {
+        let _serial = SERIAL.lock();
         // The app itself runs on this desktop: nothing to test here.
         let Acquire::First(first) = acquire() else {
             return;
@@ -631,5 +739,24 @@ mod tests {
         assert!(matches!(ask_owner(&NAMESPACED), Owner::Answered));
         assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
         drop(first);
+    }
+
+    /// A process of the same user at Low integrity (#95 review L1) can neither open the
+    /// namespace of a running instance nor create it before the app starts.
+    #[test]
+    fn a_low_integrity_process_cannot_open_or_create_the_namespace() {
+        let _serial = SERIAL.lock();
+        let Acquire::First(first) = acquire() else {
+            return;
+        };
+        assert_eq!(first.namespace_error(), None);
+        assert_eq!(
+            as_low_integrity(|| open_namespace().err()),
+            Some("namespace exists but cannot be opened")
+        );
+        drop(first);
+        assert!(as_low_integrity(|| open_namespace().is_err()));
+        // The normal level still can, once the Low attempts are over.
+        assert!(open_namespace().is_ok());
     }
 }
