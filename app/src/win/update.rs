@@ -8,11 +8,11 @@
 //!   without write or delete sharing from the moment it is verified until it is discarded,
 //!   so nothing can swap it between the checks and the install.
 
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
@@ -876,8 +876,9 @@ impl Driver {
                         .observe(quiet, Instant::now())
                         .then_some(Event::Quiet)
                 }
-                Err(mpsc::RecvTimeoutError::Timeout) => (Instant::now() >= next_check)
-                    .then_some(Event::Check { manual: false }),
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    (Instant::now() >= next_check).then_some(Event::Check { manual: false })
+                }
                 Err(mpsc::RecvTimeoutError::Disconnected) => return,
             };
             let Some(event) = event else {
@@ -936,18 +937,16 @@ impl Driver {
                         }
                     }
                 }
-                Action::StartDownload(r) => {
-                    match download(&self.init.data_dir, &r, self.arch) {
-                        Ok(d) => {
-                            self.pending = Some(d);
-                            Event::Downloaded
-                        }
-                        Err(e) => {
-                            tracing::warn!(version = %r.version, error = %e, "update download failed");
-                            Event::DownloadFailed
-                        }
+                Action::StartDownload(r) => match download(&self.init.data_dir, &r, self.arch) {
+                    Ok(d) => {
+                        self.pending = Some(d);
+                        Event::Downloaded
                     }
-                }
+                    Err(e) => {
+                        tracing::warn!(version = %r.version, error = %e, "update download failed");
+                        Event::DownloadFailed
+                    }
+                },
                 Action::StartVerify(r) => {
                     match self
                         .pending
@@ -1046,8 +1045,12 @@ impl Driver {
         }
         let installed = super::install::install_update(&bytes)?;
         self.pending = None;
-        super::install::relaunch_update(&installed)
-            .map_err(|e| format!("{e} (version {} is installed and starts next time)", r.version))
+        super::install::relaunch_update(&installed).map_err(|e| {
+            format!(
+                "{e} (version {} is installed and starts next time)",
+                r.version
+            )
+        })
     }
 }
 

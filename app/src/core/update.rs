@@ -901,7 +901,8 @@ impl Updater {
             (
                 Phase::Downloading(r) | Phase::Verifying(r),
                 Event::DownloadFailed | Event::VerifyFailed,
-            ) => {
+            )
+            | (Phase::Installing(r), Event::InstallFailed) => {
                 self.refused = Some(r.version);
                 (Phase::Idle, vec![A::Discard, A::Failed])
             }
@@ -912,10 +913,6 @@ impl Updater {
             (Phase::Asking(r), Event::Later) => {
                 self.declined = Some(r.version);
                 (Phase::Idle, vec![A::Discard])
-            }
-            (Phase::Installing(r), Event::InstallFailed) => {
-                self.refused = Some(r.version);
-                (Phase::Idle, vec![A::Discard, A::Failed])
             }
             // Anything else does not fit the current phase and is ignored.
             (p, _) => (p, vec![]),
@@ -1714,7 +1711,10 @@ mod tests {
             u.set_mode(UpdateMode::Auto),
             vec![Action::WaitForQuiet(r.clone())]
         );
-        assert_eq!(u.handle(Event::Quiet), vec![Action::StartInstall(r.clone())]);
+        assert_eq!(
+            u.handle(Event::Quiet),
+            vec![Action::StartInstall(r.clone())]
+        );
         // A failed install is not retried automatically in this session.
         assert_eq!(
             u.handle(Event::InstallFailed),
@@ -1774,7 +1774,7 @@ mod tests {
         let mut g = QuietGate::default();
         let t0 = Instant::now();
         assert!(!g.observe(true, t0));
-        assert!(!g.observe(true, t0 + QUIET_HOLD - Duration::from_secs(1)));
+        assert!(!g.observe(true, t0 + Duration::from_secs(QUIET_HOLD.as_secs() - 1)));
         // A call in between starts the hold again.
         assert!(!g.observe(false, t0 + QUIET_HOLD));
         let t1 = t0 + QUIET_HOLD + Duration::from_secs(1);

@@ -391,7 +391,10 @@ pub fn main() -> ExitCode {
         let text = teams_ha_link::core::i18n::T::UpdateInstalled
             .get(lang)
             .replace("{}", teams_ha_link::core::APP_VERSION);
-        tracing::info!(version = teams_ha_link::core::APP_VERSION, "started after an update");
+        tracing::info!(
+            version = teams_ha_link::core::APP_VERSION,
+            "started after an update"
+        );
         let content = teams_ha_link::core::toast::ToastContent {
             title: None,
             message: text,
