@@ -31,6 +31,12 @@ transport between the app and the broker.
 - **No admin rights needed, ever.** Everything stays under your own user account.
 - No cloud, no Microsoft account access, no message content. Only the derived state
   leaves the PC, and only to your own MQTT broker.
+- **Automatic updates, only signed releases.** The installed app updates itself, never
+  during a meeting or call, and only installs an exe signed with the project's own
+  certificate (checksum, Windows signature check, pinned signer, architecture, version).
+  You can choose to be asked first, or to turn it off. The update check is one anonymous
+  request a day to the GitHub API; its User-Agent holds only the app name and version, no
+  user or PC data, and there is no telemetry.
 - 100% Rust, MIT licence.
 
 Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/handleiding.nl.md).
@@ -87,6 +93,12 @@ via MQTT.
 
 Je hebt **geen beheerdersrechten** nodig. Alles blijft onder je eigen gebruikersaccount,
 en er gaat niets naar de cloud: alleen de status, en alleen naar je eigen MQTT-broker.
+
+De geïnstalleerde app **werkt zichzelf bij**, nooit tijdens een vergadering of gesprek, en
+installeert alleen een exe die met het eigen certificaat van het project is ondertekend. Je
+kunt ook kiezen voor eerst vragen, of het uitzetten. Daarvoor vraagt de app eens per dag
+anoniem aan de GitHub-API of er een nieuwe versie is; de User-Agent bevat alleen de naam en
+versie van de app, geen gebruikers- of pc-gegevens, en er is geen telemetrie.
 
 Lees de [handleiding](docs/handleiding.nl.md) om te beginnen.
 

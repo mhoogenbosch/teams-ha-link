@@ -31,6 +31,8 @@ not to be.
 - Everything that arrives over MQTT is treated as untrusted: strict size limits, exact
   command matching, and nothing received over MQTT is ever executed or opened.
 - It never stores or sends Teams log lines, message content or meeting titles.
+- It only installs an update that passes every check of the update path below, and never
+  runs a downloaded file that failed one.
 
 Anything that breaks one of these promises is a security bug.
 
@@ -47,6 +49,54 @@ timestamp:
 
 An exe signed with any other certificate, or not signed, did not come from this project. See
 [docs/CODESIGNING.md](docs/CODESIGNING.md) for the procedure and how to verify a download.
+
+## The update path
+
+The installed copy looks for a new release once a day (setting **Updates**: install
+automatically, the default; ask first; or do not check). It talks to GitHub only:
+
+- One anonymous `GET https://api.github.com/repos/mhoogenbosch/teams-ha-link/releases/latest`,
+  with the User-Agent `TeamsHaLink/<version>` and nothing else that identifies the user or
+  the PC. No telemetry. GitHub's rate-limit answers (`Retry-After`, `X-RateLimit-*`) are
+  respected; failures back off from 15 minutes up to a day.
+- From that answer only the tag is used, parsed strictly as `vMAJOR.MINOR.PATCH`. The
+  download URLs are built from the tag and the fixed asset names
+  (`teams-ha-link-x64.exe` or `teams-ha-link-arm64.exe`, and its `.sha256`); no URL, path or file name is taken
+  from the answer.
+- WinHTTP with TLS 1.2 or newer and the system proxy. Redirects are not followed
+  automatically: the app follows at most 5 by hand, only over HTTPS on port 443, and only
+  to these hosts, matched exactly: `api.github.com`, `github.com`,
+  `objects.githubusercontent.com` and `release-assets.githubusercontent.com` (where GitHub
+  serves release assets today). Anything else ends the download.
+- The exe is at most 64 MiB, the `.sha256` at most 256 bytes. The exe is written to
+  `%LOCALAPPDATA%\TeamsHaLink\update\update-<random>.exe` (the folder may not be a link),
+  and kept open with read-only sharing until it is installed or deleted, so it cannot be
+  swapped between the checks and the install.
+
+The download is verified in this order; the first failure deletes it and stops:
+
+1. its SHA-256 equals the release's `.sha256` file (exact `sha256sum` format);
+2. `WinVerifyTrust` accepts the Authenticode signature (with revocation checking; only when
+   revocation information cannot be reached is the check repeated without it);
+3. the signer certificate's SHA-256 is on the pin list built into the app (see
+   [docs/CODESIGNING.md](docs/CODESIGNING.md#pin-list-in-the-app)); a signature by any other
+   certificate, also a valid one, is refused;
+4. the signature has an RFC 3161 timestamp from Certum;
+5. the PE Machine field matches the running app (x64 or ARM64), and `DependentLoadFlags`
+   is `0x800` (load DLLs from System32 only);
+6. the version resource equals the release version, which must be newer than the running
+   one.
+
+Only then is the file installed: through the same path as **Install for this user**
+(written to a temporary file, read back and compared, then renamed into place). The
+replaced exe is kept as `teams-ha-link.previous.exe` for a manual rollback. In the
+automatic mode the install waits until the user is not in a meeting or call and the
+camera and microphone are not in use. Home Assistant cannot trigger an install or change
+the **Updates** setting.
+
+What this protects against: a compromised network, proxy or DNS, a changed GitHub answer,
+and a release asset replaced by someone without the signing key. It does not protect
+against a compromised signing key (see the key handling in CODESIGNING.md).
 
 ## Out of scope
 

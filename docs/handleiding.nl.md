@@ -14,7 +14,7 @@ Je hoeft geen programmeur te zijn. Deze handleiding neemt je stap voor stap mee.
 
 1. [Wat heb je nodig?](#1-wat-heb-je-nodig)
 2. [Geen beheerdersrechten nodig](#2-geen-beheerdersrechten-nodig)
-3. [Installeren](#3-installeren) (ook [Bijwerken](#bijwerken))
+3. [Installeren](#3-installeren) (ook [Bijwerken](#bijwerken): automatisch, jouw keuze, terug naar de vorige versie)
 4. [Home Assistant klaarzetten](#4-home-assistant-klaarzetten) (ook [De integratie Teams HA Link](#de-integratie-teams-ha-link-aanbevolen))
 5. [De eerste verbinding](#5-de-eerste-verbinding)
 6. [Alleen thuis: het thuisnetwerk](#6-alleen-thuis-het-thuisnetwerk)
@@ -48,7 +48,9 @@ Concreet:
   (`%LOCALAPPDATA%\TeamsHaLink\`) en in jouw deel van het register (`HKCU`).
 - Er komt geen service, geen geplande taak, geen stuurprogramma en geen firewallregel bij.
   De app opent ook geen poort waar anderen mee kunnen verbinden: hij maakt alleen zelf
-  een uitgaande verbinding met je MQTT-broker.
+  uitgaande verbindingen: met je MQTT-broker, en eens per dag met GitHub om naar een update
+  te kijken (zie [Bijwerken](#bijwerken); dat kun je uitzetten). Dat verzoek bevat geen
+  gegevens over jou of je pc, en de app stuurt geen telemetrie.
 - Elke functie gebruikt onderdelen van Windows die iedere gebruiker mag gebruiken:
 
 | Functie | Zo werkt het zonder beheerdersrechten |
@@ -124,7 +126,74 @@ niet, klik dan op het pijltje naast de klok.
 
 ### Bijwerken
 
-Automatisch bijwerken kan nog niet. Zo installeer je een nieuwe versie:
+De geïnstalleerde app houdt zichzelf bij. Je hoeft niets te doen: een nieuwe versie komt
+vanzelf binnen, op een moment dat je er geen last van hebt.
+
+**Wanneer de app kijkt.** Een paar minuten na het starten, en daarna eens per dag, vraagt de
+app aan GitHub of er een nieuwe release is. Alleen de geïnstalleerde kopie (in
+`%LOCALAPPDATA%\Programs\TeamsHaLink\`) doet dit; een kopie die je vanuit je map Downloads
+start, werkt zichzelf nooit bij.
+
+**Wanneer de app installeert.** Eerst downloadt de app de nieuwe exe en controleert die (zie
+hieronder). Daarna wacht hij op een rustig moment: je zit niet in een Teams-vergadering of
+-gesprek, en geen enkele app gebruikt je camera of microfoon, minstens twee minuten achter
+elkaar. Kan Windows niet zeggen of camera en microfoon in gebruik zijn, dan telt alleen de
+vergadering of het gesprek. Pas dan vervangt de app zichzelf en start opnieuw. Hij
+installeert nooit midden in een vergadering of gesprek. Zolang hij wacht, staat op het
+tabblad Over: "Versie … staat klaar en wordt op een rustig moment geïnstalleerd."
+
+**Wat je daarna ziet.** Eén melding: "Teams HA Link is bijgewerkt naar versie …". Je
+instellingen, statistieken en verbinding blijven zoals ze waren. In Home Assistant zijn de
+entiteiten een paar seconden niet beschikbaar terwijl de app opnieuw start.
+
+**Jouw keuze: de instelling Updates.** Onder **Instellingen**, naast de taal, heeft
+**Updates** drie keuzes:
+
+| Keuze | Wat er gebeurt |
+|---|---|
+| **Automatisch installeren** (standaard) | Kijkt eens per dag en installeert op een rustig moment, zoals hierboven beschreven |
+| **Eerst vragen** | Kijkt eens per dag. Staat er een gecontroleerde update klaar, dan vraagt een melding **Installeren** of **Later**. Er gebeurt niets tot je op **Installeren** klikt; **Later** (of de melding sluiten) slaat deze versie over tot de app opnieuw start |
+| **Niet zoeken** | De app neemt uit zichzelf nooit contact op met GitHub |
+
+Bij elke keuze kijkt **Zoeken naar updates** op het tabblad Over meteen. Bij **Automatisch
+installeren** wacht een gevonden update dan nog steeds op een rustig moment; bij de andere
+twee keuzes krijg je de vraag. Home Assistant kan deze instelling niet wijzigen.
+
+**Alleen ondertekende releases.** Voordat er iets geïnstalleerd wordt, controleert de app
+de download in deze volgorde, en stopt bij de eerste controle die faalt:
+
+1. de SHA-256-controlesom uit het `.sha256`-bestand van de release;
+2. de handtekeningcontrole van Windows (dezelfde controle die Windows zelf gebruikt);
+3. de ondertekenaar: dat moet het eigen code-signing-certificaat van de maker zijn, waarvan
+   de vingerafdruk in de app is ingebouwd (zie [Code signing](CODESIGNING.md)); een ander
+   geldig certificaat is niet genoeg;
+4. de tijdstempel van de handtekening;
+5. de architectuur (x64 of ARM64, dezelfde als de draaiende app) en de build-instellingen;
+6. de versie in de exe, die moet kloppen met de release.
+
+De download is hoogstens 64 MB, staat onder een willekeurige naam in
+`%LOCALAPPDATA%\TeamsHaLink\update\`, en zit op slot zolang hij gecontroleerd en
+geïnstalleerd wordt.
+
+**Een geweigerde update.** Faalt een controle, of gaat de download of de installatie mis,
+dan verwijdert de app de download, blijft de versie draaien die je hebt, en schrijft de
+reden in het logboek (Over → **Logmap openen**). Op het tabblad Over staat dan "De update is
+niet gelukt". De app probeert die versie uit zichzelf pas opnieuw na een herstart; **Zoeken
+naar updates** probeert het meteen opnieuw. Er wordt nooit half geïnstalleerd: de oude exe
+wordt pas vervangen als de nieuwe helemaal is weggeschreven en teruggelezen.
+
+**Terug naar de vorige versie.** Bij elke update bewaart de app de versie die hij vervangt
+als `teams-ha-link.previous.exe` in de installatiemap (tot de volgende update hem
+vervangt). Zo ga je terug:
+
+1. Zet **Updates** op **Niet zoeken**, anders installeert de app de nieuwe versie opnieuw.
+2. Sluit de app af (pictogram in het systeemvak → **Afsluiten**).
+3. Start `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` en klik op het
+   tabblad Over op **Installeren voor deze gebruiker**. De app vraagt eerst of hij de nieuwere
+   versie mag vervangen; kies **Vervangen**.
+
+**Met de hand bijwerken.** Dit werkt altijd, en het is de route voor versies tot en met
+0.2.x, die zichzelf nog niet bijwerken, of als **Updates** uit staat:
 
 1. Sluit de draaiende app af: klik met de rechtermuisknop op het pictogram in het systeemvak
    en kies **Afsluiten**. Het venster sluiten is niet genoeg: de app blijft dan in het
@@ -599,9 +668,11 @@ Sluit je het venster, dan verdwijnt alleen het venster; de app blijft draaien. M
 Het venster heeft drie tabbladen:
 
 - **Status**: alle signalen, de MQTT-verbinding, het thuisnetwerk en je vergadertijd.
-- **Instellingen**: alles uit hoofdstuk 5 en 6, plus starten met Windows, thema en taal.
-- **Over**: versie, architectuur, licentie, links naar deze handleiding, **Logmap openen**
-  en **Diagnose kopiëren** (zonder wachtwoorden; handig als je een probleem meldt).
+- **Instellingen**: alles uit hoofdstuk 5 en 6, plus starten met Windows, thema, taal en
+  **Updates** (zie [Bijwerken](#bijwerken)).
+- **Over**: versie, architectuur, licentie, links naar deze handleiding, **Zoeken naar
+  updates**, **Logmap openen** en **Diagnose kopiëren** (zonder wachtwoorden; handig als je
+  een probleem meldt).
 
 ## 11. Problemen oplossen
 
@@ -705,6 +776,10 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   vergaderingen worden nooit opgeslagen of verstuurd.
 - De app praat nooit met Microsoft en heeft je Teams-login niet nodig.
 - Gegevens gaan alleen naar de MQTT-broker die je zelf instelt.
+- Om naar updates te kijken, vraagt de app eens per dag aan GitHub (`api.github.com`) welke
+  release de nieuwste is, en downloadt die release van GitHub. Het verzoek is anoniem: geen
+  account, geen apparaat-id, geen pc- of gebruikersnaam; de User-Agent zegt alleen
+  `TeamsHaLink/` en de versie van de app. **Updates → Niet zoeken** zet dit uit.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

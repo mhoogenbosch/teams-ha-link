@@ -31,6 +31,11 @@ Published releases on GitHub are immutable, but a **draft** can still have its f
 Release tags `v*` cannot be deleted or moved (a repository ruleset without bypass). The release
 workflow only makes drafts, so the exes are signed between "draft" and "publish".
 
+Before the tag, check the [pin list](#pin-list-in-the-app): if the certificate expires
+within three months (the current one on 20-12-2027) or a new one is on its way, this release
+must already carry the new certificate's pin. Otherwise installed apps cannot update to the
+first release signed with the new certificate by themselves.
+
 1. **Tag.** Push the tag `vX.Y.Z` on main. `release.yml` checks, tests and builds, writes the
    build attestation of the unsigned exes, and creates a draft release with the exes, their
    `.sha256` files and the release notes.
@@ -164,16 +169,50 @@ gh attestation verify <unsigned exe> -R mhoogenbosch/teams-ha-link --signer-work
 
 The `.sha256` files are made from the signed exes, so `Get-FileHash` must match them as well.
 
+## Pin list in the app
+
+The app's updater (see [SECURITY.md](../SECURITY.md#the-update-path)) only installs an exe
+whose signer certificate has a SHA-256 on a list built into the app: `SIGNER_PINS` in
+`app/src/core/update.rs`. A valid signature by any other certificate is refused, also one by
+a later Certum certificate for the same name. The list holds one entry per file in
+`docs/codesign/*.pem`; a unit test fails when the two differ.
+
+Today the list holds one pin: `certum-2026.pem`, SHA-256
+`5752D13AA6A892F2B971779BB82B5B16E8A55F836D6CA2D4D79B7ECF4438990B`, valid to 20-12-2027.
+
+**Renewal procedure (decided 23-12-2026, not to be reopened).** A running app only trusts the
+pins it was built with. So the new pin has to reach the users one release *before* the first
+release that is signed with the new certificate:
+
+1. Renew the certificate at Certum well before 20-12-2027, so the new public certificate is
+   available while the old one is still valid.
+2. Commit it as `docs/codesign/certum-<year>.pem` and add its SHA-256 to `SIGNER_PINS`, next
+   to the old one, in the same PR (the unit test demands both).
+3. Release that version **signed with the old certificate**, before the old one expires.
+   Installed apps update to it as usual and from then on accept both certificates.
+4. Switch the signing scripts to the new certificate (see below) and release the next
+   version signed with it. Apps that took step 3 update to it by themselves.
+5. Remove the old pin and PEM in a later release, once no release still to be published is
+   signed with it.
+
+An app that missed the release of step 3 (for example a PC that was off for months) refuses
+the newer release and keeps running; its user updates once by hand (manual, "Updating by
+hand"). The same holds for any release before the updater existed (up to 0.2.x).
+
 ## Rotation and revocation
 
-- **Certificate renewed or replaced:** commit the new public certificate as
+- **Certificate renewed or replaced:** first follow the [renewal procedure](#pin-list-in-the-app)
+  for the updater's pin list. Commit the new public certificate as
   `docs/codesign/certum-<year>.pem`, point `CodeSigning.ps1`'s callers (`sign-release.ps1`,
   `check-draft.ps1`, `Test-Signature.ps1`, `SelfTest.ps1`, `attest-signed.yml`, `release.yml`)
   at it, and update
   the subject and SHA-256 here, in the README and in SECURITY.md (CI fails until they match).
   Exes signed earlier stay valid, because each signature has an RFC 3161 timestamp.
 - **Key or account compromised, or suspected:** ask Certum to revoke the certificate and to
-  reset the SimplySign account. Look for unexpected signatures with the certificate, for
+  reset the SimplySign account. The updater checks revocation, so a revoked certificate stops
+  automatic updates signed with it wherever Windows can reach Certum's revocation
+  information; release a version with the compromised pin removed as soon as there is a new
+  certificate. Look for unexpected signatures with the certificate, for
   example a VirusTotal search by signer. Note it in the changelog under Security.
 
 ## Sources
@@ -214,6 +253,15 @@ The `.sha256` files are made from the signed exes, so `Get-FileHash` must match 
   5. `gh workflow run attest-signed.yml -R mhoogenbosch/teams-ha-link -f tag=vX.Y.Z` uitvoeren.
   6. `./scripts/check-draft.ps1 -Tag vX.Y.Z` moet slagen (verplicht).
   7. Publiceren.
+
+  Controleer vóór de tag de pinlijst: verloopt het certificaat binnen drie maanden, dan moet
+  deze release de pin van het nieuwe certificaat al bevatten.
+- **Pinlijst in de app (updater):** de app installeert alleen een update waarvan het
+  certificaat van de ondertekenaar in `SIGNER_PINS` (`app/src/core/update.rs`) staat, één pin
+  per bestand in `docs/codesign/*.pem`. Bij verlenging (besluit 23-12-2026): de release
+  vóór de eerste release met het nieuwe certificaat, nog ondertekend met het oude, voegt de
+  nieuwe pin toe. Daarna volgt de release met het nieuwe certificaat; de oude pin gaat er
+  later uit. Een app die die tussenrelease mist, werk je één keer met de hand bij.
 - **Mis gegaan?** Een v*-tag kan niet weg. Verwijder het concept (zonder de tag), draai alleen de
   publish-job van de oorspronkelijke release-run opnieuw (`gh run rerun <run> --job <job>`, binnen
   30 dagen) en onderteken opnieuw. Anders: versie ophogen.

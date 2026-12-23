@@ -31,13 +31,16 @@ pub const LATEST_RELEASE_URL: &str =
 pub const DOWNLOAD_BASE: &str = "https://github.com/mhoogenbosch/teams-ha-link/releases/download/";
 /// Hosts a request or a redirect may go to (issue #2, section 2). Nothing else.
 ///
-/// Open point (#2): on 2026-12-23 GitHub redirected release downloads to
-/// `release-assets.githubusercontent.com`, which is not on this list, so a download is
-/// refused there. Adding a host is a deliberate decision, not done here.
-pub const ALLOWED_HOSTS: [&str; 3] = [
+/// Issue #2 named `objects.githubusercontent.com` as the asset host. GitHub now redirects
+/// release downloads to `release-assets.githubusercontent.com` instead (checked
+/// 2026-12-23), so that host is on the list too; without it every download is refused.
+/// Both are GitHub's own download hosts, matched exactly; the file is verified after the
+/// download either way.
+pub const ALLOWED_HOSTS: [&str; 4] = [
     "api.github.com",
     "github.com",
     "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
 ];
 /// Largest exe that is downloaded (the app is about 13 MB).
 pub const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
@@ -451,9 +454,9 @@ pub fn pe_dependent_load_flags(b: &[u8]) -> Option<u16> {
 /// SHA-256 fingerprints of the signer certificates an update may be signed with.
 ///
 /// One entry per certificate in `docs/codesign/*.pem` (a unit test keeps both in step).
-/// Certificate renewal (#2, open decision): the release *before* the one signed with a new
-/// certificate already carries the new pin here, so an app that updates in between accepts
-/// both. See `docs/CODESIGNING.md`, "Certificate renewal and the updater".
+/// Certificate renewal (decision #2, 23-12-2026): the release *before* the one signed with a
+/// new certificate already carries the new pin here, so an app that updates in between
+/// accepts both. See `docs/CODESIGNING.md`, "Pin list in the app".
 pub const SIGNER_PINS: &[[u8; 32]] = &[
     // certum-2026.pem: CN=Open Source Developer Bernardus M. Hoogenbosch, valid to 2027-12-20.
     [
@@ -1255,6 +1258,11 @@ mod tests {
             allowed_url("HTTPS://Objects.GitHubUserContent.com:443/a/b?sig=1&x=2#frag").unwrap();
         assert_eq!(u.host, "objects.githubusercontent.com");
         assert_eq!(u.path, "/a/b?sig=1&x=2");
+        let u = allowed_url(
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2?sp=r",
+        )
+        .unwrap();
+        assert_eq!(u.host, "release-assets.githubusercontent.com");
         assert_eq!(allowed_url("https://api.github.com").unwrap().path, "/");
         assert_eq!(allowed_url("https://api.github.com?x").unwrap().path, "/?x");
         for bad in [
@@ -1267,8 +1275,8 @@ mod tests {
             "https://github.com.evil.example/x",
             "https://evilgithub.com/x",
             "https://sub.github.com/x",
-            // Open point (#2): GitHub's current asset host is not on the list.
-            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+            "https://evil.release-assets.githubusercontent.com/x",
+            "https://release-assets.githubusercontent.com.evil.example/x",
             "https://raw.githubusercontent.com/x",
             "https://[::1]/x",
             "https://127.0.0.1/x",
