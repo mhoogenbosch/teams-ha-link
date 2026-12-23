@@ -124,6 +124,9 @@ pub struct Settings {
     pub remote_settings: bool,
     /// Revision of the managed settings, raised on every change from either side (#59).
     pub settings_revision: u64,
+    /// Look for a new release on GitHub at start and once a day (#2). Sends nothing about
+    /// the user or the PC; installing always needs the user's OK.
+    pub update_check: bool,
 }
 
 impl Default for Settings {
@@ -151,6 +154,7 @@ impl Default for Settings {
             ha_discovery: true,
             remote_settings: true,
             settings_revision: 0,
+            update_check: true,
         }
     }
 }
@@ -567,6 +571,10 @@ mod tests {
         assert_eq!(s.broker_host, "ha.local");
         assert_eq!(s.transport, Transport::Wss);
         assert_eq!(s.discovery_prefix, "homeassistant");
+        // A settings file from before the updater (#2) checks for updates.
+        assert!(s.update_check);
+        let off = Settings::from_toml("update_check = false\n").unwrap();
+        assert!(!off.update_check);
     }
 
     #[test]

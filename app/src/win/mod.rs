@@ -22,6 +22,7 @@ pub mod single;
 pub mod toast;
 pub mod tray;
 pub mod uia;
+pub mod update;
 pub mod util;
 
 /// AppUserModelID, also used by the Start-menu shortcut (needed for toasts).

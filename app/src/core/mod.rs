@@ -33,6 +33,7 @@ pub mod stats;
 pub mod tls;
 pub mod toast;
 pub mod toastimage;
+pub mod update;
 
 /// Application version, from Cargo.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");

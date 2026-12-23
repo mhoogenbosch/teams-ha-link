@@ -214,7 +214,7 @@ fn version_string(buf: &[u8], key: &str) -> Option<String> {
 }
 
 /// The file version from an exe's version resource.
-fn exe_version(path: &Path) -> Option<Version> {
+pub fn exe_version(path: &Path) -> Option<Version> {
     fixed_version(&version_block(path)?)
 }
 
