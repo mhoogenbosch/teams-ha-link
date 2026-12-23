@@ -837,8 +837,10 @@ mod tests {
             "the child's namespace does not open: {:?}",
             ns.err()
         );
+        // The namespaced names resolve only while this process has the namespace open.
+        let answered = matches!(ask_owner(&NAMESPACED), Owner::Answered);
         drop(ns);
-        assert!(matches!(ask_owner(&NAMESPACED), Owner::Answered));
+        assert!(answered, "the child does not answer through the namespace");
         assert!(matches!(acquire(), Acquire::AlreadyRunning));
         let _ = child.kill();
         let _ = child.wait();
