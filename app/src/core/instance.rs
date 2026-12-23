@@ -110,23 +110,37 @@ pub fn boundary_name(session: u32) -> String {
     format!("TeamsHaLink.Boundary.{session}")
 }
 
-/// Whether `sid` looks like a user account SID in string form (`S-1-5-…`, digits and dashes
-/// only). Anything else is refused before it goes into an SDDL string.
+/// Whether `sid` is a SID in string form: `S-1-`, the identifier authority (decimal), and
+/// one to fifteen sub-authorities (decimal, at most 32 bits each). This covers local and
+/// domain accounts (`S-1-5-21-…`) as well as Entra ID accounts (`S-1-12-1-…`). Anything
+/// else is refused before it goes into an SDDL string.
 pub fn is_user_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix("S-1-5-") else {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
         return false;
     };
-    sid.len() <= 184
-        && rest.split('-').all(|part| {
-            !part.is_empty() && part.len() <= 10 && part.bytes().all(|b| b.is_ascii_digit())
-        })
+    let parts: Vec<&str> = rest.split('-').collect();
+    let digits = |p: &str, max: usize| {
+        !p.is_empty() && p.len() <= max && p.bytes().all(|b| b.is_ascii_digit())
+    };
+    let [authority, subs @ ..] = parts.as_slice() else {
+        return false;
+    };
+    // The authority is 48 bits; Windows writes it in decimal below 2^32, which is all that
+    // user accounts use.
+    digits(authority, 10)
+        && authority.parse::<u64>().is_ok_and(|a| a < 1 << 32)
+        && (1..=15).contains(&subs.len())
+        && subs
+            .iter()
+            .all(|p| digits(p, 10) && p.parse::<u32>().is_ok())
 }
 
 /// The security descriptor of the private namespace, as SDDL: only this user may open it
-/// (protected DACL, no inherited entries), and its label is medium with no-write-up, so a
-/// process below medium cannot create objects in it.
+/// (protected DACL, no inherited entries), and its label is medium with no-write-up,
+/// no-read-up and no-execute-up, so a process below medium can neither open it nor create
+/// objects in it.
 pub fn namespace_sddl(user_sid: &str) -> Option<String> {
-    is_user_sid(user_sid).then(|| format!("D:P(A;;GA;;;{user_sid})S:(ML;;NW;;;ME)"))
+    is_user_sid(user_sid).then(|| format!("D:P(A;;GA;;;{user_sid})S:(ML;;NWNRNX;;;ME)"))
 }
 
 #[cfg(test)]
@@ -226,22 +240,42 @@ mod tests {
         let sid = "S-1-5-21-1004336348-1177238915-682003330-512";
         assert_eq!(
             namespace_sddl(sid).as_deref(),
-            Some("D:P(A;;GA;;;S-1-5-21-1004336348-1177238915-682003330-512)S:(ML;;NW;;;ME)")
+            Some("D:P(A;;GA;;;S-1-5-21-1004336348-1177238915-682003330-512)S:(ML;;NWNRNX;;;ME)")
         );
-        // Nothing but a plain user SID gets into the descriptor.
+        // Local, domain and Entra ID accounts (#95 review H1).
+        for good in [
+            sid,
+            "S-1-5-21-3623811015-3361044348-30300820-1013",
+            "S-1-12-1-1234567890-1234567890-1234567890-1234567890",
+            "S-1-12-1-4294967295-1-2-3",
+            "S-1-5-18",
+        ] {
+            assert!(is_user_sid(good), "{good}");
+            assert!(namespace_sddl(good).is_some(), "{good}");
+        }
+        // Nothing but a SID in string form gets into the descriptor.
         for bad in [
             "",
+            "S-1-",
+            "S-1-5",
             "S-1-5-",
             "S-1-5-21-",
             "S-1-5-21--1",
-            "S-1-16-8192",
+            "S-2-5-21-1",
+            "s-1-5-21-1",
             "WD",
             "S-1-5-21)(A;;GA;;;WD",
+            "S-1-12-1-1)(A;;GA;;;WD)",
             "S-1-5-21-1 ",
             "S-1-5-21-12345678901",
+            "S-1-12-1-4294967296",
+            "S-1-0x10000-1",
+            "S-1-4294967296-1",
+            "S-1-+5-1",
         ] {
             assert_eq!(namespace_sddl(bad), None, "{bad:?}");
         }
-        assert!(!is_user_sid(&format!("S-1-5{}", "-1".repeat(100))));
+        assert!(!is_user_sid(&format!("S-1-5{}", "-1".repeat(16))));
+        assert!(is_user_sid(&format!("S-1-5{}", "-1".repeat(15))));
     }
 }

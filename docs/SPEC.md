@@ -31,8 +31,11 @@ pausing music during meetings, or knowing whether someone is at their desk.
 - Single instance: a second launch brings the existing window to the front and exits.
   The mutex and the Show/ShowAck events live in a private namespace (alias `TeamsHaLink`,
   boundary: the user's SID, the medium integrity label and the session id in its name;
-  security descriptor: only that user, medium no-write-up label). If the namespace exists it
-  is opened; if it cannot be created or opened, the session-wide names
+  security descriptor: only that user, medium label with no-read-up, no-write-up and
+  no-execute-up; the user SID may be any `S-1-…` account SID, including Entra ID
+  `S-1-12-1-…`). The first instance answers on its events before it checks the session-wide
+  names. If the namespace exists it is opened; if it cannot be created or opened, the
+  session-wide names
   `Local\TeamsHaLink.Instance/Show/ShowAck` are used instead (with a warning in the log).
   Every instance also holds and answers the session-wide names, and a launch also asks
   there, so versions up to v0.2.x and newer ones find each other in both directions. Only an
