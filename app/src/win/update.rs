@@ -479,21 +479,29 @@ pub fn remove_stale_downloads(data_dir: &Path) {
 
 /// Downloads the `.sha256` and the exe of `release` for `arch` into the update folder.
 pub fn download(data_dir: &Path, release: &Release, arch: Arch) -> Result<Download, String> {
-    let sha_url = upd::asset_url(release.version, arch.sha256_name());
-    let mut sha = Vec::new();
-    get(
-        &sha_url,
-        "application/octet-stream",
-        &[],
-        MAX_SHA256_BYTES as u64,
-        &mut |c| {
-            sha.extend_from_slice(c);
-            Ok(())
-        },
-    )
-    .map_err(|e| format!("checksum file: {e}"))?;
-    let expected_sha256 = upd::parse_sha256_file(&sha, arch.asset_name())
-        .ok_or("the checksum file is not in the expected format")?;
+    #[cfg(feature = "local-update-test")]
+    let local = local_test::exe();
+    #[cfg(not(feature = "local-update-test"))]
+    let local: Option<Vec<u8>> = None;
+    let expected_sha256 = if let Some(bytes) = &local {
+        teams_ha_link::core::tls::fingerprint(bytes)
+    } else {
+        let sha_url = upd::asset_url(release.version, arch.sha256_name());
+        let mut sha = Vec::new();
+        get(
+            &sha_url,
+            "application/octet-stream",
+            &[],
+            MAX_SHA256_BYTES as u64,
+            &mut |c| {
+                sha.extend_from_slice(c);
+                Ok(())
+            },
+        )
+        .map_err(|e| format!("checksum file: {e}"))?;
+        upd::parse_sha256_file(&sha, arch.asset_name())
+            .ok_or("the checksum file is not in the expected format")?
+    };
 
     let dir = update_dir(data_dir)?;
     let path = dir.join(format!("update-{:016x}.exe", random_u64()));
@@ -512,14 +520,19 @@ pub fn download(data_dir: &Path, release: &Release, arch: Arch) -> Result<Downlo
     let exe_url = upd::asset_url(release.version, arch.asset_name());
     {
         let mut out = dl.file.as_ref().ok_or("the download is closed")?;
-        get(
-            &exe_url,
-            "application/octet-stream",
-            &[],
-            MAX_EXE_BYTES,
-            &mut |c| out.write_all(c).map_err(|e| e.to_string()),
-        )
-        .map_err(|e| format!("program file: {e}"))?;
+        if let Some(bytes) = &local {
+            out.write_all(bytes)
+                .map_err(|e| format!("write the download: {e}"))?;
+        } else {
+            get(
+                &exe_url,
+                "application/octet-stream",
+                &[],
+                MAX_EXE_BYTES,
+                &mut |c| out.write_all(c).map_err(|e| e.to_string()),
+            )
+            .map_err(|e| format!("program file: {e}"))?;
+        }
         out.sync_all()
             .map_err(|e| format!("write the download: {e}"))?;
     }
@@ -540,6 +553,11 @@ pub fn download(data_dir: &Path, release: &Release, arch: Arch) -> Result<Downlo
 /// Runs the checks of issue #2, section 3, in order on a download. On an error the caller
 /// drops the [`Download`], which deletes the file.
 pub fn verify(dl: &Download, version: Version, policy: &Policy) -> Result<(), VerifyError> {
+    #[cfg(feature = "local-update-test")]
+    if local_test::exe().is_some() {
+        tracing::warn!("TEST BUILD: the local update is not verified");
+        return Ok(());
+    }
     let bytes = dl
         .read()
         .map_err(|e| VerifyError::NotTrusted(format!("read the download: {e}")))?;
@@ -1040,7 +1058,12 @@ impl Driver {
                     if self.updater.checking_manually() {
                         self.set_status(UpdateStatus::Checking);
                     }
-                    match check(self.arch) {
+                    #[cfg(feature = "local-update-test")]
+                    let found =
+                        local_test::release().map_or_else(|| check(self.arch), |r| Ok(Some(r)));
+                    #[cfg(not(feature = "local-update-test"))]
+                    let found = check(self.arch);
+                    match found {
                         Ok(found) => {
                             *checked = Some(CheckResult::Done);
                             if let Some(r) = &found {
@@ -1230,6 +1253,30 @@ enum InstallError {
     Install(String),
     /// The new version did not keep running and was rolled back. Refused for the session.
     Handover(String),
+}
+
+/// Test builds only (`--features local-update-test`, never a release): the update is the
+/// local exe in `THL_TEST_UPDATE_EXE`, announced as version `THL_TEST_UPDATE_VERSION`, and
+/// is not verified. Install, start watch and rollback run as for a real update.
+#[cfg(feature = "local-update-test")]
+mod local_test {
+    use super::{Release, Version};
+
+    pub fn release() -> Option<Release> {
+        let v = std::env::var("THL_TEST_UPDATE_VERSION").ok()?;
+        let version = Version::parse(&v)?;
+        let size = exe()?.len() as u64;
+        tracing::warn!(%version, "TEST BUILD: offering a local update instead of asking GitHub");
+        Some(Release {
+            version,
+            summary: "local test update".into(),
+            exe_size: size,
+        })
+    }
+
+    pub fn exe() -> Option<Vec<u8>> {
+        std::fs::read(std::env::var_os("THL_TEST_UPDATE_EXE")?).ok()
+    }
 }
 
 // ------------------------------------------------------------------------------ start watch
