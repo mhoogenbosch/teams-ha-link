@@ -15,7 +15,7 @@ This manual takes you through it step by step. You do not need to be a developer
 1. [What you need](#1-what-you-need)
 2. [No administrator rights needed](#2-no-administrator-rights-needed)
 3. [Installing](#3-installing) (also [Updating](#updating))
-4. [Preparing Home Assistant](#4-preparing-home-assistant)
+4. [Preparing Home Assistant](#4-preparing-home-assistant) (also [The Teams HA Link integration](#the-teams-ha-link-integration-recommended))
 5. [First connection](#5-first-connection)
 6. [Only at home: the home network](#6-only-at-home-the-home-network)
 7. [What appears in Home Assistant](#7-what-appears-in-home-assistant)
@@ -146,6 +146,32 @@ If you already use MQTT in Home Assistant, you can skip this.
 3. Make a separate user for the app: **Settings → People → Users → Add user**, for example
    `teamshalink`, with a strong password. (Mosquitto accepts Home Assistant users.)
 
+### The Teams HA Link integration (recommended)
+
+The app sends its state to your MQTT broker. In Home Assistant, the
+[Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha) (`teams_ha_link`) is the recommended way to receive it:
+
+- It finds every PC running the app by itself (**Settings → Devices & services →
+  Discovered**).
+- With app 0.2.0 or newer and integration 0.2.0 or newer it owns the PC's entities: **one
+  device per PC** under Teams HA Link. Moving a PC over happens only after you click the
+  repair "Move the entities of *PC* to this integration" in Home Assistant and click
+  **Allow** on the PC (see [Settings from Home Assistant](#settings-from-home-assistant)).
+  Every entity keeps its entity_id, its history and its long-term statistics.
+- It adds an update check, repairs, automation triggers and conditions ("meeting
+  started", "camera switched on" and so on), a person sensor "in a meeting on any
+  device", and toasts with a camera picture and buttons
+  ([A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)).
+
+Install it through HACS as a custom repository; the steps are in
+[its README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository). MQTT stays the connection between
+the app and the broker either way.
+
+**Without the integration** the app works on its own through MQTT Discovery: with
+**Create the entities with MQTT discovery** on (the default), the entities appear under the
+MQTT integration, as described in chapters 5 and 7. If you install the integration later,
+it offers to take them over without losing anything.
+
 ## 5. First connection
 
 1. Click the tray icon to open the window, and go to **Settings**.
@@ -166,7 +192,9 @@ If you already use MQTT in Home Assistant, you can skip this.
    are saved automatically. Fields with a problem turn red with an explanation. **Quit** and
    signing out of Windows also save a pending edit, as long as all fields are valid.
 4. On the **Status** tab, the MQTT pill turns to "connected". In Home Assistant, a new
-   device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration.
+   device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration. With the
+   [Teams HA Link integration](#the-teams-ha-link-integration-recommended) installed, the
+   PC also shows up under **Discovered**; add it there.
 
 About security:
 
@@ -196,9 +224,12 @@ About security:
 
 **Discovery prefix** stays `homeassistant` unless you changed it in Home Assistant.
 **Device id** is the name used in topics and entity IDs. It is your PC name by default.
-**Create the entities with MQTT discovery** is on by default. Turn it off only when the
-Teams HA Link integration in Home Assistant creates the entities itself (see
-[Settings from Home Assistant](#settings-from-home-assistant)).
+**Create the entities with MQTT discovery** is on by default. Leave it to the
+[Teams HA Link integration](#the-teams-ha-link-integration-recommended) to turn it off: its
+repair asks the app, and you allow it on the PC (see
+[Settings from Home Assistant](#settings-from-home-assistant)). Turning it off yourself
+while Home Assistant runs makes MQTT drop the device before the integration can read its
+area, name and labels.
 
 ## 6. Only at home: the home network
 
@@ -221,8 +252,10 @@ get your data. It protects nothing on its own: use TLS for that.
 
 ## 7. What appears in Home Assistant
 
-All entities belong to the device "Teams HA Link (PC name)". The entity IDs start with
-`teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
+All entities belong to the device "Teams HA Link (PC name)": under the MQTT integration,
+or, once the [Teams HA Link integration](#the-teams-ha-link-integration-recommended) has
+taken them over, under that integration. The entity IDs are the same either way and start
+with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 `binary_sensor.teamshalink_laptop_1234_in_meeting`.
 
 | Entity | Type | What it means |
