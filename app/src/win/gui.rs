@@ -288,6 +288,7 @@ impl GuiApp {
             // (review L5); the tray item is greyed out meanwhile.
             TrayAction::ToggleAutostart if self.installing.is_some() => {}
             TrayAction::ToggleAutostart => self.toggle_autostart(!self.autostart),
+            TrayAction::InstallUpdate => self.updates.send(UpdateCmd::InstallNow),
             TrayAction::Quit => {
                 // Save what was typed but not applied yet; an invalid draft is not saved.
                 self.flush_pending();
@@ -587,6 +588,7 @@ impl GuiApp {
                     UpdateStatus::Checking | UpdateStatus::Installing(_)
                 ),
             update_status: update_text.as_deref(),
+            update_ready: update_status.ready().is_some(),
         };
         match forms::about_tab(ui, &view, lang) {
             Some(AboutAction::Manual) => shell::open_link(match lang {
@@ -603,6 +605,7 @@ impl GuiApp {
             }
             Some(AboutAction::Install) => self.install_now(false),
             Some(AboutAction::CheckForUpdates) => self.updates.send(UpdateCmd::CheckNow),
+            Some(AboutAction::InstallUpdate) => self.updates.send(UpdateCmd::InstallNow),
             None => {}
         }
     }
@@ -1086,6 +1089,7 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiv
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        super::update::note_gui_running();
         if self.first_frame {
             self.first_frame = false;
             if self.start_hidden {
@@ -1135,8 +1139,10 @@ impl eframe::App for GuiApp {
         let wanted = self.settings.mqtt_enabled;
         let auto = self.autostart;
         let installing = self.installing.is_some();
+        let ready = self.updates.status().ready().map(|v| v.to_string());
         if let Some(t) = self.tray.as_mut() {
             t.update(&u, lang, wanted, auto, !installing);
+            t.set_ready_update(ready.as_deref(), lang);
         }
     }
 
@@ -1204,5 +1210,13 @@ fn update_status_text(s: UpdateStatus, lang: Lang) -> Option<String> {
             Some(T::UpdateWaiting.get(lang).replace("{}", &v.to_string()))
         }
         UpdateStatus::Asking(v) => Some(T::UpdateAvailable.get(lang).replace("{}", &v.to_string())),
+        UpdateStatus::StillWaiting(v) => Some(
+            T::UpdateStillWaiting
+                .get(lang)
+                .replace("{}", &v.to_string()),
+        ),
+        UpdateStatus::RolledBack(v) => {
+            Some(T::UpdateRolledBack.get(lang).replace("{}", &v.to_string()))
+        }
     }
 }

@@ -220,7 +220,11 @@ strings! {
     UpdateUpToDate => "Teams HA Link is up to date.", "Teams HA Link is bijgewerkt.";
     UpdateFailed => "The update did not work out. Details are in the log.", "De update is niet gelukt. Details staan in het logboek.";
     UpdateWaiting => "Version {} is ready and installs at a quiet moment.", "Versie {} staat klaar en wordt op een rustig moment geïnstalleerd.";
+    UpdateStillWaiting => "Checked just now: version {} is ready and still waits for a quiet moment (no meeting or call, camera and microphone free).", "Net gekeken: versie {} staat klaar en wacht nog op een rustig moment (geen vergadering of gesprek, camera en microfoon vrij).";
+    UpdateRolledBack => "Version {} did not start, so the previous version was put back. It is not installed again by itself; Check for updates tries again.", "Versie {} startte niet, dus de vorige versie is teruggezet. Hij wordt niet vanzelf opnieuw geïnstalleerd; Zoeken naar updates probeert het opnieuw.";
     UpdateAvailable => "Teams HA Link {} is available", "Teams HA Link {} is beschikbaar";
+    InstallUpdateNow => "Install now", "Nu installeren";
+    TrayInstallUpdate => "Install update {} now", "Update {} nu installeren";
     UpdateInstall => "Install", "Installeren";
     UpdateLater => "Later", "Later";
     UpdateInstalled => "Teams HA Link was updated to version {}.", "Teams HA Link is bijgewerkt naar versie {}.";

@@ -18,11 +18,12 @@ use std::path::{Path, PathBuf};
 
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
-    DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, PREVIOUS_EXE,
-    UPDATED_FLAG, Version, download_retry_outcome, file_id_known, file_index_id,
-    handover_image_plausible, handover_process_plausible, install_dir, installed_exe,
-    is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported, removed_name,
-    same_path, select_leftovers, transient_delete_error, version_block_ok,
+    CONFIRM_FLAG, DownloadDeletion, FAILED_EXE, FoundExe, HANDOVER_FLAG, INSTALLED_EXE,
+    INSTALLED_FROM_FLAG, PREVIOUS_EXE, UPDATED_FLAG, UPDATING_MARKER, Version, WATCH_FLAG,
+    download_retry_outcome, file_id_known, file_index_id, handover_image_plausible,
+    handover_process_plausible, install_dir, installed_exe, is_install_tmp_name, is_leftover_name,
+    is_running, posix_delete_unsupported, removed_name, same_path, select_leftovers,
+    transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
@@ -363,9 +364,17 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
     }
     let t = std::time::Instant::now();
     let previous = dir.join(PREVIOUS_EXE);
+    let marker = dir.join(UPDATING_MARKER);
     let moved = keep_previous && target.exists();
+    // Marks the window in which the installed exe is missing, so the next start knows an
+    // update was interrupted (and not that the user deleted the exe).
+    if moved && let Err(e) = fs::write(&marker, b"") {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("mark the update: {e}"));
+    }
     if moved && let Err(e) = move_to_previous(&target, &previous) {
         let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&marker);
         return Err(e);
     }
     if let Err(e) = fs::rename(&tmp, &target) {
@@ -373,8 +382,13 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
         // Put the running exe back under its own name, so nothing changed.
         if moved && let Err(back) = fs::rename(&previous, &target) {
             tracing::warn!(error = %back, "could not move the previous exe back");
+        } else {
+            let _ = fs::remove_file(&marker);
         }
         return Err(format!("replace installed exe: {e}"));
+    }
+    if moved {
+        let _ = fs::remove_file(&marker);
     }
     tracing::info!(
         bytes = image.len(),
@@ -400,26 +414,69 @@ fn move_to_previous(target: &Path, previous: &Path) -> Result<(), String> {
 }
 
 /// Starts the updated installed copy (#2); it waits for this process to exit and then
-/// shows one toast that it was updated. The caller watches the returned process for a
-/// moment and rolls back when it exits (#93 review M2).
-pub fn relaunch_update(installed: &Path) -> Result<std::process::Child, String> {
-    std::process::Command::new(installed)
-        .arg(HANDOVER_FLAG)
-        .arg(std::process::id().to_string())
-        .arg(UPDATED_FLAG)
-        .current_dir(installed.parent().unwrap_or(installed))
+/// shows one toast that it was updated. With a token it reports a complete start through
+/// the event named after it (#93 review M-1).
+pub fn relaunch_update(
+    installed: &Path,
+    old_pid: u32,
+    token: Option<&str>,
+) -> Result<std::process::Child, String> {
+    let mut cmd = std::process::Command::new(installed);
+    cmd.arg(HANDOVER_FLAG)
+        .arg(old_pid.to_string())
+        .arg(UPDATED_FLAG);
+    if let Some(t) = token {
+        cmd.arg(CONFIRM_FLAG).arg(t);
+    }
+    cmd.current_dir(installed.parent().unwrap_or(installed))
         .spawn()
         .map_err(|e| format!("start the updated copy: {e}"))
 }
 
-/// Puts the previous exe back after the updated copy did not start (#93 review M2): the
-/// new installed exe is deleted and [`PREVIOUS_EXE`] (normally this running process) is
-/// renamed back to the installed name.
+/// Starts the watch of an update from the previous exe (this version), which outlives
+/// this process (#93 review M-1). Returns `Err` when it could not be started.
+pub fn start_update_watch(version: Version) -> Result<(), String> {
+    let dir = install_folder().ok_or("install folder not found")?;
+    let previous = dir.join(PREVIOUS_EXE);
+    if !is_plain_file(&previous) {
+        return Err("there is no previous exe to watch from".into());
+    }
+    std::process::Command::new(&previous)
+        .arg(WATCH_FLAG)
+        .arg(std::process::id().to_string())
+        .arg(version.to_string())
+        .current_dir(&dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("start the update watch: {e}"))
+}
+
+/// After a rollback: starts the installed exe (the previous version again) in the tray,
+/// after `old_pid` (the copy that installed the update) has quit.
+pub fn start_after_rollback(old_pid: u32) -> Result<(), String> {
+    let target = target().ok_or("install folder not found")?;
+    std::process::Command::new(&target)
+        .arg(super::autostart::AUTOSTART_FLAG)
+        .arg(HANDOVER_FLAG)
+        .arg(old_pid.to_string())
+        .current_dir(target.parent().unwrap_or(&target))
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("start the previous version: {e}"))
+}
+
+/// The install folder, when it is not a link.
+fn install_folder() -> Option<PathBuf> {
+    let dir = target()?.parent()?.to_path_buf();
+    (!is_reparse_point(&dir)).then_some(dir)
+}
+
+/// Puts the previous exe back after the updated copy did not start (#93 review M-1, M2):
+/// the new installed exe is deleted, or when Windows still holds it, renamed to
+/// [`FAILED_EXE`] (deleted at the next start); then [`PREVIOUS_EXE`] is renamed back to
+/// the installed name.
 pub fn roll_back_update() -> Result<(), String> {
-    let dir = target()
-        .and_then(|t| t.parent().map(Path::to_path_buf))
-        .ok_or("install folder not found")?;
-    roll_back_in(&dir)
+    roll_back_in(&install_folder().ok_or("install folder not found")?)
 }
 
 fn roll_back_in(dir: &Path) -> Result<(), String> {
@@ -437,44 +494,77 @@ fn roll_back_in(dir: &Path) -> Result<(), String> {
         match fs::remove_file(&target) {
             Ok(()) => break,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) if tries >= 20 => return Err(format!("remove the new exe: {e}")),
+            Err(e) if tries >= 20 => {
+                // Still held (a virus scanner, a hung process): move it aside instead.
+                let failed = dir.join(FAILED_EXE);
+                if is_plain_file(&failed) {
+                    let _ = fs::remove_file(&failed);
+                }
+                fs::rename(&target, &failed)
+                    .map_err(|e2| format!("remove the new exe: {e}; move it aside: {e2}"))?;
+                break;
+            }
             Err(_) => {
                 tries += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
         }
     }
-    fs::rename(&previous, &target).map_err(|e| format!("put the previous exe back: {e}"))
+    fs::rename(&previous, &target).map_err(|e| format!("put the previous exe back: {e}"))?;
+    let _ = fs::remove_file(dir.join(UPDATING_MARKER));
+    Ok(())
 }
 
-/// At startup: when an update was interrupted between moving the installed exe aside and
-/// putting the new one in place, the installed exe is missing while [`PREVIOUS_EXE`]
-/// exists. Renames it back so the shortcut and Autostart work again (#93 review L2).
-/// Returns true when it did.
-pub fn recover_interrupted_update() -> bool {
-    let Some(dir) = target().and_then(|t| t.parent().map(Path::to_path_buf)) else {
-        return false;
+/// What the start found after an update.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Tidied {
+    Nothing,
+    /// An update was interrupted while the installed exe was missing; the previous exe
+    /// was put back.
+    Recovered,
+}
+
+/// At startup (#93 review L2): when an update was interrupted between moving the installed
+/// exe aside and putting the new one in place, the installed exe is missing while
+/// [`PREVIOUS_EXE`] and the [`UPDATING_MARKER`] exist; the previous exe is renamed back.
+/// This only runs when some copy of the app is started: the shortcut and Autostart point
+/// at the missing exe. A deleted exe without the marker is left alone. Also deletes a
+/// [`FAILED_EXE`] left by a rollback, and a stale marker.
+pub fn tidy_after_update() -> Tidied {
+    let Some(dir) = install_folder() else {
+        return Tidied::Nothing;
     };
-    match recover_in(&dir) {
-        Ok(done) => done,
+    match tidy_in(&dir) {
+        Ok(t) => t,
         Err(e) => {
             tracing::warn!(error = %e, "could not put the previous exe back after an interrupted update");
-            false
+            Tidied::Nothing
         }
     }
 }
 
-fn recover_in(dir: &Path) -> Result<bool, String> {
+fn tidy_in(dir: &Path) -> Result<Tidied, String> {
+    if !dir.is_dir() || is_reparse_point(dir) {
+        return Ok(Tidied::Nothing);
+    }
+    let failed = dir.join(FAILED_EXE);
+    if is_plain_file(&failed) && fs::remove_file(&failed).is_ok() {
+        tracing::info!("removed an updated exe that did not start");
+    }
     let target = dir.join(INSTALLED_EXE);
     let previous = dir.join(PREVIOUS_EXE);
-    if !dir.is_dir() || is_reparse_point(dir) || fs::symlink_metadata(&target).is_ok() {
-        return Ok(false);
+    let marker = dir.join(UPDATING_MARKER);
+    if !is_plain_file(&marker) {
+        return Ok(Tidied::Nothing);
     }
-    if !is_plain_file(&previous) {
-        return Ok(false);
+    if fs::symlink_metadata(&target).is_ok() || !is_plain_file(&previous) {
+        // The update finished (or cannot be undone): the marker is stale.
+        let _ = fs::remove_file(&marker);
+        return Ok(Tidied::Nothing);
     }
     fs::rename(&previous, &target).map_err(|e| e.to_string())?;
-    Ok(true)
+    let _ = fs::remove_file(&marker);
+    Ok(Tidied::Recovered)
 }
 
 /// A regular file, not a link or folder; the link itself is checked, not its target.
@@ -814,14 +904,15 @@ pub fn remove_installed_copy(current_exe: &Path) -> Removal {
     {
         result = Removal::Failed(target.clone(), e.to_string());
     }
-    // The rollback copy of an update (#2) goes too; otherwise the next start would put it
-    // back as the installed copy (#93 review L2).
-    let previous = dir.join(PREVIOUS_EXE);
-    if is_plain_file(&previous)
-        && !same_file(&previous, current_exe)
-        && let Err(e) = fs::remove_file(&previous)
-    {
-        tracing::warn!(error = %e, "could not remove the previous exe of an update");
+    // The rollback copy of an update (#2) and what an update leaves behind go too.
+    for name in [PREVIOUS_EXE, FAILED_EXE, UPDATING_MARKER] {
+        let path = dir.join(name);
+        if is_plain_file(&path)
+            && !same_file(&path, current_exe)
+            && let Err(e) = fs::remove_file(&path)
+        {
+            tracing::warn!(error = %e, file = name, "could not remove a file of an update");
+        }
     }
     // Leftover temporary copies from an interrupted install, then the folder if empty.
     remove_stale_tmps(&dir);
@@ -832,6 +923,7 @@ pub fn remove_installed_copy(current_exe: &Path) -> Removal {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     #[test]
     fn same_file_goes_by_identity_not_text() {
@@ -872,22 +964,36 @@ mod tests {
         let dir = scratch("recover");
         let target = dir.join(INSTALLED_EXE);
         let previous = dir.join(PREVIOUS_EXE);
-        // Nothing to do: no previous copy, or the installed copy is there.
-        assert_eq!(recover_in(&dir), Ok(false));
+        let marker = dir.join(UPDATING_MARKER);
+        // Nothing to do: no marker.
+        assert_eq!(tidy_in(&dir), Ok(Tidied::Nothing));
+        // A deleted exe without the marker is not brought back (L-2).
         fs::write(&previous, b"old").unwrap();
+        assert_eq!(tidy_in(&dir), Ok(Tidied::Nothing));
+        assert!(!target.exists());
+        // Marker and installed exe both there: the update finished, the marker goes.
         fs::write(&target, b"new").unwrap();
-        assert_eq!(recover_in(&dir), Ok(false));
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(tidy_in(&dir), Ok(Tidied::Nothing));
         assert_eq!(fs::read(&target).unwrap(), b"new");
-        // The installed copy is missing: the previous one comes back.
+        assert!(!marker.exists());
+        // Interrupted: the installed exe is missing, the previous one comes back.
         fs::remove_file(&target).unwrap();
-        assert_eq!(recover_in(&dir), Ok(true));
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(tidy_in(&dir), Ok(Tidied::Recovered));
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(!previous.exists());
+        assert!(!marker.exists());
         // A folder under the previous name is not moved.
         fs::remove_file(&target).unwrap();
         fs::create_dir(&previous).unwrap();
-        assert_eq!(recover_in(&dir), Ok(false));
+        fs::write(&marker, b"").unwrap();
+        assert_eq!(tidy_in(&dir), Ok(Tidied::Nothing));
         assert!(!target.exists());
+        // A failed exe left by a rollback is deleted.
+        fs::write(dir.join(FAILED_EXE), b"bad").unwrap();
+        tidy_in(&dir).unwrap();
+        assert!(!dir.join(FAILED_EXE).exists());
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -904,6 +1010,25 @@ mod tests {
         assert_eq!(roll_back_in(&dir), Ok(()));
         assert_eq!(fs::read(&target).unwrap(), b"old");
         assert!(!previous.exists());
+
+        // L-1: a new exe that can be neither deleted nor renamed (held without delete
+        // sharing) makes the rollback fail without losing the previous exe; once it is
+        // free, the rollback works. (A running exe, which can be renamed but not deleted,
+        // takes the rename-aside path; that needs a running image and is not tested here.)
+        fs::write(&previous, b"old2").unwrap();
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0x1) // FILE_SHARE_READ only
+            .open(&target)
+            .unwrap();
+        let r = roll_back_in(&dir);
+        drop(held);
+        // Without delete sharing neither delete nor rename works: the rollback reports it
+        // and leaves the previous exe where it is.
+        assert!(r.is_err());
+        assert!(previous.exists());
+        assert_eq!(roll_back_in(&dir), Ok(()));
+        assert_eq!(fs::read(&target).unwrap(), b"old2");
         let _ = fs::remove_dir_all(&dir);
     }
 }

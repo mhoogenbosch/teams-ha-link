@@ -16,6 +16,8 @@ pub enum TrayAction {
     Open,
     ToggleConnect,
     ToggleAutostart,
+    /// Install the ready update now (#93).
+    InstallUpdate,
     Quit,
 }
 
@@ -25,6 +27,11 @@ pub struct Tray {
     connect: MenuItem,
     autostart: CheckMenuItem,
     quit: MenuItem,
+    menu: Menu,
+    /// "Install update X now", in the menu only while an update is ready.
+    install_update: MenuItem,
+    /// The version (and language) the item shows; `None` while it is not in the menu.
+    ready: Option<(String, Lang)>,
     state: Option<TrayState>,
     tooltip: String,
     lang: Lang,
@@ -98,7 +105,7 @@ impl Tray {
             return None;
         }
         let icon = match TrayIconBuilder::new()
-            .with_menu(Box::new(menu))
+            .with_menu(Box::new(menu.clone()))
             .with_menu_on_left_click(false)
             .with_tooltip("Teams HA Link")
             .with_icon(tray_icon(TrayState::Disconnected)?)
@@ -116,6 +123,9 @@ impl Tray {
             connect,
             autostart: autostart_item,
             quit,
+            menu,
+            install_update: MenuItem::new("", true, None),
+            ready: None,
             state: Some(TrayState::Disconnected),
             tooltip: String::new(),
             lang,
@@ -129,11 +139,35 @@ impl Tray {
             Some(TrayAction::ToggleConnect)
         } else if *id == *self.autostart.id() {
             Some(TrayAction::ToggleAutostart)
+        } else if *id == *self.install_update.id() {
+            Some(TrayAction::InstallUpdate)
         } else if *id == *self.quit.id() {
             Some(TrayAction::Quit)
         } else {
             None
         }
+    }
+
+    /// Shows "Install update X now" above Quit while an update is ready, else removes it.
+    pub fn set_ready_update(&mut self, version: Option<&str>, lang: Lang) {
+        let want = version.map(|v| (v.to_owned(), lang));
+        if want == self.ready {
+            return;
+        }
+        if self.ready.is_some() {
+            let _ = self.menu.remove(&self.install_update);
+        }
+        if let Some((v, l)) = &want {
+            self.install_update
+                .set_text(T::TrayInstallUpdate.get(*l).replace("{}", v));
+            // After Open, Connect and Start with Windows; before the separator and Quit.
+            if let Err(e) = self.menu.insert(&self.install_update, 3) {
+                tracing::warn!(error = %e, "could not add the install item to the tray menu");
+                self.ready = None;
+                return;
+            }
+        }
+        self.ready = want;
     }
 
     /// Updates icon, tooltip and menu texts when something changed.

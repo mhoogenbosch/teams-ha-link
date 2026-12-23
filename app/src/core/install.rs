@@ -21,6 +21,19 @@ pub const UPDATED_FLAG: &str = "--updated";
 /// The exe an update replaced, kept in the install folder for a manual rollback (#2). The
 /// next update replaces it.
 pub const PREVIOUS_EXE: &str = "teams-ha-link.previous.exe";
+/// A new exe that did not start and could not be deleted during the rollback; deleted at
+/// the next start (#93 review).
+pub const FAILED_EXE: &str = "teams-ha-link.failed.exe";
+/// Exists in the install folder from moving the installed exe aside until the new one is
+/// in place, so the next start can tell an interrupted update from a deleted exe.
+pub const UPDATING_MARKER: &str = "teams-ha-link.updating";
+/// `--watch-update <pid> <version>`: started from the previous exe by the copy that just
+/// installed an update; starts the new version and waits until it reports it has started,
+/// else puts the previous version back (#93 review M-1).
+pub const WATCH_FLAG: &str = "--watch-update";
+/// `--confirm-start <token>`: the new version reports a complete start through the event
+/// named after the token (see `core::update::start_event_name`).
+pub const CONFIRM_FLAG: &str = "--confirm-start";
 
 /// `<local app data>\Programs\TeamsHaLink`.
 pub fn install_dir(local_app_data: &Path) -> PathBuf {
@@ -114,6 +127,15 @@ pub struct LaunchArgs {
     pub installed_from: Option<PathBuf>,
     /// Started by the auto-updater (#2).
     pub updated: bool,
+    /// Watch the start of an update: the PID of the copy that installed it and its version.
+    pub watch: Option<(u32, Version)>,
+    /// Report a complete start under this token (16 lowercase hex digits).
+    pub confirm: Option<String>,
+}
+
+/// A token for [`CONFIRM_FLAG`]: exactly 16 lowercase hex digits.
+pub fn is_confirm_token(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// Parses the install-related flags; everything else is ignored.
@@ -125,6 +147,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
             out.handover_pid = it.next().and_then(|p| p.parse().ok());
         } else if a == UPDATED_FLAG {
             out.updated = true;
+        } else if a == WATCH_FLAG {
+            let pid = it.next().and_then(|p| p.parse().ok());
+            let version = it.next().and_then(|v| Version::parse(&v));
+            out.watch = pid.zip(version);
+        } else if a == CONFIRM_FLAG {
+            out.confirm = it.next().filter(|t| is_confirm_token(t));
         } else if a == INSTALLED_FROM_FLAG {
             out.installed_from = it
                 .next()
@@ -175,6 +203,7 @@ pub fn is_leftover_name(name: &str) -> bool {
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
         && !lower.eq_ignore_ascii_case(INSTALLED_EXE)
         && !lower.eq_ignore_ascii_case(PREVIOUS_EXE)
+        && !lower.eq_ignore_ascii_case(FAILED_EXE)
         && !lower.contains(['/', '\\', ':'])
 }
 
@@ -802,5 +831,43 @@ mod tests {
         assert_eq!(u.handover_pid, Some(7));
         assert!(u.updated);
         assert_eq!(u.installed_from, None);
+        assert_eq!(u.watch, None);
+        assert_eq!(u.confirm, None);
+        // The update watch and the start confirmation (#93 review M-1).
+        let w = parse_args([WATCH_FLAG, "42", "0.3.1"].map(String::from));
+        assert_eq!(w.watch, Some((42, Version(0, 3, 1))));
+        assert_eq!(
+            parse_args([WATCH_FLAG, "42", "v0.3"].map(String::from)).watch,
+            None
+        );
+        assert_eq!(
+            parse_args([WATCH_FLAG, "x", "0.3.1"].map(String::from)).watch,
+            None
+        );
+        let c = parse_args(
+            [
+                HANDOVER_FLAG,
+                "7",
+                UPDATED_FLAG,
+                CONFIRM_FLAG,
+                "0123456789abcdef",
+            ]
+            .map(String::from),
+        );
+        assert_eq!(c.confirm.as_deref(), Some("0123456789abcdef"));
+        for bad in [
+            "0123456789ABCDEF",
+            "0123456789abcde",
+            "0123456789abcdef0",
+            "../x",
+            "",
+        ] {
+            assert_eq!(
+                parse_args([CONFIRM_FLAG, bad].map(String::from)).confirm,
+                None,
+                "{bad}"
+            );
+        }
+        assert!(!is_leftover_name(FAILED_EXE));
     }
 }

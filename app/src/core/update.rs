@@ -729,6 +729,20 @@ pub enum CheckResult {
     Failed,
     /// GitHub's rate limit: wait this long.
     RateLimited(Duration),
+    /// The check answered, but the download or install after it failed: try again after
+    /// this long ([`attempt_delay`]), without touching the count of failed checks.
+    Retry(Duration),
+}
+
+/// The wait before attempt `attempt + 1` of a download or install that failed `attempt`
+/// times: [`RETRY_BASE`] doubling to [`CHECK_INTERVAL`], with jitter over the upper half
+/// (#93 review N-2).
+pub fn attempt_delay(attempt: u8, rnd: u64) -> Duration {
+    let window = RETRY_BASE
+        .saturating_mul(1u32 << u32::from(attempt.saturating_sub(1)).min(8))
+        .min(CHECK_INTERVAL);
+    let half = window.as_secs() / 2;
+    Duration::from_secs(half + rnd % (half + 1))
 }
 
 /// When the next check runs. Pure: the caller adds the delay to its own clock.
@@ -750,6 +764,7 @@ impl Schedule {
                 self.failures = self.failures.saturating_add(1);
                 wait
             }
+            CheckResult::Retry(wait) => wait,
             CheckResult::Failed => {
                 let window = RETRY_BASE
                     .saturating_mul(1u32 << self.failures.min(8))
@@ -837,6 +852,40 @@ pub const MAX_ATTEMPTS: u8 = 3;
 /// How long the updated copy must keep running before the old one quits. It waits for the
 /// old process to exit (`--handover`), so an exit within this time means it failed to start.
 pub const HANDOVER_SURVIVE: Duration = Duration::from_secs(3);
+
+/// The first version that reports a complete start ([`start_event_name`]); an update to
+/// an older one is watched only for [`HANDOVER_SURVIVE`] (#93 review M-1).
+pub const CONFIRMS_START_FROM: Version = Version(0, 2, 2);
+
+/// Whether the new version reports its start, so the watch can wait for it.
+pub fn confirms_start(v: Version) -> bool {
+    v >= CONFIRMS_START_FROM
+}
+
+/// How long the new version must have run, with its window and engine started, before it
+/// reports a complete start.
+pub const START_CONFIRM_DELAY: Duration = Duration::from_secs(5);
+/// How long the watch waits for that report after the old copy has quit.
+pub const START_CONFIRM_WAIT: Duration = Duration::from_secs(30);
+/// How long the watch waits for the old copy to quit (it saves its state first).
+pub const OLD_EXIT_WAIT: Duration = Duration::from_secs(120);
+
+/// The named event through which the new version reports its start: in the session's
+/// namespace, with a random token so no other process can guess it. `None` for a token
+/// that is not 16 lowercase hex digits.
+pub fn start_event_name(token: &str) -> Option<String> {
+    super::install::is_confirm_token(token).then(|| format!("Local\\TeamsHaLink-start-{token}"))
+}
+
+/// The file in the update folder that keeps a version that was rolled back, in the
+/// format of the ready marker, so the next run does not install it again by itself.
+pub const ROLLED_BACK_MARKER: &str = "rolled-back.txt";
+
+/// Whether a rollback marker is recent enough to tell the user about it at start (the
+/// run started by the rollback), and not on every later start.
+pub fn rollback_is_news(since: u64, now: u64) -> bool {
+    since <= now && now - since < 10 * 60
+}
 
 /// The update state machine (check → download → verify → ask or wait → install). It only
 /// decides; the driver runs the actions and reports back with events.
@@ -964,7 +1013,10 @@ impl Updater {
                 (Phase::Waiting(r), vec![A::StillWaiting(v)])
             }
             (Phase::Verifying(r), Event::Verified) => self.verified(r),
-            (Phase::Asking(r), Event::Install) | (Phase::Waiting(r), Event::Quiet) => {
+            // "Install now" (About tab or tray) while an update waits for a quiet moment is
+            // the user's choice: no quiet-moment check, the same install.
+            (Phase::Asking(r) | Phase::Waiting(r), Event::Install)
+            | (Phase::Waiting(r), Event::Quiet) => {
                 (Phase::Installing(r.clone()), vec![A::StartInstall(r)])
             }
             (Phase::Asking(r), Event::Later) => {
@@ -979,6 +1031,20 @@ impl Updater {
     }
 
     /// Counts a failed download or install of `v` and returns the count for `v`.
+    /// Refuses `version` until the app restarts, as after a failed verification; used for
+    /// a version that was rolled back by the previous run (#93 review M-1).
+    pub fn refuse(&mut self, version: Version) {
+        self.refused = Some(version);
+    }
+
+    /// How many times a download or install of `version` failed in this session.
+    pub fn attempts_for(&self, version: Version) -> u8 {
+        match self.attempts {
+            Some((v, n)) if v == version => n,
+            _ => 0,
+        }
+    }
+
     fn note_attempt(&mut self, v: Version) -> u8 {
         let n = match self.attempts {
             Some((w, n)) if w == v => n.saturating_add(1),
@@ -1865,8 +1931,8 @@ mod tests {
             vec![Action::WaitForQuiet(r.clone())]
         );
         assert_eq!(u.phase(), &Phase::Waiting(r.clone()));
-        // Install and Later are answers to a question that was not asked: ignored.
-        assert_eq!(u.handle(Event::Install), vec![]);
+        // Later answers a question that was not asked: ignored. (Install is "Install now",
+        // see install_now_skips_the_quiet_moment.)
         assert_eq!(u.handle(Event::Later), vec![]);
         // A manual check says again that it waits (#93 review nit).
         assert_eq!(
@@ -2237,5 +2303,69 @@ mod tests {
             Arch::Arm64.sha256_name(),
             format!("{}.sha256", Arch::Arm64.asset_name())
         );
+    }
+
+    #[test]
+    fn install_retries_double_and_the_start_is_confirmed() {
+        // N-2: each failed attempt doubles the window, also with a good check in between.
+        let lo = |n| attempt_delay(n, 0);
+        let hi = |n| attempt_delay(n, u64::MAX);
+        assert_eq!(lo(1), RETRY_BASE / 2);
+        assert!(hi(1) <= RETRY_BASE);
+        assert_eq!(lo(2), RETRY_BASE);
+        assert_eq!(lo(3), RETRY_BASE * 2);
+        assert!(hi(30) <= CHECK_INTERVAL);
+        let mut s = Schedule::default();
+        s.after(CheckResult::Failed, 0);
+        assert_eq!(s.after(CheckResult::Retry(lo(2)), 0), lo(2));
+        assert_eq!(
+            s.failures(),
+            1,
+            "a retry leaves the failed-check count alone"
+        );
+
+        let v = Version(0, 3, 0);
+        let mut u = Updater::new(Version(0, 2, 2), UpdateMode::Auto);
+        assert_eq!(u.attempts_for(v), 0);
+        u.refuse(v);
+        u.handle(Event::Check { manual: false });
+        assert!(
+            u.handle(Event::Checked(Some(rel(v)))).is_empty(),
+            "refused after a rollback"
+        );
+
+        // M-1: only versions from 0.2.2 report their start.
+        assert!(!confirms_start(Version(0, 2, 1)));
+        assert!(confirms_start(Version(0, 2, 2)));
+        assert!(confirms_start(Version(1, 0, 0)));
+        assert_eq!(
+            start_event_name("0123456789abcdef").as_deref(),
+            Some("Local\\TeamsHaLink-start-0123456789abcdef")
+        );
+        assert_eq!(start_event_name("0123456789ABCDEF"), None);
+        assert_eq!(start_event_name("..\\x"), None);
+        assert!(rollback_is_news(1000, 1000 + 599));
+        assert!(!rollback_is_news(1000, 1000 + 600));
+        assert!(!rollback_is_news(2000, 1000));
+    }
+
+    #[test]
+    fn install_now_skips_the_quiet_moment() {
+        let r = rel(Version(0, 3, 0));
+        let mut u = Updater::new(Version(0, 2, 2), UpdateMode::Auto);
+        u.handle(Event::Check { manual: true });
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        assert_eq!(u.phase(), &Phase::Waiting(r.clone()));
+        assert_eq!(
+            u.handle(Event::Install),
+            vec![Action::StartInstall(r.clone())]
+        );
+        assert_eq!(u.phase(), &Phase::Installing(r.clone()));
+        // Nothing to install when nothing waits.
+        let mut idle = Updater::new(Version(0, 2, 2), UpdateMode::Auto);
+        assert_eq!(idle.handle(Event::Install), vec![]);
+        assert_eq!(idle.phase(), &Phase::Idle);
     }
 }
