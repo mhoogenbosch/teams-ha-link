@@ -19,11 +19,10 @@ use std::path::{Path, PathBuf};
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
     DownloadDeletion, FoundExe, HANDOVER_FLAG, INSTALLED_EXE, INSTALLED_FROM_FLAG, PREVIOUS_EXE,
-    UPDATED_FLAG, Version,
-    download_retry_outcome, file_id_known, file_index_id, handover_image_plausible,
-    handover_process_plausible, install_dir, installed_exe, is_install_tmp_name, is_leftover_name,
-    is_running, posix_delete_unsupported, removed_name, same_path, select_leftovers,
-    transient_delete_error, version_block_ok,
+    UPDATED_FLAG, Version, download_retry_outcome, file_id_known, file_index_id,
+    handover_image_plausible, handover_process_plausible, install_dir, installed_exe,
+    is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported, removed_name,
+    same_path, select_leftovers, transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
@@ -360,11 +359,9 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
     let t = std::time::Instant::now();
     let previous = dir.join(PREVIOUS_EXE);
     let moved = keep_previous && target.exists();
-    if moved {
-        if let Err(e) = move_to_previous(&target, &previous) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e);
-        }
+    if moved && let Err(e) = move_to_previous(&target, &previous) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
     }
     if let Err(e) = fs::rename(&tmp, &target) {
         let _ = fs::remove_file(&tmp);

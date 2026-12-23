@@ -187,7 +187,7 @@ const UPDATE_GROUP: &str = "thl-update";
 /// itself passes an empty string. Earlier questions are removed first.
 pub fn show_update_question(
     xml: &str,
-    answer: impl Fn(&str) + Send + 'static,
+    answer: impl Fn(&str) + Send + Sync + 'static,
 ) -> Result<ToastNotification, PlatformError> {
     hide_update_question();
     let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
