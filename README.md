@@ -4,11 +4,28 @@
 
 A small Windows tray app that shows your Microsoft Teams status in Home Assistant.
 
-It reads Teams' own local log files plus a few Windows signals and publishes them to
-Home Assistant over MQTT, using MQTT Discovery. The entities appear in Home Assistant
-by themselves: presence, in a meeting, Teams microphone muted, camera on, microphone and
-camera in use, session locked, and meeting statistics. You can also mute the Windows
-microphone and send a notification to the PC from Home Assistant.
+It reads Teams' own local log files plus a few Windows signals and publishes the derived
+state to **your own MQTT broker**. Home Assistant picks it up from there: presence, in a
+meeting, Teams microphone muted, camera on, microphone and camera in use, session locked,
+and meeting statistics. You can also mute the Windows microphone and send a notification
+to the PC from Home Assistant.
+
+**How it fits together:** Teams HA Link on the PC → your MQTT broker (for example
+Mosquitto) → the [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. MQTT is always the
+transport between the app and the broker.
+
+- **Recommended: the companion integration** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), installed through
+  HACS (as a custom repository). It finds each PC by itself and, with app 0.2.0 or newer
+  and integration 0.2.0 or newer, owns that PC's entities: one device per PC, with update
+  check, repairs, automation triggers, a person-level "in a meeting on any device" sensor,
+  and toasts with a camera picture and buttons. Moving an existing PC over keeps every
+  entity_id, its history and long-term statistics. See its
+  [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
+- **Without the integration** the app still works on its own: with **Create the entities
+  with MQTT discovery** on (setting `ha_discovery`, on by default) it announces its
+  entities through MQTT Discovery, and they appear under the MQTT integration. The
+  integration takes over from there when you accept its repair, which asks the app (with
+  your OK on the PC) to turn that setting off.
 
 - One portable `.exe` per architecture (x64 and ARM64). Windows 10 22H2 and Windows 11.
 - **No admin rights needed, ever.** Everything stays under your own user account.
@@ -17,6 +34,7 @@ microphone and send a notification to the PC from Home Assistant.
 - 100% Rust, MIT licence.
 
 Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/handleiding.nl.md).
+The Home Assistant side: [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha).
 
 Changes: [CHANGELOG.md](CHANGELOG.md). Security: [SECURITY.md](SECURITY.md).
 Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
@@ -45,10 +63,27 @@ See [docs/CODESIGNING.md](docs/CODESIGNING.md).
 
 Teams HA Link is een kleine Windows-app in het systeemvak die je Microsoft Teams-status
 naar Home Assistant stuurt. De app leest de eigen logbestanden van Teams en een paar
-Windows-signalen, en publiceert die via MQTT. In Home Assistant verschijnen de entiteiten
-vanzelf: aanwezigheid, in een vergadering, microfoon gedempt in Teams, camera aan, en
-statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de Windows-microfoon
-dempen en een melding op de pc laten verschijnen.
+Windows-signalen, en publiceert de status naar **je eigen MQTT-broker**. Home Assistant
+haalt hem daar op: aanwezigheid, in een vergadering, microfoon gedempt in Teams, camera aan,
+en statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de
+Windows-microfoon dempen en een melding op de pc laten verschijnen.
+
+**Zo hangt het samen:** Teams HA Link op de pc → je MQTT-broker (bijvoorbeeld Mosquitto) →
+de [integratie Teams HA Link](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. Tussen app en broker gaat het altijd
+via MQTT.
+
+- **Aanbevolen: de companion-integratie** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), te installeren via HACS
+  (als custom repository). Die vindt elke pc vanzelf en beheert, met app 0.2.0 of nieuwer
+  en integratie 0.2.0 of nieuwer, de entiteiten van die pc: één apparaat per pc, met
+  updatecontrole, reparatiemeldingen, triggers voor automatiseringen, een sensor "in een
+  vergadering op een van je apparaten" per persoon, en meldingen met camerabeeld en knoppen.
+  Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
+  langetermijnstatistiek behouden.
+- **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**
+  aan (instelling `ha_discovery`, standaard aan) meldt hij zijn entiteiten via MQTT
+  Discovery, en die verschijnen bij de MQTT-integratie. De integratie neemt het daarna over
+  als je haar reparatiemelding accepteert; die vraagt de app (na jouw akkoord op de pc) die
+  instelling uit te zetten.
 
 Je hebt **geen beheerdersrechten** nodig. Alles blijft onder je eigen gebruikersaccount,
 en er gaat niets naar de cloud: alleen de status, en alleen naar je eigen MQTT-broker.

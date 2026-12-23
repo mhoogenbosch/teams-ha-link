@@ -15,7 +15,7 @@ Je hoeft geen programmeur te zijn. Deze handleiding neemt je stap voor stap mee.
 1. [Wat heb je nodig?](#1-wat-heb-je-nodig)
 2. [Geen beheerdersrechten nodig](#2-geen-beheerdersrechten-nodig)
 3. [Installeren](#3-installeren) (ook [Bijwerken](#bijwerken))
-4. [Home Assistant klaarzetten](#4-home-assistant-klaarzetten)
+4. [Home Assistant klaarzetten](#4-home-assistant-klaarzetten) (ook [De integratie Teams HA Link](#de-integratie-teams-ha-link-aanbevolen))
 5. [De eerste verbinding](#5-de-eerste-verbinding)
 6. [Alleen thuis: het thuisnetwerk](#6-alleen-thuis-het-thuisnetwerk)
 7. [Wat zie je in Home Assistant?](#7-wat-zie-je-in-home-assistant)
@@ -153,6 +153,32 @@ Gebruik je MQTT al in Home Assistant? Sla dit hoofdstuk dan over.
    Gebruiker toevoegen**, bijvoorbeeld `teamshalink`, met een sterk wachtwoord. Mosquitto
    accepteert Home Assistant-gebruikers.
 
+### De integratie Teams HA Link (aanbevolen)
+
+De app stuurt zijn status naar je MQTT-broker. In Home Assistant is de
+[integratie Teams HA Link](https://github.com/mhoogenbosch/teams-ha-link-ha) (`teams_ha_link`) de aanbevolen manier om die te ontvangen:
+
+- Ze vindt elke pc met de app vanzelf (**Instellingen → Apparaten & diensten → Ontdekt**).
+- Met app 0.2.0 of nieuwer en integratie 0.2.0 of nieuwer beheert ze de entiteiten van de pc
+  zelf: **één apparaat per pc** onder Teams HA Link. Een pc gaat pas over als je in Home
+  Assistant op de reparatiemelding "Entiteiten van *pc* naar deze integratie verplaatsen"
+  klikt en op de pc **Toestaan** kiest (zie
+  [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)). Elke entiteit
+  houdt haar entity_id, geschiedenis en langetermijnstatistiek.
+- Ze voegt een updatecontrole, reparatiemeldingen, triggers en voorwaarden voor
+  automatiseringen ("vergadering begonnen", "camera aangezet" enzovoort), een
+  persoonssensor "in een vergadering op een van je apparaten" en meldingen met camerabeeld
+  en knoppen toe ([Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)).
+
+Installeer haar via HACS als custom repository; de stappen staan in
+[haar README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository). Tussen app en broker blijft het
+hoe dan ook MQTT.
+
+**Zonder de integratie** werkt de app zelfstandig via MQTT Discovery: met **Entiteiten
+aanmaken met MQTT-discovery** aan (standaard) verschijnen de entiteiten bij de
+MQTT-integratie, zoals beschreven in hoofdstuk 5 en 7. Installeer je de integratie later,
+dan biedt ze aan ze over te nemen zonder dat er iets verloren gaat.
+
 ## 5. De eerste verbinding
 
 1. Klik op het pictogram om het venster te openen en ga naar **Instellingen**.
@@ -174,7 +200,9 @@ Gebruik je MQTT al in Home Assistant? Sla dit hoofdstuk dan over.
    mis is. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
    alle velden kloppen.
 4. Op het tabblad **Status** springt MQTT op "verbonden". In Home Assistant verschijnt bij
-   de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)".
+   de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)". Heb je de
+   [integratie Teams HA Link](#de-integratie-teams-ha-link-aanbevolen) geïnstalleerd, dan
+   staat de pc ook onder **Ontdekt**; voeg hem daar toe.
 
 Over veiligheid:
 
@@ -205,9 +233,12 @@ Over veiligheid:
 **Discovery-prefix** laat je op `homeassistant` staan, tenzij je dat in Home Assistant hebt
 veranderd. **Apparaat-id** is de naam in de topics en entiteit-ID's; standaard is dat de
 naam van je pc.
-**Entiteiten aanmaken met MQTT-discovery** staat standaard aan. Zet hem alleen uit als de
-integratie Teams HA Link in Home Assistant de entiteiten zelf aanmaakt (zie
-[Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)).
+**Entiteiten aanmaken met MQTT-discovery** staat standaard aan. Laat het uitzetten over aan
+de [integratie Teams HA Link](#de-integratie-teams-ha-link-aanbevolen): haar
+reparatiemelding vraagt het de app, en jij staat het toe op de pc (zie
+[Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)). Zet je hem zelf
+uit terwijl Home Assistant draait, dan haalt MQTT het apparaat weg voordat de integratie de
+ruimte, naam en labels kan overnemen.
 
 ## 6. Alleen thuis: het thuisnetwerk
 
@@ -231,8 +262,10 @@ thuisnetwerk kan je gegevens alsnog ontvangen. Voor echte bescherming gebruik je
 
 ## 7. Wat zie je in Home Assistant?
 
-Alle entiteiten horen bij het apparaat "Teams HA Link (pc-naam)". De entiteit-ID's beginnen
-met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg je bijvoorbeeld
+Alle entiteiten horen bij het apparaat "Teams HA Link (pc-naam)": bij de MQTT-integratie,
+of, zodra de [integratie Teams HA Link](#de-integratie-teams-ha-link-aanbevolen) ze heeft
+overgenomen, bij die integratie. De entiteit-ID's zijn in beide gevallen hetzelfde en
+beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg je bijvoorbeeld
 `binary_sensor.teamshalink_laptop_1234_in_meeting`. De namen in Home Assistant zijn Engels.
 
 | Entiteit | Soort | Betekenis |
