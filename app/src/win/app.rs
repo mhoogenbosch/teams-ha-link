@@ -281,6 +281,11 @@ pub fn main() -> ExitCode {
             "another process holds the single-instance lock but does not answer; starting anyway without the single-instance check"
         );
     }
+    if instance.events_squatted() {
+        tracing::warn!(
+            "a process at a lower integrity level created the single-instance events first; not using them, so a second launch will not find this one"
+        );
+    }
 
     // SAFETY: COM apartment for the GUI thread (shell links); winit uses OLE on this thread
     // too, which is compatible with an STA.

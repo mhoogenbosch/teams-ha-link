@@ -14,12 +14,20 @@
 //! let a lower level write to them. A process of the same user at the same level can still
 //! fake the answer; that is inside the trust boundary (it could just as well end or debug
 //! the app), see `SECURITY.md`.
+//!
+//! The first instance applies the same rule to its own events (#52): a lower-level process
+//! could create `Show`/`ShowAck` before the app starts, and the first instance would then
+//! answer on (or be drained through) events that process controls. An event that already
+//! existed with a lower label is not used; the instance runs without the single-instance
+//! guarantee and says so in the log, as with a squatted mutex (#16).
 
 use std::sync::Mutex;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
-use teams_ha_link::core::instance::{answer_trusted, object_integrity_rid, sid_integrity_rid};
+use teams_ha_link::core::instance::{
+    answer_trusted, existing_event_usable, object_integrity_rid, sid_integrity_rid,
+};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree,
     WAIT_OBJECT_0,
@@ -60,6 +68,7 @@ pub struct Instance {
     _mutex: HANDLE,
     shows: Mutex<Option<Receiver<()>>>,
     squatted: bool,
+    events_squatted: bool,
 }
 
 // SAFETY: kernel handles may be used from any thread; the receiver sits behind a mutex.
@@ -106,25 +115,65 @@ pub fn acquire() -> Acquire {
         // Cannot tell: behave as the first instance rather than refusing to start.
         Err(_) => HANDLE::default(),
     };
+    let (shows, events_squatted) = match answer_shows() {
+        Ok(rx) => (Some(rx), false),
+        Err(EventError::Squatted) => (None, true),
+        Err(EventError::Failed) => (None, false),
+    };
     Acquire::First(Instance {
         _mutex: mutex,
-        shows: Mutex::new(answer_shows()),
+        shows: Mutex::new(shows),
         squatted,
+        events_squatted,
     })
+}
+
+/// Why the first instance has no `Show`/`ShowAck` events.
+enum EventError {
+    /// Windows refused to create or open one.
+    Failed,
+    /// One already existed with a lower integrity label (#52).
+    Squatted,
+}
+
+/// Creates a named auto-reset event, or opens the existing one when its label may be
+/// trusted (#52).
+fn create_event(name: &str, own_rid: Option<u32>) -> Result<HANDLE, EventError> {
+    let n = wide(name);
+    // SAFETY: creating a named auto-reset event in the session namespace. For an existing
+    // event this asks for full access, which includes READ_CONTROL for the label check.
+    let (event, existed) = unsafe {
+        let event = CreateEventW(None, false, false, PCWSTR(n.as_ptr()));
+        (event, GetLastError() == ERROR_ALREADY_EXISTS)
+    };
+    let event = event.map_err(|_| EventError::Failed)?;
+    if existing_event_usable(!existed, label_sddl(event).as_deref(), own_rid) {
+        return Ok(event);
+    }
+    // SAFETY: closes the handle opened above; the event is not used.
+    unsafe {
+        let _ = CloseHandle(event);
+    }
+    Err(EventError::Squatted)
 }
 
 /// Creates the events and starts the thread that answers every `Show` at once (before the
 /// window exists), so a second launch never waits on a slow start-up.
-fn answer_shows() -> Option<Receiver<()>> {
-    let a = wide(ACK_NAME);
-    let e = wide(EVENT_NAME);
-    // SAFETY: creating named auto-reset events in the session namespace. The ack event is
-    // created first, so whoever can open `Show` can also open `ShowAck`.
-    let (ack, show) = unsafe {
-        let ack = CreateEventW(None, false, false, PCWSTR(a.as_ptr())).ok()?;
-        let show = CreateEventW(None, false, false, PCWSTR(e.as_ptr())).ok()?;
-        (ack.0 as usize, show.0 as usize)
+fn answer_shows() -> Result<Receiver<()>, EventError> {
+    let own = own_integrity_rid();
+    // The ack event is created first, so whoever can open `Show` can also open `ShowAck`.
+    let ack = create_event(ACK_NAME, own)?;
+    let show = match create_event(EVENT_NAME, own) {
+        Ok(show) => show,
+        Err(e) => {
+            // SAFETY: closes the ack event from above; it is not used.
+            unsafe {
+                let _ = CloseHandle(ack);
+            }
+            return Err(e);
+        }
     };
+    let (ack, show) = (ack.0 as usize, show.0 as usize);
     let (tx, rx) = channel();
     std::thread::spawn(move || {
         let (ack, show) = (HANDLE(ack as *mut _), HANDLE(show as *mut _));
@@ -141,7 +190,7 @@ fn answer_shows() -> Option<Receiver<()>> {
             let _ = tx.send(());
         }
     });
-    Some(rx)
+    Ok(rx)
 }
 
 /// Opens a named event, retrying until `deadline`.
@@ -319,6 +368,12 @@ impl Instance {
     /// instance then runs without the single-instance guarantee.
     pub fn squatted(&self) -> bool {
         self.squatted
+    }
+
+    /// True when the `Show`/`ShowAck` events already existed with a lower integrity label
+    /// (#52): this instance does not use them, so a second launch cannot reach it.
+    pub fn events_squatted(&self) -> bool {
+        self.events_squatted
     }
 
     /// Spawns a thread that calls `on_show` whenever another launch signals us.
