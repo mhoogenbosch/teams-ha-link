@@ -135,6 +135,10 @@ pausing music during meetings, or knowing whether someone is at their desk.
   new version in the tray (`--autostart`). An update to 0.2.1 or older is started by the
   old copy and must still run after 3 s, else the same rollback happens in the old copy,
   which keeps running.
+- Test builds only: the Cargo feature `local-update-test` (never enabled by the release
+  workflow) makes the updater offer the local exe in `THL_TEST_UPDATE_EXE` as version
+  `THL_TEST_UPDATE_VERSION`, without GitHub and without verification, so install, start
+  watch and rollback can be tested by hand.
 - Startup recovery: when `teams-ha-link.updating` exists, the installed exe is missing and
   `teams-ha-link.previous.exe` is a plain file, the previous exe is renamed back; a stale
   marker is deleted. Only a start of some copy runs this: the shortcut and Autostart point

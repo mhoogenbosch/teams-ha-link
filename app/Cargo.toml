@@ -18,6 +18,12 @@ path = "src/lib.rs"
 name = "teams-ha-link"
 path = "src/main.rs"
 
+[features]
+# Test builds only, never in a release: lets the updater install a local exe named in
+# THL_TEST_UPDATE_EXE / THL_TEST_UPDATE_VERSION, without GitHub or signature checks, to
+# test the install, start watch and rollback by hand (#93).
+local-update-test = []
+
 [lints]
 workspace = true
 
