@@ -6,7 +6,8 @@
 //! `target/release-notes.md` (English, Dutch in a `<details>` block), then deletes them.
 //!
 //! `cargo xtask advisories --check` runs `cargo deny` and checks that every ignored advisory
-//! only matches the `crate@version` its reason names (#20).
+//! only matches the `crate@version` its reason names (#20), and that this crate@version is
+//! still in `Cargo.lock`.
 #![deny(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -463,12 +464,34 @@ fn ignored_hits(json_lines: &str) -> BTreeSet<(String, String, String)> {
     hits
 }
 
+/// `(crate, version)` of every package in `Cargo.lock`.
+fn lock_packages(lock: &str) -> Result<BTreeSet<(String, String)>, String> {
+    #[derive(Deserialize)]
+    struct Lock {
+        #[serde(default)]
+        package: Vec<Package>,
+    }
+    #[derive(Deserialize)]
+    struct Package {
+        name: String,
+        version: String,
+    }
+    let l: Lock = toml::from_str(lock).map_err(|e| format!("Cargo.lock: {e}"))?;
+    Ok(l.package.into_iter().map(|p| (p.name, p.version)).collect())
+}
+
 /// Compares the ignore lists of `deny.toml` and `.cargo/audit.toml` with what cargo-deny
-/// reports as ignored.
+/// reports as ignored and with `Cargo.lock`.
+///
+/// cargo-deny only looks at the targets in `deny.toml` and, for unmaintained crates, only
+/// at direct dependencies; `cargo audit` reads the whole `Cargo.lock`. So an ignore that
+/// cargo-deny never hits is still needed while its crate@version is in `Cargo.lock`
+/// (#77-#80); it is stale once it is gone from there too.
 fn check_advisory_scope(
     deny: &DenyConfig,
     audit: &AuditConfig,
     hits: &BTreeSet<(String, String, String)>,
+    lock: &BTreeSet<(String, String)>,
 ) -> Result<usize, Vec<String>> {
     let mut errs = Vec::new();
     let mut scopes = BTreeMap::new();
@@ -500,7 +523,7 @@ fn check_advisory_scope(
         }
     }
     for (id, (k, v)) in &scopes {
-        if !hits.iter().any(|(h, _, _)| h == id) {
+        if !hits.iter().any(|(h, _, _)| h == id) && !lock.contains(&(k.clone(), v.clone())) {
             errs.push(format!(
                 "{id} ({k}@{v}) no longer matches anything: remove the ignore"
             ));
@@ -540,7 +563,8 @@ fn advisories_check(root: &Path) -> Result<(), Vec<String>> {
             "cargo deny produced no result (is cargo-deny installed?)".into(),
         ]);
     }
-    let n = check_advisory_scope(&deny, &audit, &ignored_hits(&text))?;
+    let lock = lock_packages(&read("Cargo.lock")?).map_err(|e| vec![e])?;
+    let n = check_advisory_scope(&deny, &audit, &ignored_hits(&text), &lock)?;
     println!("advisory ignores: {n} checked, each matches only its reviewed crate@version");
     Ok(())
 }
@@ -774,20 +798,40 @@ summary = "Het tray-icoon knippert niet meer."
         let deny = deny_cfg(&[("RUSTSEC-1", "webpki@0.102.8 via rumqttc: unused")]);
         let audit = audit_cfg(&["RUSTSEC-1"]);
         let ok: BTreeSet<_> = [hit("RUSTSEC-1", "webpki", "0.102.8")].into();
-        assert_eq!(check_advisory_scope(&deny, &audit, &ok), Ok(1));
+        let lock: BTreeSet<(String, String)> = BTreeSet::new();
+        assert_eq!(check_advisory_scope(&deny, &audit, &ok, &lock), Ok(1));
         // The same advisory also hits another version: not reviewed.
         let more: BTreeSet<_> = [
             hit("RUSTSEC-1", "webpki", "0.102.8"),
             hit("RUSTSEC-1", "webpki", "0.103.1"),
         ]
         .into();
-        assert!(check_advisory_scope(&deny, &audit, &more).is_err());
-        // Stale ignore.
-        assert!(check_advisory_scope(&deny, &audit, &BTreeSet::new()).is_err());
+        assert!(check_advisory_scope(&deny, &audit, &more, &lock).is_err());
+        // Stale ignore: neither cargo-deny nor Cargo.lock has it.
+        assert!(check_advisory_scope(&deny, &audit, &BTreeSet::new(), &lock).is_err());
+        // Not seen by cargo-deny (other target, or unmaintained outside its scope) but
+        // still in Cargo.lock, where cargo audit finds it: still needed (#77-#80).
+        let in_lock: BTreeSet<_> = [("webpki".to_owned(), "0.102.8".to_owned())].into();
+        assert_eq!(
+            check_advisory_scope(&deny, &audit, &BTreeSet::new(), &in_lock),
+            Ok(1)
+        );
+        // Another version in Cargo.lock does not keep it alive.
+        let other: BTreeSet<_> = [("webpki".to_owned(), "0.103.1".to_owned())].into();
+        assert!(check_advisory_scope(&deny, &audit, &BTreeSet::new(), &other).is_err());
         // Lists out of sync, or a reason without a scope.
-        assert!(check_advisory_scope(&deny, &audit_cfg(&[]), &ok).is_err());
+        assert!(check_advisory_scope(&deny, &audit_cfg(&[]), &ok, &lock).is_err());
         let vague = deny_cfg(&[("RUSTSEC-1", "webpki via rumqttc")]);
-        assert!(check_advisory_scope(&vague, &audit, &ok).is_err());
+        assert!(check_advisory_scope(&vague, &audit, &ok, &lock).is_err());
+    }
+
+    #[test]
+    fn reads_packages_from_cargo_lock() {
+        let lock = "version = 4\n\n[[package]]\nname = \"a\"\nversion = \"1.2.3\"\nsource = \"x\"\n\n[[package]]\nname = \"b\"\nversion = \"0.1.0\"\n";
+        let p = lock_packages(lock).unwrap();
+        assert!(p.contains(&("a".to_owned(), "1.2.3".to_owned())));
+        assert!(p.contains(&("b".to_owned(), "0.1.0".to_owned())));
+        assert_eq!(p.len(), 2);
     }
 
     #[test]
