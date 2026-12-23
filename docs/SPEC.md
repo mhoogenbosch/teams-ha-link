@@ -46,8 +46,11 @@ pausing music during meetings, or knowing whether someone is at their desk.
   the session-wide names; it is found through the namespace only. The instance (namespace,
   mutexes, answering threads) is held for the whole process. At start the log says which
   path decided ("single instance: this is the first instance", `decided_by`), and the
-  running instance logs each launch that asked for its window. CI starts the built exe
-  twice to check this end to end.
+  running instance logs launches that asked for its window (at most one line per 10 s,
+  with the number left out since the last line). Once it is quitting (Quit, or an update
+  handing over) it still answers a launch, so the launch gives way, but does not show its
+  window. CI starts the built exe three times (one first instance, two later launches) to
+  check this end to end, and that this copy, which is not installed, does not update.
 - The installed copy updates itself from signed GitHub releases (§2a).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource
   (ProductName "Teams HA Link", CompanyName "Martijn Hoogenbosch", FileVersion from Cargo),
@@ -71,7 +74,8 @@ pausing music during meetings, or knowing whether someone is at their desk.
   must all be known to be off.
 - Deadline: if there was no quiet moment 24 hours after the first successful download and
   verification of that version (Unix time kept in `update\ready-since.txt` as
-  `vX.Y.Z <seconds>`, so it survives a restart), `auto` installs at the first poll without
+  `vX.Y.Z <seconds>`, so it survives a restart; deleted at the start of that version or a
+  newer one, and after a rollback), `auto` installs at the first poll without
   a known meeting or call (meeting flag on, or presence in-a-meeting/in-a-call/presenting).
   A known meeting or call always blocks.
 - Schedule: first check 1–10 minutes (random) after the start, then every 24 hours. A failed
@@ -119,7 +123,12 @@ pausing music during meetings, or knowing whether someone is at their desk.
   event once 5 s have passed, eframe has created the app (event loop running; no painted
   frame needed, so a locked session works) and the engine thread runs; only then does it
   show the "updated to version X" toast. Finding another copy running, it exits with code 3
-  (`EXIT_ALREADY_RUNNING`), which the watch records as `already-running` and leaves alone. The watch waits for the old
+  (`EXIT_ALREADY_RUNNING`). The watch holds a handle to the old copy: when the new exe
+  exits with code 3, it waits for the old copy to quit (within the same 120 s) and starts
+  the new exe once more, because the copy it found may have been the old one quitting
+  slowly; if the old copy does not quit in time, that is a rollback (the old copy keeps
+  running); if the second start finds another copy again, the watch records
+  `already-running` and leaves it alone. The watch waits for the old
   copy to quit (at most 120 s), then 30 s for the event; the new process exiting, a timeout
   or the old copy not quitting ends in a rollback: stop the new process, delete the new exe
   (or rename it to `teams-ha-link.failed.exe`, deleted at the next start), rename the

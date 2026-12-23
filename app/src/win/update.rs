@@ -856,6 +856,13 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
         updater.refuse(v);
     }
     report_watch_result(&init, &status);
+    // The deadline of a version that is now installed (or older) is over.
+    if let Some((v, _)) = read_marker(&init.data_dir, READY_MARKER)
+        && !upd::is_upgrade(running, v)
+        && let Ok(dir) = update_dir(&init.data_dir)
+    {
+        let _ = fs::remove_file(dir.join(READY_MARKER));
+    }
     let (tx, rx) = mpsc::channel();
     let driver = Driver {
         updater,
@@ -1343,37 +1350,57 @@ pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
         }
         return std::process::ExitCode::FAILURE;
     };
-    let reason = match super::install::relaunch_update(&installed, old_pid, Some(&token)) {
-        Ok(mut child) => {
-            let end = wait_for_start(event, HANDLE(child.as_raw_handle()), old_pid);
-            match end {
-                StartEnd::Confirmed => None,
-                StartEnd::Exited => match child.try_wait() {
-                    Ok(Some(st)) if st.code() == Some(i32::from(upd::EXIT_ALREADY_RUNNING)) => {
-                        // Another copy runs (L-B): not a failed start; leave it as it is.
+    // The old copy, held from here so its PID cannot be reused while it is watched.
+    let old = OldCopy::open(old_pid);
+    let old_deadline = Instant::now() + upd::OLD_EXIT_WAIT;
+    let mut started_again = false;
+    let reason = loop {
+        let mut child = match super::install::relaunch_update(&installed, old_pid, Some(&token)) {
+            Ok(child) => child,
+            Err(e) => break Some(e),
+        };
+        let end = wait_for_start(event, HANDLE(child.as_raw_handle()), &old, old_deadline);
+        let reason = match end {
+            StartEnd::Confirmed => None,
+            StartEnd::Exited => match child.try_wait() {
+                Ok(Some(st)) if st.code() == Some(i32::from(upd::EXIT_ALREADY_RUNNING)) => {
+                    // The copy it found may be the old one, which gave up waiting for it
+                    // and is still quitting: once that one is gone, start the new version
+                    // once more, so no copy is left running when it then quits. Another copy
+                    // that still runs after that is left as it is (L-B).
+                    if !started_again && old.wait_until(old_deadline) {
+                        started_again = true;
+                        continue;
+                    }
+                    if old.gone() {
                         report(upd::WatchOutcome::AlreadyRunning, "");
                         // SAFETY: created above.
                         let _ = unsafe { CloseHandle(event) };
                         return std::process::ExitCode::SUCCESS;
                     }
-                    Ok(Some(st)) => Some(format!("the new version exited early ({st})")),
-                    _ => Some("the new version exited early".to_owned()),
-                },
-                StartEnd::TimedOut => Some(format!(
-                    "no start report within {} s",
-                    upd::START_CONFIRM_WAIT.as_secs()
-                )),
-                StartEnd::OldStayed => Some(format!(
-                    "the old copy did not quit within {} s",
-                    upd::OLD_EXIT_WAIT.as_secs()
-                )),
-            }
-            .inspect(|_| {
-                let _ = child.kill();
-                let _ = child.wait();
-            })
+                    Some(format!(
+                        "the old copy did not quit within {} s",
+                        upd::OLD_EXIT_WAIT.as_secs()
+                    ))
+                }
+                Ok(Some(st)) => Some(format!("the new version exited early ({st})")),
+                _ => Some("the new version exited early".to_owned()),
+            },
+            StartEnd::TimedOut => Some(format!(
+                "no start report within {} s",
+                upd::START_CONFIRM_WAIT.as_secs()
+            )),
+            StartEnd::OldStayed => Some(format!(
+                "the old copy did not quit within {} s",
+                upd::OLD_EXIT_WAIT.as_secs()
+            )),
+        };
+        if reason.is_some() {
+            // Ending the process releases its single-instance lock (held for the process).
+            let _ = child.kill();
+            let _ = child.wait();
         }
-        Err(e) => Some(e),
+        break reason;
     };
     // SAFETY: created above.
     let _ = unsafe { CloseHandle(event) };
@@ -1389,6 +1416,8 @@ pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
                     dir.join(upd::ROLLED_BACK_MARKER),
                     upd::format_ready_marker(version, unix_now()),
                 );
+                // Not installed again by itself, so its 24-hour deadline is over.
+                let _ = fs::remove_file(dir.join(READY_MARKER));
             }
             report(upd::WatchOutcome::RolledBack, &reason);
         }
@@ -1410,21 +1439,54 @@ enum StartEnd {
     OldStayed,
 }
 
-/// Waits for the old copy to quit (at most [`upd::OLD_EXIT_WAIT`]), then for the start
+/// The old copy that the watch waits for; `None` when it had quit already.
+struct OldCopy(Option<HANDLE>);
+
+impl OldCopy {
+    fn open(pid: u32) -> Self {
+        use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE};
+        // SAFETY: SYNCHRONIZE only; closed on drop. An error means it already quit.
+        Self(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.ok())
+    }
+
+    /// Waits until it has quit, at most until `deadline`; true when it has.
+    fn wait_until(&self, deadline: Instant) -> bool {
+        use windows::Win32::Foundation::WAIT_OBJECT_0;
+        use windows::Win32::System::Threading::WaitForSingleObject;
+        let Some(h) = self.0 else {
+            return true;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        let ms = u32::try_from(left.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: a process handle with SYNCHRONIZE, open until drop.
+        let r = unsafe { WaitForSingleObject(h, ms) };
+        r == WAIT_OBJECT_0
+    }
+
+    fn gone(&self) -> bool {
+        self.wait_until(Instant::now())
+    }
+}
+
+impl Drop for OldCopy {
+    fn drop(&mut self) {
+        if let Some(h) = self.0.take() {
+            // SAFETY: opened in `open`, closed once.
+            let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+        }
+    }
+}
+
+/// Waits for the old copy to quit (at most until `old_deadline`), then for the start
 /// report (at most [`upd::START_CONFIRM_WAIT`]); the new process exiting ends it early.
-fn wait_for_start(event: HANDLE, child: HANDLE, old_pid: u32) -> StartEnd {
-    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
-    };
+fn wait_for_start(event: HANDLE, child: HANDLE, old: &OldCopy, old_deadline: Instant) -> StartEnd {
+    use windows::Win32::Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows::Win32::System::Threading::WaitForMultipleObjects;
     let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
-    // SAFETY: SYNCHRONIZE only; closed below. An error means it already quit.
-    if let Ok(old) = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) } {
+    if let Some(h) = old.0 {
+        let left = old_deadline.saturating_duration_since(Instant::now());
         // SAFETY: valid handles that live until after the wait.
-        let r =
-            unsafe { WaitForMultipleObjects(&[event, child, old], false, ms(upd::OLD_EXIT_WAIT)) };
-        // SAFETY: opened above.
-        let _ = unsafe { CloseHandle(old) };
+        let r = unsafe { WaitForMultipleObjects(&[event, child, h], false, ms(left)) };
         match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
             0 => return StartEnd::Confirmed,
             1 => return StartEnd::Exited,

@@ -447,6 +447,9 @@ pub fn main() -> ExitCode {
         lang,
         shared: shared.clone(),
         quit: Box::new(move || {
+            // From here the new version takes over: a launch in the meantime (the new
+            // version itself, or the user) does not bring this window up.
+            super::single::stop_showing();
             let _ = quit_gui.send(GuiMsg::QuitForUpdate);
             if let Some(c) = quit_ctx.get() {
                 c.request_repaint();
