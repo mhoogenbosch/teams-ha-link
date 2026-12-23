@@ -1,0 +1,960 @@
+//! Auto-updater (#2), Windows side: HTTPS through WinHTTP with the system trust store, the
+//! download into `%LOCALAPPDATA%\TeamsHaLink\update\`, and the signature checks through
+//! `WinVerifyTrust`. What is accepted is decided in `core::update`.
+//!
+//! * WinHTTP never follows a redirect by itself: every hop is checked against the host
+//!   allowlist first, and only HTTPS is used.
+//! * The downloaded file gets a random name, is created exclusively, and is held open
+//!   without write or delete sharing from the moment it is verified until it is discarded,
+//!   so nothing can swap it between the checks and the install.
+
+use std::fs;
+use std::io::{Read, Seek, Write};
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::io::AsRawHandle;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use teams_ha_link::core::backoff::random_u64;
+use teams_ha_link::core::update::{
+    self as upd, Arch, Checks, HttpsUrl, MAX_EXE_BYTES, MAX_REDIRECTS, MAX_SHA256_BYTES, Policy,
+    Release, SignerFacts, VerifyError, Version,
+};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Networking::WinHttp::{
+    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
+    WINHTTP_DISABLE_REDIRECTS, WINHTTP_FLAG_SECURE, WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+    WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3, WINHTTP_OPTION_DISABLE_FEATURE,
+    WINHTTP_OPTION_REDIRECT_POLICY, WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    WINHTTP_OPTION_SECURE_PROTOCOLS, WINHTTP_QUERY_CONTENT_LENGTH, WINHTTP_QUERY_CUSTOM,
+    WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_QUERY_LOCATION, WINHTTP_QUERY_RETRY_AFTER,
+    WINHTTP_QUERY_STATUS_CODE, WinHttpAddRequestHeaders, WinHttpCloseHandle, WinHttpConnect,
+    WinHttpOpen, WinHttpOpenRequest, WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse,
+    WinHttpSendRequest, WinHttpSetOption, WinHttpSetTimeouts,
+};
+use windows::core::{HSTRING, PCWSTR};
+
+/// Name of the download folder under the data folder.
+const UPDATE_FOLDER: &str = "update";
+/// Timeouts of one request (resolve, connect, send, receive), in milliseconds.
+const TIMEOUT_MS: i32 = 30_000;
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+/// `WINHTTP_ADDREQ_FLAG_ADD`.
+const ADDREQ_ADD: u32 = 0x2000_0000;
+
+/// Why a request failed. Never carries a URL: only a host name, a status or an error code.
+#[derive(Debug)]
+pub enum HttpError {
+    Network(String),
+    Status {
+        status: u32,
+        rate_limit: Option<Duration>,
+    },
+    /// A redirect to a host that is not on the allowlist (or not HTTPS).
+    Redirect(String),
+    TooLarge,
+    Write(String),
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Network(e) => write!(f, "network error ({e})"),
+            Self::Status { status, .. } => write!(f, "HTTP status {status}"),
+            Self::Redirect(host) => write!(f, "redirect to {host}, which is not allowed"),
+            Self::TooLarge => f.write_str("the answer is too large"),
+            Self::Write(e) => write!(f, "could not write the download ({e})"),
+        }
+    }
+}
+
+/// A WinHTTP handle, closed on drop.
+struct Internet(*mut core::ffi::c_void);
+
+impl Internet {
+    fn new(h: *mut core::ffi::c_void, what: &str) -> Result<Self, HttpError> {
+        if h.is_null() {
+            Err(HttpError::Network(format!("{what}: {}", last_error())))
+        } else {
+            Ok(Self(h))
+        }
+    }
+
+    fn set_u32(&self, option: u32, value: u32) -> windows::core::Result<()> {
+        // SAFETY: a valid WinHTTP handle we own, and a 4-byte option value as the option
+        // requires.
+        unsafe {
+            WinHttpSetOption(
+                Some(self.0.cast_const()),
+                option,
+                Some(&value.to_ne_bytes()),
+            )
+        }
+    }
+}
+
+impl Drop for Internet {
+    fn drop(&mut self) {
+        // SAFETY: closes a WinHTTP handle we own, exactly once.
+        unsafe {
+            let _ = WinHttpCloseHandle(self.0);
+        }
+    }
+}
+
+fn last_error() -> String {
+    format!("0x{:08x}", windows::core::Error::from_thread().code().0)
+}
+
+/// The response headers the updater reads.
+#[derive(Debug, Default)]
+struct Head {
+    status: u32,
+    location: Option<String>,
+    content_length: Option<u64>,
+    retry_after: Option<String>,
+    remaining: Option<String>,
+    reset: Option<String>,
+}
+
+fn query_number(req: &Internet, level: u32) -> Option<u32> {
+    let mut v = 0u32;
+    let mut len = 4u32;
+    // SAFETY: a valid request handle; a 4-byte buffer for a numeric header and its length.
+    unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            level | WINHTTP_QUERY_FLAG_NUMBER,
+            PCWSTR::null(),
+            Some((&raw mut v).cast()),
+            &raw mut len,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()
+    .map(|()| v)
+}
+
+fn query_text(req: &Internet, level: u32, name: Option<&str>) -> Option<String> {
+    let name = name.map(HSTRING::from);
+    let name_ptr = name.as_ref().map_or(PCWSTR::null(), |n| PCWSTR(n.as_ptr()));
+    // At most 4 KB (a signed redirect URL is under 1 KB); a longer header is not used.
+    let mut buf = vec![0u16; 2048];
+    let mut len = (buf.len() * 2) as u32;
+    // SAFETY: a valid request handle, a NUL-terminated header name (or null), a writable
+    // buffer and its size in bytes.
+    unsafe {
+        WinHttpQueryHeaders(
+            req.0,
+            level,
+            name_ptr,
+            Some(buf.as_mut_ptr().cast()),
+            &raw mut len,
+            std::ptr::null_mut(),
+        )
+    }
+    .ok()?;
+    buf.truncate(len as usize / 2);
+    String::from_utf16(&buf).ok()
+}
+
+fn read_head(req: &Internet) -> Head {
+    Head {
+        status: query_number(req, WINHTTP_QUERY_STATUS_CODE).unwrap_or(0),
+        location: query_text(req, WINHTTP_QUERY_LOCATION, None),
+        content_length: query_text(req, WINHTTP_QUERY_CONTENT_LENGTH, None)
+            .and_then(|s| s.trim().parse().ok()),
+        retry_after: query_text(req, WINHTTP_QUERY_RETRY_AFTER, None),
+        remaining: query_text(req, WINHTTP_QUERY_CUSTOM, Some("x-ratelimit-remaining")),
+        reset: query_text(req, WINHTTP_QUERY_CUSTOM, Some("x-ratelimit-reset")),
+    }
+}
+
+/// One WinHTTP session with the generic User-Agent, the system proxy, TLS 1.2 or newer, and
+/// no automatic redirects.
+fn session() -> Result<Internet, HttpError> {
+    let agent = HSTRING::from(upd::user_agent());
+    // SAFETY: a NUL-terminated user agent; no named proxy.
+    let s = Internet::new(
+        unsafe {
+            WinHttpOpen(
+                &agent,
+                WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                0,
+            )
+        },
+        "open session",
+    )?;
+    // TLS 1.3 is not offered by older Windows 10 builds: then TLS 1.2 only.
+    let tls = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2 | WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+    if s.set_u32(WINHTTP_OPTION_SECURE_PROTOCOLS, tls).is_err() {
+        s.set_u32(
+            WINHTTP_OPTION_SECURE_PROTOCOLS,
+            WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2,
+        )
+        .map_err(|e| HttpError::Network(format!("TLS settings: {e}")))?;
+    }
+    s.set_u32(
+        WINHTTP_OPTION_REDIRECT_POLICY,
+        WINHTTP_OPTION_REDIRECT_POLICY_NEVER,
+    )
+    .map_err(|e| HttpError::Network(format!("redirect policy: {e}")))?;
+    // SAFETY: a valid session handle we own.
+    unsafe { WinHttpSetTimeouts(s.0, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS, TIMEOUT_MS) }
+        .map_err(|e| HttpError::Network(format!("timeouts: {e}")))?;
+    Ok(s)
+}
+
+/// GETs `url` over HTTPS, following at most [`MAX_REDIRECTS`] redirects, each only to an
+/// allowed host. A 200 answer's body is handed to `sink` in pieces, at most `max` bytes in
+/// all; any other final status is an error (with the rate-limit wait, if GitHub sent one).
+fn get(
+    url: &str,
+    accept: &str,
+    extra_headers: &[&str],
+    max: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), HttpError> {
+    let session = session()?;
+    let mut target = upd::allowed_url(url).ok_or_else(|| HttpError::Redirect(String::new()))?;
+    for _ in 0..=MAX_REDIRECTS {
+        let (resp, head) = request(&session, &target, accept, extra_headers)?;
+        match head.status {
+            200 => return read_body(&resp.req, &head, max, sink),
+            301 | 302 | 303 | 307 | 308 => {
+                let next = head.location.as_deref().unwrap_or_default();
+                target = upd::allowed_url(next).ok_or_else(|| {
+                    HttpError::Redirect(
+                        upd::parse_https_url(next)
+                            .map_or_else(|| "a non-HTTPS URL".into(), |u| u.host),
+                    )
+                })?;
+            }
+            status => {
+                let now = SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                return Err(HttpError::Status {
+                    status,
+                    rate_limit: upd::rate_limit_wait(
+                        status,
+                        head.retry_after.as_deref(),
+                        head.remaining.as_deref(),
+                        head.reset.as_deref(),
+                        now,
+                    ),
+                });
+            }
+        }
+    }
+    Err(HttpError::Network("too many redirects".into()))
+}
+
+/// An answer: the request handle (dropped first) and its connection.
+struct Response {
+    req: Internet,
+    _conn: Internet,
+}
+
+/// Sends one GET and reads the response headers.
+fn request(
+    session: &Internet,
+    target: &HttpsUrl,
+    accept: &str,
+    extra_headers: &[&str],
+) -> Result<(Response, Head), HttpError> {
+    let host = HSTRING::from(target.host.as_str());
+    // SAFETY: a valid session handle and a NUL-terminated host name.
+    let conn = Internet::new(
+        unsafe { WinHttpConnect(session.0, &host, 443, 0) },
+        "connect",
+    )?;
+    let path = HSTRING::from(target.path.as_str());
+    let verb = HSTRING::from("GET");
+    // SAFETY: a valid connection handle, NUL-terminated verb and path; default version and
+    // no referrer or accept-type list (the Accept header is added below).
+    let req = Internet::new(
+        unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                &verb,
+                &path,
+                PCWSTR::null(),
+                PCWSTR::null(),
+                std::ptr::null(),
+                WINHTTP_FLAG_SECURE,
+            )
+        },
+        "open request",
+    )?;
+    // No cookies, no automatic logon, no redirects on this request either.
+    let _ = req.set_u32(
+        WINHTTP_OPTION_DISABLE_FEATURE,
+        WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS,
+    );
+    let mut headers = format!("Accept: {accept}\r\n");
+    for h in extra_headers {
+        headers.push_str(h);
+        headers.push_str("\r\n");
+    }
+    let wide: Vec<u16> = headers.encode_utf16().collect();
+    // SAFETY: a valid request handle and the header text with its length.
+    unsafe { WinHttpAddRequestHeaders(req.0, &wide, ADDREQ_ADD) }
+        .map_err(|e| HttpError::Network(format!("headers: {e}")))?;
+    // SAFETY: a valid request handle; no extra headers or body.
+    unsafe { WinHttpSendRequest(req.0, None, None, 0, 0, 0) }
+        .map_err(|e| HttpError::Network(format!("send: 0x{:08x}", e.code().0)))?;
+    // SAFETY: a valid request handle after a successful send.
+    unsafe { WinHttpReceiveResponse(req.0, std::ptr::null_mut()) }
+        .map_err(|e| HttpError::Network(format!("receive: 0x{:08x}", e.code().0)))?;
+    let head = read_head(&req);
+    Ok((Response { req, _conn: conn }, head))
+}
+
+fn read_body(
+    req: &Internet,
+    head: &Head,
+    max: u64,
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<(), HttpError> {
+    if head.content_length.is_some_and(|n| n > max) {
+        return Err(HttpError::TooLarge);
+    }
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        let mut got = 0u32;
+        // SAFETY: a valid request handle, a writable buffer and its length.
+        unsafe {
+            WinHttpReadData(
+                req.0,
+                buf.as_mut_ptr().cast(),
+                buf.len() as u32,
+                &raw mut got,
+            )
+        }
+        .map_err(|e| HttpError::Network(format!("read: 0x{:08x}", e.code().0)))?;
+        if got == 0 {
+            return Ok(());
+        }
+        total += u64::from(got);
+        if total > max {
+            return Err(HttpError::TooLarge);
+        }
+        sink(&buf[..got as usize]).map_err(HttpError::Write)?;
+    }
+}
+
+/// Why a check failed, for the schedule and the log.
+#[derive(Debug)]
+pub enum CheckError {
+    Http(HttpError),
+    Release(upd::ReleaseError),
+}
+
+impl std::fmt::Display for CheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Http(e) => e.fmt(f),
+            Self::Release(e) => e.fmt(f),
+        }
+    }
+}
+
+/// Asks GitHub for the latest release. `Ok(None)`: the repository has no release yet.
+pub fn check(arch: Arch) -> Result<Option<Release>, CheckError> {
+    let mut body = Vec::new();
+    let got = get(
+        upd::LATEST_RELEASE_URL,
+        "application/vnd.github+json",
+        &["X-GitHub-Api-Version: 2022-11-28"],
+        upd::MAX_API_BYTES as u64,
+        &mut |chunk| {
+            body.extend_from_slice(chunk);
+            Ok(())
+        },
+    );
+    match got {
+        Ok(()) => upd::parse_release(&body, arch)
+            .map(Some)
+            .map_err(CheckError::Release),
+        Err(HttpError::Status { status: 404, .. }) => Ok(None),
+        Err(e) => Err(CheckError::Http(e)),
+    }
+}
+
+/// A downloaded exe in the update folder. Held open without write or delete sharing; the
+/// file is deleted when this is dropped (after a refusal, Later, or the install).
+pub struct Download {
+    file: Option<fs::File>,
+    path: PathBuf,
+    expected_sha256: [u8; 32],
+}
+
+impl Download {
+    fn handle(&self) -> HANDLE {
+        self.file
+            .as_ref()
+            .map_or(HANDLE::default(), |f| HANDLE(f.as_raw_handle()))
+    }
+
+    /// The file's content, read through the open handle.
+    pub fn read(&self) -> Result<Vec<u8>, String> {
+        let mut f = self.file.as_ref().ok_or("the download is closed")?;
+        f.rewind().map_err(|e| e.to_string())?;
+        let mut buf = Vec::new();
+        f.take(MAX_EXE_BYTES + 1)
+            .read_to_end(&mut buf)
+            .map_err(|e| e.to_string())?;
+        if buf.len() as u64 > MAX_EXE_BYTES {
+            return Err("the download is too large".into());
+        }
+        Ok(buf)
+    }
+}
+
+impl Drop for Download {
+    fn drop(&mut self) {
+        drop(self.file.take());
+        match fs::remove_file(&self.path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(error = %e, "could not delete the downloaded update"),
+        }
+    }
+}
+
+/// `%LOCALAPPDATA%\TeamsHaLink\update`, created when missing; never a link.
+fn update_dir(data_dir: &Path) -> Result<PathBuf, String> {
+    let dir = data_dir.join(UPDATE_FOLDER);
+    let is_link = |p: &Path| {
+        fs::symlink_metadata(p)
+            .is_ok_and(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    };
+    if is_link(data_dir) || is_link(&dir) {
+        return Err("the update folder is a link".into());
+    }
+    fs::create_dir_all(&dir).map_err(|e| format!("create the update folder: {e}"))?;
+    if is_link(&dir) {
+        return Err("the update folder is a link".into());
+    }
+    Ok(dir)
+}
+
+/// Whether a name in the update folder is one of our downloads: `update-<16 hex>.exe`.
+fn is_download_name(name: &str) -> bool {
+    name.strip_prefix("update-")
+        .and_then(|r| r.strip_suffix(".exe"))
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Removes downloads an earlier run left behind (a crash or power loss mid-download):
+/// only plain files with our naming, never links or anything else.
+pub fn remove_stale_downloads(data_dir: &Path) {
+    let Ok(entries) = fs::read_dir(data_dir.join(UPDATE_FOLDER)) else {
+        return;
+    };
+    for e in entries.flatten() {
+        if !e.file_name().to_str().is_some_and(is_download_name) {
+            continue;
+        }
+        let p = e.path();
+        let plain = fs::symlink_metadata(&p)
+            .is_ok_and(|m| m.is_file() && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0);
+        if plain && fs::remove_file(&p).is_ok() {
+            tracing::info!("removed an update download left by an earlier run");
+        }
+    }
+}
+
+/// Downloads the `.sha256` and the exe of `release` for `arch` into the update folder.
+pub fn download(data_dir: &Path, release: &Release, arch: Arch) -> Result<Download, String> {
+    let sha_url = upd::asset_url(release.version, arch.sha256_name());
+    let mut sha = Vec::new();
+    get(
+        &sha_url,
+        "application/octet-stream",
+        &[],
+        MAX_SHA256_BYTES as u64,
+        &mut |c| {
+            sha.extend_from_slice(c);
+            Ok(())
+        },
+    )
+    .map_err(|e| format!("checksum file: {e}"))?;
+    let expected_sha256 = upd::parse_sha256_file(&sha, arch.asset_name())
+        .ok_or("the checksum file is not in the expected format")?;
+
+    let dir = update_dir(data_dir)?;
+    let path = dir.join(format!("update-{:016x}.exe", random_u64()));
+    // Created exclusively; others may read it, never write, rename or delete it.
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+        .open(&path)
+        .map_err(|e| format!("create the download file: {e}"))?;
+    let mut dl = Download {
+        file: Some(file),
+        path,
+        expected_sha256,
+    };
+    let exe_url = upd::asset_url(release.version, arch.asset_name());
+    {
+        let mut out = dl.file.as_ref().ok_or("the download is closed")?;
+        get(
+            &exe_url,
+            "application/octet-stream",
+            &[],
+            MAX_EXE_BYTES,
+            &mut |c| out.write_all(c).map_err(|e| e.to_string()),
+        )
+        .map_err(|e| format!("program file: {e}"))?;
+        out.sync_all()
+            .map_err(|e| format!("write the download: {e}"))?;
+    }
+    // Reopen read-only, still without write or delete sharing, so Windows' own readers
+    // (the signature and version checks) can open it too. Every check reads through or
+    // after this handle, so a change made in between is caught by the hash.
+    drop(dl.file.take());
+    dl.file = Some(
+        fs::OpenOptions::new()
+            .read(true)
+            .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+            .open(&dl.path)
+            .map_err(|e| format!("reopen the download: {e}"))?,
+    );
+    Ok(dl)
+}
+
+/// Runs the checks of issue #2, section 3, in order on a download. On an error the caller
+/// drops the [`Download`], which deletes the file.
+pub fn verify(dl: &Download, version: Version, policy: &Policy) -> Result<(), VerifyError> {
+    let bytes = dl
+        .read()
+        .map_err(|e| VerifyError::NotTrusted(format!("read the download: {e}")))?;
+    let mut checks = WinChecks { dl };
+    upd::verify(&bytes, &dl.expected_sha256, version, policy, &mut checks)
+}
+
+struct WinChecks<'a> {
+    dl: &'a Download,
+}
+
+impl Checks for WinChecks<'_> {
+    fn trust(&mut self) -> Result<SignerFacts, String> {
+        win_verify_trust(&self.dl.path, self.dl.handle())
+    }
+
+    fn file_version(&mut self) -> Option<Version> {
+        super::install::exe_version(&self.dl.path)
+    }
+}
+
+/// `szOID_RFC3161_counterSign`: the unsigned attribute holding an RFC 3161 timestamp.
+const RFC3161_OID: &[u8] = b"1.3.6.1.4.1.311.3.3.1";
+
+/// `WinVerifyTrust` (Authenticode, no UI) on the open file, with a revocation check of the
+/// whole chain. When revocation cannot be checked (offline, no CRL), it runs again without
+/// it; a revoked certificate is always refused. On success, the signer's facts are read
+/// while the verification state is still open.
+pub fn win_verify_trust(path: &Path, file: HANDLE) -> Result<SignerFacts, String> {
+    match trust_once(path, file, true) {
+        Err(code) if upd::revocation_unavailable(code) => {
+            tracing::info!(
+                code = %format!("0x{code:08x}"),
+                "the revocation check of the update's signature could not run; checking the signature without it"
+            );
+            trust_once(path, file, false).map_err(|c| format!("0x{c:08x}"))
+        }
+        r => r.map_err(|c| format!("0x{c:08x}")),
+    }
+}
+
+fn trust_once(path: &Path, file: HANDLE, revocation: bool) -> Result<SignerFacts, u32> {
+    use windows::Win32::Security::WinTrust::{
+        WINTRUST_ACTION_GENERIC_VERIFY_V2, WINTRUST_DATA, WINTRUST_DATA_0,
+        WINTRUST_DATA_PROVIDER_FLAGS, WINTRUST_FILE_INFO, WTD_CHOICE_FILE, WTD_DISABLE_MD2_MD4,
+        WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT, WTD_REVOCATION_CHECK_NONE, WTD_REVOKE_NONE,
+        WTD_REVOKE_WHOLECHAIN, WTD_STATEACTION_CLOSE, WTD_STATEACTION_VERIFY, WTD_UI_NONE,
+        WinVerifyTrust,
+    };
+    let wide = HSTRING::from(path.as_os_str());
+    let mut info = WINTRUST_FILE_INFO {
+        cbStruct: size_of::<WINTRUST_FILE_INFO>() as u32,
+        pcwszFilePath: PCWSTR(wide.as_ptr()),
+        hFile: file,
+        pgKnownSubject: std::ptr::null_mut(),
+    };
+    let (revoke, prov) = if revocation {
+        (
+            WTD_REVOKE_WHOLECHAIN,
+            WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT,
+        )
+    } else {
+        (WTD_REVOKE_NONE, WTD_REVOCATION_CHECK_NONE)
+    };
+    let mut data = WINTRUST_DATA {
+        cbStruct: size_of::<WINTRUST_DATA>() as u32,
+        dwUIChoice: WTD_UI_NONE,
+        fdwRevocationChecks: revoke,
+        dwUnionChoice: WTD_CHOICE_FILE,
+        Anonymous: WINTRUST_DATA_0 {
+            pFile: &raw mut info,
+        },
+        dwStateAction: WTD_STATEACTION_VERIFY,
+        dwProvFlags: WINTRUST_DATA_PROVIDER_FLAGS(prov.0 | WTD_DISABLE_MD2_MD4.0),
+        ..Default::default()
+    };
+    let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+    // SAFETY: `data` and `info` are fully initialised and outlive the call; the path is
+    // NUL-terminated and the file handle is open with read access. No window: no UI.
+    let rc = unsafe {
+        WinVerifyTrust(
+            windows::Win32::Foundation::HWND::default(),
+            &raw mut action,
+            (&raw mut data).cast(),
+        )
+    };
+    let facts = if rc == 0 {
+        // SAFETY: the verification state is open until the CLOSE call below.
+        unsafe { signer_facts(data.hWVTStateData) }
+    } else {
+        None
+    };
+    data.dwStateAction = WTD_STATEACTION_CLOSE;
+    // SAFETY: closes the state the VERIFY call opened, with the same structures.
+    unsafe {
+        WinVerifyTrust(
+            windows::Win32::Foundation::HWND::default(),
+            &raw mut action,
+            (&raw mut data).cast(),
+        );
+    }
+    if rc != 0 {
+        return Err(rc as u32);
+    }
+    // Trusted, but the signer could not be read: refuse (as an unknown signer).
+    facts.ok_or(0x800B_0004) // TRUST_E_SUBJECT_NOT_TRUSTED
+}
+
+/// Reads the signer certificate's SHA-256, whether an RFC 3161 timestamp is present, and the
+/// timestamp certificate's names from an open WinVerifyTrust state.
+///
+/// # Safety
+/// `state` must be the `hWVTStateData` of a successful `WTD_STATEACTION_VERIFY` that has
+/// not been closed yet.
+unsafe fn signer_facts(state: HANDLE) -> Option<SignerFacts> {
+    use windows::Win32::Security::WinTrust::{
+        WTHelperGetProvSignerFromChain, WTHelperProvDataFromStateData,
+    };
+    // SAFETY: per the contract above, `state` is open; the provider data it returns stays
+    // valid until the state is closed, and so do the signer structures and certificates.
+    unsafe {
+        let prov = WTHelperProvDataFromStateData(state);
+        if prov.is_null() {
+            return None;
+        }
+        let sgnr = WTHelperGetProvSignerFromChain(prov, 0, false, 0).as_ref()?;
+        if sgnr.csCertChain == 0 || sgnr.pasCertChain.is_null() {
+            return None;
+        }
+        let leaf = (*sgnr.pasCertChain).pCert.as_ref()?;
+        let der = std::slice::from_raw_parts(leaf.pbCertEncoded, leaf.cbCertEncoded as usize);
+        let signer_sha256 = teams_ha_link::core::tls::fingerprint(der);
+
+        let mut rfc3161 = false;
+        if let Some(info) = sgnr.psSigner.as_ref() {
+            let attrs = &info.UnauthAttrs;
+            if !attrs.rgAttr.is_null() {
+                for a in std::slice::from_raw_parts(attrs.rgAttr, attrs.cAttr as usize) {
+                    if !a.pszObjId.is_null() && a.pszObjId.as_bytes() == RFC3161_OID {
+                        rfc3161 = true;
+                    }
+                }
+            }
+        }
+        let timestamp_names = if sgnr.csCounterSigners > 0 {
+            WTHelperGetProvSignerFromChain(prov, 0, true, 0)
+                .as_ref()
+                .filter(|c| c.csCertChain > 0 && !c.pasCertChain.is_null())
+                .and_then(|c| (*c.pasCertChain).pCert.as_ref())
+                .map(|cert| format!("{} | {}", cert_name(cert, false), cert_name(cert, true)))
+        } else {
+            None
+        };
+        Some(SignerFacts {
+            signer_sha256,
+            rfc3161,
+            timestamp_names,
+        })
+    }
+}
+
+/// The simple display name of a certificate's subject (or issuer).
+fn cert_name(cert: &windows::Win32::Security::Cryptography::CERT_CONTEXT, issuer: bool) -> String {
+    use windows::Win32::Security::Cryptography::{
+        CERT_NAME_ISSUER_FLAG, CERT_NAME_SIMPLE_DISPLAY_TYPE, CertGetNameStringW,
+    };
+    let flags = if issuer { CERT_NAME_ISSUER_FLAG } else { 0 };
+    let mut buf = vec![0u16; 256];
+    // SAFETY: a valid certificate context and a writable buffer with its length; the result
+    // is NUL-terminated and truncated to the buffer.
+    let n = unsafe {
+        CertGetNameStringW(
+            cert,
+            CERT_NAME_SIMPLE_DISPLAY_TYPE,
+            flags,
+            None,
+            Some(&mut buf),
+        )
+    };
+    super::util::from_wide(&buf[..(n as usize).min(buf.len())])
+}
+
+/// The background check (#2): after 1–10 minutes, then every 24 hours. A newer release is
+/// downloaded and verified. Asking the user and installing follow in the next part of #2;
+/// until then the verified file is only logged and removed.
+pub fn spawn_checker(data_dir: PathBuf, enabled: bool) {
+    let Some(arch) = Arch::current() else {
+        return;
+    };
+    let Some(running) = Version::parse(teams_ha_link::core::APP_VERSION) else {
+        return;
+    };
+    remove_stale_downloads(&data_dir);
+    if !enabled {
+        tracing::info!("update check is turned off");
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("update".into())
+        .spawn(move || run_checker(&data_dir, arch, running));
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the update check");
+    }
+}
+
+fn run_checker(data_dir: &Path, arch: Arch, running: Version) {
+    use std::collections::VecDeque;
+    use std::time::Instant;
+    use teams_ha_link::core::ratelimit::LogThrottle;
+    use teams_ha_link::core::update::{Action, CheckResult, Event, Schedule, Updater};
+
+    let mut updater = Updater::new(running, true);
+    let mut schedule = Schedule::default();
+    let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+    let policy = Policy::release(arch);
+    std::thread::sleep(upd::first_check_delay(random_u64()));
+    loop {
+        let mut result = CheckResult::Done;
+        let mut queue: VecDeque<Action> = updater.handle(Event::Check { manual: false }).into();
+        let mut pending: Option<Download> = None;
+        while let Some(action) = queue.pop_front() {
+            let ev = match action {
+                Action::StartCheck => match check(arch) {
+                    Ok(found) => {
+                        if let Some(r) = &found {
+                            tracing::info!(latest = %r.version, running = %running, "update check done");
+                        }
+                        Event::Checked(found)
+                    }
+                    Err(e) => {
+                        result = match &e {
+                            CheckError::Http(HttpError::Status {
+                                rate_limit: Some(wait),
+                                ..
+                            }) => CheckResult::RateLimited(*wait),
+                            _ => CheckResult::Failed,
+                        };
+                        if throttle.note(Instant::now()) {
+                            tracing::warn!(error = %e, "update check failed");
+                        }
+                        Event::CheckFailed
+                    }
+                },
+                Action::StartDownload(r) => match download(data_dir, &r, arch) {
+                    Ok(d) => {
+                        pending = Some(d);
+                        Event::Downloaded
+                    }
+                    Err(e) => {
+                        tracing::warn!(version = %r.version, error = %e, "update download failed");
+                        Event::DownloadFailed
+                    }
+                },
+                Action::StartVerify(r) => {
+                    match pending.as_ref().map(|d| verify(d, r.version, &policy)) {
+                        Some(Ok(())) => Event::Verified,
+                        Some(Err(e)) => {
+                            tracing::warn!(version = %r.version, step = ?e.step(), error = %e, "update refused");
+                            Event::VerifyFailed
+                        }
+                        None => Event::VerifyFailed,
+                    }
+                }
+                Action::Ask(r) => {
+                    tracing::info!(
+                        version = %r.version,
+                        "update downloaded and verified; installing it from the app follows in a later version"
+                    );
+                    pending = None;
+                    continue;
+                }
+                Action::Discard => {
+                    pending = None;
+                    continue;
+                }
+                Action::StartInstall(_) | Action::UpToDate | Action::Failed => continue,
+            };
+            queue.extend(updater.handle(ev));
+        }
+        drop(pending);
+        if let Some(n) = throttle.take_summary(Instant::now()) {
+            tracing::warn!(count = n, "more update checks failed");
+        }
+        std::thread::sleep(schedule.after(result, random_u64()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_names() {
+        assert!(is_download_name("update-0123456789abcdef.exe"));
+        assert!(is_download_name("update-0123456789ABCDEF.exe"));
+        assert!(!is_download_name("update-0123.exe"));
+        assert!(!is_download_name("update-0123456789abcdefg.exe"));
+        assert!(!is_download_name("teams-ha-link.exe"));
+        assert!(!is_download_name("update-0123456789abcdef.exe.txt"));
+    }
+
+    /// Verifies the sample files that CI signs with its own test certificate (see the
+    /// `update-verify` job in `.github/workflows/ci.yml`). Run by that job with
+    /// `--ignored`; the folder comes from `THL_UPDATE_SAMPLES`.
+    #[test]
+    #[ignore = "needs the signed samples made by the update-verify CI job"]
+    fn verify_ci_samples() {
+        let dir = PathBuf::from(std::env::var("THL_UPDATE_SAMPLES").expect("THL_UPDATE_SAMPLES"));
+        let pin_hex = fs::read_to_string(dir.join("test-signer.sha256")).unwrap();
+        let pin: [u8; 32] = teams_ha_link::core::settings::from_hex(pin_hex.trim())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let timestamped = dir.join("timestamped").exists();
+        let version = Version::parse(teams_ha_link::core::APP_VERSION).unwrap();
+        let policy = Policy {
+            pins: vec![pin],
+            timestamp_authority: None,
+            machine: Arch::X64.machine(),
+            load_flags: upd::EXPECTED_LOAD_FLAGS,
+        };
+        let open = |name: &str| {
+            let path = dir.join(name);
+            let bytes = fs::read(&path).unwrap();
+            let copy = dir.join(format!("update-{:016x}.exe", random_u64()));
+            fs::write(&copy, &bytes).unwrap();
+            Download {
+                file: Some(
+                    fs::OpenOptions::new()
+                        .read(true)
+                        .share_mode(windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0)
+                        .open(&copy)
+                        .unwrap(),
+                ),
+                path: copy,
+                expected_sha256: teams_ha_link::core::tls::fingerprint(&bytes),
+            }
+        };
+        let check = |name: &str, policy: &Policy| {
+            let dl = open(name);
+            let r = verify(&dl, version, policy);
+            let p = dl.path.clone();
+            drop(dl);
+            assert!(!p.exists(), "the download is deleted on drop");
+            r
+        };
+
+        // Signed with the pinned test certificate: accepted.
+        assert_eq!(check("signed.exe", &policy), Ok(()));
+        // The facts Windows reports: our pin, and with a Certum timestamp when CI got one.
+        let dl = open("signed.exe");
+        let facts = win_verify_trust(&dl.path, dl.handle()).unwrap();
+        assert_eq!(facts.signer_sha256, pin);
+        if timestamped {
+            assert!(facts.rfc3161, "RFC 3161 timestamp not found");
+            let names = facts.timestamp_names.clone().unwrap_or_default();
+            assert!(names.contains("Certum"), "timestamp names: {names}");
+            let with_tsa = Policy {
+                timestamp_authority: Some(upd::TIMESTAMP_AUTHORITY.into()),
+                ..policy.clone()
+            };
+            assert_eq!(check("signed.exe", &with_tsa), Ok(()));
+        }
+        drop(dl);
+        // The release policy (Certum pin) refuses the test signer.
+        assert_eq!(
+            check("signed.exe", &Policy::release(Arch::X64)),
+            Err(VerifyError::SignerNotPinned)
+        );
+        // Not signed.
+        assert!(matches!(
+            check("unsigned.exe", &policy),
+            Err(VerifyError::NotTrusted(_))
+        ));
+        // Signed by another (trusted) certificate.
+        assert_eq!(
+            check("other-signer.exe", &policy),
+            Err(VerifyError::SignerNotPinned)
+        );
+        // Signed, but for another architecture.
+        assert_eq!(
+            check("wrong-arch.exe", &policy),
+            Err(VerifyError::WrongMachine {
+                found: 0xAA64,
+                expected: 0x8664
+            })
+        );
+        // Changed after signing (the hash given matches the changed file, so WinVerifyTrust
+        // has to catch it).
+        assert!(matches!(
+            check("tampered.exe", &policy),
+            Err(VerifyError::NotTrusted(_))
+        ));
+        // Another version than the release says.
+        let other = Version(version.0, version.1, version.2.wrapping_add(1));
+        let dl = open("signed.exe");
+        assert_eq!(
+            verify(&dl, other, &policy),
+            Err(VerifyError::VersionMismatch {
+                found: Some(version),
+                expected: other
+            })
+        );
+        // A wrong .sha256 stops at step 1.
+        let mut dl = open("signed.exe");
+        dl.expected_sha256 = [0; 32];
+        assert_eq!(
+            verify(&dl, version, &policy),
+            Err(VerifyError::HashMismatch)
+        );
+    }
+
+    /// The download folder refuses to be a link, and stale downloads are removed, but
+    /// nothing else in the folder.
+    #[test]
+    fn stale_downloads_are_removed() {
+        let data = std::env::temp_dir().join(format!("thl-update-{:016x}", random_u64()));
+        let dir = update_dir(&data).unwrap();
+        fs::write(dir.join("update-0123456789abcdef.exe"), b"x").unwrap();
+        fs::write(dir.join("keep.txt"), b"x").unwrap();
+        remove_stale_downloads(&data);
+        assert!(!dir.join("update-0123456789abcdef.exe").exists());
+        assert!(dir.join("keep.txt").exists());
+        let _ = fs::remove_dir_all(&data);
+    }
+}

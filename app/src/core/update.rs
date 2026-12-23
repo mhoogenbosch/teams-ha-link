@@ -1,0 +1,1707 @@
+//! Auto-updater (#2): the platform-independent parts.
+//!
+//! Everything that decides what is trusted lives here, so it is unit-tested on every
+//! platform: the parser of the GitHub API answer, the `.sha256` parser, the version compare,
+//! the redirect host allowlist, the PE checks (Machine, `DependentLoadFlags`), the order of
+//! the verification steps, the check schedule with its back-off, and the update state
+//! machine. The Windows side (`win::update`) only fetches bytes and asks Windows about the
+//! signature.
+//!
+//! Security notes (issue #2):
+//! * No path, URL or file name comes from outside. The only value taken from the GitHub API
+//!   is the version (strict `vX.Y.Z`); the download URLs are built from it and from fixed
+//!   asset names.
+//! * Redirects are followed by hand, only over HTTPS and only to [`ALLOWED_HOSTS`].
+//! * Downloads are capped at [`MAX_EXE_BYTES`].
+
+use std::fmt;
+use std::time::Duration;
+
+use serde::Deserialize;
+
+pub use super::install::Version;
+
+/// The only URL the update check asks.
+pub const LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/mhoogenbosch/teams-ha-link/releases/latest";
+/// Where the release assets are downloaded from; the version tag and the asset name follow.
+pub const DOWNLOAD_BASE: &str = "https://github.com/mhoogenbosch/teams-ha-link/releases/download/";
+/// Hosts a request or a redirect may go to (issue #2, section 2). Nothing else.
+///
+/// Open point (#2): on 2026-12-23 GitHub redirected release downloads to
+/// `release-assets.githubusercontent.com`, which is not on this list, so a download is
+/// refused there. Adding a host is a deliberate decision, not done here.
+pub const ALLOWED_HOSTS: [&str; 3] = [
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+];
+/// Largest exe that is downloaded (the app is about 13 MB).
+pub const MAX_EXE_BYTES: u64 = 64 * 1024 * 1024;
+/// Largest API answer that is read (a release answer is a few KB).
+pub const MAX_API_BYTES: usize = 1024 * 1024;
+/// Largest `.sha256` file that is read (one line of about 90 bytes).
+pub const MAX_SHA256_BYTES: usize = 256;
+/// Most redirects followed for one download.
+pub const MAX_REDIRECTS: usize = 5;
+/// Longest URL accepted (a signed asset URL is under 1 KB).
+pub const MAX_URL_LEN: usize = 4096;
+/// Most characters of the release summary shown to the user.
+pub const SUMMARY_MAX_CHARS: usize = 280;
+/// Most assets a release may list.
+const MAX_ASSETS: usize = 64;
+
+/// The generic User-Agent of every request: the app name and version, nothing about the
+/// user or the PC.
+pub fn user_agent() -> String {
+    format!("TeamsHaLink/{}", super::APP_VERSION)
+}
+
+// ------------------------------------------------------------------------------ versions
+
+/// Parses a release tag strictly: `v` + `MAJOR.MINOR.PATCH`, each part 1–5 decimal digits
+/// without a leading zero and at most 65535. Pre-release and build parts are refused: only
+/// a plain release version is ever offered.
+pub fn parse_tag(tag: &str) -> Option<Version> {
+    let core = tag.strip_prefix('v')?;
+    let mut parts = core.split('.');
+    let mut next = || -> Option<u16> {
+        let p = parts.next()?;
+        let ok = (1..=5).contains(&p.len())
+            && p.bytes().all(|b| b.is_ascii_digit())
+            && (p == "0" || !p.starts_with('0'));
+        if ok { p.parse().ok() } else { None }
+    };
+    let v = Version(next()?, next()?, next()?);
+    parts.next().is_none().then_some(v)
+}
+
+/// Whether `candidate` may be offered while `running` runs: only a strictly higher version,
+/// never the same one or a downgrade.
+pub fn is_upgrade(running: Version, candidate: Version) -> bool {
+    candidate > running
+}
+
+// ------------------------------------------------------------------------------ assets
+
+/// The architecture of this build, which picks the asset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X64,
+    Arm64,
+}
+
+impl Arch {
+    /// The architecture this binary was built for, if releases exist for it.
+    pub fn current() -> Option<Self> {
+        match std::env::consts::ARCH {
+            "x86_64" => Some(Self::X64),
+            "aarch64" => Some(Self::Arm64),
+            _ => None,
+        }
+    }
+
+    /// File name of the release asset.
+    pub fn asset_name(self) -> &'static str {
+        match self {
+            Self::X64 => "teams-ha-link-x64.exe",
+            Self::Arm64 => "teams-ha-link-arm64.exe",
+        }
+    }
+
+    /// File name of the matching checksum asset.
+    pub fn sha256_name(self) -> &'static str {
+        match self {
+            Self::X64 => "teams-ha-link-x64.exe.sha256",
+            Self::Arm64 => "teams-ha-link-arm64.exe.sha256",
+        }
+    }
+
+    /// `IMAGE_FILE_MACHINE_*` the exe must have.
+    pub fn machine(self) -> u16 {
+        match self {
+            Self::X64 => 0x8664,
+            Self::Arm64 => 0xAA64,
+        }
+    }
+}
+
+/// The download URL of a release asset, built from the version and a fixed name.
+pub fn asset_url(version: Version, name: &str) -> String {
+    format!("{DOWNLOAD_BASE}v{version}/{name}")
+}
+
+// ------------------------------------------------------------------------------ API answer
+
+/// A release that may be offered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Release {
+    pub version: Version,
+    /// Plain-text summary of the changes, at most [`SUMMARY_MAX_CHARS`] characters.
+    pub summary: String,
+    /// The exe asset's size as the API reports it (at most [`MAX_EXE_BYTES`]).
+    pub exe_size: u64,
+}
+
+/// Why an API answer is not used.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReleaseError {
+    TooLarge,
+    Malformed,
+    Draft,
+    Prerelease,
+    NotPublished,
+    BadTag,
+    MissingAsset(&'static str),
+    AssetTooLarge,
+}
+
+impl fmt::Display for ReleaseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooLarge => f.write_str("the release answer is too large"),
+            Self::Malformed => f.write_str("the release answer is not valid"),
+            Self::Draft => f.write_str("the release is a draft"),
+            Self::Prerelease => f.write_str("the release is a pre-release"),
+            Self::NotPublished => f.write_str("the release is not published"),
+            Self::BadTag => f.write_str("the release tag is not a plain version"),
+            Self::MissingAsset(name) => write!(f, "the release has no uploaded {name}"),
+            Self::AssetTooLarge => f.write_str("the release asset is too large"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct ApiRelease {
+    tag_name: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    published_at: Option<String>,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    assets: Vec<ApiAsset>,
+}
+
+#[derive(Deserialize)]
+struct ApiAsset {
+    name: String,
+    #[serde(default)]
+    size: u64,
+    #[serde(default)]
+    state: String,
+}
+
+/// Parses the answer of [`LATEST_RELEASE_URL`]. Only a published release that is neither a
+/// draft nor a pre-release, with a strict `vX.Y.Z` tag and both assets for `arch` uploaded,
+/// is returned. Whether it is newer is decided by the caller ([`is_upgrade`]).
+pub fn parse_release(json: &[u8], arch: Arch) -> Result<Release, ReleaseError> {
+    if json.len() > MAX_API_BYTES {
+        return Err(ReleaseError::TooLarge);
+    }
+    let r: ApiRelease = serde_json::from_slice(json).map_err(|_| ReleaseError::Malformed)?;
+    if r.draft {
+        return Err(ReleaseError::Draft);
+    }
+    if r.prerelease {
+        return Err(ReleaseError::Prerelease);
+    }
+    if r.published_at.as_deref().is_none_or(str::is_empty) {
+        return Err(ReleaseError::NotPublished);
+    }
+    let version = parse_tag(&r.tag_name).ok_or(ReleaseError::BadTag)?;
+    if r.assets.len() > MAX_ASSETS {
+        return Err(ReleaseError::Malformed);
+    }
+    let uploaded = |name: &'static str| {
+        r.assets
+            .iter()
+            .find(|a| a.name == name && a.state == "uploaded")
+            .ok_or(ReleaseError::MissingAsset(name))
+    };
+    let exe = uploaded(arch.asset_name())?;
+    uploaded(arch.sha256_name())?;
+    if exe.size == 0 || exe.size > MAX_EXE_BYTES {
+        return Err(ReleaseError::AssetTooLarge);
+    }
+    Ok(Release {
+        version,
+        summary: release_summary(r.body.as_deref().unwrap_or_default()),
+        exe_size: exe.size,
+    })
+}
+
+/// The changelog summary from the release notes, as plain text: the "In short:" line when
+/// there is one (the release workflow writes it first), else the first paragraph. Markdown
+/// marks and control characters are removed, whitespace is folded, and the text is cut to
+/// [`SUMMARY_MAX_CHARS`] characters. The toast escapes it again (`toast::xml_escape`).
+pub fn release_summary(body: &str) -> String {
+    // Only the start of the notes matters; never walk a huge body.
+    let head: String = body.chars().take(8 * 1024).collect();
+    let in_short = head.lines().find_map(|l| {
+        let t = l.trim().trim_start_matches(['*', '_']).trim_start();
+        t.strip_prefix("In short:")
+            .map(|rest| rest.trim_start_matches(['*', '_']).trim().to_owned())
+    });
+    let text = in_short.unwrap_or_else(|| {
+        head.split("\n\n")
+            .map(str::trim)
+            .find(|p| !p.is_empty() && !p.starts_with('#'))
+            .unwrap_or_default()
+            .to_owned()
+    });
+    let plain: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|c| !matches!(c, '*' | '_' | '`' | '#' | '<' | '>' | '[' | ']'))
+        .collect();
+    let folded = plain.split_whitespace().collect::<Vec<_>>().join(" ");
+    if folded.chars().count() <= SUMMARY_MAX_CHARS {
+        return folded;
+    }
+    let mut cut: String = folded.chars().take(SUMMARY_MAX_CHARS - 1).collect();
+    cut.truncate(cut.trim_end().len());
+    cut.push('…');
+    cut
+}
+
+// ------------------------------------------------------------------------------ .sha256
+
+/// Parses a `.sha256` asset in exactly the format of `release.yml` and the signing script:
+/// 64 lowercase hex digits, two spaces, the asset name, one line feed. Anything else
+/// (another name, upper case, CRLF, a second line, extra bytes) is refused.
+pub fn parse_sha256_file(data: &[u8], expected_name: &str) -> Option<[u8; 32]> {
+    if data.len() > MAX_SHA256_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let line = text.strip_suffix('\n')?;
+    let (hex, name) = line.split_once("  ")?;
+    if name != expected_name
+        || hex.len() != 64
+        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let bytes = super::settings::from_hex(hex)?;
+    bytes.try_into().ok()
+}
+
+// ------------------------------------------------------------------------------ URLs
+
+/// An HTTPS URL taken apart for the HTTP client.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpsUrl {
+    /// Lower-case host name.
+    pub host: String,
+    /// Path and query, starting with `/` (the fragment is dropped).
+    pub path: String,
+}
+
+/// Parses an absolute `https://` URL: no user info, no port other than 443, a plain DNS
+/// host name, no spaces or control characters, at most [`MAX_URL_LEN`] bytes. Relative
+/// URLs and other schemes are refused.
+pub fn parse_https_url(url: &str) -> Option<HttpsUrl> {
+    if url.len() > MAX_URL_LEN || url.bytes().any(|b| b <= b' ' || b == 0x7f) {
+        return None;
+    }
+    let scheme_end = url.find("://")?;
+    if !url[..scheme_end].eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let rest = &url[scheme_end + 3..];
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if authority.contains(['@', '\\', '[', ']']) {
+        return None;
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return None,
+        None => authority,
+    };
+    let host = host.to_ascii_lowercase();
+    let host_ok = !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !host_ok {
+        return None;
+    }
+    let tail = tail.split('#').next().unwrap_or_default();
+    let path = if tail.starts_with('/') {
+        tail.to_owned()
+    } else {
+        format!("/{tail}")
+    };
+    Some(HttpsUrl { host, path })
+}
+
+/// Whether a host is on the allowlist (exact match, not a suffix).
+pub fn host_allowed(host: &str) -> bool {
+    ALLOWED_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(host))
+}
+
+/// A URL the client may request: a valid HTTPS URL on an allowed host.
+pub fn allowed_url(url: &str) -> Option<HttpsUrl> {
+    parse_https_url(url).filter(|u| host_allowed(&u.host))
+}
+
+// ------------------------------------------------------------------------------ PE checks
+
+/// `LOAD_LIBRARY_SEARCH_SYSTEM32`, set by `/DEPENDENTLOADFLAG:0x800` (see `scripts/codesign`).
+pub const EXPECTED_LOAD_FLAGS: u16 = 0x800;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PeLayout {
+    machine: u16,
+    pe64: bool,
+    directories: usize,
+    sections: usize,
+    section_count: usize,
+}
+
+fn u16_at(b: &[u8], at: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        b.get(at..at.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn u32_at(b: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        b.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// The header positions of a PE image (same reading as `Get-PeLayout` in
+/// `scripts/codesign/CodeSigning.ps1`).
+fn pe_layout(b: &[u8]) -> Option<PeLayout> {
+    if b.get(..2)? != b"MZ" {
+        return None;
+    }
+    let pe = u32_at(b, 0x3C)? as usize;
+    if u32_at(b, pe)? != 0x0000_4550 {
+        return None;
+    }
+    let machine = u16_at(b, pe + 4)?;
+    let section_count = usize::from(u16_at(b, pe + 6)?);
+    let optional_size = usize::from(u16_at(b, pe + 20)?);
+    let optional = pe + 24;
+    let (pe64, directories) = match u16_at(b, optional)? {
+        0x10B => (false, optional + 96),
+        0x20B => (true, optional + 112),
+        _ => return None,
+    };
+    Some(PeLayout {
+        machine,
+        pe64,
+        directories,
+        sections: optional + optional_size,
+        section_count,
+    })
+}
+
+/// The `Machine` field of a PE file, or `None` when it is not a PE file.
+pub fn pe_machine(b: &[u8]) -> Option<u16> {
+    pe_layout(b).map(|l| l.machine)
+}
+
+/// `DependentLoadFlags` from the load configuration of a PE file: 0 when there is no load
+/// configuration or it predates the field; `None` when the file is not a valid PE file or
+/// the load configuration lies outside it (same rules as `Get-DependentLoadFlag`).
+pub fn pe_dependent_load_flags(b: &[u8]) -> Option<u16> {
+    let l = pe_layout(b)?;
+    let at = l.directories + 8 * 10; // IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG
+    let rva = u32_at(b, at)?;
+    if rva == 0 {
+        return Some(0);
+    }
+    let section = (0..l.section_count.min(96)).find_map(|i| {
+        let s = l.sections + 40 * i;
+        let vsize = u32_at(b, s + 8)?;
+        let va = u32_at(b, s + 12)?;
+        let raw_size = u32_at(b, s + 16)?;
+        let raw_ptr = u32_at(b, s + 20)?;
+        let span = u64::from(vsize.max(raw_size));
+        (u64::from(rva) >= u64::from(va) && u64::from(rva) < u64::from(va) + span)
+            .then_some((va, raw_ptr))
+    })?;
+    let offset = usize::try_from(u64::from(section.1) + u64::from(rva - section.0)).ok()?;
+    let field = if l.pe64 { 0x4E } else { 0x36 };
+    let size = u32_at(b, offset)? as usize;
+    if size < field + 2 {
+        return Some(0);
+    }
+    u16_at(b, offset + field)
+}
+
+// ------------------------------------------------------------------------------ verification
+
+/// SHA-256 fingerprints of the signer certificates an update may be signed with.
+///
+/// One entry per certificate in `docs/codesign/*.pem` (a unit test keeps both in step).
+/// Certificate renewal (#2, open decision): the release *before* the one signed with a new
+/// certificate already carries the new pin here, so an app that updates in between accepts
+/// both. See `docs/CODESIGNING.md`, "Certificate renewal and the updater".
+pub const SIGNER_PINS: &[[u8; 32]] = &[
+    // certum-2026.pem: CN=Open Source Developer Bernardus M. Hoogenbosch, valid to 2027-12-20.
+    [
+        0x57, 0x52, 0xD1, 0x3A, 0xA6, 0xA8, 0x92, 0xF2, 0xB9, 0x71, 0x77, 0x9B, 0xB8, 0x2B, 0x5B,
+        0x16, 0xE8, 0xA5, 0x5F, 0x83, 0x6D, 0x6C, 0xA2, 0xD4, 0xD7, 0x9B, 0x7E, 0xCF, 0x44, 0x38,
+        0x99, 0x0B,
+    ],
+];
+
+/// The timestamp authority's certificate (subject or issuer) must name this, as in
+/// `Assert-PinnedSignature`.
+pub const TIMESTAMP_AUTHORITY: &str = "Certum";
+
+/// Whether a `WinVerifyTrust` result means only that revocation could not be checked
+/// (`CRYPT_E_NO_REVOCATION_CHECK`, `CRYPT_E_REVOCATION_OFFLINE`, `CERT_E_REVOCATION_FAILURE`):
+/// then the signature is checked again without revocation ("where possible", issue #2).
+/// A revoked certificate (`CERT_E_REVOKED`, `CRYPT_E_REVOKED`) is never one of these.
+pub fn revocation_unavailable(code: u32) -> bool {
+    matches!(code, 0x8009_2012 | 0x8009_2013 | 0x800B_010E)
+}
+
+/// What a downloaded exe must satisfy besides the hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Policy {
+    /// Accepted signer certificate SHA-256 fingerprints.
+    pub pins: Vec<[u8; 32]>,
+    /// The RFC 3161 timestamp's authority must contain this text. `None` only in tests with
+    /// a self-made certificate, which have no Certum timestamp.
+    pub timestamp_authority: Option<String>,
+    /// `IMAGE_FILE_MACHINE_*` of this PC's architecture.
+    pub machine: u16,
+    /// `DependentLoadFlags` the exe must have.
+    pub load_flags: u16,
+}
+
+impl Policy {
+    /// The policy for a real update on this architecture.
+    pub fn release(arch: Arch) -> Self {
+        Self {
+            pins: SIGNER_PINS.to_vec(),
+            timestamp_authority: Some(TIMESTAMP_AUTHORITY.to_owned()),
+            machine: arch.machine(),
+            load_flags: EXPECTED_LOAD_FLAGS,
+        }
+    }
+}
+
+/// What Windows reported about a valid Authenticode signature.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SignerFacts {
+    /// SHA-256 of the signer's certificate.
+    pub signer_sha256: [u8; 32],
+    /// The signature carries an RFC 3161 timestamp (`szOID_RFC3161_counterSign`).
+    pub rfc3161: bool,
+    /// Subject and issuer of the timestamp certificate, if there is one.
+    pub timestamp_names: Option<String>,
+}
+
+/// The steps of the verification, in the order they run (issue #2, section 3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyStep {
+    /// SHA-256 of the file equals the `.sha256` asset.
+    Hash,
+    /// `WinVerifyTrust` accepts the Authenticode signature.
+    Trust,
+    /// Pinned signer, RFC 3161 timestamp, PE Machine and `DependentLoadFlags`.
+    Signer,
+    /// The version resource equals the release version.
+    Version,
+}
+
+/// Why a download is refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VerifyError {
+    HashMismatch,
+    NotTrusted(String),
+    SignerNotPinned,
+    NoTimestamp,
+    TimestampAuthority,
+    NotPe,
+    WrongMachine {
+        found: u16,
+        expected: u16,
+    },
+    LoadFlags(u16),
+    VersionMismatch {
+        found: Option<Version>,
+        expected: Version,
+    },
+}
+
+impl VerifyError {
+    /// The step that refused the file.
+    pub fn step(&self) -> VerifyStep {
+        match self {
+            Self::HashMismatch => VerifyStep::Hash,
+            Self::NotTrusted(_) => VerifyStep::Trust,
+            Self::VersionMismatch { .. } => VerifyStep::Version,
+            _ => VerifyStep::Signer,
+        }
+    }
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::HashMismatch => f.write_str("the SHA-256 does not match the .sha256 file"),
+            Self::NotTrusted(e) => write!(f, "the signature is not valid ({e})"),
+            Self::SignerNotPinned => {
+                f.write_str("the file is not signed with the pinned certificate")
+            }
+            Self::NoTimestamp => f.write_str("the signature has no RFC 3161 timestamp"),
+            Self::TimestampAuthority => {
+                write!(f, "the timestamp is not from {TIMESTAMP_AUTHORITY}")
+            }
+            Self::NotPe => f.write_str("the file is not a valid Windows program"),
+            Self::WrongMachine { found, expected } => write!(
+                f,
+                "the program is for another architecture (Machine 0x{found:04X}, expected 0x{expected:04X})"
+            ),
+            Self::LoadFlags(v) => write!(f, "DependentLoadFlags is 0x{v:X}, expected 0x800"),
+            Self::VersionMismatch { found, expected } => match found {
+                Some(v) => write!(f, "the file says version {v}, the release is {expected}"),
+                None => write!(
+                    f,
+                    "the file has no readable version, the release is {expected}"
+                ),
+            },
+        }
+    }
+}
+
+/// The Windows calls of the verification, behind a trait so the order is tested anywhere.
+pub trait Checks {
+    /// Step 2: `WinVerifyTrust`; on success also what it says about the signer (step 3).
+    fn trust(&mut self) -> Result<SignerFacts, String>;
+    /// Step 4: the file version from the version resource.
+    fn file_version(&mut self) -> Option<Version>;
+}
+
+/// Verifies a downloaded exe in the order of issue #2 and stops at the first failure.
+/// `bytes` is the file's content as it is on disk (read through the handle that keeps
+/// others from writing to it).
+pub fn verify(
+    bytes: &[u8],
+    expected_sha256: &[u8; 32],
+    version: Version,
+    policy: &Policy,
+    checks: &mut impl Checks,
+) -> Result<(), VerifyError> {
+    // 1. Hash.
+    if &super::tls::fingerprint(bytes) != expected_sha256 {
+        return Err(VerifyError::HashMismatch);
+    }
+    // 2. Authenticode.
+    let facts = checks.trust().map_err(VerifyError::NotTrusted)?;
+    // 3. Pinned signer, timestamp, PE Machine, DependentLoadFlags.
+    if !policy.pins.contains(&facts.signer_sha256) {
+        return Err(VerifyError::SignerNotPinned);
+    }
+    if let Some(tsa) = &policy.timestamp_authority {
+        if !facts.rfc3161 {
+            return Err(VerifyError::NoTimestamp);
+        }
+        if !facts
+            .timestamp_names
+            .as_deref()
+            .is_some_and(|n| n.contains(tsa.as_str()))
+        {
+            return Err(VerifyError::TimestampAuthority);
+        }
+    }
+    let machine = pe_machine(bytes).ok_or(VerifyError::NotPe)?;
+    if machine != policy.machine {
+        return Err(VerifyError::WrongMachine {
+            found: machine,
+            expected: policy.machine,
+        });
+    }
+    let flags = pe_dependent_load_flags(bytes).ok_or(VerifyError::NotPe)?;
+    if flags != policy.load_flags {
+        return Err(VerifyError::LoadFlags(flags));
+    }
+    // 4. Version resource.
+    let found = checks.file_version();
+    if found != Some(version) {
+        return Err(VerifyError::VersionMismatch {
+            found,
+            expected: version,
+        });
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------------------ schedule
+
+/// Shortest and longest delay of the first check after the start.
+pub const FIRST_CHECK_MIN: Duration = Duration::from_secs(60);
+pub const FIRST_CHECK_MAX: Duration = Duration::from_secs(10 * 60);
+/// Time between checks.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
+/// First retry after a failed check; doubles up to [`CHECK_INTERVAL`].
+pub const RETRY_BASE: Duration = Duration::from_secs(15 * 60);
+/// A rate-limit wait is kept within these bounds.
+pub const RATE_LIMIT_MIN: Duration = Duration::from_secs(60);
+
+/// The random delay of the first check: 1–10 minutes.
+pub fn first_check_delay(rnd: u64) -> Duration {
+    let span = FIRST_CHECK_MAX.as_secs() - FIRST_CHECK_MIN.as_secs();
+    FIRST_CHECK_MIN + Duration::from_secs(rnd % (span + 1))
+}
+
+/// How long to wait when GitHub says the rate limit is reached (HTTP 403 or 429): the
+/// `Retry-After` seconds, else until `X-RateLimit-Reset` (Unix seconds) when
+/// `X-RateLimit-Remaining` is 0. `None` when the answer is not a rate limit. The wait is
+/// kept between [`RATE_LIMIT_MIN`] and [`CHECK_INTERVAL`].
+pub fn rate_limit_wait(
+    status: u32,
+    retry_after: Option<&str>,
+    remaining: Option<&str>,
+    reset: Option<&str>,
+    now_unix: u64,
+) -> Option<Duration> {
+    if !matches!(status, 403 | 429) {
+        return None;
+    }
+    let num = |s: Option<&str>| s.and_then(|v| v.trim().parse::<u64>().ok());
+    let secs = if let Some(s) = num(retry_after) {
+        s
+    } else if num(remaining) == Some(0) {
+        num(reset).map_or(CHECK_INTERVAL.as_secs(), |r| r.saturating_sub(now_unix))
+    } else if status == 429 {
+        RATE_LIMIT_MIN.as_secs()
+    } else {
+        return None;
+    };
+    Some(Duration::from_secs(secs).clamp(RATE_LIMIT_MIN, CHECK_INTERVAL))
+}
+
+/// How a check ended, for the schedule.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CheckResult {
+    /// The check answered (an update or not).
+    Done,
+    /// It failed (network, server, invalid answer).
+    Failed,
+    /// GitHub's rate limit: wait this long.
+    RateLimited(Duration),
+}
+
+/// When the next check runs. Pure: the caller adds the delay to its own clock.
+#[derive(Debug, Default)]
+pub struct Schedule {
+    failures: u32,
+}
+
+impl Schedule {
+    /// The delay before the next check, after a check ended with `r`. A failure backs off
+    /// from [`RETRY_BASE`] doubling to [`CHECK_INTERVAL`], with jitter over the upper half.
+    pub fn after(&mut self, r: CheckResult, rnd: u64) -> Duration {
+        match r {
+            CheckResult::Done => {
+                self.failures = 0;
+                CHECK_INTERVAL
+            }
+            CheckResult::RateLimited(wait) => {
+                self.failures = self.failures.saturating_add(1);
+                wait
+            }
+            CheckResult::Failed => {
+                let window = RETRY_BASE
+                    .saturating_mul(1u32 << self.failures.min(8))
+                    .min(CHECK_INTERVAL);
+                self.failures = self.failures.saturating_add(1);
+                let half = window.as_secs() / 2;
+                Duration::from_secs(half + rnd % (half + 1))
+            }
+        }
+    }
+
+    /// Consecutive failed checks.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+}
+
+// ------------------------------------------------------------------------------ state machine
+
+/// Where the updater is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Phase {
+    /// Waiting for the next check.
+    Idle,
+    Checking {
+        manual: bool,
+    },
+    Downloading(Release),
+    Verifying(Release),
+    /// A verified update waits for the user's answer.
+    Asking(Release),
+    Installing(Release),
+}
+
+/// What happened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// The schedule is due (`manual: false`) or the user clicked "Check for updates".
+    Check {
+        manual: bool,
+    },
+    /// The check answered: `Some` when a release was found (newer or not).
+    Checked(Option<Release>),
+    CheckFailed,
+    Downloaded,
+    DownloadFailed,
+    Verified,
+    VerifyFailed,
+    /// The user chose Install or Later.
+    Install,
+    Later,
+    InstallFailed,
+}
+
+/// What the driver must do next.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    StartCheck,
+    StartDownload(Release),
+    StartVerify(Release),
+    Ask(Release),
+    StartInstall(Release),
+    /// Delete the downloaded file (refused, declined, or install failed).
+    Discard,
+    /// Tell the user there is no newer version (only after a manual check).
+    UpToDate,
+    /// Tell the user the manual check or update failed.
+    Failed,
+}
+
+/// The update state machine (check → download → verify → ask → install). It only decides;
+/// the driver runs the actions and reports back with events.
+#[derive(Debug)]
+pub struct Updater {
+    running: Version,
+    phase: Phase,
+    /// A version the user put off with Later: not asked again automatically in this
+    /// session, only after a manual check.
+    declined: Option<Version>,
+    /// A version that failed to download or verify: not tried again automatically in this
+    /// session.
+    refused: Option<Version>,
+    enabled: bool,
+}
+
+impl Updater {
+    pub fn new(running: Version, enabled: bool) -> Self {
+        Self {
+            running,
+            phase: Phase::Idle,
+            declined: None,
+            refused: None,
+            enabled,
+        }
+    }
+
+    pub fn phase(&self) -> &Phase {
+        &self.phase
+    }
+
+    /// The `update_check` setting changed. Turning it off does not stop a running step,
+    /// but no new automatic check starts.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+    }
+
+    fn manual(&self) -> bool {
+        matches!(self.phase, Phase::Checking { manual: true })
+    }
+
+    /// Feeds one event in and returns what to do.
+    pub fn handle(&mut self, ev: Event) -> Vec<Action> {
+        use Action as A;
+        let phase = std::mem::replace(&mut self.phase, Phase::Idle);
+        let (next, actions) = match (phase, ev) {
+            (Phase::Idle, Event::Check { manual }) if manual || self.enabled => {
+                (Phase::Checking { manual }, vec![A::StartCheck])
+            }
+            // A manual check while asking shows the question again.
+            (Phase::Asking(r), Event::Check { manual: true }) => {
+                (Phase::Asking(r.clone()), vec![A::Ask(r)])
+            }
+            (Phase::Checking { manual }, Event::Checked(found)) => {
+                let newer = found.filter(|r| is_upgrade(self.running, r.version));
+                match newer {
+                    None if manual => (Phase::Idle, vec![A::UpToDate]),
+                    None => (Phase::Idle, vec![]),
+                    Some(r)
+                        if !manual
+                            && (self.declined == Some(r.version)
+                                || self.refused == Some(r.version)) =>
+                    {
+                        (Phase::Idle, vec![])
+                    }
+                    Some(r) => (Phase::Downloading(r.clone()), vec![A::StartDownload(r)]),
+                }
+            }
+            (Phase::Checking { manual }, Event::CheckFailed) => {
+                (Phase::Idle, if manual { vec![A::Failed] } else { vec![] })
+            }
+            (Phase::Downloading(r), Event::Downloaded) => {
+                (Phase::Verifying(r.clone()), vec![A::StartVerify(r)])
+            }
+            (
+                Phase::Downloading(r) | Phase::Verifying(r),
+                Event::DownloadFailed | Event::VerifyFailed,
+            ) => {
+                self.refused = Some(r.version);
+                (Phase::Idle, vec![A::Discard, A::Failed])
+            }
+            (Phase::Verifying(r), Event::Verified) => (Phase::Asking(r.clone()), vec![A::Ask(r)]),
+            (Phase::Asking(r), Event::Install) => {
+                (Phase::Installing(r.clone()), vec![A::StartInstall(r)])
+            }
+            (Phase::Asking(r), Event::Later) => {
+                self.declined = Some(r.version);
+                (Phase::Idle, vec![A::Discard])
+            }
+            (Phase::Installing(_), Event::InstallFailed) => {
+                (Phase::Idle, vec![A::Discard, A::Failed])
+            }
+            // Anything else does not fit the current phase and is ignored.
+            (p, _) => (p, vec![]),
+        };
+        self.phase = next;
+        actions
+    }
+
+    /// Whether a manual check is running (the driver shows "checking ...").
+    pub fn checking_manually(&self) -> bool {
+        self.manual()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const V021: Version = Version(0, 2, 1);
+
+    fn release_json(tag: &str, draft: bool, pre: bool, assets: &str) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","draft":{draft},"prerelease":{pre},"published_at":"2026-12-22T13:16:23Z","immutable":true,
+            "body":"**In short:** A security update: floods are dropped.\n\n### Fixed\n- x","assets":[{assets}]}}"#
+        )
+    }
+
+    fn asset(name: &str, size: u64) -> String {
+        format!(
+            r#"{{"name":"{name}","size":{size},"state":"uploaded","browser_download_url":"https://evil.example/{name}"}}"#
+        )
+    }
+
+    fn both(size: u64) -> String {
+        format!(
+            "{},{},{},{}",
+            asset("teams-ha-link-arm64.exe", size),
+            asset("teams-ha-link-arm64.exe.sha256", 90),
+            asset("teams-ha-link-x64.exe", size),
+            asset("teams-ha-link-x64.exe.sha256", 88)
+        )
+    }
+
+    #[test]
+    fn strict_tags() {
+        assert_eq!(parse_tag("v0.2.1"), Some(V021));
+        assert_eq!(parse_tag("v10.20.65535"), Some(Version(10, 20, 65535)));
+        for bad in [
+            "0.2.1",
+            "v0.2",
+            "v0.2.1.4",
+            "v0.2.1-rc.1",
+            "v0.2.1+b",
+            "v01.2.3",
+            "v0.2.65536",
+            "v0.2.-1",
+            "v0.2. 1",
+            "v",
+            "",
+            "V0.2.1",
+            "v0..1",
+            "v0.2.1\n",
+            "v٣.1.1",
+            "v+1.2.3",
+            "v000001.2.3",
+        ] {
+            assert_eq!(parse_tag(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn only_strictly_higher_versions() {
+        assert!(is_upgrade(V021, Version(0, 2, 2)));
+        assert!(is_upgrade(V021, Version(0, 10, 0)));
+        assert!(is_upgrade(Version(0, 9, 9), Version(1, 0, 0)));
+        assert!(!is_upgrade(V021, V021));
+        assert!(!is_upgrade(V021, Version(0, 2, 0)));
+        assert!(!is_upgrade(V021, Version(0, 1, 99)));
+    }
+
+    #[test]
+    fn parses_a_release() {
+        let j = release_json("v0.3.0", false, false, &both(12_942_512));
+        let r = parse_release(j.as_bytes(), Arch::X64).unwrap();
+        assert_eq!(r.version, Version(0, 3, 0));
+        assert_eq!(r.exe_size, 12_942_512);
+        assert_eq!(r.summary, "A security update: floods are dropped.");
+        // The URL comes from the version and a fixed name, never from the answer.
+        assert_eq!(
+            asset_url(r.version, Arch::Arm64.asset_name()),
+            "https://github.com/mhoogenbosch/teams-ha-link/releases/download/v0.3.0/teams-ha-link-arm64.exe"
+        );
+    }
+
+    #[test]
+    fn refuses_drafts_prereleases_and_bad_answers() {
+        let j = |tag: &str, d, p, a: &str| release_json(tag, d, p, a);
+        let x = |s: String| parse_release(s.as_bytes(), Arch::X64);
+        assert_eq!(
+            x(j("v0.3.0", true, false, &both(10))),
+            Err(ReleaseError::Draft)
+        );
+        assert_eq!(
+            x(j("v0.3.0", false, true, &both(10))),
+            Err(ReleaseError::Prerelease)
+        );
+        assert_eq!(
+            x(j("v0.3.0-rc.1", false, false, &both(10))),
+            Err(ReleaseError::BadTag)
+        );
+        assert_eq!(
+            x(j("../../x", false, false, &both(10))),
+            Err(ReleaseError::BadTag)
+        );
+        assert_eq!(
+            x(j(
+                "v0.3.0",
+                false,
+                false,
+                &asset("teams-ha-link-x64.exe", 10)
+            )),
+            Err(ReleaseError::MissingAsset("teams-ha-link-x64.exe.sha256"))
+        );
+        // Only the arm64 pair: no asset for x64.
+        let arm = format!(
+            "{},{}",
+            asset("teams-ha-link-arm64.exe", 10),
+            asset("teams-ha-link-arm64.exe.sha256", 90)
+        );
+        assert_eq!(
+            x(j("v0.3.0", false, false, &arm)),
+            Err(ReleaseError::MissingAsset("teams-ha-link-x64.exe"))
+        );
+        assert!(parse_release(j("v0.3.0", false, false, &arm).as_bytes(), Arch::Arm64).is_ok());
+        assert_eq!(
+            x(j("v0.3.0", false, false, &both(MAX_EXE_BYTES + 1))),
+            Err(ReleaseError::AssetTooLarge)
+        );
+        assert_eq!(
+            x(j("v0.3.0", false, false, &both(0))),
+            Err(ReleaseError::AssetTooLarge)
+        );
+        // An asset that is still uploading does not count.
+        let starter = both(10).replacen("uploaded", "starter", 3);
+        assert!(x(j("v0.3.0", false, false, &starter)).is_err());
+        // Not published.
+        let unpublished = j("v0.3.0", false, false, &both(10)).replace(
+            r#""published_at":"2026-12-22T13:16:23Z""#,
+            r#""published_at":null"#,
+        );
+        assert_eq!(x(unpublished), Err(ReleaseError::NotPublished));
+        // Garbage, wrong types, truncated, empty.
+        for bad in [
+            "",
+            "null",
+            "[]",
+            "{",
+            r#"{"tag_name":1}"#,
+            "\u{0}\u{1}",
+            r#"{"draft":false}"#,
+        ] {
+            assert_eq!(x(bad.to_owned()), Err(ReleaseError::Malformed), "{bad:?}");
+        }
+        let wrong_type =
+            j("v0.3.0", false, false, &both(10)).replace("\"draft\":false", "\"draft\":\"no\"");
+        assert_eq!(x(wrong_type), Err(ReleaseError::Malformed));
+    }
+
+    #[test]
+    fn refuses_oversized_and_hostile_answers() {
+        let huge = format!(
+            r#"{{"tag_name":"v0.3.0","body":"{}"}}"#,
+            "a".repeat(MAX_API_BYTES)
+        );
+        assert_eq!(
+            parse_release(huge.as_bytes(), Arch::X64),
+            Err(ReleaseError::TooLarge)
+        );
+        // Deep nesting is refused by serde_json's recursion limit, not by a stack overflow.
+        let deep = format!("{}{}", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(parse_release(deep.as_bytes(), Arch::X64).is_err());
+        // Too many assets.
+        let many = (0..=MAX_ASSETS)
+            .map(|i| asset(&format!("a{i}"), 1))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(
+            parse_release(
+                release_json("v0.3.0", false, false, &many).as_bytes(),
+                Arch::X64
+            ),
+            Err(ReleaseError::Malformed)
+        );
+    }
+
+    #[test]
+    fn summary_is_plain_short_text() {
+        assert_eq!(
+            release_summary("**In short:** Fixes a <b>crash</b> & [more](https://x).\n\nrest"),
+            "Fixes a bcrash/b & more(https://x)."
+        );
+        assert_eq!(
+            release_summary("### New\n\nFirst `para`\ngraph.\n\nSecond."),
+            "First para graph."
+        );
+        assert_eq!(release_summary(""), "");
+        assert_eq!(release_summary("a\u{7}b\u{1b}[31mc"), "a b 31mc");
+        let long = release_summary(&format!("In short: {}", "word ".repeat(200)));
+        assert_eq!(long.chars().count(), SUMMARY_MAX_CHARS);
+        assert!(long.ends_with('…'));
+        let wide = release_summary(&format!("In short: {}", "é".repeat(1000)));
+        assert_eq!(wide.chars().count(), SUMMARY_MAX_CHARS);
+    }
+
+    #[test]
+    fn sha256_file_format_is_exact() {
+        let hash = "6abadccf4b0aee9c63f4e2497209e7aab22ba63f31a5b7d906dfeb020f817843";
+        let name = "teams-ha-link-x64.exe";
+        let good = format!("{hash}  {name}\n");
+        let parsed = parse_sha256_file(good.as_bytes(), name).unwrap();
+        assert_eq!(super::super::settings::to_hex(&parsed), hash);
+        for bad in [
+            format!("{hash}  {name}"),
+            format!("{hash}  {name}\r\n"),
+            format!("{hash} {name}\n"),
+            format!("{hash} *{name}\n"),
+            format!("{}  {name}\n", hash.to_uppercase()),
+            format!("{}  {name}\n", &hash[1..]),
+            format!("{hash}0  {name}\n"),
+            format!("{hash}  teams-ha-link-arm64.exe\n"),
+            format!("{hash}  ../{name}\n"),
+            format!("{hash}  {name}\n{hash}  {name}\n"),
+            format!(" {hash}  {name}\n"),
+            format!("{}  {name}\n", "g".repeat(64)),
+            "\n".to_owned(),
+            String::new(),
+            format!("{hash}  {name}\n{}", " ".repeat(300)),
+        ] {
+            assert_eq!(parse_sha256_file(bad.as_bytes(), name), None, "{bad:?}");
+        }
+        assert_eq!(parse_sha256_file(&[0xff; 100], name), None);
+    }
+
+    #[test]
+    fn urls_and_the_host_allowlist() {
+        let u = allowed_url(
+            "https://github.com/mhoogenbosch/teams-ha-link/releases/download/v0.3.0/x.exe",
+        )
+        .unwrap();
+        assert_eq!(u.host, "github.com");
+        assert_eq!(
+            u.path,
+            "/mhoogenbosch/teams-ha-link/releases/download/v0.3.0/x.exe"
+        );
+        let u =
+            allowed_url("HTTPS://Objects.GitHubUserContent.com:443/a/b?sig=1&x=2#frag").unwrap();
+        assert_eq!(u.host, "objects.githubusercontent.com");
+        assert_eq!(u.path, "/a/b?sig=1&x=2");
+        assert_eq!(allowed_url("https://api.github.com").unwrap().path, "/");
+        assert_eq!(allowed_url("https://api.github.com?x").unwrap().path, "/?x");
+        for bad in [
+            "http://github.com/x",
+            "https://github.com:8443/x",
+            "https://github.com:/x",
+            "https://user@github.com/x",
+            "https://github.com@evil.example/x",
+            "https://evil.example/github.com",
+            "https://github.com.evil.example/x",
+            "https://evilgithub.com/x",
+            "https://sub.github.com/x",
+            // Open point (#2): GitHub's current asset host is not on the list.
+            "https://release-assets.githubusercontent.com/github-production-release-asset/1/2",
+            "https://raw.githubusercontent.com/x",
+            "https://[::1]/x",
+            "https://127.0.0.1/x",
+            "https://github.com\\@evil.example/x",
+            "https://github.com/x y",
+            "https://github.com/x\ny",
+            "//github.com/x",
+            "/relative/path",
+            "file:///C:/x.exe",
+            "https:///x",
+            "https://-github.com/x",
+            "",
+        ] {
+            assert_eq!(allowed_url(bad), None, "{bad:?}");
+        }
+        // A numeric IP parses as a host name but is never on the list.
+        assert!(parse_https_url("https://127.0.0.1/x").is_some());
+        let long = format!("https://github.com/{}", "a".repeat(MAX_URL_LEN));
+        assert_eq!(allowed_url(&long), None);
+    }
+
+    /// A minimal PE image with one section holding a load configuration (as `Get-TestPe` in
+    /// `scripts/codesign/SelfTest.ps1`).
+    fn test_pe(pe64: bool, flags: u16, load_config_size: u32, machine: u16) -> Vec<u8> {
+        let mut b = vec![0u8; 0x400];
+        b[0] = b'M';
+        b[1] = b'Z';
+        b[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        b[0x80..0x84].copy_from_slice(&0x4550u32.to_le_bytes());
+        let optional_size: u16 = if pe64 { 240 } else { 224 };
+        b[0x84..0x86].copy_from_slice(&machine.to_le_bytes());
+        b[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        b[0x94..0x96].copy_from_slice(&optional_size.to_le_bytes());
+        let optional = 0x98;
+        let magic: u16 = if pe64 { 0x20B } else { 0x10B };
+        b[optional..optional + 2].copy_from_slice(&magic.to_le_bytes());
+        let dirs = optional + if pe64 { 112 } else { 96 };
+        if load_config_size > 0 {
+            b[dirs + 80..dirs + 84].copy_from_slice(&0x1010u32.to_le_bytes());
+            b[dirs + 84..dirs + 88].copy_from_slice(&load_config_size.to_le_bytes());
+        }
+        let s = optional + usize::from(optional_size);
+        for (off, v) in [(8, 0x200u32), (12, 0x1000), (16, 0x200), (20, 0x200)] {
+            b[s + off..s + off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let lc = 0x210;
+        b[lc..lc + 4].copy_from_slice(&load_config_size.to_le_bytes());
+        let field = if pe64 { 0x4E } else { 0x36 };
+        b[lc + field..lc + field + 2].copy_from_slice(&flags.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn pe_reader() {
+        assert_eq!(
+            pe_machine(&test_pe(true, 0x800, 0x140, 0x8664)),
+            Some(0x8664)
+        );
+        assert_eq!(
+            pe_machine(&test_pe(true, 0x800, 0x140, 0xAA64)),
+            Some(0xAA64)
+        );
+        assert_eq!(
+            pe_dependent_load_flags(&test_pe(true, 0x800, 0x140, 0x8664)),
+            Some(0x800)
+        );
+        assert_eq!(
+            pe_dependent_load_flags(&test_pe(false, 0x800, 0x140, 0x14c)),
+            Some(0x800)
+        );
+        assert_eq!(
+            pe_dependent_load_flags(&test_pe(true, 0, 0x140, 0x8664)),
+            Some(0)
+        );
+        // Too small for the field, or no load configuration: 0.
+        assert_eq!(
+            pe_dependent_load_flags(&test_pe(true, 0x800, 0x40, 0x8664)),
+            Some(0)
+        );
+        assert_eq!(
+            pe_dependent_load_flags(&test_pe(true, 0x800, 0, 0x8664)),
+            Some(0)
+        );
+        // Not a PE file, or cut short anywhere: None, never a panic.
+        assert_eq!(pe_machine(&[0u8; 0x100]), None);
+        assert_eq!(pe_machine(b"MZ"), None);
+        let pe = test_pe(true, 0x800, 0x140, 0x8664);
+        for len in 0..pe.len() {
+            let _ = pe_machine(&pe[..len]);
+            let _ = pe_dependent_load_flags(&pe[..len]);
+        }
+        // A hostile e_lfanew far outside the file.
+        let mut far = pe.clone();
+        far[0x3C..0x40].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(pe_machine(&far), None);
+        // A load configuration RVA outside every section.
+        let mut outside = pe.clone();
+        let dirs = 0x98 + 112;
+        outside[dirs + 80..dirs + 84].copy_from_slice(&0x9000u32.to_le_bytes());
+        assert_eq!(pe_dependent_load_flags(&outside), None);
+    }
+
+    /// Decodes standard base64 (test helper for the PEM).
+    fn base64(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("not base64"),
+        };
+        let clean: Vec<u8> = s
+            .bytes()
+            .filter(|c| !c.is_ascii_whitespace() && *c != b'=')
+            .collect();
+        let mut out = Vec::new();
+        for chunk in clean.chunks(4) {
+            let mut n = 0u32;
+            for (i, c) in chunk.iter().enumerate() {
+                n |= u32::from(val(*c)) << (18 - 6 * i);
+            }
+            out.extend_from_slice(&n.to_be_bytes()[1..chunk.len()]);
+        }
+        out
+    }
+
+    #[test]
+    fn pins_match_the_committed_certificates() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/codesign");
+        let mut from_pems = Vec::new();
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.extension().is_some_and(|x| x == "pem") {
+                let pem = std::fs::read_to_string(&p).unwrap();
+                let b64 = pem
+                    .split("-----BEGIN CERTIFICATE-----")
+                    .nth(1)
+                    .and_then(|r| r.split("-----END CERTIFICATE-----").next())
+                    .unwrap();
+                from_pems.push(super::super::tls::fingerprint(&base64(b64)));
+            }
+        }
+        from_pems.sort_unstable();
+        let mut pins = SIGNER_PINS.to_vec();
+        pins.sort_unstable();
+        assert_eq!(
+            pins, from_pems,
+            "SIGNER_PINS must list exactly the docs/codesign certificates"
+        );
+        assert_eq!(
+            super::super::settings::to_hex(&SIGNER_PINS[0]).to_uppercase(),
+            "5752D13AA6A892F2B971779BB82B5B16E8A55F836D6CA2D4D79B7ECF4438990B"
+        );
+    }
+
+    struct Fake {
+        trust: Result<SignerFacts, String>,
+        version: Option<Version>,
+        calls: Vec<VerifyStep>,
+    }
+
+    impl Checks for Fake {
+        fn trust(&mut self) -> Result<SignerFacts, String> {
+            self.calls.push(VerifyStep::Trust);
+            self.trust.clone()
+        }
+        fn file_version(&mut self) -> Option<Version> {
+            self.calls.push(VerifyStep::Version);
+            self.version
+        }
+    }
+
+    fn good_facts() -> SignerFacts {
+        SignerFacts {
+            signer_sha256: SIGNER_PINS[0],
+            rfc3161: true,
+            timestamp_names: Some(
+                "CN=Certum Timestamping 2021 CA | CN=Certum Trusted Network CA".into(),
+            ),
+        }
+    }
+
+    fn fake(trust: Result<SignerFacts, String>, version: Option<Version>) -> Fake {
+        Fake {
+            trust,
+            version,
+            calls: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verification_runs_in_order_and_stops_at_the_first_failure() {
+        let v = Version(0, 3, 0);
+        let exe = test_pe(true, 0x800, 0x140, 0x8664);
+        let hash = super::super::tls::fingerprint(&exe);
+        let policy = Policy::release(Arch::X64);
+
+        let mut f = fake(Ok(good_facts()), Some(v));
+        assert_eq!(verify(&exe, &hash, v, &policy, &mut f), Ok(()));
+        assert_eq!(f.calls, vec![VerifyStep::Trust, VerifyStep::Version]);
+
+        // 1. A hash mismatch stops before Windows is asked anything.
+        let mut f = fake(Ok(good_facts()), Some(v));
+        let mut tampered = exe.clone();
+        tampered[0x300] ^= 1;
+        assert_eq!(
+            verify(&tampered, &hash, v, &policy, &mut f),
+            Err(VerifyError::HashMismatch)
+        );
+        assert_eq!(f.calls, Vec::<VerifyStep>::new());
+
+        // 2. Not trusted.
+        let mut f = fake(Err("0x800B0100".into()), Some(v));
+        let e = verify(&exe, &hash, v, &policy, &mut f).unwrap_err();
+        assert_eq!(e.step(), VerifyStep::Trust);
+        assert_eq!(f.calls, vec![VerifyStep::Trust]);
+
+        // 3. Signer, timestamp, Machine, load flags; the version is not read.
+        let check3 = |facts: SignerFacts, exe: &[u8], policy: &Policy| {
+            let mut f = fake(Ok(facts), Some(v));
+            let r = verify(exe, &super::super::tls::fingerprint(exe), v, policy, &mut f);
+            assert_eq!(f.calls, vec![VerifyStep::Trust]);
+            r.unwrap_err()
+        };
+        let other = SignerFacts {
+            signer_sha256: [7; 32],
+            ..good_facts()
+        };
+        assert_eq!(check3(other, &exe, &policy), VerifyError::SignerNotPinned);
+        let no_ts = SignerFacts {
+            rfc3161: false,
+            ..good_facts()
+        };
+        assert_eq!(check3(no_ts, &exe, &policy), VerifyError::NoTimestamp);
+        let other_tsa = SignerFacts {
+            timestamp_names: Some("CN=Some Other TSA".into()),
+            ..good_facts()
+        };
+        assert_eq!(
+            check3(other_tsa, &exe, &policy),
+            VerifyError::TimestampAuthority
+        );
+        let no_tsa = SignerFacts {
+            timestamp_names: None,
+            ..good_facts()
+        };
+        assert_eq!(
+            check3(no_tsa, &exe, &policy),
+            VerifyError::TimestampAuthority
+        );
+        let arm = test_pe(true, 0x800, 0x140, 0xAA64);
+        assert_eq!(
+            check3(good_facts(), &arm, &policy),
+            VerifyError::WrongMachine {
+                found: 0xAA64,
+                expected: 0x8664
+            }
+        );
+        assert!(
+            verify(
+                &arm,
+                &super::super::tls::fingerprint(&arm),
+                v,
+                &Policy::release(Arch::Arm64),
+                &mut fake(Ok(good_facts()), Some(v))
+            )
+            .is_ok()
+        );
+        let no_flags = test_pe(true, 0, 0x140, 0x8664);
+        assert_eq!(
+            check3(good_facts(), &no_flags, &policy),
+            VerifyError::LoadFlags(0)
+        );
+        assert_eq!(
+            check3(good_facts(), &[0u8; 64], &policy),
+            VerifyError::NotPe
+        );
+
+        // 4. The version resource must be the release version.
+        let mut f = fake(Ok(good_facts()), Some(Version(0, 2, 9)));
+        let e = verify(&exe, &hash, v, &policy, &mut f).unwrap_err();
+        assert_eq!(e.step(), VerifyStep::Version);
+        let mut f = fake(Ok(good_facts()), None);
+        assert_eq!(
+            verify(&exe, &hash, v, &policy, &mut f),
+            Err(VerifyError::VersionMismatch {
+                found: None,
+                expected: v
+            })
+        );
+
+        // A test policy without a timestamp requirement still checks the pin.
+        let test_policy = Policy {
+            timestamp_authority: None,
+            ..policy.clone()
+        };
+        let mut f = fake(
+            Ok(SignerFacts {
+                rfc3161: false,
+                timestamp_names: None,
+                ..good_facts()
+            }),
+            Some(v),
+        );
+        assert_eq!(verify(&exe, &hash, v, &test_policy, &mut f), Ok(()));
+    }
+
+    #[test]
+    fn first_check_is_one_to_ten_minutes_after_the_start() {
+        assert_eq!(first_check_delay(0), FIRST_CHECK_MIN);
+        assert_eq!(first_check_delay(540), FIRST_CHECK_MAX);
+        for r in [1, 77, u64::MAX, 12345] {
+            let d = first_check_delay(r);
+            assert!(d >= FIRST_CHECK_MIN && d <= FIRST_CHECK_MAX, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn backoff_after_failures_then_daily() {
+        let mut s = Schedule::default();
+        let d0 = s.after(CheckResult::Failed, u64::MAX);
+        assert!(d0 >= RETRY_BASE / 2 && d0 <= RETRY_BASE, "{d0:?}");
+        let d1 = s.after(CheckResult::Failed, u64::MAX);
+        assert!(d1 >= d0 && d1 <= RETRY_BASE * 2, "{d1:?}");
+        for _ in 0..6 {
+            s.after(CheckResult::Failed, 0);
+        }
+        for _ in 0..14 {
+            let d = s.after(CheckResult::Failed, crate::core::backoff::random_u64());
+            assert!(d <= CHECK_INTERVAL && d >= CHECK_INTERVAL / 2);
+        }
+        assert_eq!(s.failures(), 22);
+        assert_eq!(s.after(CheckResult::Done, 0), CHECK_INTERVAL);
+        assert_eq!(s.failures(), 0);
+        assert!(s.after(CheckResult::Failed, 0) <= RETRY_BASE);
+        assert_eq!(
+            s.after(CheckResult::RateLimited(Duration::from_secs(600)), 0),
+            Duration::from_secs(600)
+        );
+    }
+
+    #[test]
+    fn rate_limit_answers() {
+        let now = 1_000_000;
+        assert_eq!(rate_limit_wait(200, Some("10"), None, None, now), None);
+        assert_eq!(rate_limit_wait(500, None, Some("0"), None, now), None);
+        // A 403 that is not about the rate limit is a plain failure.
+        assert_eq!(rate_limit_wait(403, None, Some("12"), None, now), None);
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("1003600"), now),
+            Some(Duration::from_secs(3600))
+        );
+        assert_eq!(
+            rate_limit_wait(429, Some("120"), None, None, now),
+            Some(Duration::from_secs(120))
+        );
+        // Bounded both ways; garbage falls back.
+        assert_eq!(
+            rate_limit_wait(429, Some("1"), None, None, now),
+            Some(RATE_LIMIT_MIN)
+        );
+        assert_eq!(
+            rate_limit_wait(429, Some("99999999999"), None, None, now),
+            Some(CHECK_INTERVAL)
+        );
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("5"), now),
+            Some(RATE_LIMIT_MIN)
+        );
+        assert_eq!(
+            rate_limit_wait(403, None, Some("0"), Some("x"), now),
+            Some(CHECK_INTERVAL)
+        );
+        assert_eq!(
+            rate_limit_wait(429, Some("soon"), None, None, now),
+            Some(RATE_LIMIT_MIN)
+        );
+    }
+
+    fn rel(v: Version) -> Release {
+        Release {
+            version: v,
+            summary: "s".into(),
+            exe_size: 1,
+        }
+    }
+
+    #[test]
+    fn state_machine_happy_path() {
+        let mut u = Updater::new(V021, true);
+        let r = rel(Version(0, 3, 0));
+        assert_eq!(
+            u.handle(Event::Check { manual: false }),
+            vec![Action::StartCheck]
+        );
+        assert_eq!(
+            u.handle(Event::Checked(Some(r.clone()))),
+            vec![Action::StartDownload(r.clone())]
+        );
+        assert_eq!(
+            u.handle(Event::Downloaded),
+            vec![Action::StartVerify(r.clone())]
+        );
+        assert_eq!(u.handle(Event::Verified), vec![Action::Ask(r.clone())]);
+        assert_eq!(u.phase(), &Phase::Asking(r.clone()));
+        assert_eq!(
+            u.handle(Event::Install),
+            vec![Action::StartInstall(r.clone())]
+        );
+        assert_eq!(u.phase(), &Phase::Installing(r));
+        // A failed install discards the file and the old copy keeps running.
+        assert_eq!(
+            u.handle(Event::InstallFailed),
+            vec![Action::Discard, Action::Failed]
+        );
+        assert_eq!(u.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn state_machine_never_offers_a_downgrade_or_the_same_version() {
+        let mut u = Updater::new(V021, true);
+        for v in [V021, Version(0, 2, 0), Version(0, 1, 9)] {
+            u.handle(Event::Check { manual: false });
+            assert_eq!(u.handle(Event::Checked(Some(rel(v)))), vec![]);
+            u.handle(Event::Check { manual: true });
+            assert_eq!(
+                u.handle(Event::Checked(Some(rel(v)))),
+                vec![Action::UpToDate]
+            );
+        }
+        u.handle(Event::Check { manual: true });
+        assert_eq!(u.handle(Event::Checked(None)), vec![Action::UpToDate]);
+        u.handle(Event::Check { manual: true });
+        assert_eq!(u.handle(Event::CheckFailed), vec![Action::Failed]);
+        u.handle(Event::Check { manual: false });
+        assert_eq!(u.handle(Event::CheckFailed), vec![]);
+        assert_eq!(u.phase(), &Phase::Idle);
+    }
+
+    #[test]
+    fn state_machine_refusals_and_later() {
+        let r = rel(Version(0, 3, 0));
+        // A refused download is discarded and not tried again automatically.
+        let mut u = Updater::new(V021, true);
+        u.handle(Event::Check { manual: false });
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        assert_eq!(
+            u.handle(Event::VerifyFailed),
+            vec![Action::Discard, Action::Failed]
+        );
+        u.handle(Event::Check { manual: false });
+        assert_eq!(u.handle(Event::Checked(Some(r.clone()))), vec![]);
+        // A manual check tries again.
+        u.handle(Event::Check { manual: true });
+        assert_eq!(
+            u.handle(Event::Checked(Some(r.clone()))),
+            vec![Action::StartDownload(r.clone())]
+        );
+        assert_eq!(
+            u.handle(Event::DownloadFailed),
+            vec![Action::Discard, Action::Failed]
+        );
+
+        // Later: discarded, not asked again automatically, but after a manual check.
+        let mut u = Updater::new(V021, true);
+        u.handle(Event::Check { manual: false });
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        assert_eq!(u.handle(Event::Later), vec![Action::Discard]);
+        u.handle(Event::Check { manual: false });
+        assert_eq!(u.handle(Event::Checked(Some(r.clone()))), vec![]);
+        // An even newer version is offered again.
+        let newer = rel(Version(0, 3, 1));
+        u.handle(Event::Check { manual: false });
+        assert_eq!(
+            u.handle(Event::Checked(Some(newer.clone()))),
+            vec![Action::StartDownload(newer)]
+        );
+    }
+
+    #[test]
+    fn state_machine_ignores_events_out_of_order_and_respects_the_setting() {
+        let mut u = Updater::new(V021, false);
+        // Off: no automatic check, a manual one still runs.
+        assert_eq!(u.handle(Event::Check { manual: false }), vec![]);
+        assert_eq!(
+            u.handle(Event::Check { manual: true }),
+            vec![Action::StartCheck]
+        );
+        assert!(u.checking_manually());
+        // A second check while one runs is ignored.
+        assert_eq!(u.handle(Event::Check { manual: true }), vec![]);
+        u.set_enabled(true);
+        let r = rel(Version(1, 0, 0));
+        u.handle(Event::Checked(Some(r.clone())));
+        // Install before verification, or a stray Verified while downloading: ignored.
+        assert_eq!(u.handle(Event::Install), vec![]);
+        assert_eq!(u.handle(Event::Verified), vec![]);
+        assert_eq!(u.phase(), &Phase::Downloading(r.clone()));
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        // Asking: an automatic check does nothing, a manual one asks again.
+        assert_eq!(u.handle(Event::Check { manual: false }), vec![]);
+        assert_eq!(
+            u.handle(Event::Check { manual: true }),
+            vec![Action::Ask(r.clone())]
+        );
+        assert_eq!(u.phase(), &Phase::Asking(r));
+    }
+
+    #[test]
+    fn only_unavailable_revocation_is_retried() {
+        assert!(revocation_unavailable(0x8009_2012));
+        assert!(revocation_unavailable(0x8009_2013));
+        assert!(revocation_unavailable(0x800B_010E));
+        // Revoked, untrusted root, bad digest, not signed: refused at once.
+        for c in [
+            0x800B_010C,
+            0x8009_2010,
+            0x800B_0109,
+            0x8009_6010,
+            0x800B_0100,
+            0,
+        ] {
+            assert!(!revocation_unavailable(c), "{c:#x}");
+        }
+    }
+
+    #[test]
+    fn user_agent_is_generic() {
+        assert_eq!(
+            user_agent(),
+            format!("TeamsHaLink/{}", crate::core::APP_VERSION)
+        );
+    }
+
+    #[test]
+    fn arch_names() {
+        assert_eq!(Arch::X64.machine(), 0x8664);
+        assert_eq!(Arch::Arm64.machine(), 0xAA64);
+        assert_eq!(
+            Arch::X64.sha256_name(),
+            format!("{}.sha256", Arch::X64.asset_name())
+        );
+        assert_eq!(
+            Arch::Arm64.sha256_name(),
+            format!("{}.sha256", Arch::Arm64.asset_name())
+        );
+    }
+}

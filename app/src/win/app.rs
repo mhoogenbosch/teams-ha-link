@@ -325,6 +325,7 @@ pub fn main() -> ExitCode {
         );
     }
     let settings = load_settings(&data_dir);
+    super::update::spawn_checker(data_dir.clone(), settings.update_check);
     let stats = load_stats(&data_dir);
     let machine_name = paths::machine_name();
     let shared = Arc::new(Shared::default());

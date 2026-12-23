@@ -66,10 +66,17 @@ windows = { version = "=0.101.0", features = [
   "Win32_Media_MediaFoundation",
   "Win32_NetworkManagement_IpHelper",
   "Win32_NetworkManagement_Ndis",
+  # Auto-updater (#2): HTTPS with the system trust store and proxy, redirects by hand.
+  "Win32_Networking_WinHttp",
   "Win32_Networking_WinSock",
   "Win32_Security",
   "Win32_Security_Authorization",
   "Win32_Security_Cryptography",
+  # Auto-updater (#2): WinVerifyTrust and the signer of a downloaded update (the WTHelper
+  # functions also need the Catalog and Sip types).
+  "Win32_Security_Cryptography_Catalog",
+  "Win32_Security_Cryptography_Sip",
+  "Win32_Security_WinTrust",
   "Win32_Storage_EnhancedStorage",
   "Win32_Storage_FileSystem",
   "Win32_System_Com",
