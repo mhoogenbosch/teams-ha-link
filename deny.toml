@@ -21,12 +21,21 @@ ignore = [
     #
     # Every reason starts with the one `crate@version` the ignore was reviewed for.
     # `cargo xtask advisories --check` fails when an ignored advisory also matches another
-    # crate or version, or no longer matches anything (#20).
+    # crate or version, or when its crate@version is neither seen by cargo-deny nor in
+    # Cargo.lock any more (#20). cargo audit reads all of Cargo.lock, so an ignore that
+    # cargo-deny never sees (another target, or unmaintained outside its scope) can still
+    # be needed there (#77-#80).
     { id = "RUSTSEC-2026-0049", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
     { id = "RUSTSEC-2026-0098", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
     { id = "RUSTSEC-2026-0099", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
     { id = "RUSTSEC-2026-0104", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, no CRL parsing" },
     { id = "RUSTSEC-2026-0382", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
+    # Unmaintained, no fix upstream yet (#77-#80). Remove when rumqttc moves to the PEM
+    # parser in rustls-pki-types, and when accesskit_unix moves to zbus 6.
+    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile@2.2.0 via rumqttc 0.25.1: unmaintained; unused, the app passes its own rustls ClientConfig. Remove when rumqttc upgrades" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names@4.3.5 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
 ]
 
 [licenses]
