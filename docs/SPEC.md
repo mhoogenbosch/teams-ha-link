@@ -110,17 +110,29 @@ pausing music during meetings, or knowing whether someone is at their desk.
   exe is renamed aside.
 - Start watch (versions from 0.2.2, `CONFIRMS_START_FROM`): the old copy starts
   `teams-ha-link.previous.exe --watch-update <pid> <version>` and quits after flushing its
-  state. The watch (no window, no single-instance lock, no log) creates
-  `Local\TeamsHaLink-start-<16 hex random>` and starts the new exe with
-  `--handover <old pid> --updated --confirm-start <token>`. The new exe sets the event once
-  its window loop runs and 5 s have passed since its start. The watch waits for the old
+  state, only when that previous exe is its own file (file identity taken at start). The
+  watch (no window, no single-instance lock, no log) exits without acting unless it is the
+  previous exe of the install folder and `<pid>`, if still running, runs from that folder.
+  It creates `Local\TeamsHaLink-start-<16 hex, CSPRNG>` (already existing or failing: start
+  the new exe without a token and record `unwatched`) and then starts the new exe with
+  `--autostart --handover <old pid> --updated --confirm-start <token>`. The new exe sets the
+  event once 5 s have passed, eframe has created the app (event loop running; no painted
+  frame needed, so a locked session works) and the engine thread runs; only then does it
+  show the "updated to version X" toast. Finding another copy running, it exits with code 3
+  (`EXIT_ALREADY_RUNNING`), which the watch records as `already-running` and leaves alone. The watch waits for the old
   copy to quit (at most 120 s), then 30 s for the event; the new process exiting, a timeout
   or the old copy not quitting ends in a rollback: stop the new process, delete the new exe
   (or rename it to `teams-ha-link.failed.exe`, deleted at the next start), rename the
-  previous exe back, start it with `--autostart --handover <old pid>`, and write
-  `update\rolled-back.txt` (`vX.Y.Z <seconds>`). Every later start refuses that version for
-  its session (until a newer release) and, within 10 minutes of the rollback, shows a toast
-  and status that the update did not start. An update to 0.2.1 or older is started by the
+  previous exe back, start the installed exe (or, if missing, the previous exe) with
+  `--autostart --handover <old pid>` in every case, write `update\rolled-back.txt`
+  (`vX.Y.Z <seconds>`) after a successful rollback, and write `update\watch-result.txt`
+  (`vX.Y.Z <seconds>` + `rolled-back|rollback-failed|already-running|unwatched <reason>`).
+  Every later start refuses the rolled-back version for its session (until a newer
+  release); the next start logs the watch result once, deletes it, and after a rollback
+  shows a toast and status that the update did not start. If the watch is killed (sign-out,
+  shutdown, Task Manager) within about 150 s there is no automatic rollback; recovery is
+  manual with `teams-ha-link.previous.exe`. Updates (automatic and Install now) start the
+  new version in the tray (`--autostart`). An update to 0.2.1 or older is started by the
   old copy and must still run after 3 s, else the same rollback happens in the old copy,
   which keeps running.
 - Startup recovery: when `teams-ha-link.updating` exists, the installed exe is missing and

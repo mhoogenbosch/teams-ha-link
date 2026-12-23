@@ -143,8 +143,9 @@ version (for example because Windows never reports the camera), it installs at t
 moment when you are not in a known Teams meeting or call. The 24 hours also count across a
 restart of the app. It never installs in the middle of a meeting or call that it knows of.
 
-**What you see afterwards.** One notification: "Teams HA Link was updated to version …".
-Your settings, statistics and connection stay as they were. In Home Assistant the
+**What you see afterwards.** The new version starts in the tray, without opening the
+window, and shows one notification once it has started: "Teams HA Link was updated to
+version …". Your settings, statistics and connection stay as they were. In Home Assistant the
 entities are unavailable for a few seconds while the app restarts.
 
 **Your choice: the Updates setting.** Under **Settings**, next to the language, **Updates**
@@ -195,12 +196,17 @@ for updates** with **Do not check**) the button works like **Install** in the qu
 
 **When the new version does not start.** After installing, the old version quits and a
 small watcher (the previous exe, without a window) starts the new one. The new version
-reports back once its window and connection have started and it has run for a few seconds.
-If it does not report within 30 seconds, or stops before that, the watcher stops it, puts
-the previous exe back and starts it in the tray. A notification then says that the update
-did not start; the app does not install that version again by itself (**Check for updates**
-still tries it). Versions up to 0.2.1 cannot report back: an update to one of those only
-checks that it keeps running for 3 seconds.
+reports back once it has run for 5 seconds, its window has been set up and its background
+part (which talks to Home Assistant) is running; it does not need to draw anything, so this
+also works while the PC is locked. If it does not report within 30 seconds, or stops before
+that, the watcher stops it, puts the previous exe back and starts it in the tray. A
+notification then says that the update did not start; the app does not install that
+version again by itself (**Check for updates** still tries it). Versions up to 0.2.1 cannot
+report back: an update to one of those only checks that it keeps running for 3 seconds. If
+the watcher itself is stopped in those first minutes (signing out, shutting down, or ending
+it in Task Manager), nothing is rolled back automatically: if the new version does not
+work, start `teams-ha-link.previous.exe` as described under "Going back to the previous
+version".
 
 **When the PC goes off during an update.** For a moment during the install, the installed
 exe is renamed aside before the new one takes its place. If the PC goes off just then, the

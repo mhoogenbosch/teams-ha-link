@@ -172,6 +172,16 @@ fn spawn_engine(s: EngineStart) {
     let spawned = std::thread::Builder::new()
         .name("engine".into())
         .spawn(move || {
+            // For an update's start report: the engine runs until this guard drops, also
+            // on a panic (#93 review).
+            struct Running;
+            impl Drop for Running {
+                fn drop(&mut self) {
+                    super::update::note_engine_running(false);
+                }
+            }
+            super::update::note_engine_running(true);
+            let _running = Running;
             // SAFETY: initialises COM (multithreaded) for this thread only.
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let mut platform = WinPlatform::new(plat_tx);
@@ -214,6 +224,8 @@ fn restrict_dll_search() {
 
 pub fn main() -> ExitCode {
     restrict_dll_search();
+    // Before anything can rename this exe (an update): which file this process runs from.
+    super::install::remember_own_exe();
     let start_hidden = std::env::args().any(|a| a == autostart::AUTOSTART_FLAG);
     let launch = teams_ha_link::core::install::parse_args(std::env::args().skip(1));
     // Started from the previous exe to watch the start of an update (#93 review M-1): no
@@ -226,6 +238,13 @@ pub fn main() -> ExitCode {
         .handover_pid
         .and_then(super::install::wait_for_handover);
 
+    // Started by an update's watch with `--confirm-start`: finding another copy running is
+    // not a failed start, so say so with its own exit code (#93 review L-B).
+    let already_running = if launch.confirm.is_some() {
+        ExitCode::from(teams_ha_link::core::update::EXIT_ALREADY_RUNNING)
+    } else {
+        ExitCode::SUCCESS
+    };
     let mut handover_retried = false;
     let instance = match acquire() {
         Acquire::First(i) => i,
@@ -240,12 +259,14 @@ pub fn main() -> ExitCode {
             handover_retried = true;
             match acquire() {
                 Acquire::First(i) => i,
-                Acquire::AlreadyRunning => return ExitCode::SUCCESS,
+                Acquire::AlreadyRunning => return already_running,
             }
         }
         // The copy that installed us still runs after the extra wait (it hangs): say so,
         // because logging has not started and the user would otherwise see nothing happen
         // (#56 review L6).
+        // Under an update's watch, which reports it to the next run instead.
+        Acquire::AlreadyRunning if launch.confirm.is_some() => return already_running,
         Acquire::AlreadyRunning if handover.is_some() => {
             let lang = if windows_ui_is_dutch() {
                 teams_ha_link::core::i18n::Lang::Nl
@@ -284,9 +305,6 @@ pub fn main() -> ExitCode {
         tracing::warn!(
             "an update was interrupted; put the previous version back as the installed copy"
         );
-    }
-    if let Some(token) = launch.confirm.clone() {
-        super::update::expect_start_confirmation(token);
     }
     if handover_retried {
         tracing::info!(
@@ -412,9 +430,14 @@ pub fn main() -> ExitCode {
             title: None,
             message: text,
         };
-        if let Err(e) = super::toast::show(&content, random_u64()) {
+        // Under an update's watch the toast waits until the start is confirmed (nit).
+        if let Some(token) = launch.confirm.clone() {
+            super::update::expect_start_confirmation(token, Some(content));
+        } else if let Err(e) = super::toast::show(&content, random_u64()) {
             tracing::warn!(error = %e, "could not show the update toast");
         }
+    } else if let Some(token) = launch.confirm.clone() {
+        super::update::expect_start_confirmation(token, None);
     }
     let (quit_gui, quit_ctx, changed_ctx) = (gui_tx.clone(), gui_ctx.clone(), gui_ctx.clone());
     let updates = super::update::spawn(super::update::UpdaterInit {
@@ -460,6 +483,9 @@ pub fn main() -> ExitCode {
         Box::new(move |cc| {
             let ctx = cc.egui_ctx.clone();
             let _ = gui_ctx.set(ctx.clone());
+            // The event loop runs: enough for an update's start report, which must not wait
+            // for a painted frame (a locked session may paint none).
+            super::update::note_gui_running();
             // Repaint (and run `logic`) whenever the engine changed something, also while
             // the window is hidden, so the tray stays current.
             let c1 = ctx.clone();

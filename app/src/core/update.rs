@@ -870,6 +870,14 @@ pub const START_CONFIRM_WAIT: Duration = Duration::from_secs(30);
 /// How long the watch waits for the old copy to quit (it saves its state first).
 pub const OLD_EXIT_WAIT: Duration = Duration::from_secs(120);
 
+/// A fresh token for `--confirm-start`: 64 bits from the system's secure random source.
+pub fn confirm_token() -> Option<String> {
+    use ring::rand::SecureRandom as _;
+    let mut b = [0u8; 8];
+    ring::rand::SystemRandom::new().fill(&mut b).ok()?;
+    Some(format!("{:016x}", u64::from_le_bytes(b)))
+}
+
 /// The named event through which the new version reports its start: in the session's
 /// namespace, with a random token so no other process can guess it. `None` for a token
 /// that is not 16 lowercase hex digits.
@@ -881,10 +889,77 @@ pub fn start_event_name(token: &str) -> Option<String> {
 /// format of the ready marker, so the next run does not install it again by itself.
 pub const ROLLED_BACK_MARKER: &str = "rolled-back.txt";
 
-/// Whether a rollback marker is recent enough to tell the user about it at start (the
-/// run started by the rollback), and not on every later start.
-pub fn rollback_is_news(since: u64, now: u64) -> bool {
-    since <= now && now - since < 10 * 60
+/// The watch's one-time report for the next run (which logs it and deletes the file):
+/// `vX.Y.Z <seconds>` on the first line, then the outcome and a reason.
+pub const WATCH_RESULT: &str = "watch-result.txt";
+
+/// The exit code of a start with `--confirm-start` that found another copy already
+/// running: not a failed start, so the watch does not roll back (#93 review L-B).
+pub const EXIT_ALREADY_RUNNING: u8 = 3;
+
+/// How a watch ended, when it did not end with a confirmed start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WatchOutcome {
+    /// The new version did not start completely; the previous one was put back.
+    RolledBack,
+    /// It did not start completely, and putting the previous one back failed.
+    RollbackFailed,
+    /// Another copy was already running; nothing was changed.
+    AlreadyRunning,
+    /// The new version was started without a start report (the watch could not set one up).
+    Unwatched,
+}
+
+impl WatchOutcome {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::RolledBack => "rolled-back",
+            Self::RollbackFailed => "rollback-failed",
+            Self::AlreadyRunning => "already-running",
+            Self::Unwatched => "unwatched",
+        }
+    }
+}
+
+/// The watch result file's text. The reason is kept to one line of at most 300 bytes.
+pub fn format_watch_result(
+    version: Version,
+    at: u64,
+    outcome: WatchOutcome,
+    reason: &str,
+) -> String {
+    let mut reason: String = reason
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    while reason.len() > 300 {
+        reason.pop();
+    }
+    format!(
+        "{}{} {reason}\n",
+        format_ready_marker(version, at),
+        outcome.as_str()
+    )
+}
+
+/// Reads the watch result file; anything else than its format is `None`.
+pub fn parse_watch_result(text: &str) -> Option<(Version, u64, WatchOutcome, String)> {
+    let (first, rest) = text.split_once('\n')?;
+    let (version, at) = parse_ready_marker(&format!("{first}\n"))?;
+    let line = rest.strip_suffix('\n')?;
+    if line.contains('\n') {
+        return None;
+    }
+    let (word, reason) = line.split_once(' ').unwrap_or((line, ""));
+    let outcome = [
+        WatchOutcome::RolledBack,
+        WatchOutcome::RollbackFailed,
+        WatchOutcome::AlreadyRunning,
+        WatchOutcome::Unwatched,
+    ]
+    .into_iter()
+    .find(|o| o.as_str() == word)?;
+    Some((version, at, outcome, reason.to_owned()))
 }
 
 /// The update state machine (check → download → verify → ask or wait → install). It only
@@ -2344,9 +2419,31 @@ mod tests {
         );
         assert_eq!(start_event_name("0123456789ABCDEF"), None);
         assert_eq!(start_event_name("..\\x"), None);
-        assert!(rollback_is_news(1000, 1000 + 599));
-        assert!(!rollback_is_news(1000, 1000 + 600));
-        assert!(!rollback_is_news(2000, 1000));
+        // The watch's report to the next run.
+        let text = format_watch_result(v, 1234, WatchOutcome::RolledBack, "no start report\r\nx");
+        assert_eq!(text, "v0.3.0 1234\nrolled-back no start report  x\n");
+        assert_eq!(
+            parse_watch_result(&text),
+            Some((
+                v,
+                1234,
+                WatchOutcome::RolledBack,
+                "no start report  x".into()
+            ))
+        );
+        let long = format_watch_result(v, 1, WatchOutcome::Unwatched, &"é".repeat(400));
+        assert!(long.len() <= "v0.3.0 1\nunwatched \n".len() + 300);
+        assert!(parse_watch_result(&long).is_some());
+        assert_eq!(parse_watch_result("v0.3.0 1\nexploded\n"), None);
+        assert_eq!(parse_watch_result("v0.3.0 1\nrolled-back\nmore\n"), None);
+        assert_eq!(parse_watch_result("v0.3.0 1\nrolled-back"), None);
+        assert_eq!(
+            parse_watch_result("v0.3.0 1\nalready-running\n"),
+            Some((v, 1, WatchOutcome::AlreadyRunning, String::new()))
+        );
+        let t = confirm_token().expect("system random");
+        assert!(crate::core::install::is_confirm_token(&t));
+        assert_ne!(Some(t), confirm_token());
     }
 
     #[test]

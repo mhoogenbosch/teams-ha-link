@@ -1089,7 +1089,6 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiv
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        super::update::note_gui_running();
         if self.first_frame {
             self.first_frame = false;
             if self.start_hidden {
