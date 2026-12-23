@@ -776,8 +776,8 @@ mod tests {
         let opened = as_low_integrity(|| with_boundary(|b, _| Ok(open_existing(b).err())));
         assert_eq!(opened, Ok(Some(ERROR_ACCESS_DENIED)));
         assert!(as_low_integrity(|| open_namespace().is_err()));
-        // At the normal level the namespace opens, and the running instance is found.
-        assert!(with_boundary(|b, _| Ok(open_existing(b).is_ok())).unwrap());
+        // At the normal level the running instance is still found. (This process cannot
+        // open the namespace a second time while it holds it, so that is not checked here.)
         assert!(matches!(acquire(), Acquire::AlreadyRunning));
         drop(first);
         assert!(as_low_integrity(|| open_namespace().is_err()));
@@ -786,12 +786,11 @@ mod tests {
     }
 
     /// The descriptor the namespace is created with carries the medium label with
-    /// no-write-up, no-read-up and no-execute-up (#95 review M-1). Read back from the
-    /// descriptor built from our SDDL (a private namespace handle has no security that
-    /// can be queried).
+    /// no-write-up, no-read-up and no-execute-up (#95 review M-1): built from our SDDL and
+    /// read back by Windows (a private namespace handle has no security that can be
+    /// queried).
     #[test]
     fn the_namespace_descriptor_has_the_medium_label_with_nw_nr_nx() {
-        use windows::Win32::Security::{ACE_HEADER, ACL, GetAce, GetSecurityDescriptorSacl};
         let user = own_user_sid().expect("own SID");
         let sddl = namespace_sddl(&user).expect("SDDL");
         let text = wide(&sddl);
@@ -806,37 +805,24 @@ mod tests {
             )
         }
         .expect("descriptor");
-        let mut present = false.into();
-        let mut defaulted = false.into();
-        let mut sacl: *mut ACL = std::ptr::null_mut();
-        // SAFETY: a valid descriptor and out pointers.
-        unsafe {
-            GetSecurityDescriptorSacl(sd, &raw mut present, &raw mut sacl, &raw mut defaulted)
-        }
-        .expect("SACL");
-        assert!(present.as_bool() && !sacl.is_null());
-        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
-        // SAFETY: a valid ACL from the descriptor; ACE 0 exists (checked by the call).
-        unsafe { GetAce(sacl, 0, &raw mut ace) }.expect("label ACE");
-        // SAFETY: an ACE starts with its header, followed by the 32-bit mask and the SID
-        // (SYSTEM_MANDATORY_LABEL_ACE). The label SID is S-1-16-<rid>: revision, one
-        // sub-authority, the 6-byte authority 16, then the RID.
-        let (kind, mask, sid_head, rid) = unsafe {
-            let header = &*ace.cast::<ACE_HEADER>();
-            let bytes = ace.cast::<u8>();
-            let mask = bytes.add(4).cast::<u32>().read_unaligned();
-            let sid_head = std::slice::from_raw_parts(bytes.add(8), 8).to_vec();
-            let rid = bytes.add(16).cast::<u32>().read_unaligned();
-            (header.AceType, mask, sid_head, rid)
+        let mut out = PWSTR::null();
+        // SAFETY: the valid descriptor from above; the string is freed below.
+        let converted = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                sd,
+                SDDL_REVISION_1,
+                LABEL_SECURITY_INFORMATION,
+                &raw mut out,
+                None,
+            )
         };
-        // SAFETY: allocated by the system with LocalAlloc.
+        // SAFETY: `out`, when set, is a NUL-terminated string from the call above.
+        let label = converted.ok().and_then(|()| unsafe { out.to_string().ok() });
+        // SAFETY: both were allocated by the system with LocalAlloc; null is accepted.
         unsafe {
+            let _ = LocalFree(Some(HLOCAL(out.0.cast())));
             let _ = LocalFree(Some(HLOCAL(sd.0)));
         }
-        // SYSTEM_MANDATORY_LABEL_ACE_TYPE, NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP, medium.
-        assert_eq!(kind, 0x11);
-        assert_eq!(mask, 0x7);
-        assert_eq!(sid_head, [1, 1, 0, 0, 0, 0, 0, 16]);
-        assert_eq!(rid, MEDIUM_RID);
+        assert_eq!(label.as_deref(), Some("S:(ML;;NWNRNX;;;ME)"));
     }
 }
