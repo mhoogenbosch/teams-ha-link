@@ -814,6 +814,7 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
         policy: Policy::release(arch),
         pending: None,
         gate: QuietGate::default(),
+        ready_since: 0,
         status: status.clone(),
         tx: tx.clone(),
         init,
@@ -837,12 +838,45 @@ struct Driver {
     /// The verified download while it waits for an answer or a quiet moment.
     pending: Option<Download>,
     gate: QuietGate,
+    /// Unix seconds of the first successful download and verification of the waiting
+    /// version, kept across restarts (`QUIET_DEADLINE`).
+    ready_since: u64,
     status: Arc<Mutex<UpdateStatus>>,
     tx: mpsc::Sender<UpdateCmd>,
     init: UpdaterInit,
 }
 
+/// Seconds since the Unix epoch (0 if the clock is before it).
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// The file that keeps when a version was first downloaded and verified.
+const READY_MARKER: &str = "ready-since.txt";
+
 impl Driver {
+    /// The start of the 24-hour deadline for `version`, from the marker in the update
+    /// folder when it is about this version, else now (and the marker is written).
+    fn ready_since(&self, version: Version) -> u64 {
+        let now = unix_now();
+        let Ok(dir) = update_dir(&self.init.data_dir) else {
+            return now;
+        };
+        let path = dir.join(READY_MARKER);
+        let marker = fs::read(&path)
+            .ok()
+            .filter(|b| b.len() <= 64)
+            .and_then(|b| String::from_utf8(b).ok())
+            .and_then(|t| upd::parse_ready_marker(&t));
+        let (since, write) = upd::ready_since(marker, version, now);
+        if write && let Err(e) = fs::write(&path, upd::format_ready_marker(version, since)) {
+            tracing::warn!(error = %e, "could not keep the update's ready time");
+        }
+        since
+    }
+
     fn set_status(&self, s: UpdateStatus) {
         if let Ok(mut st) = self.status.lock() {
             *st = s;
@@ -871,10 +905,15 @@ impl Driver {
                 Ok(UpdateCmd::Answer(true)) => Some(Event::Install),
                 Ok(UpdateCmd::Answer(false)) => Some(Event::Later),
                 Err(mpsc::RecvTimeoutError::Timeout) if waiting => {
-                    let quiet = upd::is_quiet(&self.init.shared.snapshot().derived);
-                    self.gate
-                        .observe(quiet, Instant::now())
-                        .then_some(Event::Quiet)
+                    let m = upd::moment(&self.init.shared.snapshot().derived);
+                    let overdue = upd::quiet_overdue(self.ready_since, unix_now());
+                    let go = self.gate.observe(m, Instant::now(), overdue);
+                    if go && m != upd::Moment::Quiet {
+                        tracing::info!(
+                            "no quiet moment within 24 hours; installing now, without a known meeting or call"
+                        );
+                    }
+                    go.then_some(Event::Quiet)
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     (Instant::now() >= next_check).then_some(Event::Check { manual: false })
@@ -967,6 +1006,7 @@ impl Driver {
                 Action::WaitForQuiet(r) => {
                     tracing::info!(version = %r.version, "update waits for a quiet moment");
                     self.gate = QuietGate::default();
+                    self.ready_since = self.ready_since(r.version);
                     super::toast::hide_update_question();
                     self.set_status(UpdateStatus::Waiting(r.version));
                     continue;

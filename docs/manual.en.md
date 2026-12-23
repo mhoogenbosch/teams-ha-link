@@ -132,10 +132,16 @@ folder never updates itself.
 
 **When it installs.** The app first downloads the new exe and checks it (see below). Then it
 waits for a quiet moment: you are not in a Teams meeting or call, and no app is using your
-camera or microphone, for at least two minutes in a row. When Windows cannot tell whether
-the camera and microphone are in use, only the meeting or call counts. Then the app
-replaces itself and restarts. It never installs in the middle of a meeting or call. While
-it waits, the About tab says "Version … is ready and installs at a quiet moment."
+camera or microphone, for at least two minutes in a row. Only what the app knows for sure
+counts: if it cannot tell whether you are in a meeting, or whether the camera or microphone
+is in use, it treats that as busy and keeps waiting. Then the app replaces itself and
+restarts. While it waits, the About tab says "Version … is ready and installs at a quiet
+moment."
+
+If there has been no quiet moment 24 hours after the app downloaded and checked the new
+version (for example because Windows never reports the camera), it installs at the next
+moment when you are not in a known Teams meeting or call. The 24 hours also count across a
+restart of the app. It never installs in the middle of a meeting or call that it knows of.
 
 **What you see afterwards.** One notification: "Teams HA Link was updated to version …".
 Your settings, statistics and connection stay as they were. In Home Assistant the

@@ -938,37 +938,97 @@ pub const QUIET_HOLD: Duration = Duration::from_secs(2 * 60);
 /// How often the driver looks again while it waits for a quiet moment.
 pub const QUIET_POLL: Duration = Duration::from_secs(30);
 
-/// Whether this moment is quiet enough to install (decision #2): not in a meeting or call
-/// and the camera and microphone not in use. Unknown counts as not in use, because some
-/// PCs never report the camera or the microphone; a meeting that is known wins.
-pub fn is_quiet(d: &Derived) -> bool {
+/// After this long without a quiet moment, `auto` installs at the first moment without a
+/// known meeting or call (decision #2, 23-12-2026), counted from the first successful
+/// download and verification of that version.
+pub const QUIET_DEADLINE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How busy this moment is, for `auto` (decision #2, 23-12-2026).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Moment {
+    /// Known to be free: not in a meeting or call, and the camera and microphone known to
+    /// be off.
+    Quiet,
+    /// No known meeting or call, but not known to be free either: the meeting state, the
+    /// camera or the microphone is unknown, or the camera or microphone is in use. Counts
+    /// as busy, except after [`QUIET_DEADLINE`].
+    Unsure,
+    /// A known meeting or call (meeting flag on, or presence in a meeting, in a call or
+    /// presenting). Never installs.
+    Meeting,
+}
+
+/// Classifies this moment. Unknown counts as busy: a PC that cannot tell whether the
+/// camera or microphone is in use is not assumed to be free.
+pub fn moment(d: &Derived) -> Moment {
     use super::presence::Presence;
     let busy_presence = matches!(
         d.presence,
         Presence::InAMeeting | Presence::InACall | Presence::Presenting
     );
-    d.in_meeting != Tri::On
-        && !busy_presence
-        && d.mic_in_use != Tri::On
-        && d.camera_in_use != Tri::On
+    if d.in_meeting == Tri::On || busy_presence {
+        Moment::Meeting
+    } else if d.in_meeting == Tri::Off && d.mic_in_use == Tri::Off && d.camera_in_use == Tri::Off {
+        Moment::Quiet
+    } else {
+        Moment::Unsure
+    }
 }
 
-/// Turns a stream of quiet / not quiet samples into "quiet for [`QUIET_HOLD`]".
+/// Whether [`QUIET_DEADLINE`] has passed since `ready_since` (Unix seconds).
+pub fn quiet_overdue(ready_since: u64, now: u64) -> bool {
+    now.saturating_sub(ready_since) >= QUIET_DEADLINE.as_secs()
+}
+
+/// Turns a stream of samples into "install now": after [`QUIET_HOLD`] of unbroken quiet,
+/// or, once overdue, at the first moment without a known meeting or call.
 #[derive(Debug, Default)]
 pub struct QuietGate {
     since: Option<Instant>,
 }
 
 impl QuietGate {
-    /// One sample at `now`. True once the PC has been quiet for [`QUIET_HOLD`] without a
-    /// break.
-    pub fn observe(&mut self, quiet: bool, now: Instant) -> bool {
-        if !quiet {
-            self.since = None;
-            return false;
+    /// One sample at `now`; `overdue` from [`quiet_overdue`].
+    pub fn observe(&mut self, m: Moment, now: Instant, overdue: bool) -> bool {
+        match m {
+            Moment::Quiet => {
+                let since = *self.since.get_or_insert(now);
+                overdue || now.saturating_duration_since(since) >= QUIET_HOLD
+            }
+            Moment::Unsure => {
+                self.since = None;
+                overdue
+            }
+            Moment::Meeting => {
+                self.since = None;
+                false
+            }
         }
-        let since = *self.since.get_or_insert(now);
-        now.saturating_duration_since(since) >= QUIET_HOLD
+    }
+}
+
+/// The marker that keeps the time of the first successful download and verification of a
+/// version across restarts, for [`QUIET_DEADLINE`]: `vX.Y.Z <unix seconds>` and a newline.
+pub fn format_ready_marker(version: Version, since: u64) -> String {
+    format!("v{version} {since}\n")
+}
+
+/// Reads the marker; anything else than exactly its format is `None`.
+pub fn parse_ready_marker(text: &str) -> Option<(Version, u64)> {
+    let line = text.strip_suffix('\n')?;
+    let (tag, secs) = line.split_once(' ')?;
+    if secs.is_empty() || secs.len() > 20 || !secs.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some((parse_tag(tag)?, secs.parse().ok()?))
+}
+
+/// The start of the deadline for `version`: the marker's time when it is about this version
+/// and not in the future, else `now` (and the caller writes a new marker).
+pub fn ready_since(marker: Option<(Version, u64)>, version: Version, now: u64) -> (u64, bool) {
+    match marker {
+        Some((v, t)) if v == version && t <= now => (t, false),
+        _ => (now, true),
     }
 }
 
@@ -1735,7 +1795,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_means_no_meeting_and_free_camera_and_microphone() {
+    fn unknown_counts_as_busy_and_a_known_meeting_always_blocks() {
         use crate::core::presence::Presence;
         let calm = Derived {
             presence: Presence::Available,
@@ -1744,10 +1804,34 @@ mod tests {
             camera_in_use: Tri::Off,
             ..Derived::default()
         };
-        assert!(is_quiet(&calm));
-        // Unknown signals do not block (some PCs never report them).
-        assert!(is_quiet(&Derived::default()));
-        for busy in [
+        assert_eq!(moment(&calm), Moment::Quiet);
+        // Unknown meeting state, camera or microphone: not free (decision 23-12-2026).
+        assert_eq!(moment(&Derived::default()), Moment::Unsure);
+        for unsure in [
+            Derived {
+                in_meeting: Tri::Unknown,
+                ..calm
+            },
+            Derived {
+                mic_in_use: Tri::Unknown,
+                ..calm
+            },
+            Derived {
+                camera_in_use: Tri::Unknown,
+                ..calm
+            },
+            Derived {
+                mic_in_use: Tri::On,
+                ..calm
+            },
+            Derived {
+                camera_in_use: Tri::On,
+                ..calm
+            },
+        ] {
+            assert_eq!(moment(&unsure), Moment::Unsure, "{unsure:?}");
+        }
+        for meeting in [
             Derived {
                 in_meeting: Tri::On,
                 ..calm
@@ -1762,18 +1846,12 @@ mod tests {
             },
             Derived {
                 presence: Presence::Presenting,
-                ..calm
-            },
-            Derived {
-                mic_in_use: Tri::On,
-                ..calm
-            },
-            Derived {
-                camera_in_use: Tri::On,
+                in_meeting: Tri::Unknown,
+                mic_in_use: Tri::Unknown,
                 ..calm
             },
         ] {
-            assert!(!is_quiet(&busy), "{busy:?}");
+            assert_eq!(moment(&meeting), Moment::Meeting, "{meeting:?}");
         }
     }
 
@@ -1781,13 +1859,74 @@ mod tests {
     fn quiet_gate_needs_an_unbroken_hold() {
         let mut g = QuietGate::default();
         let t0 = Instant::now();
-        assert!(!g.observe(true, t0));
-        assert!(!g.observe(true, t0 + Duration::from_secs(QUIET_HOLD.as_secs() - 1)));
-        // A call in between starts the hold again.
-        assert!(!g.observe(false, t0 + QUIET_HOLD));
+        assert!(!g.observe(Moment::Quiet, t0, false));
+        let almost = t0 + Duration::from_secs(QUIET_HOLD.as_secs() - 1);
+        assert!(!g.observe(Moment::Quiet, almost, false));
+        // A call, or an unknown camera, in between starts the hold again.
+        assert!(!g.observe(Moment::Meeting, t0 + QUIET_HOLD, false));
         let t1 = t0 + QUIET_HOLD + Duration::from_secs(1);
-        assert!(!g.observe(true, t1));
-        assert!(g.observe(true, t1 + QUIET_HOLD));
+        assert!(!g.observe(Moment::Quiet, t1, false));
+        assert!(!g.observe(Moment::Unsure, t1 + QUIET_HOLD, false));
+        let t2 = t1 + QUIET_HOLD + Duration::from_secs(1);
+        assert!(!g.observe(Moment::Quiet, t2, false));
+        assert!(g.observe(Moment::Quiet, t2 + QUIET_HOLD, false));
+        // Unknown never installs before the deadline, however long it lasts.
+        let mut g = QuietGate::default();
+        for m in 0..10_000 {
+            assert!(!g.observe(Moment::Unsure, t0 + Duration::from_secs(m * 30), false));
+        }
+    }
+
+    #[test]
+    fn after_the_deadline_anything_but_a_known_meeting_installs() {
+        let t0 = Instant::now();
+        let mut g = QuietGate::default();
+        assert!(g.observe(Moment::Unsure, t0, true));
+        assert!(g.observe(Moment::Quiet, t0, true));
+        // A known meeting or call: never, also when overdue.
+        let mut g = QuietGate::default();
+        for m in 0..10_000 {
+            assert!(!g.observe(Moment::Meeting, t0 + Duration::from_secs(m * 30), true));
+        }
+        let day = QUIET_DEADLINE.as_secs();
+        assert!(!quiet_overdue(1_000, 1_000 + day - 1));
+        assert!(quiet_overdue(1_000, 1_000 + day));
+        // A clock set back does not make it overdue.
+        assert!(!quiet_overdue(1_000 + day, 1_000));
+    }
+
+    #[test]
+    fn the_ready_marker_survives_a_restart_and_nothing_else() {
+        let v = Version(0, 3, 0);
+        let text = format_ready_marker(v, 1_766_000_000);
+        assert_eq!(text, "v0.3.0 1766000000\n");
+        assert_eq!(parse_ready_marker(&text), Some((v, 1_766_000_000)));
+        for bad in [
+            "",
+            "v0.3.0 1766000000",
+            "v0.3.0  1766000000\n",
+            "v0.3.0 -1\n",
+            "v0.3.0 1766000000\r\n",
+            "0.3.0 1766000000\n",
+            "v0.3.0 1766000000\nextra",
+            "v0.3.0 123456789012345678901\n",
+            "v0.3.0 \n",
+        ] {
+            assert_eq!(parse_ready_marker(bad), None, "{bad:?}");
+        }
+        let now = 1_766_050_000;
+        // The same version keeps its start; another version, no marker or a time in the
+        // future starts now.
+        assert_eq!(
+            ready_since(Some((v, 1_766_000_000)), v, now),
+            (1_766_000_000, false)
+        );
+        assert_eq!(
+            ready_since(Some((Version(0, 2, 9), 1)), v, now),
+            (now, true)
+        );
+        assert_eq!(ready_since(None, v, now), (now, true));
+        assert_eq!(ready_since(Some((v, now + 1)), v, now), (now, true));
     }
 
     #[test]
