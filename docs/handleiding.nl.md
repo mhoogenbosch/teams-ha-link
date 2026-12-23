@@ -726,7 +726,8 @@ Normaal haalt een tweede start alleen het draaiende venster naar voren. Draaien 
 dan nemen ze om beurten dezelfde MQTT-verbinding over. Sluit beide af via het systeemvak en
 start er één. Het logboek zegt bij elke start hoe de app besloot dat hij het enige exemplaar
 is ("single instance: this is the first instance", met de reden), en het draaiende exemplaar
-logt elke latere start die hem vond ("another launch asked for the window"); stuur die
+logt latere starts die hem vonden ("another launch asked for the window", hooguit eens per
+10 seconden); stuur die
 regels mee als je het meldt.
 
 **MQTT blijft op "niet verbonden" of "verbinden…" staan.**

@@ -704,7 +704,8 @@ Normally a second start only brings the running window to the front. If two copi
 anyway, they take turns on the same MQTT connection. Quit both from the tray and start one.
 The log says at every start how the app decided it is the only copy ("single instance: this
 is the first instance", with the reason), and the running copy logs each later start that
-found it ("another launch asked for the window"); add those lines when you report it.
+found it ("another launch asked for the window", at most once per 10 seconds); add those
+lines when you report it.
 
 **The MQTT pill stays on "disconnected" or "connecting".**
 Check the host, port and transport. Do port and transport belong together (1883 with

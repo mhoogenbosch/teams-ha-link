@@ -242,6 +242,8 @@ impl GuiApp {
     }
 
     fn quit(&mut self, save: bool) -> ! {
+        // A launch from now on gives way without bringing up the window of a quitting app.
+        super::single::stop_showing();
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = self.cmd.send(EngineCmd::Shutdown {
             save,

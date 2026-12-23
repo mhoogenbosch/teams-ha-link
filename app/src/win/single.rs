@@ -27,6 +27,7 @@
 
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -108,6 +109,8 @@ pub struct Instance {
     namespace_error: Option<&'static str>,
     /// This instance holds the session-wide mutex too.
     session_wide_held: bool,
+    /// Windows refused to create the primary mutex: started without the check.
+    lock_failed: bool,
 }
 
 // SAFETY: kernel handles may be used from any thread; the receiver sits behind a mutex.
@@ -175,6 +178,7 @@ pub fn acquire() -> Acquire {
     let mut answerers = Vec::new();
     let mut squatted = false;
     let mut session_wide_held = namespace.is_none();
+    let mut lock_failed = false;
     match create_mutex(primary.mutex) {
         Created::Ours(h) => mutexes.0.push(h),
         Created::Exists => match ask_owner(&primary) {
@@ -182,7 +186,7 @@ pub fn acquire() -> Acquire {
             Owner::Silent => squatted = true,
         },
         // Cannot tell: behave as the first instance rather than refusing to start.
-        Created::Failed => {}
+        Created::Failed => lock_failed = true,
     }
     // Answer on the primary events before anything slow (the check of the session-wide
     // names below can wait up to `OWNER_WAIT`), so a launch right after this one finds us.
@@ -227,6 +231,7 @@ pub fn acquire() -> Acquire {
         events_squatted,
         namespace_error,
         session_wide_held,
+        lock_failed,
     })
 }
 
@@ -686,6 +691,9 @@ impl Instance {
             self.squatted,
             self.session_wide_held,
         ) {
+            _ if self.lock_failed => {
+                "Windows refused to create the lock; started without the single-instance check"
+            }
             (_, true, _) => "the lock is held by a process that does not answer; started anyway",
             (true, false, true) => {
                 "private namespace, and the session-wide names for older versions"
@@ -697,17 +705,64 @@ impl Instance {
         }
     }
 
-    /// Spawns a thread that calls `on_show` whenever another launch signals us.
+    /// Spawns a thread that calls `on_show` whenever another launch signals us, unless this
+    /// process is quitting ([`stop_showing`]). The launch is still answered, so it gives way.
     pub fn listen(&self, on_show: impl Fn() + Send + 'static) {
         let Some(rx) = self.shows.lock().ok().and_then(|mut g| g.take()) else {
             return;
         };
         std::thread::spawn(move || {
+            let mut log = ShowLog::default();
             for () in rx {
-                tracing::info!("single instance: another launch asked for the window");
-                on_show();
+                let quitting = QUITTING.load(Ordering::Relaxed);
+                if let Some(suppressed) = log.next(Instant::now()) {
+                    tracing::info!(
+                        suppressed,
+                        quitting,
+                        "single instance: another launch asked for the window"
+                    );
+                }
+                if !quitting {
+                    on_show();
+                }
             }
         });
+    }
+}
+
+/// Set once this process is quitting (Quit, or an update that hands over to the new
+/// version): a launch in that time is answered but the window is not shown, so it does not
+/// pop up while the app goes away.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Called when this process starts to quit.
+pub fn stop_showing() {
+    QUITTING.store(true, Ordering::Relaxed);
+}
+
+/// At most one log line per [`SHOW_LOG_EVERY`] for launches that ask for the window; the
+/// next line says how many were not logged.
+#[derive(Default)]
+struct ShowLog {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+const SHOW_LOG_EVERY: Duration = Duration::from_secs(10);
+
+impl ShowLog {
+    /// `Some(suppressed since the last line)` when this launch is logged.
+    fn next(&mut self, now: Instant) -> Option<u32> {
+        match self.last {
+            Some(t) if now.saturating_duration_since(t) < SHOW_LOG_EVERY => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                None
+            }
+            _ => {
+                self.last = Some(now);
+                Some(std::mem::take(&mut self.suppressed))
+            }
+        }
     }
 }
 
@@ -807,28 +862,38 @@ mod tests {
             return;
         };
         drop(probe);
-        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "win::single::tests::child_holds_the_instance",
-                "--ignored",
-                "--nocapture",
-            ])
-            .env("THL_SI_CHILD", "1")
-            .stdout(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        // Wait until the child holds the instance.
-        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
-        let mut line = String::new();
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while !line.contains("THL-SI-READY") {
-            line.clear();
-            assert!(
-                std::io::BufRead::read_line(&mut out, &mut line).unwrap() > 0,
-                "the child ended before it held the instance"
-            );
-            assert!(Instant::now() < deadline, "the child did not get ready");
+        let mut child = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "win::single::tests::child_holds_the_instance",
+                    "--ignored",
+                    "--nocapture",
+                ])
+                .env("THL_SI_CHILD", "1")
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        // Wait until the child holds the instance. Its output is read on another thread, so
+        // the deadline holds even while the child prints nothing.
+        let out = child.0.stdout.take().unwrap();
+        let (ready_tx, ready_rx) = channel();
+        std::thread::spawn(move || {
+            let ready = std::io::BufRead::lines(std::io::BufReader::new(out))
+                .map_while(Result::ok)
+                .any(|l| l.contains("THL-SI-READY"));
+            let _ = ready_tx.send(ready);
+        });
+        match ready_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(true) => {}
+            Ok(false) => panic!("the child ended before it held the instance"),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the child did not get ready within 30 s")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("the reader of the child's output ended")
+            }
         }
         // Through the namespace: it opens in this process, and the child answers.
         let ns = open_namespace();
@@ -842,8 +907,31 @@ mod tests {
         drop(ns);
         assert!(answered, "the child does not answer through the namespace");
         assert!(matches!(acquire(), Acquire::AlreadyRunning));
-        let _ = child.kill();
-        let _ = child.wait();
+        drop(child);
+    }
+
+    /// Launches that ask for the window are logged at most once per 10 s, and the next
+    /// line counts the ones in between.
+    #[test]
+    fn show_requests_are_logged_at_most_once_per_ten_seconds() {
+        let t0 = Instant::now();
+        let mut log = ShowLog::default();
+        assert_eq!(log.next(t0), Some(0));
+        assert_eq!(log.next(t0 + Duration::from_secs(1)), None);
+        assert_eq!(log.next(t0 + Duration::from_secs(9)), None);
+        assert_eq!(log.next(t0 + Duration::from_secs(10)), Some(2));
+        assert_eq!(log.next(t0 + Duration::from_secs(25)), Some(0));
+    }
+
+    /// Stops the child of `a_second_process_finds_the_first` however that test ends, so a
+    /// failed assert leaves no process behind.
+    struct KillOnDrop(std::process::Child);
+
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
     }
 
     /// The first instance for `a_second_process_finds_the_first`, in its own process: keeps
