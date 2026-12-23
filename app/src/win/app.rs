@@ -275,6 +275,11 @@ pub fn main() -> ExitCode {
         arch = arch_name(),
         "Teams HA Link starting"
     );
+    if super::install::recover_interrupted_update() {
+        tracing::warn!(
+            "an update was interrupted; put the previous version back as the installed copy"
+        );
+    }
     if handover_retried {
         tracing::info!(
             "the copy that installed this one took longer than usual to quit; started after waiting for it"

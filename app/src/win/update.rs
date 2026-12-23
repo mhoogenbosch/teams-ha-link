@@ -295,11 +295,13 @@ fn request(
         },
         "open request",
     )?;
-    // No cookies, no automatic logon, no redirects on this request either.
-    let _ = req.set_u32(
+    // No cookies, no automatic logon, no redirects on this request either. Without these
+    // the request is not sent (#93 review): automatic redirects would skip the allowlist.
+    req.set_u32(
         WINHTTP_OPTION_DISABLE_FEATURE,
         WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_REDIRECTS,
-    );
+    )
+    .map_err(|e| HttpError::Network(format!("disable cookies, logon and redirects: {e}")))?;
     let mut headers = format!("Accept: {accept}\r\n");
     for h in extra_headers {
         headers.push_str(h);
@@ -556,6 +558,10 @@ impl Checks for WinChecks<'_> {
 
     fn file_version(&mut self) -> Option<Version> {
         super::install::exe_version(&self.dl.path)
+    }
+
+    fn product_name(&mut self) -> Option<String> {
+        super::install::exe_product_name(&self.dl.path)
     }
 }
 
@@ -983,6 +989,8 @@ impl Driver {
                     }
                     Err(e) => {
                         tracing::warn!(version = %r.version, error = %e, "update download failed");
+                        // Retried with the check's back-off (#93 review M1).
+                        *checked = Some(CheckResult::Failed);
                         Event::DownloadFailed
                     }
                 },
@@ -1021,13 +1029,18 @@ impl Driver {
                     self.set_status(UpdateStatus::Installing(r.version));
                     match self.install(&r) {
                         Ok(()) => {
-                            tracing::info!(version = %r.version, "update installed; handing over to the new version");
+                            tracing::info!(version = %r.version, "update installed and the new version runs; quitting");
                             (self.init.quit)();
                             continue;
                         }
-                        Err(e) => {
-                            tracing::warn!(version = %r.version, error = %e, "update install failed");
+                        Err(InstallError::Install(e)) => {
+                            tracing::warn!(version = %r.version, error = %e, "update install failed; trying again later");
+                            *checked = Some(CheckResult::Failed);
                             Event::InstallFailed
+                        }
+                        Err(InstallError::Handover(e)) => {
+                            tracing::warn!(version = %r.version, error = %e, "the updated version did not keep running; back on the previous version, and this version is not tried again until a restart");
+                            Event::HandoverFailed
                         }
                     }
                 }
@@ -1045,6 +1058,10 @@ impl Driver {
                 }
                 Action::Failed => {
                     self.set_status(UpdateStatus::Failed);
+                    continue;
+                }
+                Action::StillWaiting(v) => {
+                    self.set_status(UpdateStatus::Waiting(v));
                     continue;
                 }
             };
@@ -1077,21 +1094,50 @@ impl Driver {
     /// Writes the verified download over the installed copy (keeping the previous exe)
     /// and starts it. The bytes are read through the handle held since verification and
     /// hashed again, so the file installed is the file verified.
-    fn install(&mut self, r: &Release) -> Result<(), String> {
-        let dl = self.pending.as_ref().ok_or("no verified download")?;
-        let bytes = dl.read()?;
+    /// Installs the verified download, starts it, and only reports success once the new
+    /// version is still running after [`upd::HANDOVER_SURVIVE`]. If it exits before that (or
+    /// does not start), the previous exe is put back (#93 review M2).
+    fn install(&mut self, r: &Release) -> Result<(), InstallError> {
+        let dl = self
+            .pending
+            .as_ref()
+            .ok_or_else(|| InstallError::Install("no verified download".into()))?;
+        let bytes = dl.read().map_err(InstallError::Install)?;
         if teams_ha_link::core::tls::fingerprint(&bytes) != dl.expected_sha256 {
-            return Err("the download changed after verification".into());
+            return Err(InstallError::Install(
+                "the download changed after verification".into(),
+            ));
         }
-        let installed = super::install::install_update(&bytes)?;
+        let installed = super::install::install_update(&bytes).map_err(InstallError::Install)?;
         self.pending = None;
-        super::install::relaunch_update(&installed).map_err(|e| {
-            format!(
-                "{e} (version {} is installed and starts next time)",
-                r.version
-            )
+        let started = super::install::relaunch_update(&installed).and_then(|mut child| {
+            let deadline = Instant::now() + upd::HANDOVER_SURVIVE;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        return Err(format!("version {} exited at once ({status})", r.version));
+                    }
+                    Ok(None) if Instant::now() >= deadline => return Ok(()),
+                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                    Err(e) => return Err(format!("could not watch the new version: {e}")),
+                }
+            }
+        });
+        started.map_err(|e| match super::install::roll_back_update() {
+            Ok(()) => InstallError::Handover(e),
+            Err(back) => InstallError::Handover(format!(
+                "{e}; putting the previous exe back failed too ({back})"
+            )),
         })
     }
+}
+
+/// Why an install did not finish.
+enum InstallError {
+    /// Writing or replacing the exe failed; nothing changed. Tried again later.
+    Install(String),
+    /// The new version did not keep running and was rolled back. Refused for the session.
+    Handover(String),
 }
 
 #[cfg(test)]

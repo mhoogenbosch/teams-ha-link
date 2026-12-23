@@ -157,6 +157,8 @@ pub enum ReleaseError {
     Draft,
     Prerelease,
     NotPublished,
+    /// The release is not immutable: its assets could still be replaced after publishing.
+    NotImmutable,
     BadTag,
     MissingAsset(&'static str),
     AssetTooLarge,
@@ -170,6 +172,7 @@ impl fmt::Display for ReleaseError {
             Self::Draft => f.write_str("the release is a draft"),
             Self::Prerelease => f.write_str("the release is a pre-release"),
             Self::NotPublished => f.write_str("the release is not published"),
+            Self::NotImmutable => f.write_str("the release is not immutable"),
             Self::BadTag => f.write_str("the release tag is not a plain version"),
             Self::MissingAsset(name) => write!(f, "the release has no uploaded {name}"),
             Self::AssetTooLarge => f.write_str("the release asset is too large"),
@@ -186,6 +189,8 @@ struct ApiRelease {
     prerelease: bool,
     #[serde(default)]
     published_at: Option<String>,
+    #[serde(default)]
+    immutable: bool,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -217,6 +222,11 @@ pub fn parse_release(json: &[u8], arch: Arch) -> Result<Release, ReleaseError> {
     }
     if r.published_at.as_deref().is_none_or(str::is_empty) {
         return Err(ReleaseError::NotPublished);
+    }
+    // The project publishes immutable releases (#93 review): a release whose assets could
+    // still be swapped is not used.
+    if !r.immutable {
+        return Err(ReleaseError::NotImmutable);
     }
     let version = parse_tag(&r.tag_name).ok_or(ReleaseError::BadTag)?;
     if r.assets.len() > MAX_ASSETS {
@@ -546,6 +556,8 @@ pub enum VerifyError {
         found: Option<Version>,
         expected: Version,
     },
+    /// The version resource does not name the product "Teams HA Link".
+    WrongProduct(Option<String>),
 }
 
 impl VerifyError {
@@ -554,7 +566,7 @@ impl VerifyError {
         match self {
             Self::HashMismatch => VerifyStep::Hash,
             Self::NotTrusted(_) => VerifyStep::Trust,
-            Self::VersionMismatch { .. } => VerifyStep::Version,
+            Self::VersionMismatch { .. } | Self::WrongProduct(_) => VerifyStep::Version,
             _ => VerifyStep::Signer,
         }
     }
@@ -585,6 +597,11 @@ impl fmt::Display for VerifyError {
                     "the file has no readable version, the release is {expected}"
                 ),
             },
+            Self::WrongProduct(found) => write!(
+                f,
+                "the file's product name is {found:?}, expected {:?}",
+                super::install::PRODUCT_NAME
+            ),
         }
     }
 }
@@ -595,6 +612,8 @@ pub trait Checks {
     fn trust(&mut self) -> Result<SignerFacts, String>;
     /// Step 4: the file version from the version resource.
     fn file_version(&mut self) -> Option<Version>;
+    /// Step 4: the `ProductName` from the version resource.
+    fn product_name(&mut self) -> Option<String>;
 }
 
 /// Verifies a downloaded exe in the order of issue #2 and stops at the first failure.
@@ -647,6 +666,11 @@ pub fn verify(
             found,
             expected: version,
         });
+    }
+    // The same resource must name this product (#93 review L1).
+    let product = checks.product_name();
+    if product.as_deref() != Some(super::install::PRODUCT_NAME) {
+        return Err(VerifyError::WrongProduct(product));
     }
     Ok(())
 }
@@ -782,6 +806,8 @@ pub enum Event {
     /// `auto`: the PC has been quiet long enough to install.
     Quiet,
     InstallFailed,
+    /// The updated copy did not keep running; the previous exe was put back.
+    HandoverFailed,
 }
 
 /// What the driver must do next.
@@ -800,7 +826,17 @@ pub enum Action {
     UpToDate,
     /// Tell the user the manual check or update failed.
     Failed,
+    /// Tell the user again that this version waits for a quiet moment (manual check).
+    StillWaiting(Version),
 }
+
+/// How often a download or install of one version may fail in a session before that
+/// version is refused until the app restarts (or a manual check).
+pub const MAX_ATTEMPTS: u8 = 3;
+
+/// How long the updated copy must keep running before the old one quits. It waits for the
+/// old process to exit (`--handover`), so an exit within this time means it failed to start.
+pub const HANDOVER_SURVIVE: Duration = Duration::from_secs(3);
 
 /// The update state machine (check → download → verify → ask or wait → install). It only
 /// decides; the driver runs the actions and reports back with events.
@@ -814,6 +850,8 @@ pub struct Updater {
     /// A version that failed to download, verify or install: not tried again automatically
     /// in this session.
     refused: Option<Version>,
+    /// Failed downloads and installs of one version in this session.
+    attempts: Option<(Version, u8)>,
     mode: UpdateMode,
 }
 
@@ -824,6 +862,7 @@ impl Updater {
             phase: Phase::Idle,
             declined: None,
             refused: None,
+            attempts: None,
             mode,
         }
     }
@@ -901,13 +940,28 @@ impl Updater {
             (Phase::Downloading(r), Event::Downloaded) => {
                 (Phase::Verifying(r.clone()), vec![A::StartVerify(r)])
             }
-            (
-                Phase::Downloading(r) | Phase::Verifying(r),
-                Event::DownloadFailed | Event::VerifyFailed,
-            )
+            // A download or install that went wrong may work next time (a network drop, a
+            // virus scanner holding the file): retried with the check's back-off, at most
+            // MAX_ATTEMPTS times per version in this session (#93 review M1).
+            (Phase::Downloading(r), Event::DownloadFailed)
             | (Phase::Installing(r), Event::InstallFailed) => {
+                let n = self.note_attempt(r.version);
+                if n >= MAX_ATTEMPTS {
+                    self.refused = Some(r.version);
+                }
+                (Phase::Idle, vec![A::Discard, A::Failed])
+            }
+            // A file that failed verification, or an update that did not start (rolled
+            // back), is refused for this session.
+            (Phase::Verifying(r), Event::VerifyFailed)
+            | (Phase::Installing(r), Event::HandoverFailed) => {
                 self.refused = Some(r.version);
                 (Phase::Idle, vec![A::Discard, A::Failed])
+            }
+            // A manual check while an update waits for a quiet moment says so again.
+            (Phase::Waiting(r), Event::Check { manual: true }) => {
+                let v = r.version;
+                (Phase::Waiting(r), vec![A::StillWaiting(v)])
             }
             (Phase::Verifying(r), Event::Verified) => self.verified(r),
             (Phase::Asking(r), Event::Install) | (Phase::Waiting(r), Event::Quiet) => {
@@ -922,6 +976,16 @@ impl Updater {
         };
         self.phase = next;
         actions
+    }
+
+    /// Counts a failed download or install of `v` and returns the count for `v`.
+    fn note_attempt(&mut self, v: Version) -> u8 {
+        let n = match self.attempts {
+            Some((w, n)) if w == v => n.saturating_add(1),
+            _ => 1,
+        };
+        self.attempts = Some((v, n));
+        n
     }
 
     /// Whether a manual check is running (the driver shows "checking ...").
@@ -1165,6 +1229,20 @@ mod tests {
         assert_eq!(
             x(j("v0.3.0", false, true, &both(10))),
             Err(ReleaseError::Prerelease)
+        );
+        // Only an immutable release (#93 review).
+        let mutable = j("v0.3.0", false, false, &both(10));
+        assert_eq!(
+            x(mutable.replace("\"immutable\":true", "\"immutable\":false")),
+            Err(ReleaseError::NotImmutable)
+        );
+        assert_eq!(
+            x(mutable.replace("\"immutable\":true,", "")),
+            Err(ReleaseError::NotImmutable)
+        );
+        assert_eq!(
+            x(mutable.replace("\"immutable\":true", "\"immutable\":\"true\"")),
+            Err(ReleaseError::Malformed)
         );
         assert_eq!(
             x(j("v0.3.0-rc.1", false, false, &both(10))),
@@ -1496,6 +1574,7 @@ mod tests {
     struct Fake {
         trust: Result<SignerFacts, String>,
         version: Option<Version>,
+        product: Option<String>,
         calls: Vec<VerifyStep>,
     }
 
@@ -1507,6 +1586,9 @@ mod tests {
         fn file_version(&mut self) -> Option<Version> {
             self.calls.push(VerifyStep::Version);
             self.version
+        }
+        fn product_name(&mut self) -> Option<String> {
+            self.product.clone()
         }
     }
 
@@ -1524,6 +1606,7 @@ mod tests {
         Fake {
             trust,
             version,
+            product: Some(super::super::install::PRODUCT_NAME.into()),
             calls: Vec::new(),
         }
     }
@@ -1628,6 +1711,19 @@ mod tests {
                 expected: v
             })
         );
+        // ... and name this product (#93 review L1).
+        for product in [
+            None,
+            Some("Teams HA Link Helper"),
+            Some("teams ha link"),
+            Some(""),
+        ] {
+            let mut f = fake(Ok(good_facts()), Some(v));
+            f.product = product.map(String::from);
+            let e = verify(&exe, &hash, v, &policy, &mut f).unwrap_err();
+            assert_eq!(e, VerifyError::WrongProduct(product.map(String::from)));
+            assert_eq!(e.step(), VerifyStep::Version);
+        }
 
         // A test policy without a timestamp requirement still checks the pin.
         let test_policy = Policy {
@@ -1772,7 +1868,12 @@ mod tests {
         // Install and Later are answers to a question that was not asked: ignored.
         assert_eq!(u.handle(Event::Install), vec![]);
         assert_eq!(u.handle(Event::Later), vec![]);
-        assert_eq!(u.handle(Event::Check { manual: true }), vec![]);
+        // A manual check says again that it waits (#93 review nit).
+        assert_eq!(
+            u.handle(Event::Check { manual: true }),
+            vec![Action::StillWaiting(r.version)]
+        );
+        assert_eq!(u.phase(), &Phase::Waiting(r.clone()));
         // Switching to ask while waiting asks; back to auto waits again.
         assert_eq!(u.set_mode(UpdateMode::Ask), vec![Action::Ask(r.clone())]);
         assert_eq!(
@@ -1783,9 +1884,9 @@ mod tests {
             u.handle(Event::Quiet),
             vec![Action::StartInstall(r.clone())]
         );
-        // A failed install is not retried automatically in this session.
+        // An updated copy that did not keep running is refused for this session.
         assert_eq!(
-            u.handle(Event::InstallFailed),
+            u.handle(Event::HandoverFailed),
             vec![Action::Discard, Action::Failed]
         );
         u.handle(Event::Check { manual: false });
@@ -1961,6 +2062,68 @@ mod tests {
         u.handle(Event::Check { manual: false });
         assert_eq!(u.handle(Event::CheckFailed), vec![]);
         assert_eq!(u.phase(), &Phase::Idle);
+    }
+
+    /// #93 review M1: a failed download or install is retried on the next checks, at most
+    /// `MAX_ATTEMPTS` times per version; a failed verification is refused at once.
+    #[test]
+    fn state_machine_retries_downloads_and_installs_a_few_times() {
+        let r = rel(Version(0, 3, 0));
+        let mut u = Updater::new(V021, UpdateMode::Auto);
+        let to_download = |u: &mut Updater| {
+            u.handle(Event::Check { manual: false });
+            u.handle(Event::Checked(Some(r.clone())))
+        };
+        // Download fails twice, then the install fails once: three attempts in all.
+        assert_eq!(to_download(&mut u), vec![Action::StartDownload(r.clone())]);
+        assert_eq!(
+            u.handle(Event::DownloadFailed),
+            vec![Action::Discard, Action::Failed]
+        );
+        assert_eq!(to_download(&mut u), vec![Action::StartDownload(r.clone())]);
+        u.handle(Event::DownloadFailed);
+        assert_eq!(to_download(&mut u), vec![Action::StartDownload(r.clone())]);
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        u.handle(Event::Quiet);
+        assert_eq!(u.phase(), &Phase::Installing(r.clone()));
+        u.handle(Event::InstallFailed);
+        // Now refused until a restart, or a manual check.
+        assert_eq!(to_download(&mut u), vec![]);
+        u.handle(Event::Check { manual: true });
+        assert_eq!(
+            u.handle(Event::Checked(Some(r.clone()))),
+            vec![Action::StartDownload(r.clone())]
+        );
+        // A newer version starts with its own count.
+        let newer = rel(Version(0, 3, 1));
+        u.handle(Event::DownloadFailed);
+        u.handle(Event::Check { manual: false });
+        assert_eq!(
+            u.handle(Event::Checked(Some(newer.clone()))),
+            vec![Action::StartDownload(newer.clone())]
+        );
+        u.handle(Event::DownloadFailed);
+        u.handle(Event::Check { manual: false });
+        assert_eq!(
+            u.handle(Event::Checked(Some(newer.clone()))),
+            vec![Action::StartDownload(newer)]
+        );
+
+        // A failed verification: refused at once.
+        let mut u = Updater::new(V021, UpdateMode::Auto);
+        to_download(&mut u);
+        u.handle(Event::Downloaded);
+        u.handle(Event::VerifyFailed);
+        assert_eq!(to_download(&mut u), vec![]);
+        // A failed handover (rolled back): refused at once.
+        let mut u = Updater::new(V021, UpdateMode::Auto);
+        to_download(&mut u);
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        u.handle(Event::Quiet);
+        u.handle(Event::HandoverFailed);
+        assert_eq!(to_download(&mut u), vec![]);
     }
 
     #[test]
