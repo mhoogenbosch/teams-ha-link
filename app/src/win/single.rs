@@ -36,7 +36,7 @@ use teams_ha_link::core::instance::{
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree,
-    WAIT_OBJECT_0,
+    WAIT_OBJECT_0, WIN32_ERROR,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertSidToStringSidW,
@@ -248,9 +248,11 @@ impl Drop for LocalSid {
     }
 }
 
-/// Creates the private namespace, or opens it when it exists already. The error is a short
-/// reason for the log.
-fn open_namespace() -> Result<Namespace, &'static str> {
+/// Builds this session's boundary descriptor (the user's SID and the medium label) and
+/// runs `f` with it and the namespace's SDDL; the descriptor is deleted afterwards.
+fn with_boundary<T>(
+    f: impl FnOnce(*const core::ffi::c_void, &str) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
     let mut session = 0u32;
     // SAFETY: our own process id and a writable u32.
     unsafe { ProcessIdToSessionId(GetCurrentProcessId(), &raw mut session) }
@@ -275,7 +277,34 @@ fn open_namespace() -> Result<Namespace, &'static str> {
             AddIntegrityLabelToBoundaryDescriptor(&raw mut boundary, medium.0)
                 .map_err(|_| "label not added")?;
         }
-        let text = wide(&sddl);
+        f(boundary.0.cast_const(), &sddl)
+    })();
+    // SAFETY: the descriptor from CreateBoundaryDescriptorW, deleted once.
+    unsafe { DeleteBoundaryDescriptor(boundary) };
+    result
+}
+
+/// Opens the namespace that exists already; the error is Windows' (#95 review M-1).
+fn open_existing(boundary: *const core::ffi::c_void) -> Result<Namespace, WIN32_ERROR> {
+    let alias = wide(NAMESPACE_ALIAS);
+    // SAFETY: a valid boundary and alias; the handle is owned by `Namespace`. GetLastError
+    // is read right after the call.
+    let (opened, error) = unsafe {
+        let h = OpenPrivateNamespaceW(boundary, PCWSTR(alias.as_ptr()));
+        (h, GetLastError())
+    };
+    if opened.0.is_null() {
+        Err(error)
+    } else {
+        Ok(Namespace(opened))
+    }
+}
+
+/// Creates the private namespace, or opens it when it exists already. The error is a short
+/// reason for the log.
+fn open_namespace() -> Result<Namespace, &'static str> {
+    with_boundary(|boundary, sddl| {
+        let text = wide(sddl);
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: a NUL-terminated SDDL string; the descriptor is freed below.
         unsafe {
@@ -298,7 +327,7 @@ fn open_namespace() -> Result<Namespace, &'static str> {
         let (created, error) = unsafe {
             let h = CreatePrivateNamespaceW(
                 Some(&raw const attributes),
-                boundary.0.cast_const(),
+                boundary,
                 PCWSTR(alias.as_ptr()),
             );
             (h, GetLastError())
@@ -314,20 +343,11 @@ fn open_namespace() -> Result<Namespace, &'static str> {
             return Err("namespace not created");
         }
         // Made by another instance of this user (only a process within the boundary can
-        // create it). Its objects are still checked like the session-wide ones.
-        // SAFETY: valid boundary and alias; the handle is owned by `Namespace`.
-        let opened =
-            unsafe { OpenPrivateNamespaceW(boundary.0.cast_const(), PCWSTR(alias.as_ptr())) };
-        if opened.0.is_null() {
-            // It exists but cannot be opened, for example while the instance that made it
-            // has just quit and another process still holds it.
-            return Err("namespace exists but cannot be opened");
-        }
-        Ok(Namespace(opened))
-    })();
-    // SAFETY: the descriptor from CreateBoundaryDescriptorW, deleted once.
-    unsafe { DeleteBoundaryDescriptor(boundary) };
-    result
+        // create it). Its objects are still checked like the session-wide ones. It may
+        // exist but not open, for example while the instance that made it has just quit
+        // and another process still holds it.
+        open_existing(boundary).map_err(|_| "namespace exists but cannot be opened")
+    })
 }
 
 /// Why the first instance has no `Show`/`ShowAck` events.
@@ -741,22 +761,82 @@ mod tests {
         drop(first);
     }
 
-    /// A process of the same user at Low integrity (#95 review L1) can neither open the
-    /// namespace of a running instance nor create it before the app starts.
+    /// A process of the same user at Low integrity (#95 review L1, M-1): while the app's
+    /// namespace exists, opening it is refused with ERROR_ACCESS_DENIED (the namespace's
+    /// medium label), and the full create-or-open fails too; after the app is gone it cannot
+    /// create it either.
     #[test]
     fn a_low_integrity_process_cannot_open_or_create_the_namespace() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
         let _serial = SERIAL.lock();
         let Acquire::First(first) = acquire() else {
             return;
         };
         assert_eq!(first.namespace_error(), None);
-        // Windows refuses the create (the boundary's Medium label is above Low) before it
-        // looks at the existing namespace, so the error is the create's, not the open's.
+        let opened = as_low_integrity(|| with_boundary(|b, _| Ok(open_existing(b).err())));
+        assert_eq!(opened, Ok(Some(ERROR_ACCESS_DENIED)));
         assert!(as_low_integrity(|| open_namespace().is_err()));
+        // At the normal level the namespace opens, and the running instance is found.
+        assert!(with_boundary(|b, _| Ok(open_existing(b).is_ok())).unwrap());
         assert!(matches!(acquire(), Acquire::AlreadyRunning));
         drop(first);
         assert!(as_low_integrity(|| open_namespace().is_err()));
         // The normal level still can, once the Low attempts are over.
         assert!(open_namespace().is_ok());
+    }
+
+    /// The descriptor the namespace is created with carries the medium label with
+    /// no-write-up, no-read-up and no-execute-up (#95 review M-1). Read back from the
+    /// descriptor built from our SDDL (a private namespace handle has no security that
+    /// can be queried).
+    #[test]
+    fn the_namespace_descriptor_has_the_medium_label_with_nw_nr_nx() {
+        use windows::Win32::Security::{ACE_HEADER, ACL, GetAce, GetSecurityDescriptorSacl};
+        let user = own_user_sid().expect("own SID");
+        let sddl = namespace_sddl(&user).expect("SDDL");
+        let text = wide(&sddl);
+        let mut sd = PSECURITY_DESCRIPTOR::default();
+        // SAFETY: a NUL-terminated SDDL string; freed below.
+        unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                PCWSTR(text.as_ptr()),
+                SDDL_REVISION_1,
+                &raw mut sd,
+                None,
+            )
+        }
+        .expect("descriptor");
+        let mut present = false.into();
+        let mut defaulted = false.into();
+        let mut sacl: *mut ACL = std::ptr::null_mut();
+        // SAFETY: a valid descriptor and out pointers.
+        unsafe {
+            GetSecurityDescriptorSacl(sd, &raw mut present, &raw mut sacl, &raw mut defaulted)
+        }
+        .expect("SACL");
+        assert!(present.as_bool() && !sacl.is_null());
+        let mut ace: *mut core::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: a valid ACL from the descriptor; ACE 0 exists (checked by the call).
+        unsafe { GetAce(sacl, 0, &raw mut ace) }.expect("label ACE");
+        // SAFETY: an ACE starts with its header, followed by the 32-bit mask and the SID
+        // (SYSTEM_MANDATORY_LABEL_ACE). The label SID is S-1-16-<rid>: revision, one
+        // sub-authority, the 6-byte authority 16, then the RID.
+        let (kind, mask, sid_head, rid) = unsafe {
+            let header = &*ace.cast::<ACE_HEADER>();
+            let bytes = ace.cast::<u8>();
+            let mask = bytes.add(4).cast::<u32>().read_unaligned();
+            let sid_head = std::slice::from_raw_parts(bytes.add(8), 8).to_vec();
+            let rid = bytes.add(16).cast::<u32>().read_unaligned();
+            (header.AceType, mask, sid_head, rid)
+        };
+        // SAFETY: allocated by the system with LocalAlloc.
+        unsafe {
+            let _ = LocalFree(Some(HLOCAL(sd.0)));
+        }
+        // SYSTEM_MANDATORY_LABEL_ACE_TYPE, NO_WRITE_UP | NO_READ_UP | NO_EXECUTE_UP, medium.
+        assert_eq!(kind, 0x11);
+        assert_eq!(mask, 0x7);
+        assert_eq!(sid_head, [1, 1, 0, 0, 0, 0, 0, 16]);
+        assert_eq!(rid, MEDIUM_RID);
     }
 }

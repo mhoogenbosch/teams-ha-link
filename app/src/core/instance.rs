@@ -111,10 +111,11 @@ pub fn boundary_name(session: u32) -> String {
 }
 
 /// Whether `sid` is a SID in string form: `S-1-`, the identifier authority (decimal), and
-/// one to fifteen sub-authorities (decimal, at most 32 bits each). This covers local and
-/// domain accounts (`S-1-5-21-…`) as well as Entra ID accounts (`S-1-12-1-…`). Anything
-/// else is refused before it goes into an SDDL string.
-pub fn is_user_sid(sid: &str) -> bool {
+/// one to fifteen sub-authorities (decimal, at most 32 bits each). It is only a syntax
+/// check, not a check that the SID is a user's: the SID comes from our own token. This
+/// covers local and domain accounts (`S-1-5-21-…`) as well as Entra ID accounts
+/// (`S-1-12-1-…`). Anything else is refused before it goes into an SDDL string.
+pub fn is_valid_sid_string(sid: &str) -> bool {
     let Some(rest) = sid.strip_prefix("S-1-") else {
         return false;
     };
@@ -140,7 +141,7 @@ pub fn is_user_sid(sid: &str) -> bool {
 /// no-read-up and no-execute-up, so a process below medium can neither open it nor create
 /// objects in it.
 pub fn namespace_sddl(user_sid: &str) -> Option<String> {
-    is_user_sid(user_sid).then(|| format!("D:P(A;;GA;;;{user_sid})S:(ML;;NWNRNX;;;ME)"))
+    is_valid_sid_string(user_sid).then(|| format!("D:P(A;;GA;;;{user_sid})S:(ML;;NWNRNX;;;ME)"))
 }
 
 #[cfg(test)]
@@ -250,7 +251,7 @@ mod tests {
             "S-1-12-1-4294967295-1-2-3",
             "S-1-5-18",
         ] {
-            assert!(is_user_sid(good), "{good}");
+            assert!(is_valid_sid_string(good), "{good}");
             assert!(namespace_sddl(good).is_some(), "{good}");
         }
         // Nothing but a SID in string form gets into the descriptor.
@@ -275,7 +276,7 @@ mod tests {
         ] {
             assert_eq!(namespace_sddl(bad), None, "{bad:?}");
         }
-        assert!(!is_user_sid(&format!("S-1-5{}", "-1".repeat(16))));
-        assert!(is_user_sid(&format!("S-1-5{}", "-1".repeat(15))));
+        assert!(!is_valid_sid_string(&format!("S-1-5{}", "-1".repeat(16))));
+        assert!(is_valid_sid_string(&format!("S-1-5{}", "-1".repeat(15))));
     }
 }

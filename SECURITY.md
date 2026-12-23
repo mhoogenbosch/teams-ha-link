@@ -60,7 +60,10 @@ lets a process create that namespace when its token carries that SID at medium i
 higher. The namespace's security descriptor lets only that user open it, with a medium
 label that refuses reading, writing and traversal from below medium. What this guarantees:
 a sandboxed process of the same user at Low cannot create the namespace before the app, and
-cannot open it once the app made it; a test in CI checks both by impersonating a Low token.
+cannot open it once the app made it. A test in CI checks both by impersonating a Low token:
+opening the app's namespace is refused with `ERROR_ACCESS_DENIED`, and creating it fails once
+the app is gone; another test reads the medium label with no-write-up, no-read-up and
+no-execute-up back from the security descriptor the namespace is created with.
 Another user cannot create it with this user's SID. What it does not change: a process of
 the same user at medium or higher can still create or open it, as before. When the
 namespace cannot be created or opened, the app falls back to the session-wide names of
