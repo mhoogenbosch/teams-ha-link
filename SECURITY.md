@@ -91,13 +91,22 @@ The download is verified in this order; the first failure deletes it and stops:
 Only then is the file installed: through the same path as **Install for this user**
 (written to a temporary file, read back and compared, then renamed into place). The
 replaced exe is kept as `teams-ha-link.previous.exe` for a manual rollback. The old
-process quits only after the new one has kept running for 3 seconds; if it does not start
-or exits sooner, the new exe is deleted, the previous one renamed back, and that version is
-refused until the app restarts. At start, if the installed exe is missing while
-`teams-ha-link.previous.exe` exists (an update interrupted between the two renames), the
-previous exe is renamed back; **Remove app data** deletes it too. A download or install
-error is retried with the check's back-off, at most 3 times per version; a failed check is
-not retried. In the
+process then starts a watch from the previous exe (`--watch-update`, no window or lock)
+and quits. The watch starts the new version with a random token; the new version sets the
+event `Local\TeamsHaLink-start-<token>` once its window loop runs and it has run for 5
+seconds. If that does not happen within 30 seconds after the old process quit, or the new
+process exits first, the watch stops it, deletes the new exe (or, if Windows still holds
+it, renames it to `teams-ha-link.failed.exe`, deleted at the next start), renames the
+previous exe back, starts it, and records the version in `update\rolled-back.txt` so it is
+not installed again by itself. An update to a version up to 0.2.1 (which cannot report) is
+watched for 3 seconds by the old process instead. While the installed exe is renamed aside,
+a marker `teams-ha-link.updating` exists; a start that finds the marker and no installed
+exe renames the previous exe back (only a start of some copy does this; the shortcut and
+Autostart point at the missing exe). **Remove app data** deletes the previous exe, the
+failed exe and the marker. A download or install error is retried after 15 minutes,
+doubling, at most 3 times per version; a failed verification is not retried. **Install
+now** (About tab or tray) only skips the wait for a quiet moment; it installs the same
+verified download through the same path. In the
 automatic mode the install waits until the user is known not to be in a meeting or call
 and the camera and microphone are known not to be in use (unknown counts as busy); only when
 there was no such moment for 24 hours does it install at the first moment without a known

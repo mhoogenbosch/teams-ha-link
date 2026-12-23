@@ -96,19 +96,38 @@ pausing music during meetings, or knowing whether someone is at their desk.
   is newer than the running one, and the ProductName is `Teams HA Link`. The release must be
   published, not a prerelease and `immutable: true`. A version that fails verification is
   not retried automatically until the app restarts; a failed download or install is retried
-  with the check's back-off, at most 3 attempts per version, then likewise refused. A manual
-  check ignores the refusal; while an update waits for a quiet moment it reports "waiting"
-  again.
+  after `RETRY_BASE` (15 min) doubling per attempt (independent of the check schedule), at
+  most 3 attempts per version, then likewise refused. A manual check ignores the refusal;
+  while an update waits for a quiet moment it shows "Checked just now: … still waits".
+- Install now: while a verified update waits (`auto`) or asks (`ask`, or `off` after a manual
+  check), the About tab shows **Install now** and the tray menu **Install update X now**.
+  It installs at once, without the quiet-moment check (also during a meeting), through the
+  same install, start watch and rollback as an automatic install. Not available over MQTT.
 - Install: the same path as "Install for this user" (temp file, read back and compare,
   rename). The running exe is renamed to `teams-ha-link.previous.exe` first (kept until the
   next update replaces it, for a manual rollback), then the new exe takes its place; on a
-  failure the old name is restored. The new exe starts with `--handover <pid> --updated`;
-  the old one quits after flushing its state, but only once the new process is still running
-  after 3 seconds. If it exits sooner (or does not start), the new exe is deleted, the
-  previous one renamed back, the version refused for the session, and the old one keeps
-  running. At start, a missing installed exe next to a plain-file
-  `teams-ha-link.previous.exe` (an interrupted update) is recovered by renaming it back;
-  "Remove app data" deletes the previous exe as well.
+  failure the old name is restored. `teams-ha-link.updating` marks the time the installed
+  exe is renamed aside.
+- Start watch (versions from 0.2.2, `CONFIRMS_START_FROM`): the old copy starts
+  `teams-ha-link.previous.exe --watch-update <pid> <version>` and quits after flushing its
+  state. The watch (no window, no single-instance lock, no log) creates
+  `Local\TeamsHaLink-start-<16 hex random>` and starts the new exe with
+  `--handover <old pid> --updated --confirm-start <token>`. The new exe sets the event once
+  its window loop runs and 5 s have passed since its start. The watch waits for the old
+  copy to quit (at most 120 s), then 30 s for the event; the new process exiting, a timeout
+  or the old copy not quitting ends in a rollback: stop the new process, delete the new exe
+  (or rename it to `teams-ha-link.failed.exe`, deleted at the next start), rename the
+  previous exe back, start it with `--autostart --handover <old pid>`, and write
+  `update\rolled-back.txt` (`vX.Y.Z <seconds>`). Every later start refuses that version for
+  its session (until a newer release) and, within 10 minutes of the rollback, shows a toast
+  and status that the update did not start. An update to 0.2.1 or older is started by the
+  old copy and must still run after 3 s, else the same rollback happens in the old copy,
+  which keeps running.
+- Startup recovery: when `teams-ha-link.updating` exists, the installed exe is missing and
+  `teams-ha-link.previous.exe` is a plain file, the previous exe is renamed back; a stale
+  marker is deleted. Only a start of some copy runs this: the shortcut and Autostart point
+  at the missing exe. "Remove app data" deletes the previous exe, the failed exe and the
+  marker.
 - Certificate renewal: the release before the first one signed with a new certificate,
   still signed with the old one, adds the new pin (`docs/CODESIGNING.md`).
 

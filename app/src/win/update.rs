@@ -735,6 +735,8 @@ pub enum UpdateCmd {
     SetMode(UpdateMode),
     /// The update question was answered: `true` Install, `false` Later.
     Answer(bool),
+    /// "Install now" on the About tab or in the tray: install a ready update at once.
+    InstallNow,
 }
 
 /// What the updater is doing, for the About tab.
@@ -747,11 +749,25 @@ pub enum UpdateStatus {
     Failed,
     /// `auto`: a verified update waits for a quiet moment.
     Waiting(Version),
+    /// A manual check while an update waits: it still waits (#93 review N-1).
+    StillWaiting(Version),
+    /// The previous run installed this version, it did not start, and it was rolled back.
+    RolledBack(Version),
     /// A verified update waits for Install or Later.
     Asking(Version),
     Installing(Version),
     /// This copy is not the installed one: updates only replace the installed copy.
     NotInstalled,
+}
+
+impl UpdateStatus {
+    /// A verified update that "Install now" can install.
+    pub fn ready(self) -> Option<Version> {
+        match self {
+            Self::Waiting(v) | Self::StillWaiting(v) | Self::Asking(v) => Some(v),
+            _ => None,
+        }
+    }
 }
 
 /// The GUI's handle on the updater thread.
@@ -813,9 +829,32 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
     if init.mode == UpdateMode::Off {
         tracing::info!("automatic update check is turned off");
     }
+    let mut updater = Updater::new(running, init.mode);
+    if let Some((v, since)) = read_marker(&init.data_dir, upd::ROLLED_BACK_MARKER)
+        && upd::is_upgrade(running, v)
+    {
+        // The previous run installed this version and it did not start (#93 review M-1):
+        // not again by itself; a manual check still may.
+        updater.refuse(v);
+        if upd::rollback_is_news(since, unix_now()) {
+            tracing::warn!(version = %v, "the update did not start completely; the previous version was put back, and this version is not installed again by itself");
+            if let Ok(mut st) = status.lock() {
+                *st = UpdateStatus::RolledBack(v);
+            }
+            let content = teams_ha_link::core::toast::ToastContent {
+                title: None,
+                message: teams_ha_link::core::i18n::T::UpdateRolledBack
+                    .get(init.lang)
+                    .replace("{}", &v.to_string()),
+            };
+            if let Err(e) = super::toast::show(&content, random_u64()) {
+                tracing::warn!(error = %e, "could not show the rollback notification");
+            }
+        }
+    }
     let (tx, rx) = mpsc::channel();
     let driver = Driver {
-        updater: Updater::new(running, init.mode),
+        updater,
         arch,
         policy: Policy::release(arch),
         pending: None,
@@ -862,6 +901,16 @@ fn unix_now() -> u64 {
 /// The file that keeps when a version was first downloaded and verified.
 const READY_MARKER: &str = "ready-since.txt";
 
+/// Reads a `vX.Y.Z <seconds>` marker from the update folder.
+fn read_marker(data_dir: &Path, name: &str) -> Option<(Version, u64)> {
+    let path = update_dir(data_dir).ok()?.join(name);
+    fs::read(path)
+        .ok()
+        .filter(|b| b.len() <= 64)
+        .and_then(|b| String::from_utf8(b).ok())
+        .and_then(|t| upd::parse_ready_marker(&t))
+}
+
 impl Driver {
     /// The start of the 24-hour deadline for `version`, from the marker in the update
     /// folder when it is about this version, else now (and the marker is written).
@@ -871,16 +920,18 @@ impl Driver {
             return now;
         };
         let path = dir.join(READY_MARKER);
-        let marker = fs::read(&path)
-            .ok()
-            .filter(|b| b.len() <= 64)
-            .and_then(|b| String::from_utf8(b).ok())
-            .and_then(|t| upd::parse_ready_marker(&t));
+        let marker = read_marker(&self.init.data_dir, READY_MARKER);
         let (since, write) = upd::ready_since(marker, version, now);
         if write && let Err(e) = fs::write(&path, upd::format_ready_marker(version, since)) {
             tracing::warn!(error = %e, "could not keep the update's ready time");
         }
         since
+    }
+
+    /// The schedule after a failed download or install of `version` ([`upd::attempt_delay`]).
+    fn retry_after(&self, version: Version) -> CheckResult {
+        let attempt = self.updater.attempts_for(version).saturating_add(1);
+        CheckResult::Retry(upd::attempt_delay(attempt, random_u64()))
     }
 
     fn set_status(&self, s: UpdateStatus) {
@@ -908,7 +959,7 @@ impl Driver {
                     self.run_actions(actions, &mut None, &mut throttle);
                     None
                 }
-                Ok(UpdateCmd::Answer(true)) => Some(Event::Install),
+                Ok(UpdateCmd::Answer(true) | UpdateCmd::InstallNow) => Some(Event::Install),
                 Ok(UpdateCmd::Answer(false)) => Some(Event::Later),
                 Err(mpsc::RecvTimeoutError::Timeout) if waiting => {
                     let m = upd::moment(&self.init.shared.snapshot().derived);
@@ -989,8 +1040,8 @@ impl Driver {
                     }
                     Err(e) => {
                         tracing::warn!(version = %r.version, error = %e, "update download failed");
-                        // Retried with the check's back-off (#93 review M1).
-                        *checked = Some(CheckResult::Failed);
+                        // Tried again later, waiting twice as long each time (#93 review M1, N-2).
+                        *checked = Some(self.retry_after(r.version));
                         Event::DownloadFailed
                     }
                 },
@@ -1029,13 +1080,13 @@ impl Driver {
                     self.set_status(UpdateStatus::Installing(r.version));
                     match self.install(&r) {
                         Ok(()) => {
-                            tracing::info!(version = %r.version, "update installed and the new version runs; quitting");
+                            tracing::info!(version = %r.version, "update installed; quitting so the new version can start");
                             (self.init.quit)();
                             continue;
                         }
                         Err(InstallError::Install(e)) => {
                             tracing::warn!(version = %r.version, error = %e, "update install failed; trying again later");
-                            *checked = Some(CheckResult::Failed);
+                            *checked = Some(self.retry_after(r.version));
                             Event::InstallFailed
                         }
                         Err(InstallError::Handover(e)) => {
@@ -1061,7 +1112,7 @@ impl Driver {
                     continue;
                 }
                 Action::StillWaiting(v) => {
-                    self.set_status(UpdateStatus::Waiting(v));
+                    self.set_status(UpdateStatus::StillWaiting(v));
                     continue;
                 }
             };
@@ -1092,11 +1143,13 @@ impl Driver {
     }
 
     /// Writes the verified download over the installed copy (keeping the previous exe)
-    /// and starts it. The bytes are read through the handle held since verification and
+    /// and hands over. The bytes are read through the handle held since verification and
     /// hashed again, so the file installed is the file verified.
-    /// Installs the verified download, starts it, and only reports success once the new
-    /// version is still running after [`upd::HANDOVER_SURVIVE`]. If it exits before that (or
-    /// does not start), the previous exe is put back (#93 review M2).
+    ///
+    /// A version that reports its start ([`upd::confirms_start`]) is started by a watch
+    /// run from the previous exe, which outlives this process: it waits until the new
+    /// version has started completely and puts the previous one back otherwise (#93 review
+    /// M-1). An older version is started here and watched for [`upd::HANDOVER_SURVIVE`].
     fn install(&mut self, r: &Release) -> Result<(), InstallError> {
         let dl = self
             .pending
@@ -1110,19 +1163,28 @@ impl Driver {
         }
         let installed = super::install::install_update(&bytes).map_err(InstallError::Install)?;
         self.pending = None;
-        let started = super::install::relaunch_update(&installed).and_then(|mut child| {
-            let deadline = Instant::now() + upd::HANDOVER_SURVIVE;
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        return Err(format!("version {} exited at once ({status})", r.version));
+        let started = if upd::confirms_start(r.version) {
+            super::install::start_update_watch(r.version)
+        } else {
+            super::install::relaunch_update(&installed, std::process::id(), None).and_then(
+                |mut child| {
+                    let deadline = Instant::now() + upd::HANDOVER_SURVIVE;
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(status)) => {
+                                return Err(format!(
+                                    "version {} exited at once ({status})",
+                                    r.version
+                                ));
+                            }
+                            Ok(None) if Instant::now() >= deadline => return Ok(()),
+                            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                            Err(e) => return Err(format!("could not watch the new version: {e}")),
+                        }
                     }
-                    Ok(None) if Instant::now() >= deadline => return Ok(()),
-                    Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                    Err(e) => return Err(format!("could not watch the new version: {e}")),
-                }
-            }
-        });
+                },
+            )
+        };
         started.map_err(|e| match super::install::roll_back_update() {
             Ok(()) => InstallError::Handover(e),
             Err(back) => InstallError::Handover(format!(
@@ -1138,6 +1200,151 @@ enum InstallError {
     Install(String),
     /// The new version did not keep running and was rolled back. Refused for the session.
     Handover(String),
+}
+
+// ------------------------------------------------------------------------------ start watch
+
+/// `--watch-update <pid> <version>` (#93 review M-1), run from the previous exe while the
+/// copy with `old_pid` quits: starts the new installed version with a random token and
+/// waits until it reports a complete start through the event named after it. If it exits
+/// first, does not report within [`upd::START_CONFIRM_WAIT`] after the old copy quit, or
+/// the old copy does not quit, the new version is stopped, the previous exe put back and
+/// started in the tray, and the version written to [`upd::ROLLED_BACK_MARKER`] so it is
+/// not installed again by itself. Runs without the single-instance lock, a window or the
+/// log (the new version owns those); the restarted previous version logs the outcome.
+pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows::Win32::System::Threading::{
+        CreateEventW, OpenProcess, PROCESS_SYNCHRONIZE, WaitForMultipleObjects,
+    };
+    let Some(installed) = super::install::target() else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let token = format!("{:016x}", random_u64());
+    let Some(name) = upd::start_event_name(&token) else {
+        return std::process::ExitCode::FAILURE;
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated name; manual reset, not signalled. Closed below.
+    let event = unsafe { CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) };
+    let ok = match (
+        event,
+        super::install::relaunch_update(&installed, old_pid, Some(&token)),
+    ) {
+        (Ok(event), Ok(mut child)) => {
+            let child_h = HANDLE(child.as_raw_handle());
+            let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: SYNCHRONIZE only; closed below. None when it already quit.
+            let old = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, old_pid) }.ok();
+            // First until the old copy quits (or the new one reports or exits early), then
+            // the time the new one has to start completely.
+            let mut confirmed = None;
+            if let Some(old) = old {
+                // SAFETY: valid handles that live until after the wait.
+                let r = unsafe {
+                    WaitForMultipleObjects(&[event, child_h, old], false, ms(upd::OLD_EXIT_WAIT))
+                };
+                confirmed = match r.0.wrapping_sub(WAIT_OBJECT_0.0) {
+                    0 => Some(true),
+                    2 => None,
+                    _ => Some(false),
+                };
+                // SAFETY: opened above.
+                let _ = unsafe { CloseHandle(old) };
+            }
+            let confirmed = confirmed.unwrap_or_else(|| {
+                // SAFETY: valid handles that live until after the wait.
+                let r = unsafe {
+                    WaitForMultipleObjects(&[event, child_h], false, ms(upd::START_CONFIRM_WAIT))
+                };
+                r == WAIT_OBJECT_0
+            });
+            if !confirmed {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            // SAFETY: created above.
+            let _ = unsafe { CloseHandle(event) };
+            confirmed
+        }
+        (event, _) => {
+            if let Ok(e) = event {
+                // SAFETY: created above.
+                let _ = unsafe { CloseHandle(e) };
+            }
+            false
+        }
+    };
+    if ok {
+        return std::process::ExitCode::SUCCESS;
+    }
+    if super::install::roll_back_update().is_ok() {
+        if let Some(data_dir) = super::paths::data_dir()
+            && let Ok(dir) = update_dir(&data_dir)
+        {
+            let _ = fs::write(
+                dir.join(upd::ROLLED_BACK_MARKER),
+                upd::format_ready_marker(version, unix_now()),
+            );
+        }
+        let _ = super::install::start_after_rollback(old_pid);
+    }
+    std::process::ExitCode::FAILURE
+}
+
+/// Set by the window's first frame: the window exists and its loop runs.
+static GUI_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Called on every frame of the window.
+pub fn note_gui_running() {
+    GUI_RUNNING.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Started with `--confirm-start` (#93 review M-1): once this process has run for
+/// [`upd::START_CONFIRM_DELAY`] and its window loop runs, tells the watch that this
+/// version started completely. A thread, so it does not depend on the hidden window
+/// being repainted; a crash before then means no report, and the watch rolls back.
+pub fn expect_start_confirmation(token: String) {
+    let spawned = std::thread::Builder::new()
+        .name("start-confirm".into())
+        .spawn(move || {
+            std::thread::sleep(upd::START_CONFIRM_DELAY);
+            // The watch waits START_CONFIRM_WAIT in all; leave it some margin.
+            let deadline = Instant::now() + upd::START_CONFIRM_WAIT / 2;
+            while !GUI_RUNNING.load(std::sync::atomic::Ordering::Relaxed) {
+                if Instant::now() >= deadline {
+                    tracing::warn!("the window did not start; not reporting a complete start");
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            report_start(&token);
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start reporting the start to the update watch");
+    }
+}
+
+fn report_start(token: &str) {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{EVENT_MODIFY_STATE, OpenEventW, SetEvent};
+    let Some(name) = upd::start_event_name(token) else {
+        return;
+    };
+    let wide: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    // SAFETY: a NUL-terminated name; the handle is closed right after use.
+    match unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(wide.as_ptr())) } {
+        Ok(h) => {
+            // SAFETY: a valid event handle with EVENT_MODIFY_STATE.
+            unsafe {
+                let _ = SetEvent(h);
+                let _ = CloseHandle(h);
+            }
+            tracing::info!("reported a complete start to the update watch");
+        }
+        Err(e) => tracing::warn!(error = %e, "could not report the start to the update watch"),
+    }
 }
 
 #[cfg(test)]

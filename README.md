@@ -35,7 +35,7 @@ transport between the app and the broker.
   during a meeting or call, and only installs an exe signed with the project's own
   certificate (checksum, Windows signature check, pinned signer, architecture, version,
   product name) from an immutable release, and puts the previous version back if the new
-  one does not start.
+  one does not start. A ready update waits for a quiet moment, or you click **Install now**.
   You can choose to be asked first, or to turn it off. The update check is one anonymous
   request a day to the GitHub API; its User-Agent holds only the app name and version, no
   user or PC data, and there is no telemetry.

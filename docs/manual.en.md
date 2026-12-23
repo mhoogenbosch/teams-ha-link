@@ -181,19 +181,38 @@ random name, and is locked while it is checked and installed.
 deletes the download, keeps running the version you have, and writes the reason in the log
 (About → **Open log folder**). The About tab shows "The update did not work out". A download
 or install that went wrong (a dropped connection, a virus scanner holding the file) is tried
-again later, at most three times per version; a download that fails a check is not tried
-again. Either way the app does not try that version again by itself until it restarts;
+again later, after about 15 minutes and then twice as long each time, at most three times
+per version; a download that fails a check is not tried again. Either way the app does not try that version again by itself until it restarts;
 **Check for updates** tries again right away. Nothing is ever installed half-way: the old
 exe is only replaced once the new one has been written and read back completely.
 
-**When the new version does not start.** After installing, the old version waits a few
-seconds and only quits once the new one is running. If the new one does not start or stops
-at once, the app puts the old exe back, keeps running, and does not try that version again
-until it restarts. If the PC was switched off in the middle of an update, the next start
-puts the previous version back in place when the installed exe is missing.
+**Install now.** As soon as an update is downloaded and checked, the About tab shows
+**Install now** next to "Version … is ready", and the tray menu gets **Install update …
+now**. Clicking it installs right away, also during a meeting: it is your choice. The
+install itself is the same as the automatic one, with the same checks and the same way
+back if the new version does not start. With **Ask before installing** (or after **Check
+for updates** with **Do not check**) the button works like **Install** in the question.
+
+**When the new version does not start.** After installing, the old version quits and a
+small watcher (the previous exe, without a window) starts the new one. The new version
+reports back once its window and connection have started and it has run for a few seconds.
+If it does not report within 30 seconds, or stops before that, the watcher stops it, puts
+the previous exe back and starts it in the tray. A notification then says that the update
+did not start; the app does not install that version again by itself (**Check for updates**
+still tries it). Versions up to 0.2.1 cannot report back: an update to one of those only
+checks that it keeps running for 3 seconds.
+
+**When the PC goes off during an update.** For a moment during the install, the installed
+exe is renamed aside before the new one takes its place. If the PC goes off just then, the
+Start-menu shortcut and Autostart point at a missing file, so the app does not start by
+itself. Start `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` once (or
+the downloaded exe): at its start it sees that an update was interrupted and puts the
+previous version back as the installed copy. An exe you deleted yourself is not brought
+back.
 
 **Checking while an update waits.** With **Install automatically**, **Check for updates**
-while a downloaded update waits for a quiet moment shows that it is still waiting.
+while a downloaded update waits for a quiet moment says "Checked just now: version … is
+ready and still waits for a quiet moment".
 
 **Going back to the previous version.** At every update the app keeps the version it
 replaces as `teams-ha-link.previous.exe` in the install folder (until the next update

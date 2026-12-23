@@ -229,6 +229,7 @@ fn window(ui: &mut egui::Ui, tab: Tab, u: &UiState, lang: Lang, st: &mut FormSta
                                 update_status: Some(
                                     &T::UpdateWaiting.get(lang).replace("{}", "10.20.30"),
                                 ),
+                                update_ready: true,
                             };
                             let _ = forms::about_tab(ui, &view, lang);
                         }

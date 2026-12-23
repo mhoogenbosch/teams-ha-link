@@ -188,20 +188,39 @@ geïnstalleerd wordt.
 dan verwijdert de app de download, blijft de versie draaien die je hebt, en schrijft de
 reden in het logboek (Over → **Logmap openen**). Op het tabblad Over staat dan "De update is
 niet gelukt". Een download of installatie die misging (een weggevallen verbinding, een
-virusscanner die het bestand vasthoudt) probeert de app later opnieuw, hoogstens drie keer
-per versie; een download die een controle niet doorstaat, probeert hij niet opnieuw. Daarna
+virusscanner die het bestand vasthoudt) probeert de app later opnieuw, na ongeveer 15 minuten
+en daarna telkens twee keer zo lang, hoogstens drie keer per versie; een download die een controle niet doorstaat, probeert hij niet opnieuw. Daarna
 probeert de app die versie uit zichzelf pas opnieuw na een herstart; **Zoeken naar updates**
 probeert het meteen opnieuw. Er wordt nooit half geïnstalleerd: de oude exe wordt pas
 vervangen als de nieuwe helemaal is weggeschreven en teruggelezen.
 
-**Als de nieuwe versie niet start.** Na het installeren wacht de oude versie een paar
-seconden, en stopt pas als de nieuwe draait. Start de nieuwe niet, of stopt hij meteen, dan
-zet de app de oude exe terug, blijft hij draaien, en probeert hij die versie pas na een
-herstart opnieuw. Ging de pc midden in een update uit, dan zet de volgende start de vorige
-versie terug als de geïnstalleerde exe ontbreekt.
+**Nu installeren.** Zodra een update is gedownload en gecontroleerd, staat op het tabblad
+Over **Nu installeren** naast "Versie … staat klaar", en krijgt het menu in het systeemvak
+**Update … nu installeren**. Een klik installeert meteen, ook tijdens een vergadering: dat is
+jouw keuze. De installatie zelf is dezelfde als de automatische, met dezelfde controles en
+dezelfde weg terug als de nieuwe versie niet start. Met **Eerst vragen** (of na **Zoeken naar
+updates** met **Niet zoeken**) werkt de knop als **Installeren** in de vraag.
 
-**Zoeken terwijl een update wacht.** Met **Automatisch installeren** laat **Zoeken naar
-updates** zien dat een gedownloade update nog op een rustig moment wacht.
+**Als de nieuwe versie niet start.** Na het installeren stopt de oude versie, en een kleine
+bewaker (de vorige exe, zonder venster) start de nieuwe. De nieuwe versie meldt zich zodra
+zijn venster en verbinding gestart zijn en hij een paar seconden draait. Meldt hij zich niet
+binnen 30 seconden, of stopt hij eerder, dan stopt de bewaker hem, zet de vorige exe terug en
+start die in het systeemvak. Een melding zegt dan dat de update niet startte; de app
+installeert die versie niet vanzelf opnieuw (**Zoeken naar updates** probeert het nog wel).
+Versies tot en met 0.2.1 kunnen zich niet melden: bij een update naar zo'n versie kijkt de
+app alleen of hij 3 seconden blijft draaien.
+
+**Als de pc uitgaat tijdens een update.** Tijdens het installeren wordt de geïnstalleerde exe
+heel even opzij gezet voordat de nieuwe zijn plaats inneemt. Gaat de pc precies dan uit, dan
+wijzen de snelkoppeling in het Startmenu en Autostart naar een ontbrekend bestand, en start
+de app niet vanzelf. Start dan één keer
+`%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` (of de gedownloade exe):
+bij het starten ziet hij dat een update werd onderbroken, en zet hij de vorige versie terug
+als geïnstalleerde kopie. Een exe die je zelf hebt verwijderd, komt niet terug.
+
+**Zoeken terwijl een update wacht.** Met **Automatisch installeren** zegt **Zoeken naar
+updates**, terwijl een gedownloade update op een rustig moment wacht: "Net gekeken: versie …
+staat klaar en wacht nog op een rustig moment".
 
 **Terug naar de vorige versie.** Bij elke update bewaart de app de versie die hij vervangt
 als `teams-ha-link.previous.exe` in de installatiemap (tot de volgende update hem

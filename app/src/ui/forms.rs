@@ -610,6 +610,8 @@ pub struct AboutView<'a> {
     pub can_check_updates: bool,
     /// What the updater is doing, already in the right language.
     pub update_status: Option<&'a str>,
+    /// A verified update is ready: show "Install now".
+    pub update_ready: bool,
 }
 
 /// A running install, as shown in the window (#54).
@@ -641,6 +643,8 @@ pub enum AboutAction {
     CopyDiagnostics,
     Install,
     CheckForUpdates,
+    /// Install the ready update now (#93).
+    InstallUpdate,
 }
 
 /// The About tab.
@@ -699,7 +703,14 @@ pub fn about_tab(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<Abo
             }
         });
         if let Some(text) = v.update_status {
-            ui.add(egui::Label::new(RichText::new(text).color(p.weak)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(egui::Label::new(RichText::new(text).color(p.weak)).wrap());
+                if v.update_ready
+                    && theme::primary_button(ui, T::InstallUpdateNow.get(lang)).clicked()
+                {
+                    action = Some(AboutAction::InstallUpdate);
+                }
+            });
         }
         if let Some(progress) = &v.installing {
             ui.add_space(UNIT / 2.0);

@@ -216,6 +216,11 @@ pub fn main() -> ExitCode {
     restrict_dll_search();
     let start_hidden = std::env::args().any(|a| a == autostart::AUTOSTART_FLAG);
     let launch = teams_ha_link::core::install::parse_args(std::env::args().skip(1));
+    // Started from the previous exe to watch the start of an update (#93 review M-1): no
+    // window, no single-instance lock.
+    if let Some((old_pid, version)) = launch.watch {
+        return super::update::watch_update(old_pid, version);
+    }
     // Started by the copy that just installed us: let it exit first (#38).
     let handover = launch
         .handover_pid
@@ -275,10 +280,13 @@ pub fn main() -> ExitCode {
         arch = arch_name(),
         "Teams HA Link starting"
     );
-    if super::install::recover_interrupted_update() {
+    if super::install::tidy_after_update() == super::install::Tidied::Recovered {
         tracing::warn!(
             "an update was interrupted; put the previous version back as the installed copy"
         );
+    }
+    if let Some(token) = launch.confirm.clone() {
+        super::update::expect_start_confirmation(token);
     }
     if handover_retried {
         tracing::info!(
