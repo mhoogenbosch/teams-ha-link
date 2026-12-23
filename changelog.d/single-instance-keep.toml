@@ -1,9 +1,0 @@
-type = "fixed"
-
-[en]
-summary = "A second start finds the running app again; the log now says at every start how the app decided it is the only copy."
-detail = "The first build with the private namespace let go of its single-instance check once the window was open, so a second start ran next to it and both used the same MQTT connection."
-
-[nl]
-summary = "Een tweede start vindt de draaiende app weer; het logboek zegt nu bij elke start hoe de app besloot dat hij het enige exemplaar is."
-detail = "De eerste build met de eigen naamruimte liet zijn controle los zodra het venster open was, waardoor een tweede start ernaast ging draaien en beide dezelfde MQTT-verbinding gebruikten."

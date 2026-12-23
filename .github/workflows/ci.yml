@@ -96,32 +96,40 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }}
-      - name: Two real launches of the built exe find each other (single instance)
+      - name: Three launches of the built exe keep one copy (single instance)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh
         run: |
           # The unit tests hold the instance in a local variable; this runs the app itself, so
-          # an instance that is released after start-up is caught.
+          # an instance that is released after start-up is caught. A copy that is not the
+          # installed one must not look for updates.
           $exe = (Resolve-Path target/${{ matrix.target }}/release/teams-ha-link.exe).Path
           $logs = Join-Path $env:LOCALAPPDATA 'TeamsHaLink\logs'
+          $readLogs = { (Get-ChildItem $logs -File -ErrorAction SilentlyContinue | Sort-Object Name | Get-Content -Raw) -join "`n" }
           $first = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru
+          $ok = $false
           try {
             Start-Sleep -Seconds 15
             if ($first.HasExited) { throw "the first launch exited (code $($first.ExitCode))" }
             foreach ($round in 1..2) {
+              # The running copy logs at most one such launch per 10 s.
+              if ($round -gt 1) { Start-Sleep -Seconds 11 }
               $second = Start-Process -FilePath $exe -PassThru
               if (-not $second.WaitForExit(20000)) { $second.Kill(); throw "launch $round kept running next to the first" }
               if ($second.ExitCode -ne 0) { throw "launch $round exited with code $($second.ExitCode)" }
               if ($first.HasExited) { throw 'the first launch exited' }
             }
             Start-Sleep -Seconds 2
-            $text = Get-ChildItem $logs -File | Get-Content -Raw
-            Write-Output ($text -split "`n" | Select-String 'single instance')
+            $text = & $readLogs
+            Write-Output ($text -split "`n" | Select-String 'single instance|updater')
             if ($text -notmatch 'single instance: this is the first instance') { throw 'no single-instance line in the log' }
             $asked = ([regex]::Matches($text, 'single instance: another launch asked for the window')).Count
-            if ($asked -lt 2) { throw "the first instance was asked $asked times, expected 2" }
+            if ($asked -lt 2) { throw "the first instance logged $asked launches, expected 2" }
+            if ($text -notmatch 'not the installed copy; the updater is off') { throw 'the updater is not off for a copy that is not installed' }
+            $ok = $true
           } finally {
             if (-not $first.HasExited) { $first.Kill() }
+            if (-not $ok) { Write-Output '--- app log ---'; & $readLogs }
           }
       - name: No static import of optional Windows DLLs (Media Foundation is missing on Windows N)
         shell: pwsh
