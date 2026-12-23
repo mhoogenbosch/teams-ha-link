@@ -48,11 +48,54 @@ pausing music during meetings, or knowing whether someone is at their desk.
   path decided ("single instance: this is the first instance", `decided_by`), and the
   running instance logs each launch that asked for its window. CI starts the built exe
   twice to check this end to end.
-- No auto-updater in v0.x/v1.0 (planned later, with signed releases).
+- The installed copy updates itself from signed GitHub releases (§2a).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource
   (ProductName "Teams HA Link", CompanyName "Martijn Hoogenbosch", FileVersion from Cargo),
   an application manifest (asInvoker, PerMonitorV2 DPI, common-controls v6, UTF-8 code page),
   and an icon.
+
+### 2a. Auto-updater (#2)
+
+- Only the installed copy (`%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`) updates;
+  a copy started from elsewhere never checks.
+- Setting `update_mode`: `auto` (default), `ask` or `off`. Not changeable over MQTT.
+  - `auto`: check, download and verify; then install at the first quiet moment, and show one
+    informational toast after the restart ("updated to version X").
+  - `ask`: check, download and verify; then a toast with **Install** / **Later**. Only the
+    Install button installs; Later, dismissing or a click on the toast body does not, and the
+    version is not offered again by itself until the app restarts.
+  - `off`: no automatic check. A manual "Check for updates" (About) works in every mode.
+- Quiet moment: not in a meeting or call (meeting flag, or presence in-a-meeting/in-a-call/
+  presenting) and microphone and camera not in use, without a break for 2 minutes (checked
+  every 30 s). An unknown microphone or camera state counts as not in use.
+- Schedule: first check 1–10 minutes (random) after the start, then every 24 hours. A failed
+  check retries after 15 minutes, doubling up to 24 hours, with jitter. GitHub's rate-limit
+  answers (403/429 with `Retry-After` or `X-RateLimit-Remaining: 0`) set the next check.
+- Network: only `GET https://api.github.com/repos/mhoogenbosch/teams-ha-link/releases/latest`
+  and the release assets. User-Agent `TeamsHaLink/<version>`, no other identifying data, no
+  telemetry. Only the tag (`vMAJOR.MINOR.PATCH`, nothing else) is taken from the answer; the
+  asset URLs are built from it and fixed names. Redirects are followed by hand: at most 5,
+  HTTPS on port 443 only, hosts exactly `api.github.com`, `github.com`,
+  `objects.githubusercontent.com`, `release-assets.githubusercontent.com`. Exe at most
+  64 MiB, `.sha256` at most 256 bytes, API answer at most 1 MiB.
+- The download goes to `%LOCALAPPDATA%\TeamsHaLink\update\update-<16 random hex>.exe` (the
+  folder may not be a link; stale downloads there are removed at start), held open with
+  read-only sharing until it is installed or deleted.
+- Verification, in this order, first failure deletes the download: (1) SHA-256 equals the
+  `.sha256` asset; (2) `WinVerifyTrust` accepts it, with revocation checking (repeated without
+  only when revocation information is unavailable); (3) the signer certificate's SHA-256 is
+  in the built-in pin list (one per `docs/codesign/*.pem`), the signature has an RFC 3161
+  timestamp from Certum, the PE Machine equals the running architecture and
+  `DependentLoadFlags` is `0x800`; (4) the version resource equals the release version, which
+  is newer than the running one. A refused version is not retried automatically until the
+  app restarts.
+- Install: the same path as "Install for this user" (temp file, read back and compare,
+  rename). The running exe is renamed to `teams-ha-link.previous.exe` first (kept until the
+  next update replaces it, for a manual rollback), then the new exe takes its place; on a
+  failure the old name is restored. The new exe starts with `--handover <pid> --updated`,
+  the old one quits after flushing its state.
+- Certificate renewal: the release before the first one signed with a new certificate,
+  still signed with the old one, adds the new pin (`docs/CODESIGNING.md`).
 
 ## 3. Signals the app detects
 
@@ -241,9 +284,10 @@ Rules for all signals:
     certificate" (explicit warning text: encrypted but not verified), optional CA file,
     discovery prefix, device id, home gateway MACs, start with Windows, theme
     (System/Light/Dark, following Windows live when System), language (System/English/
-    Nederlands).
-  - **About**: version, architecture, licence, link to the repository and manual, "Open
-    log folder", "Copy diagnostics" (no secrets in it).
+    Nederlands), updates (Install automatically/Ask before installing/Do not check, §2a).
+  - **About**: version, architecture, licence, link to the repository and manual, "Check
+    for updates" with the updater's status, "Open log folder", "Copy diagnostics" (no
+    secrets in it).
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable, readable at 100–200% scaling.
 
@@ -265,7 +309,8 @@ The app runs on managed company laptops. Treat every input as hostile.
    URLs from MQTT are opened. Toast text is escaped. Command floods are dropped in the
    connection task before parsing (§4, #81).
 4. **No arbitrary execution**: the app never launches other programs except Explorer to open
-   its own log folder and the default browser for the fixed repository/manual URLs.
+   its own log folder, the default browser for the fixed repository/manual URLs, and its own
+   installed exe after an install or a verified update (§2a).
 5. **Files**: all paths are fixed under `%LOCALAPPDATA%\TeamsHaLink`; settings and stats are
    written atomically (temp file + rename). Corrupt files are backed up and replaced by
    defaults rather than crashing. Log files rotate (5 × 1 MB) and never contain secrets,
@@ -350,7 +395,8 @@ exists.
    - buttons are a whitelist of up to 3 `{id, title}` pairs; a click publishes only the
      `id` to a fixed `teamshalink/<device_id>/toast/action` topic (or an HA `event` entity);
    - the toast expires (default 30 s), and nothing runs locally on a click.
-2. **Auto-updater** with signed releases (after Certum signing works).
+2. **Done (#2): auto-updater** with signed releases, see §2a. Installing from Home
+   Assistant (an `update` entity with `install`) is #94.
 3. **Suppress toasts during screen sharing** + binary_sensor `screen_sharing`. Privacy: a
    doorbell snapshot must never appear on a screen shared with a customer. Queue or drop
    toasts while sharing (setting).

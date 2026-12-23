@@ -14,7 +14,7 @@ This manual takes you through it step by step. You do not need to be a developer
 
 1. [What you need](#1-what-you-need)
 2. [No administrator rights needed](#2-no-administrator-rights-needed)
-3. [Installing](#3-installing) (also [Updating](#updating))
+3. [Installing](#3-installing) (also [Updating](#updating): automatic, your choice, going back)
 4. [Preparing Home Assistant](#4-preparing-home-assistant) (also [The Teams HA Link integration](#the-teams-ha-link-integration-recommended))
 5. [First connection](#5-first-connection)
 6. [Only at home: the home network](#6-only-at-home-the-home-network)
@@ -47,8 +47,10 @@ What that means in practice:
 - Everything the app stores is in your own user folder,
   `%LOCALAPPDATA%\TeamsHaLink\`, and in your own part of the registry (`HKCU`).
 - It does not install a service, a scheduled task, a driver or a firewall rule, and it
-  does not open a port that others can connect to. It only makes an outgoing connection
-  to your MQTT broker.
+  does not open a port that others can connect to. It only makes outgoing connections:
+  to your MQTT broker, and once a day to GitHub to look for an update (see
+  [Updating](#updating); you can turn that off). That request carries no data about you
+  or your PC, and the app sends no telemetry.
 - Every function uses Windows features that any user may use:
 
 | Function | How it works without admin rights |
@@ -120,7 +122,72 @@ not see it, click the small arrow next to the clock.
 
 ### Updating
 
-There is no automatic update yet. To install a new version:
+The installed app keeps itself up to date. You do not have to do anything: a new version
+arrives by itself, at a moment it does not get in your way.
+
+**When the app checks.** A few minutes after it starts, and then once a day, the app asks
+GitHub whether there is a new release. Only the installed copy (in
+`%LOCALAPPDATA%\Programs\TeamsHaLink\`) does this; a copy you start from your Downloads
+folder never updates itself.
+
+**When it installs.** The app first downloads the new exe and checks it (see below). Then it
+waits for a quiet moment: you are not in a Teams meeting or call, and no app is using your
+camera or microphone, for at least two minutes in a row. When Windows cannot tell whether
+the camera and microphone are in use, only the meeting or call counts. Then the app
+replaces itself and restarts. It never installs in the middle of a meeting or call. While
+it waits, the About tab says "Version … is ready and installs at a quiet moment."
+
+**What you see afterwards.** One notification: "Teams HA Link was updated to version …".
+Your settings, statistics and connection stay as they were. In Home Assistant the
+entities are unavailable for a few seconds while the app restarts.
+
+**Your choice: the Updates setting.** Under **Settings**, next to the language, **Updates**
+has three choices:
+
+| Choice | What happens |
+|---|---|
+| **Install automatically** (default) | Checks once a day and installs at a quiet moment, as described above |
+| **Ask before installing** | Checks once a day. When a checked update is ready, a notification asks **Install** or **Later**. Nothing happens until you click **Install**; **Later** (or closing the notification) skips this version until the app restarts |
+| **Do not check** | The app never contacts GitHub by itself |
+
+With every choice, **Check for updates** on the About tab looks right away. With **Install
+automatically** a found update then still waits for a quiet moment; with the other two
+choices you get the question. Home Assistant cannot change this setting.
+
+**Only signed releases.** Before anything is installed, the app checks the download in this
+order, and stops at the first check that fails:
+
+1. the SHA-256 checksum from the release's `.sha256` file;
+2. the Windows signature check (the same check Windows itself uses);
+3. the signer: it must be the maker's own code-signing certificate, whose fingerprint is
+   built into the app (see [Code signing](CODESIGNING.md)); another valid certificate is
+   not enough;
+4. the timestamp of the signature;
+5. the architecture (x64 or ARM64, the same as the running app) and the build settings;
+6. the version inside the exe, which must match the release.
+
+The download is at most 64 MB, is kept in `%LOCALAPPDATA%\TeamsHaLink\update\` under a
+random name, and is locked while it is checked and installed.
+
+**A refused update.** If a check fails, or the download or the install goes wrong, the app
+deletes the download, keeps running the version you have, and writes the reason in the log
+(About → **Open log folder**). The About tab shows "The update did not work out". It does not
+try that version again by itself until the app restarts; **Check for updates** tries again
+right away. Nothing is ever installed half-way: the old exe is only replaced once the new
+one has been written and read back completely.
+
+**Going back to the previous version.** At every update the app keeps the version it
+replaces as `teams-ha-link.previous.exe` in the install folder (until the next update
+replaces it). To go back:
+
+1. Set **Updates** to **Do not check**, otherwise the app installs the new version again.
+2. Quit the app (tray icon → **Quit**).
+3. Start `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` and click
+   **Install for this user** on the About tab. The app asks before it replaces the newer
+   version; choose **Replace**.
+
+**Updating by hand.** This always works, and it is the route for versions up to 0.2.x,
+which do not update themselves yet, or when **Updates** is off:
 
 1. Quit the running app: right-click the tray icon and choose **Quit**. Closing the window
    is not enough, because the app keeps running in the tray, and a new version started
@@ -580,10 +647,11 @@ running. Use **Quit** to stop it.
 The window has three tabs:
 
 - **Status**: all signals, the MQTT connection, the home network, and your meeting time.
-- **Settings**: everything from chapters 5 and 6, plus start with Windows, theme and
-  language.
-- **About**: version, architecture, licence, links to this manual, **Open log folder** and
-  **Copy diagnostics** (without passwords; handy when you report a problem).
+- **Settings**: everything from chapters 5 and 6, plus start with Windows, theme,
+  language and **Updates** (see [Updating](#updating)).
+- **About**: version, architecture, licence, links to this manual, **Check for updates**,
+  **Open log folder** and **Copy diagnostics** (without passwords; handy when you report a
+  problem).
 
 ## 11. Troubleshooting
 
@@ -684,6 +752,10 @@ Start-menu shortcut "Teams HA Link".
   meeting titles.
 - It never talks to Microsoft and does not need your Teams login.
 - Data only goes to the MQTT broker you configure yourself.
+- To look for updates, the app asks GitHub (`api.github.com`) once a day which release is
+  the newest, and downloads that release from GitHub. The request is anonymous: no
+  account, no device id, no PC or user name; the User-Agent only says `TeamsHaLink/` and
+  the app version. **Updates → Do not check** turns this off.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.
