@@ -90,8 +90,10 @@ The download is verified in this order; the first failure deletes it and stops:
 Only then is the file installed: through the same path as **Install for this user**
 (written to a temporary file, read back and compared, then renamed into place). The
 replaced exe is kept as `teams-ha-link.previous.exe` for a manual rollback. In the
-automatic mode the install waits until the user is not in a meeting or call and the
-camera and microphone are not in use. Home Assistant cannot trigger an install or change
+automatic mode the install waits until the user is known not to be in a meeting or call
+and the camera and microphone are known not to be in use (unknown counts as busy); only when
+there was no such moment for 24 hours does it install at the first moment without a known
+meeting or call. Home Assistant cannot trigger an install or change
 the **Updates** setting.
 
 What this protects against: a compromised network, proxy or DNS, a changed GitHub answer,

@@ -67,7 +67,13 @@ pausing music during meetings, or knowing whether someone is at their desk.
   - `off`: no automatic check. A manual "Check for updates" (About) works in every mode.
 - Quiet moment: not in a meeting or call (meeting flag, or presence in-a-meeting/in-a-call/
   presenting) and microphone and camera not in use, without a break for 2 minutes (checked
-  every 30 s). An unknown microphone or camera state counts as not in use.
+  every 30 s). Unknown counts as busy: the meeting flag, the microphone and the camera
+  must all be known to be off.
+- Deadline: if there was no quiet moment 24 hours after the first successful download and
+  verification of that version (Unix time kept in `update\ready-since.txt` as
+  `vX.Y.Z <seconds>`, so it survives a restart), `auto` installs at the first poll without
+  a known meeting or call (meeting flag on, or presence in-a-meeting/in-a-call/presenting).
+  A known meeting or call always blocks.
 - Schedule: first check 1–10 minutes (random) after the start, then every 24 hours. A failed
   check retries after 15 minutes, doubling up to 24 hours, with jitter. GitHub's rate-limit
   answers (403/429 with `Retry-After` or `X-RateLimit-Remaining: 0`) set the next check.

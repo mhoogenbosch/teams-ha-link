@@ -137,10 +137,16 @@ start, werkt zichzelf nooit bij.
 **Wanneer de app installeert.** Eerst downloadt de app de nieuwe exe en controleert die (zie
 hieronder). Daarna wacht hij op een rustig moment: je zit niet in een Teams-vergadering of
 -gesprek, en geen enkele app gebruikt je camera of microfoon, minstens twee minuten achter
-elkaar. Kan Windows niet zeggen of camera en microfoon in gebruik zijn, dan telt alleen de
-vergadering of het gesprek. Pas dan vervangt de app zichzelf en start opnieuw. Hij
-installeert nooit midden in een vergadering of gesprek. Zolang hij wacht, staat op het
-tabblad Over: "Versie … staat klaar en wordt op een rustig moment geïnstalleerd."
+elkaar. Alleen wat de app zeker weet telt: weet hij niet of je in een vergadering zit, of
+camera of microfoon in gebruik is, dan geldt dat als bezet en wacht hij verder. Pas dan
+vervangt de app zichzelf en start opnieuw. Zolang hij wacht, staat op het tabblad Over:
+"Versie … staat klaar en wordt op een rustig moment geïnstalleerd."
+
+Is er 24 uur nadat de app de nieuwe versie heeft gedownload en gecontroleerd nog geen rustig
+moment geweest (bijvoorbeeld omdat Windows de camera nooit doorgeeft), dan installeert hij
+op het eerstvolgende moment dat je niet in een bekende Teams-vergadering of -gesprek zit.
+Die 24 uur tellen ook door als de app tussendoor opnieuw start. Midden in een vergadering of
+gesprek waarvan de app weet, installeert hij nooit.
 
 **Wat je daarna ziet.** Eén melding: "Teams HA Link is bijgewerkt naar versie …". Je
 instellingen, statistieken en verbinding blijven zoals ze waren. In Home Assistant zijn de
