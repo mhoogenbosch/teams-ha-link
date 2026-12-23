@@ -1,0 +1,7 @@
+type = "improved"
+
+[en]
+summary = "The app now uses version 0.101 of the Windows API bindings it is built with."
+
+[nl]
+summary = "De app gebruikt nu versie 0.101 van de Windows-API-koppeling waarmee hij gebouwd wordt."
