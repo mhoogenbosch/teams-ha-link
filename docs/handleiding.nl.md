@@ -605,6 +605,14 @@ Het venster heeft drie tabbladen:
 
 ## 11. Problemen oplossen
 
+**Er draaien twee exemplaren tegelijk.**
+Normaal haalt een tweede start alleen het draaiende venster naar voren. Draaien er toch twee,
+dan nemen ze om beurten dezelfde MQTT-verbinding over. Sluit beide af via het systeemvak en
+start er één. Het logboek zegt bij elke start hoe de app besloot dat hij het enige exemplaar
+is ("single instance: this is the first instance", met de reden), en het draaiende exemplaar
+logt elke latere start die hem vond ("another launch asked for the window"); stuur die
+regels mee als je het meldt.
+
 **MQTT blijft op "niet verbonden" of "verbinden…" staan.**
 Controleer host, poort en verbinding. Horen poort en verbinding bij elkaar (1883 met TCP,
 8883 met TLS)? Kloppen gebruikersnaam en wachtwoord? In het logbestand (Over → **Logmap

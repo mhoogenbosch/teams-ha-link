@@ -587,6 +587,13 @@ The window has three tabs:
 
 ## 11. Troubleshooting
 
+**Two copies run at the same time.**
+Normally a second start only brings the running window to the front. If two copies run
+anyway, they take turns on the same MQTT connection. Quit both from the tray and start one.
+The log says at every start how the app decided it is the only copy ("single instance: this
+is the first instance", with the reason), and the running copy logs each later start that
+found it ("another launch asked for the window"); add those lines when you report it.
+
 **The MQTT pill stays on "disconnected" or "connecting".**
 Check the host, port and transport. Do port and transport belong together (1883 with
 TCP, 8883 with TLS)? Is the username and password right? The log file (About → **Open log
