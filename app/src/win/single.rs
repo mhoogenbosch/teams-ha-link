@@ -750,10 +750,10 @@ mod tests {
             return;
         };
         assert_eq!(first.namespace_error(), None);
-        assert_eq!(
-            as_low_integrity(|| open_namespace().err()),
-            Some("namespace exists but cannot be opened")
-        );
+        // Windows refuses the create (the boundary's Medium label is above Low) before it
+        // looks at the existing namespace, so the error is the create's, not the open's.
+        assert!(as_low_integrity(|| open_namespace().is_err()));
+        assert!(matches!(acquire(), Acquire::AlreadyRunning));
         drop(first);
         assert!(as_low_integrity(|| open_namespace().is_err()));
         // The normal level still can, once the Low attempts are over.
