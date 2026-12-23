@@ -96,6 +96,33 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }}
+      - name: Two real launches of the built exe find each other (single instance)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          # The unit tests hold the instance in a local variable; this runs the app itself, so
+          # an instance that is released after start-up is caught.
+          $exe = (Resolve-Path target/${{ matrix.target }}/release/teams-ha-link.exe).Path
+          $logs = Join-Path $env:LOCALAPPDATA 'TeamsHaLink\logs'
+          $first = Start-Process -FilePath $exe -ArgumentList '--autostart' -PassThru
+          try {
+            Start-Sleep -Seconds 15
+            if ($first.HasExited) { throw "the first launch exited (code $($first.ExitCode))" }
+            foreach ($round in 1..2) {
+              $second = Start-Process -FilePath $exe -PassThru
+              if (-not $second.WaitForExit(20000)) { $second.Kill(); throw "launch $round kept running next to the first" }
+              if ($second.ExitCode -ne 0) { throw "launch $round exited with code $($second.ExitCode)" }
+              if ($first.HasExited) { throw 'the first launch exited' }
+            }
+            Start-Sleep -Seconds 2
+            $text = Get-ChildItem $logs -File | Get-Content -Raw
+            Write-Output ($text -split "`n" | Select-String 'single instance')
+            if ($text -notmatch 'single instance: this is the first instance') { throw 'no single-instance line in the log' }
+            $asked = ([regex]::Matches($text, 'single instance: another launch asked for the window')).Count
+            if ($asked -lt 2) { throw "the first instance was asked $asked times, expected 2" }
+          } finally {
+            if (-not $first.HasExited) { $first.Kill() }
+          }
       - name: No static import of optional Windows DLLs (Media Foundation is missing on Windows N)
         shell: pwsh
         run: |

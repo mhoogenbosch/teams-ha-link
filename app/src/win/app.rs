@@ -257,6 +257,10 @@ pub fn main() -> ExitCode {
         Acquire::AlreadyRunning => return ExitCode::SUCCESS,
     };
     drop(handover);
+    // Held for the whole process: the window closure below only borrows it. (Moved into
+    // that closure, it was dropped once the window existed, and a second launch no longer
+    // found this one.)
+    let instance = instance.keep_for_process();
 
     let Some(data_dir) = paths::data_dir() else {
         return ExitCode::FAILURE;
@@ -276,6 +280,10 @@ pub fn main() -> ExitCode {
             "the copy that installed this one took longer than usual to quit; started after waiting for it"
         );
     }
+    tracing::info!(
+        decided_by = instance.decided_by(),
+        "single instance: this is the first instance"
+    );
     if let Some(reason) = instance.namespace_error() {
         tracing::warn!(
             reason,
@@ -427,9 +435,6 @@ pub fn main() -> ExitCode {
                 let _ = t4.send(GuiMsg::Show);
                 c4.request_repaint();
             });
-            // The single-instance handles are plain kernel handles without `Drop`; they stay
-            // open for the life of the process.
-            let _ = &instance;
             Ok(Box::new(GuiApp::new(
                 cc,
                 GuiInit {

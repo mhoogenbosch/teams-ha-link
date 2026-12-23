@@ -99,13 +99,15 @@ impl Drop for Namespace {
 
 /// Held for the life of the first instance.
 pub struct Instance {
-    _namespace: Option<Namespace>,
+    namespace_handle: Option<Namespace>,
     _mutexes: Handles,
     _answerers: Vec<Answerer>,
     shows: Mutex<Option<Receiver<()>>>,
     squatted: bool,
     events_squatted: bool,
     namespace_error: Option<&'static str>,
+    /// This instance holds the session-wide mutex too.
+    session_wide_held: bool,
 }
 
 // SAFETY: kernel handles may be used from any thread; the receiver sits behind a mutex.
@@ -172,6 +174,7 @@ pub fn acquire() -> Acquire {
     let mut mutexes = Handles(Vec::new());
     let mut answerers = Vec::new();
     let mut squatted = false;
+    let mut session_wide_held = namespace.is_none();
     match create_mutex(primary.mutex) {
         Created::Ours(h) => mutexes.0.push(h),
         Created::Exists => match ask_owner(&primary) {
@@ -196,6 +199,7 @@ pub fn acquire() -> Acquire {
         match create_mutex(SESSION_WIDE.mutex) {
             Created::Ours(h) => {
                 mutexes.0.push(h);
+                session_wide_held = true;
                 // Squatted or refused session-wide events only cost older versions the way
                 // to this instance; they are simply not served.
                 if let Ok(pair) = event_pair(&SESSION_WIDE, own) {
@@ -215,13 +219,14 @@ pub fn acquire() -> Acquire {
     }
     let shows = (!answerers.is_empty()).then_some(rx);
     Acquire::First(Instance {
-        _namespace: namespace,
+        namespace_handle: namespace,
         _mutexes: mutexes,
         _answerers: answerers,
         shows: Mutex::new(shows),
         squatted,
         events_squatted,
         namespace_error,
+        session_wide_held,
     })
 }
 
@@ -666,6 +671,32 @@ impl Instance {
         self.namespace_error
     }
 
+    /// Keeps the instance (its namespace, mutexes and answering threads) for the rest of
+    /// the process. Dropping it releases the single-instance check, after which a second
+    /// launch no longer finds this one: the bug of the first namespace build, where the
+    /// instance was dropped once the window had been created.
+    pub fn keep_for_process(self) -> &'static Self {
+        Box::leak(Box::new(self))
+    }
+
+    /// Which path decided that this process is the first instance, for the log.
+    pub fn decided_by(&self) -> &'static str {
+        match (
+            self.namespace_handle.is_some(),
+            self.squatted,
+            self.session_wide_held,
+        ) {
+            (_, true, _) => "the lock is held by a process that does not answer; started anyway",
+            (true, false, true) => {
+                "private namespace, and the session-wide names for older versions"
+            }
+            (true, false, false) => {
+                "private namespace (the session-wide names are held by another process that does not answer)"
+            }
+            (false, false, _) => "session-wide names (the private namespace is not available)",
+        }
+    }
+
     /// Spawns a thread that calls `on_show` whenever another launch signals us.
     pub fn listen(&self, on_show: impl Fn() + Send + 'static) {
         let Some(rx) = self.shows.lock().ok().and_then(|mut g| g.take()) else {
@@ -673,6 +704,7 @@ impl Instance {
         };
         std::thread::spawn(move || {
             for () in rx {
+                tracing::info!("single instance: another launch asked for the window");
                 on_show();
             }
         });
@@ -759,6 +791,74 @@ mod tests {
         assert!(matches!(ask_owner(&NAMESPACED), Owner::Answered));
         assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
         drop(first);
+    }
+
+    /// A second process finds the first through the private namespace. In one process the
+    /// namespace cannot be opened twice, so the tests above find the first instance through
+    /// the session-wide names; this one starts the test binary again as the first instance.
+    #[test]
+    fn a_second_process_finds_the_first() {
+        if std::env::var_os("THL_SI_CHILD").is_some() {
+            return;
+        }
+        let _serial = SERIAL.lock();
+        // The app itself runs on this desktop: nothing to test here.
+        let Acquire::First(probe) = acquire() else {
+            return;
+        };
+        drop(probe);
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "win::single::tests::child_holds_the_instance",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env("THL_SI_CHILD", "1")
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Wait until the child holds the instance.
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !line.contains("THL-SI-READY") {
+            line.clear();
+            assert!(
+                std::io::BufRead::read_line(&mut out, &mut line).unwrap() > 0,
+                "the child ended before it held the instance"
+            );
+            assert!(Instant::now() < deadline, "the child did not get ready");
+        }
+        // Through the namespace: it opens in this process, and the child answers.
+        let ns = open_namespace();
+        assert!(
+            ns.is_ok(),
+            "the child's namespace does not open: {:?}",
+            ns.err()
+        );
+        drop(ns);
+        assert!(matches!(ask_owner(&NAMESPACED), Owner::Answered));
+        assert!(matches!(acquire(), Acquire::AlreadyRunning));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// The first instance for `a_second_process_finds_the_first`, in its own process: keeps
+    /// the instance as the app does and waits to be stopped.
+    #[test]
+    #[ignore = "started by a_second_process_finds_the_first"]
+    fn child_holds_the_instance() {
+        if std::env::var_os("THL_SI_CHILD").is_none() {
+            return;
+        }
+        let Acquire::First(first) = acquire() else {
+            panic!("the child is not the first instance");
+        };
+        let first = first.keep_for_process();
+        assert_eq!(first.namespace_error(), None);
+        println!("THL-SI-READY");
+        std::thread::sleep(Duration::from_secs(60));
     }
 
     /// A process of the same user at Low integrity (#95 review L1, M-1): while the app's
