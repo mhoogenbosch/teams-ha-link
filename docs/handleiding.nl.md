@@ -152,7 +152,7 @@ entiteiten een paar seconden niet beschikbaar terwijl de app opnieuw start.
 | Keuze | Wat er gebeurt |
 |---|---|
 | **Automatisch installeren** (standaard) | Kijkt eens per dag en installeert op een rustig moment, zoals hierboven beschreven |
-| **Eerst vragen** | Kijkt eens per dag. Staat er een gecontroleerde update klaar, dan vraagt een melding **Installeren** of **Later**. Er gebeurt niets tot je op **Installeren** klikt; **Later** (of de melding sluiten) slaat deze versie over tot de app opnieuw start |
+| **Eerst vragen** | Kijkt eens per dag. Staat er een gecontroleerde update klaar, dan vraagt een melding **Installeren** of **Later**. Er gebeurt niets tot je op **Installeren** klikt. **Later** slaat deze versie over tot de app opnieuw start; heb je de melding gesloten, dan toont **Zoeken naar updates** de vraag opnieuw |
 | **Niet zoeken** | De app neemt uit zichzelf nooit contact op met GitHub |
 
 Bij elke keuze kijkt **Zoeken naar updates** op het tabblad Over meteen. Bij **Automatisch
