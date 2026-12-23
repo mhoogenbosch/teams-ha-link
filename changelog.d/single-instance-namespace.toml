@@ -1,9 +1,9 @@
 type = "security"
 
 [en]
-summary = "The objects that keep the app to one running copy now live in a private Windows namespace that only your own account can create, so a sandboxed or other program can no longer occupy them before the app starts."
+summary = "The objects that keep the app to one running copy now live in a private Windows namespace that only your own account can create, so a sandboxed program or another user can no longer occupy them before the app starts."
 detail = "Older versions use the old names; the app still finds a running older version and the other way round."
 
 [nl]
-summary = "De objecten die ervoor zorgen dat de app maar één keer draait, staan nu in een eigen Windows-naamruimte die alleen je eigen account kan aanmaken, zodat een programma in een sandbox of een ander programma ze niet meer vóór de start van de app kan bezetten."
+summary = "De objecten die ervoor zorgen dat de app maar één keer draait, staan nu in een eigen Windows-naamruimte die alleen je eigen account kan aanmaken, zodat een programma in een sandbox of een andere gebruiker ze niet meer vóór de start van de app kan bezetten."
 detail = "Oudere versies gebruiken de oude namen; de app vindt een draaiende oudere versie nog steeds, en andersom."
