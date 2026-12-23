@@ -16,6 +16,11 @@ pub const INSTALLED_EXE: &str = "teams-ha-link.exe";
 pub const HANDOVER_FLAG: &str = "--handover";
 /// Command-line flag: the path of the copy that installed us, offered for deletion.
 pub const INSTALLED_FROM_FLAG: &str = "--installed-from";
+/// Command-line flag: the auto-updater installed us (#2); show one toast saying so.
+pub const UPDATED_FLAG: &str = "--updated";
+/// The exe an update replaced, kept in the install folder for a manual rollback (#2). The
+/// next update replaces it.
+pub const PREVIOUS_EXE: &str = "teams-ha-link.previous.exe";
 
 /// `<local app data>\Programs\TeamsHaLink`.
 pub fn install_dir(local_app_data: &Path) -> PathBuf {
@@ -107,6 +112,8 @@ pub fn valid_installed_from(p: &Path) -> bool {
 pub struct LaunchArgs {
     pub handover_pid: Option<u32>,
     pub installed_from: Option<PathBuf>,
+    /// Started by the auto-updater (#2).
+    pub updated: bool,
 }
 
 /// Parses the install-related flags; everything else is ignored.
@@ -116,6 +123,8 @@ pub fn parse_args<I: IntoIterator<Item = String>>(args: I) -> LaunchArgs {
     while let Some(a) = it.next() {
         if a == HANDOVER_FLAG {
             out.handover_pid = it.next().and_then(|p| p.parse().ok());
+        } else if a == UPDATED_FLAG {
+            out.updated = true;
         } else if a == INSTALLED_FROM_FLAG {
             out.installed_from = it
                 .next()
@@ -165,6 +174,7 @@ pub fn is_leftover_name(name: &str) -> bool {
             .rsplit_once('.')
             .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("exe"))
         && !lower.eq_ignore_ascii_case(INSTALLED_EXE)
+        && !lower.eq_ignore_ascii_case(PREVIOUS_EXE)
         && !lower.contains(['/', '\\', ':'])
 }
 
@@ -568,6 +578,8 @@ mod tests {
         assert!(is_leftover_name("teams-ha-link (1).exe"));
         assert!(!is_leftover_name("teams-ha-link.exe"));
         assert!(!is_leftover_name("TEAMS-HA-LINK.EXE"));
+        // The rollback copy the updater keeps (#2) is not a leftover.
+        assert!(!is_leftover_name("teams-ha-link.previous.exe"));
         assert!(!is_leftover_name("teams-ha-link-x64.exe.tmp"));
         assert!(!is_leftover_name("teams-ha-link-x64.dll"));
         assert!(!is_leftover_name("other.exe"));
@@ -785,5 +797,10 @@ mod tests {
             parse_args([HANDOVER_FLAG, "abc"].map(String::from)).handover_pid,
             None
         );
+        assert!(!a.updated);
+        let u = parse_args([HANDOVER_FLAG, "7", UPDATED_FLAG].map(String::from));
+        assert_eq!(u.handover_pid, Some(7));
+        assert!(u.updated);
+        assert_eq!(u.installed_from, None);
     }
 }

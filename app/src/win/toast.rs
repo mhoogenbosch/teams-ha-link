@@ -178,3 +178,50 @@ pub fn hide_rich(serial: u64, toast: Option<&ToastNotification>) {
         );
     }
 }
+
+/// Notification-centre group of the update question (#2).
+const UPDATE_GROUP: &str = "thl-update";
+
+/// Shows the update question (#2): `xml` from `core::update::question_toast_xml`. A click
+/// on Install or Later calls `answer` with the button's arguments; a click on the toast
+/// itself passes an empty string. Earlier questions are removed first.
+pub fn show_update_question(
+    xml: &str,
+    answer: impl Fn(&str) + Send + 'static,
+) -> Result<ToastNotification, PlatformError> {
+    hide_update_question();
+    let notifier = ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(AUMID))
+        .map_err(|e| map_err(&e))?;
+    let doc = XmlDocument::new().map_err(|e| map_err(&e))?;
+    doc.LoadXml(&HSTRING::from(xml)).map_err(|e| map_err(&e))?;
+    let toast = ToastNotification::CreateToastNotification(&doc).map_err(|e| map_err(&e))?;
+    toast
+        .SetGroup(&HSTRING::from(UPDATE_GROUP))
+        .map_err(|e| map_err(&e))?;
+    toast
+        .SetTag(&HSTRING::from("question"))
+        .map_err(|e| map_err(&e))?;
+    toast
+        .Activated(&TypedEventHandler::<ToastNotification, IInspectable>::new(
+            move |_, args| {
+                let arguments = args
+                    .as_ref()
+                    .and_then(|a| a.cast::<ToastActivatedEventArgs>().ok())
+                    .and_then(|a| a.Arguments().ok())
+                    .map(|h| h.to_string_lossy())
+                    .unwrap_or_default();
+                answer(&arguments);
+                Ok(())
+            },
+        ))
+        .map_err(|e| map_err(&e))?;
+    notifier.Show(&toast).map_err(|e| map_err(&e))?;
+    Ok(toast)
+}
+
+/// Removes the update question from the notification centre. Errors are ignored.
+pub fn hide_update_question() {
+    if let Ok(history) = ToastNotificationManager::History() {
+        let _ = history.RemoveGroupWithId(&HSTRING::from(UPDATE_GROUP), &HSTRING::from(AUMID));
+    }
+}

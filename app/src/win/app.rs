@@ -325,7 +325,6 @@ pub fn main() -> ExitCode {
         );
     }
     let settings = load_settings(&data_dir);
-    super::update::spawn_checker(data_dir.clone(), settings.update_check);
     let stats = load_stats(&data_dir);
     let machine_name = paths::machine_name();
     let shared = Arc::new(Shared::default());
@@ -384,6 +383,41 @@ pub fn main() -> ExitCode {
         plat_rx,
         cmd_rx,
         session_events_ok,
+    });
+
+    // The auto-updater (#2) and, after an update, the one toast that says so.
+    let lang = teams_ha_link::core::i18n::Lang::resolve(settings.language, windows_ui_is_dutch());
+    if launch.updated {
+        let text = teams_ha_link::core::i18n::T::UpdateInstalled
+            .get(lang)
+            .replace("{}", teams_ha_link::core::APP_VERSION);
+        tracing::info!(version = teams_ha_link::core::APP_VERSION, "started after an update");
+        let content = teams_ha_link::core::toast::ToastContent {
+            title: None,
+            message: text,
+        };
+        if let Err(e) = super::toast::show(&content, random_u64()) {
+            tracing::warn!(error = %e, "could not show the update toast");
+        }
+    }
+    let (quit_gui, quit_ctx, changed_ctx) = (gui_tx.clone(), gui_ctx.clone(), gui_ctx.clone());
+    let updates = super::update::spawn(super::update::UpdaterInit {
+        data_dir: data_dir.clone(),
+        current_exe: exe.clone(),
+        mode: settings.update_mode,
+        lang,
+        shared: shared.clone(),
+        quit: Box::new(move || {
+            let _ = quit_gui.send(GuiMsg::QuitForUpdate);
+            if let Some(c) = quit_ctx.get() {
+                c.request_repaint();
+            }
+        }),
+        changed: Box::new(move || {
+            if let Some(c) = changed_ctx.get() {
+                c.request_repaint();
+            }
+        }),
     });
 
     let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
@@ -449,6 +483,7 @@ pub fn main() -> ExitCode {
                     windows_dutch,
                     start_hidden,
                     installed_from: launch.installed_from,
+                    updates,
                 },
             )))
         }),

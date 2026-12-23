@@ -27,6 +27,7 @@ use zeroize::Zeroizing;
 use super::icons::APP_PNG_256;
 use super::shell::{self, Link};
 use super::tray::{Tray, TrayAction};
+use super::update::{UpdateCmd, UpdateHandle, UpdateStatus};
 use super::{autostart, dpapi, install, shortcut};
 
 /// Messages from the tray/single-instance threads to the GUI.
@@ -37,6 +38,8 @@ pub enum GuiMsg {
     Show,
     /// Log-off or shutdown: save pending settings edits, then answer on the channel.
     Flush(std::sync::mpsc::Sender<()>),
+    /// The auto-updater started the new version (#2): save and quit so it can take over.
+    QuitForUpdate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,6 +66,7 @@ fn empty_password() -> Zeroizing<String> {
 
 pub struct GuiApp {
     shared: Arc<Shared>,
+    updates: UpdateHandle,
     cmd: UnboundedSender<EngineCmd>,
     rx: Receiver<GuiMsg>,
     exe: PathBuf,
@@ -130,6 +134,7 @@ pub struct GuiInit {
     pub windows_dutch: bool,
     pub start_hidden: bool,
     pub installed_from: Option<PathBuf>,
+    pub updates: UpdateHandle,
 }
 
 /// A question or message followed by a list of files (#44).
@@ -213,6 +218,7 @@ impl GuiApp {
             start_hidden: init.start_hidden,
             first_frame: true,
             installed_from,
+            updates: init.updates,
             is_installed,
             download_err: None,
             install_err: None,
@@ -385,6 +391,9 @@ impl GuiApp {
         // The managed settings the user changed here; the engine applies them on top of its
         // own and sends back the new revision (#72 review).
         let edits = ManagedEdits::between(&self.settings, &draft);
+        if draft.update_mode != self.settings.update_mode {
+            self.updates.send(UpdateCmd::SetMode(draft.update_mode));
+        }
         self.draft = draft.clone();
         self.settings = draft;
         self.save_state = SaveState::Idle;
@@ -557,6 +566,8 @@ impl GuiApp {
 
     fn about_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let progress = self.install_progress_text(lang);
+        let update_status = self.updates.status();
+        let update_text = update_status_text(update_status, lang);
         let view = forms::AboutView {
             logo: self.logo.as_ref(),
             installed: self.is_installed,
@@ -570,6 +581,12 @@ impl GuiApp {
             copied: self
                 .copied_at
                 .is_some_and(|t| t.elapsed() < Duration::from_secs(3)),
+            can_check_updates: self.is_installed
+                && !matches!(
+                    update_status,
+                    UpdateStatus::Checking | UpdateStatus::Installing(_)
+                ),
+            update_status: update_text.as_deref(),
         };
         match forms::about_tab(ui, &view, lang) {
             Some(AboutAction::Manual) => shell::open_link(match lang {
@@ -585,6 +602,7 @@ impl GuiApp {
                 self.copied_at = Some(Instant::now());
             }
             Some(AboutAction::Install) => self.install_now(false),
+            Some(AboutAction::CheckForUpdates) => self.updates.send(UpdateCmd::CheckNow),
             None => {}
         }
     }
@@ -1081,6 +1099,10 @@ impl eframe::App for GuiApp {
                     self.flush_pending();
                     let _ = done.send(());
                 }
+                GuiMsg::QuitForUpdate => {
+                    self.flush_pending();
+                    self.quit(true);
+                }
                 GuiMsg::Menu(id) => {
                     if let Some(a) = self.tray.as_ref().and_then(|t| t.action_for(&id)) {
                         self.handle_action(ctx, a);
@@ -1168,5 +1190,19 @@ impl eframe::App for GuiApp {
                     });
             });
         self.confirm_dialog(&ctx, lang);
+    }
+}
+
+/// The updater's status as one line on the About tab (#2).
+fn update_status_text(s: UpdateStatus, lang: Lang) -> Option<String> {
+    match s {
+        UpdateStatus::Idle | UpdateStatus::NotInstalled => None,
+        UpdateStatus::Checking => Some(T::UpdateChecking.get(lang).to_owned()),
+        UpdateStatus::UpToDate => Some(T::UpdateUpToDate.get(lang).to_owned()),
+        UpdateStatus::Failed => Some(T::UpdateFailed.get(lang).to_owned()),
+        UpdateStatus::Waiting(v) | UpdateStatus::Installing(v) => {
+            Some(T::UpdateWaiting.get(lang).replace("{}", &v.to_string()))
+        }
+        UpdateStatus::Asking(v) => Some(T::UpdateAvailable.get(lang).replace("{}", &v.to_string())),
     }
 }

@@ -12,13 +12,19 @@ use std::fs;
 use std::io::{Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use teams_ha_link::core::backoff::random_u64;
+use teams_ha_link::core::engine::Shared;
+use teams_ha_link::core::i18n::Lang;
+use teams_ha_link::core::ratelimit::LogThrottle;
 use teams_ha_link::core::update::{
-    self as upd, Arch, Checks, HttpsUrl, MAX_EXE_BYTES, MAX_REDIRECTS, MAX_SHA256_BYTES, Policy,
-    Release, SignerFacts, VerifyError, Version,
+    self as upd, Action, Arch, CheckResult, Checks, Event, HttpsUrl, MAX_EXE_BYTES, MAX_REDIRECTS,
+    MAX_SHA256_BYTES, Phase, Policy, QuietGate, Release, Schedule, SignerFacts, UpdateMode,
+    Updater, VerifyError, Version,
 };
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Networking::WinHttp::{
@@ -714,80 +720,244 @@ fn cert_name(cert: &windows::Win32::Security::Cryptography::CERT_CONTEXT, issuer
     super::util::from_wide(&buf[..(n as usize).min(buf.len())])
 }
 
-/// The background check (#2): after 1–10 minutes, then every 24 hours. A newer release is
-/// downloaded and verified. Asking the user and installing follow in the next part of #2;
-/// until then the verified file is only logged and removed.
-pub fn spawn_checker(data_dir: PathBuf, enabled: bool) {
-    let Some(arch) = Arch::current() else {
-        return;
-    };
-    let Some(running) = Version::parse(teams_ha_link::core::APP_VERSION) else {
-        return;
-    };
-    remove_stale_downloads(&data_dir);
-    if !enabled {
-        tracing::info!("update check is turned off");
-        return;
+/// A request from the GUI or a toast to the updater thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UpdateCmd {
+    /// "Check for updates" was clicked.
+    CheckNow,
+    /// The `update_mode` setting changed.
+    SetMode(UpdateMode),
+    /// The update question was answered: `true` Install, `false` Later.
+    Answer(bool),
+}
+
+/// What the updater is doing, for the About tab.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Failed,
+    /// `auto`: a verified update waits for a quiet moment.
+    Waiting(Version),
+    /// A verified update waits for Install or Later.
+    Asking(Version),
+    Installing(Version),
+    /// This copy is not the installed one: updates only replace the installed copy.
+    NotInstalled,
+}
+
+/// The GUI's handle on the updater thread.
+pub struct UpdateHandle {
+    tx: Option<mpsc::Sender<UpdateCmd>>,
+    status: Arc<Mutex<UpdateStatus>>,
+}
+
+impl UpdateHandle {
+    pub fn send(&self, cmd: UpdateCmd) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(cmd);
+        }
     }
-    let spawned = std::thread::Builder::new()
-        .name("update".into())
-        .spawn(move || run_checker(&data_dir, arch, running));
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "could not start the update check");
+
+    pub fn status(&self) -> UpdateStatus {
+        self.status.lock().map(|s| *s).unwrap_or_default()
     }
 }
 
-fn run_checker(data_dir: &Path, arch: Arch, running: Version) {
-    use std::collections::VecDeque;
-    use std::time::Instant;
-    use teams_ha_link::core::ratelimit::LogThrottle;
-    use teams_ha_link::core::update::{Action, CheckResult, Event, Schedule, Updater};
+/// What the updater thread needs from the app.
+pub struct UpdaterInit {
+    pub data_dir: PathBuf,
+    pub current_exe: PathBuf,
+    pub mode: UpdateMode,
+    pub lang: Lang,
+    /// The engine's state, for the quiet-moment check.
+    pub shared: Arc<Shared>,
+    /// Called once the updated copy has been started: the app must save and quit.
+    pub quit: Box<dyn Fn() + Send>,
+    /// Called when the status changed (repaint the window).
+    pub changed: Box<dyn Fn() + Send>,
+}
 
-    let mut updater = Updater::new(running, true);
-    let mut schedule = Schedule::default();
-    let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
-    let policy = Policy::release(arch);
-    std::thread::sleep(upd::first_check_delay(random_u64()));
-    loop {
-        let mut result = CheckResult::Done;
-        let mut queue: VecDeque<Action> = updater.handle(Event::Check { manual: false }).into();
-        let mut pending: Option<Download> = None;
+/// Starts the updater (#2): the first check after 1–10 minutes, then every 24 hours, and on
+/// "Check for updates". Only the installed copy updates itself.
+pub fn spawn(init: UpdaterInit) -> UpdateHandle {
+    let status = Arc::new(Mutex::new(UpdateStatus::Idle));
+    let none = |s: UpdateStatus| {
+        if let Ok(mut st) = status.lock() {
+            *st = s;
+        }
+        UpdateHandle {
+            tx: None,
+            status: status.clone(),
+        }
+    };
+    let (Some(arch), Some(running)) = (
+        Arch::current(),
+        Version::parse(teams_ha_link::core::APP_VERSION),
+    ) else {
+        return none(UpdateStatus::Idle);
+    };
+    remove_stale_downloads(&init.data_dir);
+    if !super::install::is_installed(&init.current_exe) {
+        tracing::info!("not the installed copy; the updater is off");
+        return none(UpdateStatus::NotInstalled);
+    }
+    if init.mode == UpdateMode::Off {
+        tracing::info!("automatic update check is turned off");
+    }
+    let (tx, rx) = mpsc::channel();
+    let driver = Driver {
+        updater: Updater::new(running, init.mode),
+        arch,
+        policy: Policy::release(arch),
+        pending: None,
+        gate: QuietGate::default(),
+        status: status.clone(),
+        tx: tx.clone(),
+        init,
+    };
+    let spawned = std::thread::Builder::new()
+        .name("update".into())
+        .spawn(move || driver.run(&rx));
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the updater");
+    }
+    UpdateHandle {
+        tx: Some(tx),
+        status,
+    }
+}
+
+struct Driver {
+    updater: Updater,
+    arch: Arch,
+    policy: Policy,
+    /// The verified download while it waits for an answer or a quiet moment.
+    pending: Option<Download>,
+    gate: QuietGate,
+    status: Arc<Mutex<UpdateStatus>>,
+    tx: mpsc::Sender<UpdateCmd>,
+    init: UpdaterInit,
+}
+
+impl Driver {
+    fn set_status(&self, s: UpdateStatus) {
+        if let Ok(mut st) = self.status.lock() {
+            *st = s;
+        }
+        (self.init.changed)();
+    }
+
+    fn run(mut self, rx: &mpsc::Receiver<UpdateCmd>) {
+        let mut schedule = Schedule::default();
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        let mut next_check = Instant::now() + upd::first_check_delay(random_u64());
+        loop {
+            let waiting = matches!(self.updater.phase(), Phase::Waiting(_));
+            let timeout = if waiting {
+                upd::QUIET_POLL
+            } else {
+                next_check.saturating_duration_since(Instant::now())
+            };
+            let event = match rx.recv_timeout(timeout) {
+                Ok(UpdateCmd::CheckNow) => Some(Event::Check { manual: true }),
+                Ok(UpdateCmd::SetMode(m)) => {
+                    let actions = self.updater.set_mode(m);
+                    self.run_actions(actions, &mut None, &mut throttle);
+                    None
+                }
+                Ok(UpdateCmd::Answer(true)) => Some(Event::Install),
+                Ok(UpdateCmd::Answer(false)) => Some(Event::Later),
+                Err(mpsc::RecvTimeoutError::Timeout) if waiting => {
+                    let quiet = upd::is_quiet(&self.init.shared.snapshot().derived);
+                    self.gate
+                        .observe(quiet, Instant::now())
+                        .then_some(Event::Quiet)
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => (Instant::now() >= next_check)
+                    .then_some(Event::Check { manual: false }),
+                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+            };
+            let Some(event) = event else {
+                continue;
+            };
+            let mut checked = None;
+            let actions = self.updater.handle(event);
+            self.run_actions(actions, &mut checked, &mut throttle);
+            if let Some(result) = checked {
+                next_check = Instant::now() + schedule.after(result, random_u64());
+            } else if Instant::now() >= next_check {
+                // Not due to a check that ran (e.g. the setting is off): look again later.
+                next_check = Instant::now() + upd::CHECK_INTERVAL;
+            }
+            if let Some(n) = throttle.take_summary(Instant::now()) {
+                tracing::warn!(count = n, "more update checks failed");
+            }
+        }
+    }
+
+    /// Runs actions and the events they cause until the state machine waits again.
+    /// `checked` is set when a check ran, for the schedule.
+    fn run_actions(
+        &mut self,
+        actions: Vec<Action>,
+        checked: &mut Option<CheckResult>,
+        throttle: &mut LogThrottle,
+    ) {
+        let mut queue: VecDeque<Action> = actions.into();
         while let Some(action) = queue.pop_front() {
             let ev = match action {
-                Action::StartCheck => match check(arch) {
-                    Ok(found) => {
-                        if let Some(r) = &found {
-                            tracing::info!(latest = %r.version, running = %running, "update check done");
+                Action::StartCheck => {
+                    if self.updater.checking_manually() {
+                        self.set_status(UpdateStatus::Checking);
+                    }
+                    match check(self.arch) {
+                        Ok(found) => {
+                            *checked = Some(CheckResult::Done);
+                            if let Some(r) = &found {
+                                tracing::info!(latest = %r.version, running = teams_ha_link::core::APP_VERSION, "update check done");
+                            }
+                            Event::Checked(found)
                         }
-                        Event::Checked(found)
-                    }
-                    Err(e) => {
-                        result = match &e {
-                            CheckError::Http(HttpError::Status {
-                                rate_limit: Some(wait),
-                                ..
-                            }) => CheckResult::RateLimited(*wait),
-                            _ => CheckResult::Failed,
-                        };
-                        if throttle.note(Instant::now()) {
-                            tracing::warn!(error = %e, "update check failed");
+                        Err(e) => {
+                            *checked = Some(match &e {
+                                CheckError::Http(HttpError::Status {
+                                    rate_limit: Some(wait),
+                                    ..
+                                }) => CheckResult::RateLimited(*wait),
+                                _ => CheckResult::Failed,
+                            });
+                            if throttle.note(Instant::now()) {
+                                tracing::warn!(error = %e, "update check failed");
+                            }
+                            Event::CheckFailed
                         }
-                        Event::CheckFailed
                     }
-                },
-                Action::StartDownload(r) => match download(data_dir, &r, arch) {
-                    Ok(d) => {
-                        pending = Some(d);
-                        Event::Downloaded
+                }
+                Action::StartDownload(r) => {
+                    match download(&self.init.data_dir, &r, self.arch) {
+                        Ok(d) => {
+                            self.pending = Some(d);
+                            Event::Downloaded
+                        }
+                        Err(e) => {
+                            tracing::warn!(version = %r.version, error = %e, "update download failed");
+                            Event::DownloadFailed
+                        }
                     }
-                    Err(e) => {
-                        tracing::warn!(version = %r.version, error = %e, "update download failed");
-                        Event::DownloadFailed
-                    }
-                },
+                }
                 Action::StartVerify(r) => {
-                    match pending.as_ref().map(|d| verify(d, r.version, &policy)) {
-                        Some(Ok(())) => Event::Verified,
+                    match self
+                        .pending
+                        .as_ref()
+                        .map(|d| verify(d, r.version, &self.policy))
+                    {
+                        Some(Ok(())) => {
+                            tracing::info!(version = %r.version, "update downloaded and verified");
+                            Event::Verified
+                        }
                         Some(Err(e)) => {
                             tracing::warn!(version = %r.version, step = ?e.step(), error = %e, "update refused");
                             Event::VerifyFailed
@@ -795,27 +965,89 @@ fn run_checker(data_dir: &Path, arch: Arch, running: Version) {
                         None => Event::VerifyFailed,
                     }
                 }
-                Action::Ask(r) => {
-                    tracing::info!(
-                        version = %r.version,
-                        "update downloaded and verified; installing it from the app follows in a later version"
-                    );
-                    pending = None;
+                Action::WaitForQuiet(r) => {
+                    tracing::info!(version = %r.version, "update waits for a quiet moment");
+                    self.gate = QuietGate::default();
+                    super::toast::hide_update_question();
+                    self.set_status(UpdateStatus::Waiting(r.version));
                     continue;
+                }
+                Action::Ask(r) => {
+                    self.ask(&r);
+                    self.set_status(UpdateStatus::Asking(r.version));
+                    continue;
+                }
+                Action::StartInstall(r) => {
+                    super::toast::hide_update_question();
+                    self.set_status(UpdateStatus::Installing(r.version));
+                    match self.install(&r) {
+                        Ok(()) => {
+                            tracing::info!(version = %r.version, "update installed; handing over to the new version");
+                            (self.init.quit)();
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(version = %r.version, error = %e, "update install failed");
+                            Event::InstallFailed
+                        }
+                    }
                 }
                 Action::Discard => {
-                    pending = None;
+                    self.pending = None;
+                    super::toast::hide_update_question();
+                    if matches!(self.updater.phase(), Phase::Idle) {
+                        self.set_status(UpdateStatus::Idle);
+                    }
                     continue;
                 }
-                Action::StartInstall(_) | Action::UpToDate | Action::Failed => continue,
+                Action::UpToDate => {
+                    self.set_status(UpdateStatus::UpToDate);
+                    continue;
+                }
+                Action::Failed => {
+                    self.set_status(UpdateStatus::Failed);
+                    continue;
+                }
             };
-            queue.extend(updater.handle(ev));
+            queue.extend(self.updater.handle(ev));
         }
-        drop(pending);
-        if let Some(n) = throttle.take_summary(Instant::now()) {
-            tracing::warn!(count = n, "more update checks failed");
+        if matches!(self.updater.phase(), Phase::Idle)
+            && matches!(
+                self.status.lock().map(|s| *s).unwrap_or_default(),
+                UpdateStatus::Checking
+            )
+        {
+            self.set_status(UpdateStatus::Idle);
         }
-        std::thread::sleep(schedule.after(result, random_u64()));
+    }
+
+    /// Shows the update question; the answer comes back as [`UpdateCmd::Answer`].
+    fn ask(&self, r: &Release) {
+        let xml = upd::question_toast_xml(self.init.lang, r.version, &r.summary);
+        let tx = self.tx.clone();
+        let shown = super::toast::show_update_question(&xml, move |args| {
+            if let Some(a) = upd::question_answer(args) {
+                let _ = tx.send(UpdateCmd::Answer(a));
+            }
+        });
+        if let Err(e) = shown {
+            tracing::warn!(error = %e, "could not show the update question");
+        }
+    }
+
+    /// Writes the verified download over the installed copy (keeping the previous exe)
+    /// and starts it. The bytes are read through the handle held since verification and
+    /// hashed again, so the file installed is the file verified.
+    fn install(&mut self, r: &Release) -> Result<(), String> {
+        let dl = self.pending.as_ref().ok_or("no verified download")?;
+        let bytes = dl.read()?;
+        if teams_ha_link::core::tls::fingerprint(&bytes) != dl.expected_sha256 {
+            return Err("the download changed after verification".into());
+        }
+        let installed = super::install::install_update(&bytes)?;
+        self.pending = None;
+        super::install::relaunch_update(&installed)
+            .map_err(|e| format!("{e} (version {} is installed and starts next time)", r.version))
     }
 }
 

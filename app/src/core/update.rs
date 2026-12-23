@@ -15,11 +15,14 @@
 //! * Downloads are capped at [`MAX_EXE_BYTES`].
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use super::i18n::{Lang, T};
 pub use super::install::Version;
+pub use super::settings::UpdateMode;
+use super::signals::{Derived, Tri};
 
 /// The only URL the update check asks.
 pub const LATEST_RELEASE_URL: &str =
@@ -749,8 +752,10 @@ pub enum Phase {
     },
     Downloading(Release),
     Verifying(Release),
-    /// A verified update waits for the user's answer.
+    /// `ask` (or `off` after a manual check): a verified update waits for the user's answer.
     Asking(Release),
+    /// `auto`: a verified update waits for a quiet moment ([`QuietGate`]).
+    Waiting(Release),
     Installing(Release),
 }
 
@@ -771,6 +776,8 @@ pub enum Event {
     /// The user chose Install or Later.
     Install,
     Later,
+    /// `auto`: the PC has been quiet long enough to install.
+    Quiet,
     InstallFailed,
 }
 
@@ -781,6 +788,8 @@ pub enum Action {
     StartDownload(Release),
     StartVerify(Release),
     Ask(Release),
+    /// `auto`: watch for a quiet moment and report [`Event::Quiet`].
+    WaitForQuiet(Release),
     StartInstall(Release),
     /// Delete the downloaded file (refused, declined, or install failed).
     Discard,
@@ -790,8 +799,8 @@ pub enum Action {
     Failed,
 }
 
-/// The update state machine (check → download → verify → ask → install). It only decides;
-/// the driver runs the actions and reports back with events.
+/// The update state machine (check → download → verify → ask or wait → install). It only
+/// decides; the driver runs the actions and reports back with events.
 #[derive(Debug)]
 pub struct Updater {
     running: Version,
@@ -799,20 +808,20 @@ pub struct Updater {
     /// A version the user put off with Later: not asked again automatically in this
     /// session, only after a manual check.
     declined: Option<Version>,
-    /// A version that failed to download or verify: not tried again automatically in this
-    /// session.
+    /// A version that failed to download, verify or install: not tried again automatically
+    /// in this session.
     refused: Option<Version>,
-    enabled: bool,
+    mode: UpdateMode,
 }
 
 impl Updater {
-    pub fn new(running: Version, enabled: bool) -> Self {
+    pub fn new(running: Version, mode: UpdateMode) -> Self {
         Self {
             running,
             phase: Phase::Idle,
             declined: None,
             refused: None,
-            enabled,
+            mode,
         }
     }
 
@@ -820,22 +829,48 @@ impl Updater {
         &self.phase
     }
 
-    /// The `update_check` setting changed. Turning it off does not stop a running step,
-    /// but no new automatic check starts.
-    pub fn set_enabled(&mut self, on: bool) {
-        self.enabled = on;
+    pub fn mode(&self) -> UpdateMode {
+        self.mode
+    }
+
+    /// The `update_mode` setting changed. A running step goes on; an update that waits
+    /// switches between asking and waiting for a quiet moment.
+    pub fn set_mode(&mut self, mode: UpdateMode) -> Vec<Action> {
+        self.mode = mode;
+        match (&self.phase, mode) {
+            (Phase::Waiting(r), UpdateMode::Ask | UpdateMode::Off) => {
+                let r = r.clone();
+                self.phase = Phase::Asking(r.clone());
+                vec![Action::Ask(r)]
+            }
+            (Phase::Asking(r), UpdateMode::Auto) => {
+                let r = r.clone();
+                self.phase = Phase::Waiting(r.clone());
+                vec![Action::WaitForQuiet(r)]
+            }
+            _ => vec![],
+        }
     }
 
     fn manual(&self) -> bool {
         matches!(self.phase, Phase::Checking { manual: true })
     }
 
+    /// After verification: install by itself (`auto`) or ask.
+    fn verified(&self, r: Release) -> (Phase, Vec<Action>) {
+        match self.mode {
+            UpdateMode::Auto => (Phase::Waiting(r.clone()), vec![Action::WaitForQuiet(r)]),
+            UpdateMode::Ask | UpdateMode::Off => (Phase::Asking(r.clone()), vec![Action::Ask(r)]),
+        }
+    }
+
     /// Feeds one event in and returns what to do.
     pub fn handle(&mut self, ev: Event) -> Vec<Action> {
         use Action as A;
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
+        let auto_checks = self.mode != UpdateMode::Off;
         let (next, actions) = match (phase, ev) {
-            (Phase::Idle, Event::Check { manual }) if manual || self.enabled => {
+            (Phase::Idle, Event::Check { manual }) if manual || auto_checks => {
                 (Phase::Checking { manual }, vec![A::StartCheck])
             }
             // A manual check while asking shows the question again.
@@ -870,15 +905,16 @@ impl Updater {
                 self.refused = Some(r.version);
                 (Phase::Idle, vec![A::Discard, A::Failed])
             }
-            (Phase::Verifying(r), Event::Verified) => (Phase::Asking(r.clone()), vec![A::Ask(r)]),
-            (Phase::Asking(r), Event::Install) => {
+            (Phase::Verifying(r), Event::Verified) => self.verified(r),
+            (Phase::Asking(r), Event::Install) | (Phase::Waiting(r), Event::Quiet) => {
                 (Phase::Installing(r.clone()), vec![A::StartInstall(r)])
             }
             (Phase::Asking(r), Event::Later) => {
                 self.declined = Some(r.version);
                 (Phase::Idle, vec![A::Discard])
             }
-            (Phase::Installing(_), Event::InstallFailed) => {
+            (Phase::Installing(r), Event::InstallFailed) => {
+                self.refused = Some(r.version);
                 (Phase::Idle, vec![A::Discard, A::Failed])
             }
             // Anything else does not fit the current phase and is ignored.
@@ -891,6 +927,90 @@ impl Updater {
     /// Whether a manual check is running (the driver shows "checking ...").
     pub fn checking_manually(&self) -> bool {
         self.manual()
+    }
+}
+
+// ------------------------------------------------------------------------------ quiet moment
+
+/// How long the PC must be quiet before `auto` installs: a short gap between two calls is
+/// not enough.
+pub const QUIET_HOLD: Duration = Duration::from_secs(2 * 60);
+/// How often the driver looks again while it waits for a quiet moment.
+pub const QUIET_POLL: Duration = Duration::from_secs(30);
+
+/// Whether this moment is quiet enough to install (decision #2): not in a meeting or call
+/// and the camera and microphone not in use. Unknown counts as not in use, because some
+/// PCs never report the camera or the microphone; a meeting that is known wins.
+pub fn is_quiet(d: &Derived) -> bool {
+    use super::presence::Presence;
+    let busy_presence = matches!(
+        d.presence,
+        Presence::InAMeeting | Presence::InACall | Presence::Presenting
+    );
+    d.in_meeting != Tri::On
+        && !busy_presence
+        && d.mic_in_use != Tri::On
+        && d.camera_in_use != Tri::On
+}
+
+/// Turns a stream of quiet / not quiet samples into "quiet for [`QUIET_HOLD`]".
+#[derive(Debug, Default)]
+pub struct QuietGate {
+    since: Option<Instant>,
+}
+
+impl QuietGate {
+    /// One sample at `now`. True once the PC has been quiet for [`QUIET_HOLD`] without a
+    /// break.
+    pub fn observe(&mut self, quiet: bool, now: Instant) -> bool {
+        if !quiet {
+            self.since = None;
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        now.saturating_duration_since(since) >= QUIET_HOLD
+    }
+}
+
+// ------------------------------------------------------------------------------ toasts
+
+/// Toast arguments of the update question's buttons.
+pub const ARG_INSTALL: &str = "thl-update-install";
+pub const ARG_LATER: &str = "thl-update-later";
+
+/// The update question (`ask`): title, the version, the release summary and two buttons.
+/// All text is escaped.
+pub fn question_toast_xml(lang: Lang, version: Version, summary: &str) -> String {
+    use super::toast::xml_escape;
+    let title = T::UpdateAvailable
+        .get(lang)
+        .replace("{}", &version.to_string());
+    let body = if summary.is_empty() {
+        String::new()
+    } else {
+        format!("<text>{}</text>", xml_escape(summary))
+    };
+    format!(
+        "<toast duration=\"long\"><visual><binding template=\"ToastGeneric\">\
+         <text>{title}</text>{body}</binding></visual><actions>\
+         <action content=\"{install}\" arguments=\"{ai}\" activationType=\"foreground\"/>\
+         <action content=\"{later_text}\" arguments=\"{later}\" activationType=\"foreground\"/>\
+         </actions></toast>",
+        title = xml_escape(&title),
+        install = xml_escape(T::UpdateInstall.get(lang)),
+        later_text = xml_escape(T::UpdateLater.get(lang)),
+        ai = ARG_INSTALL,
+        later = ARG_LATER,
+    )
+}
+
+/// What a click on the update question means: `Some(true)` Install, `Some(false)` Later,
+/// `None` for a click on the toast itself (no answer: the question stays).
+pub fn question_answer(arguments: &str) -> Option<bool> {
+    match arguments {
+        ARG_INSTALL => Some(true),
+        ARG_LATER => Some(false),
+        _ => None,
     }
 }
 
@@ -1542,7 +1662,7 @@ mod tests {
 
     #[test]
     fn state_machine_happy_path() {
-        let mut u = Updater::new(V021, true);
+        let mut u = Updater::new(V021, UpdateMode::Ask);
         let r = rel(Version(0, 3, 0));
         assert_eq!(
             u.handle(Event::Check { manual: false }),
@@ -1571,9 +1691,113 @@ mod tests {
         assert_eq!(u.phase(), &Phase::Idle);
     }
 
+    /// Decision #2: `auto` installs without a question, but only at a quiet moment.
+    #[test]
+    fn state_machine_auto_waits_for_a_quiet_moment() {
+        let mut u = Updater::new(V021, UpdateMode::Auto);
+        let r = rel(Version(0, 3, 0));
+        u.handle(Event::Check { manual: false });
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        assert_eq!(
+            u.handle(Event::Verified),
+            vec![Action::WaitForQuiet(r.clone())]
+        );
+        assert_eq!(u.phase(), &Phase::Waiting(r.clone()));
+        // Install and Later are answers to a question that was not asked: ignored.
+        assert_eq!(u.handle(Event::Install), vec![]);
+        assert_eq!(u.handle(Event::Later), vec![]);
+        assert_eq!(u.handle(Event::Check { manual: true }), vec![]);
+        // Switching to ask while waiting asks; back to auto waits again.
+        assert_eq!(u.set_mode(UpdateMode::Ask), vec![Action::Ask(r.clone())]);
+        assert_eq!(
+            u.set_mode(UpdateMode::Auto),
+            vec![Action::WaitForQuiet(r.clone())]
+        );
+        assert_eq!(u.handle(Event::Quiet), vec![Action::StartInstall(r.clone())]);
+        // A failed install is not retried automatically in this session.
+        assert_eq!(
+            u.handle(Event::InstallFailed),
+            vec![Action::Discard, Action::Failed]
+        );
+        u.handle(Event::Check { manual: false });
+        assert_eq!(u.handle(Event::Checked(Some(r))), vec![]);
+        // Quiet outside Waiting means nothing.
+        assert_eq!(u.handle(Event::Quiet), vec![]);
+    }
+
+    #[test]
+    fn quiet_means_no_meeting_and_free_camera_and_microphone() {
+        use crate::core::presence::Presence;
+        let calm = Derived {
+            presence: Presence::Available,
+            in_meeting: Tri::Off,
+            mic_in_use: Tri::Off,
+            camera_in_use: Tri::Off,
+            ..Derived::default()
+        };
+        assert!(is_quiet(&calm));
+        // Unknown signals do not block (some PCs never report them).
+        assert!(is_quiet(&Derived::default()));
+        for busy in [
+            Derived {
+                in_meeting: Tri::On,
+                ..calm
+            },
+            Derived {
+                presence: Presence::InACall,
+                ..calm
+            },
+            Derived {
+                presence: Presence::InAMeeting,
+                ..calm
+            },
+            Derived {
+                presence: Presence::Presenting,
+                ..calm
+            },
+            Derived {
+                mic_in_use: Tri::On,
+                ..calm
+            },
+            Derived {
+                camera_in_use: Tri::On,
+                ..calm
+            },
+        ] {
+            assert!(!is_quiet(&busy), "{busy:?}");
+        }
+    }
+
+    #[test]
+    fn quiet_gate_needs_an_unbroken_hold() {
+        let mut g = QuietGate::default();
+        let t0 = Instant::now();
+        assert!(!g.observe(true, t0));
+        assert!(!g.observe(true, t0 + QUIET_HOLD - Duration::from_secs(1)));
+        // A call in between starts the hold again.
+        assert!(!g.observe(false, t0 + QUIET_HOLD));
+        let t1 = t0 + QUIET_HOLD + Duration::from_secs(1);
+        assert!(!g.observe(true, t1));
+        assert!(g.observe(true, t1 + QUIET_HOLD));
+    }
+
+    #[test]
+    fn update_question_is_escaped_and_answers_only_on_buttons() {
+        let xml = question_toast_xml(Lang::En, Version(1, 2, 3), "<b>&\"x\"</b>");
+        assert!(xml.contains("Teams HA Link 1.2.3 is available"));
+        assert!(xml.contains("&lt;b&gt;&amp;"));
+        assert!(!xml.contains("<b>"));
+        assert!(xml.contains(ARG_INSTALL) && xml.contains(ARG_LATER));
+        assert_eq!(question_answer(ARG_INSTALL), Some(true));
+        assert_eq!(question_answer(ARG_LATER), Some(false));
+        assert_eq!(question_answer(""), None);
+        assert_eq!(question_answer("thl-update-install "), None);
+    }
+
     #[test]
     fn state_machine_never_offers_a_downgrade_or_the_same_version() {
-        let mut u = Updater::new(V021, true);
+        let mut u = Updater::new(V021, UpdateMode::Ask);
         for v in [V021, Version(0, 2, 0), Version(0, 1, 9)] {
             u.handle(Event::Check { manual: false });
             assert_eq!(u.handle(Event::Checked(Some(rel(v)))), vec![]);
@@ -1596,7 +1820,7 @@ mod tests {
     fn state_machine_refusals_and_later() {
         let r = rel(Version(0, 3, 0));
         // A refused download is discarded and not tried again automatically.
-        let mut u = Updater::new(V021, true);
+        let mut u = Updater::new(V021, UpdateMode::Ask);
         u.handle(Event::Check { manual: false });
         u.handle(Event::Checked(Some(r.clone())));
         u.handle(Event::Downloaded);
@@ -1618,7 +1842,7 @@ mod tests {
         );
 
         // Later: discarded, not asked again automatically, but after a manual check.
-        let mut u = Updater::new(V021, true);
+        let mut u = Updater::new(V021, UpdateMode::Ask);
         u.handle(Event::Check { manual: false });
         u.handle(Event::Checked(Some(r.clone())));
         u.handle(Event::Downloaded);
@@ -1637,7 +1861,7 @@ mod tests {
 
     #[test]
     fn state_machine_ignores_events_out_of_order_and_respects_the_setting() {
-        let mut u = Updater::new(V021, false);
+        let mut u = Updater::new(V021, UpdateMode::Off);
         // Off: no automatic check, a manual one still runs.
         assert_eq!(u.handle(Event::Check { manual: false }), vec![]);
         assert_eq!(
@@ -1647,7 +1871,7 @@ mod tests {
         assert!(u.checking_manually());
         // A second check while one runs is ignored.
         assert_eq!(u.handle(Event::Check { manual: true }), vec![]);
-        u.set_enabled(true);
+        assert_eq!(u.set_mode(UpdateMode::Ask), vec![]);
         let r = rel(Version(1, 0, 0));
         u.handle(Event::Checked(Some(r.clone())));
         // Install before verification, or a stray Verified while downloading: ignored.
