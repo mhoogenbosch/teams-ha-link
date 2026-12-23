@@ -53,6 +53,16 @@ An exe signed with any other certificate, or not signed, did not come from this 
 Other programs running as the same Windows user, at the same or a higher integrity level,
 are inside the trust boundary: they can already read the app's memory, end it or change its
 files. For example, such a program can answer the single-instance check in the app's place.
+
+The single-instance objects (a mutex and two events) live in a private namespace whose
+boundary holds the user's SID and the medium integrity label, one per session. Windows only
+lets a process create that namespace when its token carries that SID at medium integrity or
+higher, and the namespace's security descriptor lets only that user open it and gives it a
+medium no-write-up label. So a sandboxed process at Low, or another user, cannot create or
+squat these objects at all. When the namespace cannot be created or opened, the app falls
+back to the session-wide names of v0.2.x and logs a warning; the checks below then apply as
+before. For older versions the app also holds and answers those session-wide names.
+
 The app does check that something really answers, and only believes an answer at its own
 integrity level (capped at medium). So merely holding the instance lock does not stop it
 from starting, and neither does a program at a lower integrity level, such as a sandboxed
