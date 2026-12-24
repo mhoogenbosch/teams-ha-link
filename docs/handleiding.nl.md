@@ -210,9 +210,14 @@ vergrendeld is. Meldt hij zich niet binnen 30 seconden, of stopt hij eerder, dan
 bewaker hem, zet de vorige exe terug en start die in het systeemvak. Een melding zegt dan dat
 de update niet startte; de app installeert die versie niet vanzelf opnieuw (**Zoeken naar
 updates** probeert het nog wel). Stopt in plaats daarvan de oude versie niet binnen 2 minuten
-(bijvoorbeeld omdat er een menu of venster van open staat), dan wordt de update op dezelfde
-manier teruggedraaid, zonder melding, en later opnieuw geprobeerd; sluit je dat menu of venster
-(binnen 30 minuten), dan stopt de app en start hij vanzelf opnieuw in het systeemvak. Versies tot en met 0.2.1 kunnen zich niet melden: bij een
+(bijvoorbeeld omdat er een menu of venster van open staat), dan wordt de update zonder melding
+teruggedraaid en later opnieuw geprobeerd. De oude versie blijft dan gewoon draaien, hoe lang
+dat menu of venster ook open blijft. Start je de app terwijl hij op dat menu of venster wacht,
+dan gebeurt er eerst niets; zijn venster gaat open zodra je het menu of venster sluit. Kies je
+binnen die 2 minuten **Afsluiten** in dat menu, dan gaat de update door en start de nieuwe
+versie in het systeemvak; daarna sluit **Afsluiten** de app gewoon af. Stopt de oude versie
+3 keer niet voor dezelfde update, dan zegt een melding dat, en installeert de app die versie
+niet vanzelf opnieuw (**Zoeken naar updates** probeert het nog wel). Versies tot en met 0.2.1 kunnen zich niet melden: bij een
 update naar zo'n versie kijkt de app alleen of hij 3 seconden blijft draaien. Wordt de
 bewaker zelf in die eerste minuten gestopt (afmelden, afsluiten, of beëindigen in
 Taakbeheer), dan wordt er niets vanzelf teruggezet: werkt de nieuwe versie niet, start dan

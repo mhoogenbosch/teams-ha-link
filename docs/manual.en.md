@@ -203,9 +203,13 @@ that, the watcher stops it, puts the previous exe back and starts it in the tray
 notification then says that the update did not start; the app does not install that
 version again by itself (**Check for updates** still tries it). If instead the old version
 does not quit within 2 minutes (for example because a menu or dialog of it is open), the
-update is undone the same way, without a notification, and tried again at a later check;
-once you close that menu or dialog (within 30 minutes), the app quits and starts again in
-the tray by itself.
+update is undone without a notification and tried again at a later check. The old version
+then simply keeps running, however long the menu or dialog stays open. Starting the app
+while it waits for that menu or dialog does nothing at first; its window opens as soon as
+you close the menu or dialog. If you choose **Quit** in that menu within the 2 minutes, the
+update goes ahead and the new version starts in the tray; after that, **Quit** quits. When
+the old version does not quit 3 times for the same update, a notification says so, and the
+app does not install that version again by itself (**Check for updates** still tries it).
 Versions up to 0.2.1 cannot
 report back: an update to one of those only checks that it keeps running for 3 seconds. If
 the watcher itself is stopped in those first minutes (signing out, shutting down, or ending

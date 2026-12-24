@@ -28,12 +28,13 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use teams_ha_link::core::instance::{
     MEDIUM_RID, NAMESPACE_ALIAS, NAMESPACED, Names, SESSION_WIDE, answer_trusted, boundary_name,
-    existing_event_usable, namespace_sddl, object_integrity_rid, sid_integrity_rid,
+    existing_event_usable, namespace_sddl, object_integrity_rid, show_missed, sid_integrity_rid,
+    update_start_marker,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree,
@@ -103,7 +104,9 @@ pub struct Instance {
     namespace_handle: Option<Namespace>,
     _mutexes: Handles,
     _answerers: Vec<Answerer>,
-    shows: Mutex<Option<Receiver<()>>>,
+    /// One message per launch that asked for the window: whether the update watch's own
+    /// start marker existed while it asked ([`update_start_marker_exists`]).
+    shows: Mutex<Option<Receiver<Option<bool>>>>,
     squatted: bool,
     events_squatted: bool,
     namespace_error: Option<&'static str>,
@@ -438,8 +441,13 @@ impl Drop for Answerer {
 }
 
 /// Starts the thread that answers every `Show` of `pair` at once (before the window
-/// exists), so a second launch never waits on a slow start-up.
-fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
+/// exists), so a second launch never waits on a slow start-up. Before it answers, it looks
+/// whether the update watch's start marker exists: the launch that asked normally still
+/// waits for the answer then, so a watch start is recognised per request (#102 review N1).
+/// In a rare timing case (a repeated signal near the asker's 500 ms re-signal, or an ack
+/// left by a killed asker) a watch start can be read as a launch by the user once; the
+/// window then opens once, which is harmless.
+fn answer(pair: (HANDLE, HANDLE), tx: Sender<Option<bool>>) -> Option<Answerer> {
     let (show, ack) = (Owned(pair.0), Owned(pair.1));
     // SAFETY: an unnamed manual-reset event, owned by `Owned`.
     let stop = Arc::new(Owned(
@@ -454,6 +462,7 @@ fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
             // SAFETY: waits on two handles that this thread keeps open.
             let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
             if r == WAIT_OBJECT_0 {
+                let update_start = update_start_marker_exists();
                 // SAFETY: the ack event is open for the life of this thread.
                 if unsafe { SetEvent(ack.0) }.is_err() {
                     tracing::warn!(
@@ -462,7 +471,7 @@ fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
                     break;
                 }
                 // Nobody listening yet is fine: the window opens on start anyway.
-                let _ = tx.send(());
+                let _ = tx.send(update_start);
             } else if r.0 == WAIT_OBJECT_0.0 + 1 {
                 break;
             } else {
@@ -706,24 +715,43 @@ impl Instance {
     }
 
     /// Spawns a thread that calls `on_show` whenever another launch signals us, unless this
-    /// process is quitting ([`stop_showing`]). The launch is still answered, so it gives way.
+    /// process is quitting ([`stop_showing`]). The launch is still answered, so it gives way;
+    /// if the quit is called off ([`resume_showing`]), the window is shown then (#98, L3).
     pub fn listen(&self, on_show: impl Fn() + Send + 'static) {
         let Some(rx) = self.shows.lock().ok().and_then(|mut g| g.take()) else {
             return;
         };
         std::thread::spawn(move || {
             let mut log = ShowLog::default();
-            for () in rx {
-                let quitting = QUITTING.load(Ordering::Relaxed);
-                if let Some(suppressed) = log.next(Instant::now()) {
-                    tracing::info!(
-                        suppressed,
-                        quitting,
-                        "single instance: another launch asked for the window"
-                    );
-                }
-                if !quitting {
-                    on_show();
+            loop {
+                match rx.recv_timeout(SHOW_LOG_EVERY) {
+                    Ok(update_start) => {
+                        let quitting = QUITTING.load(Ordering::Relaxed);
+                        if let Some(suppressed) = log.next(Instant::now(), quitting) {
+                            tracing::info!(
+                                suppressed,
+                                quitting,
+                                "single instance: another launch asked for the window"
+                            );
+                        }
+                        if !quitting {
+                            on_show();
+                        } else if show_missed(true, update_start) {
+                            // A real launch, not the update watch's own start of the new
+                            // version, which asks too (#102 review B1).
+                            SHOW_MISSED.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    // A quiet spell: the launches not logged so far reach the log (#98).
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(suppressed) = log.flush(Instant::now()) {
+                            tracing::info!(
+                                suppressed,
+                                "single instance: more launches asked for the window"
+                            );
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
@@ -734,35 +762,143 @@ impl Instance {
 /// version): a launch in that time is answered but the window is not shown, so it does not
 /// pop up while the app goes away.
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// A launch asked for the window while [`QUITTING`] was set.
+static SHOW_MISSED: AtomicBool = AtomicBool::new(false);
 
 /// Called when this process starts to quit.
 pub fn stop_showing() {
     QUITTING.store(true, Ordering::Relaxed);
 }
 
+/// Called when a quit for an update is called off because the update was undone (#98):
+/// launches show the window again. Returns whether a launch asked for it in the meantime,
+/// so the caller can show it now.
+pub fn resume_showing() -> bool {
+    QUITTING.store(false, Ordering::Relaxed);
+    SHOW_MISSED.swap(false, Ordering::Relaxed)
+}
+
+/// Whether a copy of the app holds the single-instance lock, without asking it for its
+/// window (#98): the update watch uses it to see whether the copy that a start of the new
+/// version found is still there. `None` when it cannot tell. Only the existence of the
+/// mutexes is checked: a launch only gives way to an instance that answered, so the
+/// caller learns from the new version's exit code that one answered, and from this that one
+/// still holds the lock.
+pub fn lock_held() -> Option<bool> {
+    let session_wide = mutex_exists(SESSION_WIDE.mutex);
+    // The namespaced names resolve only while this process has the namespace open.
+    let namespaced = open_namespace().ok().and_then(|ns| {
+        let held = mutex_exists(NAMESPACED.mutex);
+        drop(ns);
+        held
+    });
+    match (namespaced, session_wide) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Made by a start with `--confirm-start` (the update watch's start of the new version)
+/// just before it asks the copy that installed the update for its window, and closed as
+/// soon as that ask is over (#102 review B1, N1). That copy looks for it per request,
+/// before it answers, and does not open its window for such a request once its quit is
+/// called off; a launch by the user at another moment does not see it. `None` when the
+/// marker cannot be made: the launch still goes on, the single-instance check matters more
+/// than the window.
+pub fn mark_update_start(old_pid: u32) -> Option<UpdateStartMark> {
+    let n = wide(&update_start_marker(old_pid));
+    // SAFETY: a manual-reset event with default security and a NUL-terminated name; closed
+    // by `UpdateStartMark`.
+    unsafe { CreateEventW(None, true, false, PCWSTR(n.as_ptr())) }
+        .ok()
+        .map(|h| UpdateStartMark(Owned(h)))
+}
+
+/// The marker of [`mark_update_start`]; dropping it closes it (the handle is only held).
+pub struct UpdateStartMark(#[expect(dead_code, reason = "held, closed on drop")] Owned);
+
+/// Whether the marker of [`mark_update_start`] for this process exists; `None` when it
+/// cannot be told.
+fn update_start_marker_exists() -> Option<bool> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    let n = wide(&update_start_marker(std::process::id()));
+    // SAFETY: opens a named event with SYNCHRONIZE only; closed right away.
+    match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(n.as_ptr())) } {
+        Ok(h) => {
+            // SAFETY: the handle opened above.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Some(true)
+        }
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// Whether a named mutex exists; `None` for an error other than "not found".
+fn mutex_exists(name: &str) -> Option<bool> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Threading::OpenMutexW;
+    let n = wide(name);
+    // SAFETY: opens a named mutex with SYNCHRONIZE only (no ownership is taken); the
+    // handle is closed right away.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(n.as_ptr())) } {
+        Ok(h) => {
+            // SAFETY: the handle opened above.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Some(true)
+        }
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// At most one log line per [`SHOW_LOG_EVERY`] for launches that ask for the window; the
-/// next line says how many were not logged.
+/// next line says how many were not logged. A change between quitting and not quitting is
+/// always logged, and after a quiet spell the launches not logged yet are reported (#98).
 #[derive(Default)]
 struct ShowLog {
     last: Option<Instant>,
     suppressed: u32,
+    quitting: Option<bool>,
 }
 
 const SHOW_LOG_EVERY: Duration = Duration::from_secs(10);
 
 impl ShowLog {
     /// `Some(suppressed since the last line)` when this launch is logged.
-    fn next(&mut self, now: Instant) -> Option<u32> {
+    fn next(&mut self, now: Instant, quitting: bool) -> Option<u32> {
         match self.last {
-            Some(t) if now.saturating_duration_since(t) < SHOW_LOG_EVERY => {
+            Some(t)
+                if self.quitting == Some(quitting)
+                    && now.saturating_duration_since(t) < SHOW_LOG_EVERY =>
+            {
                 self.suppressed = self.suppressed.saturating_add(1);
                 None
             }
             _ => {
                 self.last = Some(now);
+                self.quitting = Some(quitting);
                 Some(std::mem::take(&mut self.suppressed))
             }
         }
+    }
+
+    /// `Some(suppressed)` when launches were left out and [`SHOW_LOG_EVERY`] has passed
+    /// since the last line; they count as logged from then on.
+    fn flush(&mut self, now: Instant) -> Option<u32> {
+        let due = self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) >= SHOW_LOG_EVERY);
+        if !due || self.suppressed == 0 {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
     }
 }
 
@@ -845,6 +981,55 @@ mod tests {
         assert!(matches!(acquire(), Acquire::AlreadyRunning));
         assert!(matches!(ask_owner(&NAMESPACED), Owner::Answered));
         assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
+        // The update watch's check sees the lock without asking for the window (#98).
+        assert_eq!(lock_held(), Some(true));
+        drop(first);
+        assert_eq!(lock_held(), Some(false));
+    }
+
+    /// The update watch's start marker is seen while it exists and not after it is closed,
+    /// and the first instance decides per request: its answer carries what it saw while
+    /// that launch was still waiting, so closing the marker right after the ask does not
+    /// change it, and a later launch is not taken for the watch's start (#102 review N1).
+    #[test]
+    fn the_update_start_marker_is_seen_per_request() {
+        let _serial = SERIAL.lock();
+        let pid = std::process::id();
+        assert_eq!(update_start_marker_exists(), Some(false));
+        let mark = mark_update_start(pid).expect("the marker");
+        assert_eq!(update_start_marker_exists(), Some(true));
+        drop(mark);
+        assert_eq!(update_start_marker_exists(), Some(false));
+
+        // The app itself runs on this desktop: nothing more to test here.
+        let Acquire::First(first) = acquire() else {
+            return;
+        };
+        let rx = first
+            .shows
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .expect("the first instance answers");
+        let wait = Duration::from_secs(5);
+        // The watch's start: marked while it asks, closed as soon as it has its answer. The
+        // first message must say it was seen, which only holds when the answering thread
+        // looked before it answered.
+        let mark = mark_update_start(pid);
+        assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
+        drop(mark);
+        assert_eq!(rx.recv_timeout(wait), Ok(Some(true)));
+        // A repeated signal of the same ask may be handled after the marker was closed
+        // (#102 review R2): drained without a check.
+        std::thread::sleep(Duration::from_millis(600));
+        while rx.try_recv().is_ok() {}
+        // A launch by the user afterwards.
+        assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
+        let seen = rx.recv_timeout(wait).expect("the user's launch");
+        assert_eq!(seen, Some(false));
+        // What the listener makes of them while the app is quitting.
+        assert!(!show_missed(true, Some(true)), "the watch's start");
+        assert!(show_missed(true, seen), "the user's launch");
         drop(first);
     }
 
@@ -916,11 +1101,34 @@ mod tests {
     fn show_requests_are_logged_at_most_once_per_ten_seconds() {
         let t0 = Instant::now();
         let mut log = ShowLog::default();
-        assert_eq!(log.next(t0), Some(0));
-        assert_eq!(log.next(t0 + Duration::from_secs(1)), None);
-        assert_eq!(log.next(t0 + Duration::from_secs(9)), None);
-        assert_eq!(log.next(t0 + Duration::from_secs(10)), Some(2));
-        assert_eq!(log.next(t0 + Duration::from_secs(25)), Some(0));
+        assert_eq!(log.next(t0, false), Some(0));
+        assert_eq!(log.next(t0 + Duration::from_secs(1), false), None);
+        assert_eq!(log.next(t0 + Duration::from_secs(9), false), None);
+        assert_eq!(log.next(t0 + Duration::from_secs(10), false), Some(2));
+        assert_eq!(log.next(t0 + Duration::from_secs(25), false), Some(0));
+    }
+
+    /// The last launches of a burst reach the log after a quiet spell, and a change to or
+    /// from quitting is never left out (#98).
+    #[test]
+    fn suppressed_launches_and_quitting_reach_the_log() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut log = ShowLog::default();
+        assert_eq!(log.flush(t0), None, "nothing logged yet");
+        assert_eq!(log.next(t0, false), Some(0));
+        assert_eq!(log.next(t0 + s(1), false), None);
+        assert_eq!(log.next(t0 + s(2), false), None);
+        assert_eq!(log.flush(t0 + s(9)), None, "not quiet long enough yet");
+        assert_eq!(log.flush(t0 + s(12)), Some(2));
+        assert_eq!(log.flush(t0 + s(30)), None, "already reported");
+        // Quitting starts within 10 s of the last line: logged at once, with the count.
+        assert_eq!(log.next(t0 + s(31), false), Some(0));
+        assert_eq!(log.next(t0 + s(32), false), None);
+        assert_eq!(log.next(t0 + s(33), true), Some(1));
+        assert_eq!(log.next(t0 + s(34), true), None);
+        // And the quit is called off: logged at once again.
+        assert_eq!(log.next(t0 + s(35), false), Some(1));
     }
 
     /// Stops the child of `a_second_process_finds_the_first` however that test ends, so a
