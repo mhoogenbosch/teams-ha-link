@@ -4,6 +4,32 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.2.2 — 2026-12-24
+
+**In short:** The installed app now keeps itself up to date with signed releases, at a moment you are not in a meeting or call; coming from 0.2.1 or older, install this version once by hand.
+
+### ⚠️ Heads-up
+
+- From this version on, the app asks GitHub once a day, anonymously, whether there is a new version; choose Settings → Updates → Do not check if you do not want that. Version 0.2.1 and older cannot update themselves, so install 0.2.2 once by hand (quit the app from the tray, then run the new exe); after that, updates arrive by themselves. (#93)
+
+### ✨ New
+
+- The installed app now updates itself: once a day it looks for a new release on GitHub and installs it when you are not in a meeting or call and your camera and microphone are free. It is on by default; under Settings → Updates you can also choose Ask before installing or Do not check, and Install now (About tab or tray menu) installs a ready update at once. Only an exe signed with the project's own certificate from an immutable GitHub release is installed, and if the new version does not start completely within 30 seconds the previous one comes back by itself; the replaced version is always kept as teams-ha-link.previous.exe. (#93)
+
+### 👍 Improved
+
+- The app now uses version 0.101 of the Windows API bindings it is built with.
+- The README and the manual now explain how the app, your MQTT broker and the Teams HA Link integration for Home Assistant fit together, and recommend that integration.
+
+### 🐛 Fixed
+
+- With MQTT 5, a message from the broker on an over-long or unreadable topic is now noted in the log, as it already was with MQTT 3.1.1. The log line names only the kind of problem, never the topic itself, and uses the same limit as other ignored messages.
+
+### 🔒 Security
+
+- A sandboxed program can no longer take over the signals the app uses to bring its running window to the front by creating them before the app starts. The app then ignores those signals and notes this in the log; a second launch starts a second copy instead of being answered by that program.
+- The objects that keep the app to one running copy now live in a private Windows namespace that only your own account can create, so a sandboxed program or another user can no longer occupy them before the app starts, or open them while it runs. Older versions use the old names; the app still finds a running older version and the other way round. The log now says at every start how the app decided it is the only copy, and notes (at most every 10 seconds) when another start asked for the window; if two copies ever run at the same time, the manual's troubleshooting section says what to do.
+
 ## v0.2.1 — 2026-12-22
 
 **In short:** A security update: floods of notification or settings requests over MQTT are now dropped before the app reads them, and can no longer fill the log.

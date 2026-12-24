@@ -1,7 +1,0 @@
-type = "improved"
-
-[en]
-summary = "The README and the manual now explain how the app, your MQTT broker and the Teams HA Link integration for Home Assistant fit together, and recommend that integration."
-
-[nl]
-summary = "De README en de handleiding leggen nu uit hoe de app, je MQTT-broker en de integratie Teams HA Link voor Home Assistant samenhangen, en raden die integratie aan."

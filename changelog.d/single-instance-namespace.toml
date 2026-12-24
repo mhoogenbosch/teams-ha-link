@@ -1,9 +1,0 @@
-type = "security"
-
-[en]
-summary = "The objects that keep the app to one running copy now live in a private Windows namespace that only your own account can create, so a sandboxed program or another user can no longer occupy them before the app starts, or open them while it runs."
-detail = "Older versions use the old names; the app still finds a running older version and the other way round. The log now says at every start how the app decided it is the only copy, and notes (at most every 10 seconds) when another start asked for the window."
-
-[nl]
-summary = "De objecten die ervoor zorgen dat de app maar één keer draait, staan nu in een eigen Windows-naamruimte die alleen je eigen account kan aanmaken, zodat een programma in een sandbox of een andere gebruiker ze niet meer vóór de start van de app kan bezetten, en ook niet kan openen terwijl hij draait."
-detail = "Oudere versies gebruiken de oude namen; de app vindt een draaiende oudere versie nog steeds, en andersom. Het logboek zegt nu bij elke start hoe de app besloot dat hij het enige exemplaar is, en meldt (hooguit eens per 10 seconden) wanneer een andere start om het venster vroeg."

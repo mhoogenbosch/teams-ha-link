@@ -203,7 +203,9 @@ that, the watcher stops it, puts the previous exe back and starts it in the tray
 notification then says that the update did not start; the app does not install that
 version again by itself (**Check for updates** still tries it). If instead the old version
 does not quit within 2 minutes (for example because a menu or dialog of it is open), the
-update is undone the same way, without a notification, and tried again at a later check.
+update is undone the same way, without a notification, and tried again at a later check;
+once you close that menu or dialog (within 30 minutes), the app quits and starts again in
+the tray by itself.
 Versions up to 0.2.1 cannot
 report back: an update to one of those only checks that it keeps running for 3 seconds. If
 the watcher itself is stopped in those first minutes (signing out, shutting down, or ending
@@ -233,7 +235,7 @@ replaces it). To go back:
    **Install for this user** on the About tab. The app asks before it replaces the newer
    version; choose **Replace**.
 
-**Updating by hand.** This always works, and it is the route for versions up to 0.2.x,
+**Updating by hand.** This always works, and it is the route for versions up to 0.2.1,
 which do not update themselves yet, or when **Updates** is off:
 
 1. Quit the running app: right-click the tray icon and choose **Quit**. Closing the window

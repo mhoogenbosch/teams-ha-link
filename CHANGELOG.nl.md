@@ -4,6 +4,32 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.2.2 — 2026-12-24
+
+**In het kort:** De geïnstalleerde app houdt zichzelf nu bij met ondertekende releases, op een moment dat je niet in een vergadering of gesprek zit; heb je 0.2.1 of ouder, installeer deze versie dan één keer met de hand.
+
+### ⚠️ Let op
+
+- Vanaf deze versie vraagt de app eens per dag anoniem aan GitHub of er een nieuwe versie is; kies Instellingen → Updates → Niet zoeken als je dat niet wilt. Versie 0.2.1 en ouder kunnen zichzelf niet bijwerken, dus installeer 0.2.2 één keer met de hand (sluit de app af via het systeemvak en start de nieuwe exe); daarna komen updates vanzelf. (#93)
+
+### ✨ Nieuw
+
+- De geïnstalleerde app werkt zichzelf nu bij: eens per dag kijkt hij op GitHub naar een nieuwe release, en installeert die als je niet in een vergadering of gesprek zit en je camera en microfoon vrij zijn. Dit staat standaard aan; onder Instellingen → Updates kies je ook Eerst vragen of Niet zoeken, en Nu installeren (tabblad Over of menu in het systeemvak) installeert een klaarstaande update meteen. Alleen een exe die met het eigen certificaat van het project is ondertekend en uit een onveranderlijke GitHub-release komt wordt geïnstalleerd, en start de nieuwe versie niet binnen 30 seconden volledig, dan komt de vorige vanzelf terug; de vervangen versie blijft altijd bewaard als teams-ha-link.previous.exe. (#93)
+
+### 👍 Verbeterd
+
+- De app gebruikt nu versie 0.101 van de Windows-API-koppeling waarmee hij gebouwd wordt.
+- De README en de handleiding leggen nu uit hoe de app, je MQTT-broker en de integratie Teams HA Link voor Home Assistant samenhangen, en raden die integratie aan.
+
+### 🐛 Opgelost
+
+- Met MQTT 5 noteert de app een bericht van de broker met een te lang of onleesbaar topic nu in het logboek, zoals dat met MQTT 3.1.1 al gebeurde. De logregel noemt alleen het soort probleem, nooit het topic zelf, en gebruikt dezelfde begrenzing als andere genegeerde berichten.
+
+### 🔒 Beveiliging
+
+- Een programma in een sandbox kan de signalen waarmee de app zijn open venster naar voren haalt niet meer overnemen door ze vóór de start van de app aan te maken. De app negeert die signalen dan en noteert dat in het logboek; een tweede start opent dan een tweede exemplaar in plaats van door dat programma beantwoord te worden.
+- De objecten die ervoor zorgen dat de app maar één keer draait, staan nu in een eigen Windows-naamruimte die alleen je eigen account kan aanmaken, zodat een programma in een sandbox of een andere gebruiker ze niet meer vóór de start van de app kan bezetten, en ook niet kan openen terwijl hij draait. Oudere versies gebruiken de oude namen; de app vindt een draaiende oudere versie nog steeds, en andersom. Het logboek zegt nu bij elke start hoe de app besloot dat hij het enige exemplaar is, en meldt (hooguit eens per 10 seconden) wanneer een andere start om het venster vroeg; draaien er ooit twee exemplaren tegelijk, dan staat in het hoofdstuk Problemen oplossen van de handleiding wat je doet.
+
 ## v0.2.1 — 2026-12-22
 
 **In het kort:** Een beveiligingsupdate: een stroom meldings- of instellingsverzoeken via MQTT gooit de app nu weg voordat hij ze leest, en die kan het logboek niet meer volschrijven.
