@@ -118,6 +118,20 @@ pausing music during meetings, or knowing whether someone is at their desk.
   check), the About tab shows **Install now** and the tray menu **Install update X now**.
   It installs at once, without the quiet-moment check (also during a meeting), through the
   same install, start watch and rollback as an automatic install. Not available over MQTT.
+- Request from Home Assistant (#94, capability `update_install`, §4): starts a check now,
+  like "Check for updates", but never installs. `off`: refused (`disabled`). `auto`: a
+  verified update waits for a quiet moment as usual (`waiting`). `ask`: the Install/Later
+  question is shown (`asked`), also for a version put off with Later and again while it
+  asks. Unlike a manual check, a version refused in this session stays refused
+  (`refused`/`version_refused`). While a check, download, verification or install runs the
+  request is `refused`/`busy` at once: the driver sets a flag around those blocking steps
+  and the engine answers without queuing the request (`win::update::hand_over`); a request
+  that still reaches a non-idle state machine is answered `busy` there. While GitHub's rate
+  limit asks to wait (the last check got a rate-limit answer), a request that would start a
+  check is answered `failed` at once, without asking GitHub (`Driver::remote`). In `ask`,
+  **Later** discards the download, so a later request downloads it again (~13 MB) and asks
+  again. The request carries no URL, path, file or version. The decisions live in
+  `core::update::Updater` (`Event::Remote`, `Action::Answer`).
 - Install: the same path as "Install for this user" (temp file, read back and compare,
   rename). The running exe is renamed to `teams-ha-link.previous.exe` first (kept until the
   next update replaces it, for a manual rollback), then the new exe takes its place; on a
@@ -356,6 +370,17 @@ Rules for all signals:
     own state and reports back for storing in `settings.toml`. The user can refuse all
     changes (`remote_settings`, default on). With `ha_discovery` off the app clears its own
     discovery configs at every connect and publishes none.
+  - `update_install` (#94): announced only by a copy whose updater runs (the installed
+    copy; §2a). Inbound `update/install` `{"id"}` (id 1–64 of `A-Za-z0-9_-`, at most 256
+    bytes, nothing else; retained ignored), engine rate limit 3, then one per 10 minutes
+    (over it: `refused`/`rate_limited`, those answers limited to 5, then one per 2 s, beyond
+    that no answer). Outbound `update/result` (not retained) `{"id", "result", "reason",
+    "version"}`: `checking` (accepted, the check runs; one final answer follows), then
+    `up_to_date`, `waiting` (+ `version`), `asked` (+ `version`), `failed` (also: GitHub's
+    rate limit still asks to wait), `disabled`, or `refused` with `reason` `busy` (answered
+    at once while the updater works), `rate_limited`, `not_available` (no updater in this
+    copy) or `version_refused`. `reason` and `version` are `null` otherwise
+    (`core/updaterequest.rs`). Behaviour per `update_mode` in §2a.
   - `meeting`: retained `meeting` `{"since", "camera", "muted"}` while `in_meeting` is on
     (`since` = the wall clock when `in_meeting` turns on, whole seconds, so a few seconds
     after the real start: the ~2 s debounce plus up to one sample interval, not subtracted;
@@ -503,7 +528,7 @@ exists.
      `id` to a fixed `teamshalink/<device_id>/toast/action` topic (or an HA `event` entity);
    - the toast expires (default 30 s), and nothing runs locally on a click.
 2. **Done (#2): auto-updater** with signed releases, see §2a. Installing from Home
-   Assistant (an `update` entity with `install`) is #94.
+   Assistant (an `update` entity with `install`): done (#94), §2a and §4 `update_install`.
 3. **Suppress toasts during screen sharing** + binary_sensor `screen_sharing`. Privacy: a
    doorbell snapshot must never appear on a screen shared with a customer. Queue or drop
    toasts while sharing (setting).

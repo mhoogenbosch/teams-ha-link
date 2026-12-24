@@ -14,11 +14,12 @@ use std::io::{Read, Seek, Write};
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use teams_ha_link::core::backoff::random_u64;
-use teams_ha_link::core::engine::Shared;
+use teams_ha_link::core::engine::{Shared, UpdateRequester};
 use teams_ha_link::core::i18n::Lang;
 use teams_ha_link::core::ratelimit::LogThrottle;
 use teams_ha_link::core::update::{
@@ -26,6 +27,7 @@ use teams_ha_link::core::update::{
     MAX_SHA256_BYTES, Phase, Policy, QuietGate, Release, Schedule, SignerFacts, UpdateMode,
     Updater, VerifyError, Version,
 };
+use teams_ha_link::core::updaterequest::{Handover, RemoteAnswer, RemoteResult};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
@@ -744,8 +746,8 @@ fn cert_name(cert: &windows::Win32::Security::Cryptography::CERT_CONTEXT, issuer
     super::util::from_wide(&buf[..(n as usize).min(buf.len())])
 }
 
-/// A request from the GUI or a toast to the updater thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A request from the GUI, a toast or Home Assistant to the updater thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateCmd {
     /// "Check for updates" was clicked.
     CheckNow,
@@ -758,6 +760,9 @@ pub enum UpdateCmd {
     /// The window was asked to quit for the install, but the watch had undone the update
     /// by the time it got to it (a menu or dialog was open): this copy stays (#98).
     InstallUndone,
+    /// Home Assistant asks to look for an update now (#94), with its request id. Never
+    /// installs by itself (see `Updater::handle`).
+    Remote(String),
 }
 
 /// What the updater is doing, for the About tab.
@@ -798,6 +803,8 @@ impl UpdateStatus {
 pub struct UpdateHandle {
     tx: Option<mpsc::Sender<UpdateCmd>>,
     status: Arc<Mutex<UpdateStatus>>,
+    /// True while the updater thread checks, downloads, verifies or installs ([`hand_over`]).
+    busy: Arc<AtomicBool>,
 }
 
 impl UpdateHandle {
@@ -809,6 +816,29 @@ impl UpdateHandle {
 
     pub fn status(&self) -> UpdateStatus {
         self.status.lock().map(|s| *s).unwrap_or_default()
+    }
+
+    /// Hands Home Assistant's update requests to this updater (#94); `None` when this copy
+    /// does not update itself (then the app does not announce `update_install`).
+    pub fn requester(&self) -> Option<UpdateRequester> {
+        let tx = self.tx.clone()?;
+        let busy = self.busy.clone();
+        Some(Box::new(move |id| hand_over(&tx, &busy, id)))
+    }
+}
+
+/// Hands a request from Home Assistant to the updater thread, unless that thread is inside
+/// a check, download, verification or install right now: it does those steps without
+/// looking at its channel, so a request would only wait there and be answered later.
+/// Such a request is answered `busy` at once instead and never queued (#103 review B1).
+fn hand_over(tx: &mpsc::Sender<UpdateCmd>, busy: &AtomicBool, id: String) -> Handover {
+    if busy.load(AtomicOrdering::SeqCst) {
+        return Handover::Busy;
+    }
+    if tx.send(UpdateCmd::Remote(id)).is_ok() {
+        Handover::Passed
+    } else {
+        Handover::Gone
     }
 }
 
@@ -824,12 +854,15 @@ pub struct UpdaterInit {
     pub quit: Box<dyn Fn() + Send>,
     /// Called when the status changed (repaint the window).
     pub changed: Box<dyn Fn() + Send>,
+    /// Sends an answer to Home Assistant's update request (#94) to the engine.
+    pub answer: Box<dyn Fn(RemoteAnswer) + Send>,
 }
 
 /// Starts the updater (#2): the first check after 1–10 minutes, then every 24 hours, and on
 /// "Check for updates". Only the installed copy updates itself.
 pub fn spawn(init: UpdaterInit) -> UpdateHandle {
     let status = Arc::new(Mutex::new(UpdateStatus::Idle));
+    let busy = Arc::new(AtomicBool::new(false));
     let none = |s: UpdateStatus| {
         if let Ok(mut st) = status.lock() {
             *st = s;
@@ -837,6 +870,7 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
         UpdateHandle {
             tx: None,
             status: status.clone(),
+            busy: busy.clone(),
         }
     };
     let (Some(arch), Some(running)) = (
@@ -876,6 +910,8 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
         ready_since: 0,
         status: status.clone(),
         tx: tx.clone(),
+        busy: busy.clone(),
+        rate_limited_until: None,
         init,
     };
     let spawned = std::thread::Builder::new()
@@ -887,6 +923,7 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
     UpdateHandle {
         tx: Some(tx),
         status,
+        busy,
     }
 }
 
@@ -902,6 +939,10 @@ struct Driver {
     ready_since: u64,
     status: Arc<Mutex<UpdateStatus>>,
     tx: mpsc::Sender<UpdateCmd>,
+    /// Set while a check, download, verification or install runs ([`hand_over`]).
+    busy: Arc<AtomicBool>,
+    /// Until when GitHub's rate limit asked to wait, after the last check ([`Self::remote`]).
+    rate_limited_until: Option<Instant>,
     init: UpdaterInit,
 }
 
@@ -1059,6 +1100,25 @@ impl Driver {
         (self.init.changed)();
     }
 
+    /// A request from Home Assistant (#94). While GitHub's rate limit asks to wait, a
+    /// request that would start a check is answered `failed` at once, without asking GitHub
+    /// (#103 review K2); the setting `off` is still answered `disabled`, and a waiting or
+    /// asked update still says so. Otherwise the state machine takes it.
+    fn remote(&mut self, id: String, now: Instant) -> Option<Event> {
+        if self.rate_limited_until.is_some_and(|until| now < until)
+            && self.updater.mode() != UpdateMode::Off
+            && matches!(self.updater.phase(), Phase::Idle)
+        {
+            tracing::info!(
+                result = "failed",
+                "update request from Home Assistant; GitHub asked to wait before the next check"
+            );
+            (self.init.answer)(RemoteAnswer::new(id, RemoteResult::Failed));
+            return None;
+        }
+        Some(Event::Remote { id })
+    }
+
     fn set_status(&self, s: UpdateStatus) {
         if let Ok(mut st) = self.status.lock() {
             *st = s;
@@ -1079,6 +1139,7 @@ impl Driver {
             };
             let event = match rx.recv_timeout(timeout) {
                 Ok(UpdateCmd::CheckNow) => Some(Event::Check { manual: true }),
+                Ok(UpdateCmd::Remote(id)) => self.remote(id, Instant::now()),
                 Ok(UpdateCmd::SetMode(m)) => {
                     let actions = self.updater.set_mode(m);
                     self.run_actions(actions, &mut None, &mut throttle);
@@ -1131,7 +1192,9 @@ impl Driver {
     }
 
     /// Runs actions and the events they cause until the state machine waits again.
-    /// `checked` is set when a check ran, for the schedule.
+    /// `checked` is set when a check ran, for the schedule. From the first check, download,
+    /// verification or install until this returns, the updater is busy: Home Assistant's
+    /// requests are answered `busy` at once ([`hand_over`]).
     fn run_actions(
         &mut self,
         actions: Vec<Action>,
@@ -1140,6 +1203,15 @@ impl Driver {
     ) {
         let mut queue: VecDeque<Action> = actions.into();
         while let Some(action) = queue.pop_front() {
+            if matches!(
+                action,
+                Action::StartCheck
+                    | Action::StartDownload(_)
+                    | Action::StartVerify(_)
+                    | Action::StartInstall(_)
+            ) {
+                self.busy.store(true, AtomicOrdering::SeqCst);
+            }
             let ev = match action {
                 Action::StartCheck => {
                     if self.updater.checking_manually() {
@@ -1153,6 +1225,7 @@ impl Driver {
                     match found {
                         Ok(found) => {
                             *checked = Some(CheckResult::Done);
+                            self.rate_limited_until = None;
                             if let Some(r) = &found {
                                 tracing::info!(latest = %r.version, running = teams_ha_link::core::APP_VERSION, "update check done");
                             }
@@ -1163,7 +1236,11 @@ impl Driver {
                                 CheckError::Http(HttpError::Status {
                                     rate_limit: Some(wait),
                                     ..
-                                }) => CheckResult::RateLimited(*wait),
+                                }) => {
+                                    // Kept for Home Assistant's requests ([`Self::remote`]).
+                                    self.rate_limited_until = Some(Instant::now() + *wait);
+                                    CheckResult::RateLimited(*wait)
+                                }
                                 _ => CheckResult::Failed,
                             });
                             if throttle.note(Instant::now()) {
@@ -1255,9 +1332,18 @@ impl Driver {
                     self.set_status(UpdateStatus::StillWaiting(v));
                     continue;
                 }
+                Action::Answer(a) => {
+                    tracing::info!(
+                        result = a.result.as_str(),
+                        "update request from Home Assistant"
+                    );
+                    (self.init.answer)(a);
+                    continue;
+                }
             };
             queue.extend(self.updater.handle(ev));
         }
+        self.busy.store(false, AtomicOrdering::SeqCst);
         if matches!(self.updater.phase(), Phase::Idle)
             && matches!(
                 self.status.lock().map(|s| *s).unwrap_or_default(),
@@ -1883,6 +1969,161 @@ mod tests {
         );
     }
 
+    /// #94: only a running updater takes Home Assistant's requests (and only then is
+    /// `update_install` announced); a request reaches it as `UpdateCmd::Remote`.
+    #[test]
+    fn requests_from_home_assistant_reach_only_a_running_updater() {
+        let status = Arc::new(Mutex::new(UpdateStatus::NotInstalled));
+        let busy = Arc::new(AtomicBool::new(false));
+        let off = UpdateHandle {
+            tx: None,
+            status: status.clone(),
+            busy: busy.clone(),
+        };
+        assert!(off.requester().is_none());
+        let (tx, rx) = mpsc::channel();
+        let on = UpdateHandle {
+            tx: Some(tx),
+            status,
+            busy: busy.clone(),
+        };
+        let requests = on.requester().unwrap();
+        assert_eq!(requests("r1".into()), Handover::Passed);
+        assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r1".into())));
+        // Busy: answered at once, nothing queued (#103 review B1).
+        busy.store(true, AtomicOrdering::SeqCst);
+        assert_eq!(requests("r2".into()), Handover::Busy);
+        assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        busy.store(false, AtomicOrdering::SeqCst);
+        drop(rx);
+        assert_eq!(
+            requests("r3".into()),
+            Handover::Gone,
+            "the updater thread is gone"
+        );
+    }
+
+    /// A driver for tests: nothing on disk, no network until an action asks for it.
+    fn test_driver(
+        mode: UpdateMode,
+        answer: Box<dyn Fn(RemoteAnswer) + Send>,
+        busy: Arc<AtomicBool>,
+        tx: mpsc::Sender<UpdateCmd>,
+    ) -> Driver {
+        let running = Version::parse(teams_ha_link::core::APP_VERSION).unwrap();
+        Driver {
+            updater: Updater::new(running, mode),
+            arch: Arch::X64,
+            policy: Policy::release(Arch::X64),
+            pending: None,
+            gate: QuietGate::default(),
+            ready_since: 0,
+            status: Arc::new(Mutex::new(UpdateStatus::Idle)),
+            tx,
+            busy,
+            rate_limited_until: None,
+            init: UpdaterInit {
+                data_dir: std::env::temp_dir().join(format!("thl-driver-{:016x}", random_u64())),
+                current_exe: PathBuf::new(),
+                mode,
+                lang: Lang::En,
+                shared: Arc::new(Shared::default()),
+                quit: Box::new(|| {}),
+                changed: Box::new(|| {}),
+                answer,
+            },
+        }
+    }
+
+    /// #103 review B1, through the real driver: while it runs a blocking step (here a
+    /// verification, the one step that needs no network), a second request from Home
+    /// Assistant is answered `busy` at once and never queued; the first request gets its
+    /// one final answer; once the driver waits again, requests are passed on.
+    #[test]
+    fn a_request_while_the_driver_works_is_busy_at_once() {
+        let busy = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = {
+            let (seen, busy, tx) = (seen.clone(), busy.clone(), tx.clone());
+            Box::new(move |a: RemoteAnswer| {
+                // Home Assistant sends its next request while the driver is still at work.
+                let second = hand_over(&tx, &busy, "r2".into());
+                seen.lock().unwrap().push((a, second));
+            })
+        };
+        let mut d = test_driver(UpdateMode::Auto, answer, busy.clone(), tx.clone());
+        let r = Release {
+            version: Version(99, 0, 0),
+            summary: "s".into(),
+            exe_size: 1,
+        };
+        // Request r1 started a check that found r and downloaded it; now it is verified.
+        d.updater.handle(Event::Remote { id: "r1".into() });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        assert_eq!(d.updater.phase(), &Phase::Verifying(r.clone()));
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        // No download is pending, so the verification fails: r1 is answered `failed`.
+        d.run_actions(vec![Action::StartVerify(r)], &mut None, &mut throttle);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                RemoteAnswer::new("r1", RemoteResult::Failed),
+                Handover::Busy
+            )]
+        );
+        assert_eq!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "the busy request was not queued"
+        );
+        assert!(!busy.load(AtomicOrdering::SeqCst));
+        assert_eq!(hand_over(&tx, &busy, "r3".into()), Handover::Passed);
+        assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r3".into())));
+    }
+
+    /// #103 review K2: while GitHub's rate limit asks to wait, a request that would start a
+    /// check is answered `failed` at once, without a check; `off` is still `disabled`.
+    #[test]
+    fn a_request_within_the_rate_limit_wait_fails_without_a_check() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = {
+            let seen = seen.clone();
+            Box::new(move |a: RemoteAnswer| seen.lock().unwrap().push(a))
+        };
+        let (tx, _rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(UpdateMode::Ask, answer, busy, tx);
+        let now = Instant::now();
+        d.rate_limited_until = Some(now + Duration::from_secs(60));
+        assert_eq!(d.remote("r1".into(), now), None);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![RemoteAnswer::new("r1", RemoteResult::Failed)]
+        );
+        assert_eq!(d.updater.phase(), &Phase::Idle, "no check started");
+        // After the wait: the state machine takes it (and would check).
+        assert_eq!(
+            d.remote("r2".into(), now + Duration::from_secs(60)),
+            Some(Event::Remote { id: "r2".into() })
+        );
+        // Without a wait, too.
+        d.rate_limited_until = None;
+        assert_eq!(
+            d.remote("r3".into(), now),
+            Some(Event::Remote { id: "r3".into() })
+        );
+        // `off` is answered `disabled` by the state machine, also within the wait.
+        d.rate_limited_until = Some(now + Duration::from_secs(60));
+        d.updater.set_mode(UpdateMode::Off);
+        assert_eq!(
+            d.remote("r4".into(), now),
+            Some(Event::Remote { id: "r4".into() })
+        );
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
     /// A copy whose update was undone only takes the watch report of that update: a stale
     /// `started` or a report about another version stays on disk for the next start; a
     /// start (no version given) takes any report (#102 review K1, N2).
@@ -1898,6 +2139,7 @@ mod tests {
             shared: Arc::new(Shared::default()),
             quit: Box::new(|| {}),
             changed: Box::new(|| {}),
+            answer: Box::new(|_| {}),
         };
         let status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let v = Version(0, 3, 0);

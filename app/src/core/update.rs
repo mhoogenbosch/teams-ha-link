@@ -23,6 +23,7 @@ use super::i18n::{Lang, T};
 pub use super::install::Version;
 pub use super::settings::UpdateMode;
 use super::signals::{Derived, Tri};
+use super::updaterequest::{Refusal, RemoteAnswer, RemoteResult};
 
 /// The only URL the update check asks.
 pub const LATEST_RELEASE_URL: &str =
@@ -827,6 +828,11 @@ pub enum Event {
     /// install, and the watch undid the update in the meantime: this copy stays (#98).
     /// Whether the version is refused comes from the watch's markers, not from here.
     InstallUndone,
+    /// Home Assistant asks to look for an update now (#94, `update_install`). It never
+    /// installs by itself: see [`Updater::handle`].
+    Remote {
+        id: String,
+    },
 }
 
 /// What the driver must do next.
@@ -847,6 +853,8 @@ pub enum Action {
     Failed,
     /// Tell the user again that this version waits for a quiet moment (manual check).
     StillWaiting(Version),
+    /// Answer Home Assistant's request on `update/result` (#94).
+    Answer(RemoteAnswer),
 }
 
 /// How often a download or install of one version may fail in a session before that
@@ -1095,6 +1103,9 @@ pub struct Updater {
     /// Failed downloads and installs of one version in this session.
     attempts: Option<(Version, u8)>,
     mode: UpdateMode,
+    /// The id of Home Assistant's request whose check runs now (#94): it gets its final
+    /// answer when the check ends, or after the download and verification.
+    remote: Option<String>,
 }
 
 impl Updater {
@@ -1106,6 +1117,7 @@ impl Updater {
             refused: None,
             attempts: None,
             mode,
+            remote: None,
         }
     }
 
@@ -1148,8 +1160,66 @@ impl Updater {
         }
     }
 
+    /// The final answer to the running request of Home Assistant, if there is one.
+    fn answer(&mut self, result: RemoteResult) -> Option<Action> {
+        self.remote
+            .take()
+            .map(|id| Action::Answer(RemoteAnswer::new(id, result)))
+    }
+
+    /// Home Assistant asks to look for an update now (#94). What it may do depends on
+    /// `update_mode`, which MQTT cannot change: `off` refuses (`disabled`); otherwise a
+    /// check starts now as if it were due, and a newer version is downloaded and verified
+    /// as always. It never installs: `ask` shows the Install/Later question (also for a
+    /// version the user put off with Later), `auto` waits for a quiet moment. A version
+    /// refused in this session stays refused (unlike a manual check on the PC).
+    fn remote(&mut self, id: &str) -> Vec<Action> {
+        let answer = |r| vec![Action::Answer(RemoteAnswer::new(id, r))];
+        if self.mode == UpdateMode::Off {
+            return answer(RemoteResult::Disabled);
+        }
+        match &self.phase {
+            Phase::Idle => {
+                self.phase = Phase::Checking { manual: false };
+                self.remote = Some(id.to_owned());
+                vec![
+                    Action::Answer(RemoteAnswer::new(id, RemoteResult::Checking)),
+                    Action::StartCheck,
+                ]
+            }
+            // `ask`: the question again, as after a manual check.
+            Phase::Asking(r) => {
+                let r = r.clone();
+                let mut out = vec![Action::Ask(r.clone())];
+                out.extend(answer(RemoteResult::Asked(r.version)));
+                out
+            }
+            // `auto`: it already waits for a quiet moment; nothing changes.
+            Phase::Waiting(r) => answer(RemoteResult::Waiting(r.version)),
+            Phase::Checking { .. }
+            | Phase::Downloading(_)
+            | Phase::Verifying(_)
+            | Phase::Installing(_) => answer(RemoteResult::Refused(Refusal::Busy)),
+        }
+    }
+
     /// Feeds one event in and returns what to do.
     pub fn handle(&mut self, ev: Event) -> Vec<Action> {
+        if let Event::Remote { id } = ev {
+            return self.remote(&id);
+        }
+        let mut actions = self.step(ev);
+        // A request whose check ended without an answer (cannot happen with the arms
+        // below, but a request must never stay unanswered) is answered `failed`.
+        if matches!(self.phase, Phase::Idle)
+            && let Some(a) = self.answer(RemoteResult::Failed)
+        {
+            actions.push(a);
+        }
+        actions
+    }
+
+    fn step(&mut self, ev: Event) -> Vec<Action> {
         use Action as A;
         let phase = std::mem::replace(&mut self.phase, Phase::Idle);
         let auto_checks = self.mode != UpdateMode::Off;
@@ -1163,11 +1233,24 @@ impl Updater {
             }
             (Phase::Checking { manual }, Event::Checked(found)) => {
                 let newer = found.filter(|r| is_upgrade(self.running, r.version));
+                let remote = self.remote.is_some();
                 match newer {
                     None if manual => (Phase::Idle, vec![A::UpToDate]),
-                    None => (Phase::Idle, vec![]),
+                    None => (
+                        Phase::Idle,
+                        self.answer(RemoteResult::UpToDate).into_iter().collect(),
+                    ),
+                    // Home Assistant's request (#94) may show the question again for a
+                    // version put off with Later, never one that was refused.
+                    Some(r) if remote && self.refused == Some(r.version) => (
+                        Phase::Idle,
+                        self.answer(RemoteResult::Refused(Refusal::VersionRefused))
+                            .into_iter()
+                            .collect(),
+                    ),
                     Some(r)
                         if !manual
+                            && !remote
                             && (self.declined == Some(r.version)
                                 || self.refused == Some(r.version)) =>
                     {
@@ -1177,7 +1260,9 @@ impl Updater {
                 }
             }
             (Phase::Checking { manual }, Event::CheckFailed) => {
-                (Phase::Idle, if manual { vec![A::Failed] } else { vec![] })
+                let mut out = if manual { vec![A::Failed] } else { vec![] };
+                out.extend(self.answer(RemoteResult::Failed));
+                (Phase::Idle, out)
             }
             (Phase::Downloading(r), Event::Downloaded) => {
                 (Phase::Verifying(r.clone()), vec![A::StartVerify(r)])
@@ -1191,21 +1276,34 @@ impl Updater {
                 if n >= MAX_ATTEMPTS {
                     self.refused = Some(r.version);
                 }
-                (Phase::Idle, vec![A::Discard, A::Failed])
+                let mut out = vec![A::Discard, A::Failed];
+                out.extend(self.answer(RemoteResult::Failed));
+                (Phase::Idle, out)
             }
             // A file that failed verification, or an update that did not start (rolled
             // back), is refused for this session.
             (Phase::Verifying(r), Event::VerifyFailed)
             | (Phase::Installing(r), Event::HandoverFailed) => {
                 self.refused = Some(r.version);
-                (Phase::Idle, vec![A::Discard, A::Failed])
+                let mut out = vec![A::Discard, A::Failed];
+                out.extend(self.answer(RemoteResult::Failed));
+                (Phase::Idle, out)
             }
             // A manual check while an update waits for a quiet moment says so again.
             (Phase::Waiting(r), Event::Check { manual: true }) => {
                 let v = r.version;
                 (Phase::Waiting(r), vec![A::StillWaiting(v)])
             }
-            (Phase::Verifying(r), Event::Verified) => self.verified(r),
+            (Phase::Verifying(r), Event::Verified) => {
+                let v = r.version;
+                let (next, mut out) = self.verified(r);
+                let result = match next {
+                    Phase::Waiting(_) => RemoteResult::Waiting(v),
+                    _ => RemoteResult::Asked(v),
+                };
+                out.extend(self.answer(result));
+                (next, out)
+            }
             // "Install now" (About tab or tray) while an update waits for a quiet moment is
             // the user's choice: no quiet-moment check, the same install.
             (Phase::Asking(r) | Phase::Waiting(r), Event::Install)
@@ -2755,5 +2853,271 @@ mod tests {
         let mut idle = Updater::new(Version(0, 2, 2), UpdateMode::Auto);
         assert_eq!(idle.handle(Event::Install), vec![]);
         assert_eq!(idle.phase(), &Phase::Idle);
+    }
+
+    // ------------------------------------------------------------------ #94: Home Assistant
+
+    fn remote(id: &str) -> Event {
+        Event::Remote { id: id.into() }
+    }
+
+    fn answer(id: &str, r: RemoteResult) -> Action {
+        Action::Answer(RemoteAnswer::new(id, r))
+    }
+
+    /// #94: `off` refuses every request, in every phase; nothing is checked.
+    #[test]
+    fn remote_request_with_updates_off_is_disabled() {
+        let mut u = Updater::new(V021, UpdateMode::Off);
+        assert_eq!(
+            u.handle(remote("a")),
+            vec![answer("a", RemoteResult::Disabled)]
+        );
+        assert_eq!(u.phase(), &Phase::Idle);
+        // Also while a manual check asks (off asks after a manual check).
+        let r = rel(Version(0, 3, 0));
+        u.handle(Event::Check { manual: true });
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        assert_eq!(u.phase(), &Phase::Asking(r.clone()));
+        assert_eq!(
+            u.handle(remote("b")),
+            vec![answer("b", RemoteResult::Disabled)]
+        );
+        assert_eq!(u.phase(), &Phase::Asking(r));
+    }
+
+    /// #94: `auto` checks now, but the install still waits for a quiet moment.
+    #[test]
+    fn remote_request_in_auto_checks_and_waits_for_a_quiet_moment() {
+        let mut u = Updater::new(V021, UpdateMode::Auto);
+        let r = rel(Version(0, 3, 0));
+        assert_eq!(
+            u.handle(remote("a")),
+            vec![answer("a", RemoteResult::Checking), Action::StartCheck]
+        );
+        assert!(!u.checking_manually());
+        assert_eq!(
+            u.handle(Event::Checked(Some(r.clone()))),
+            vec![Action::StartDownload(r.clone())]
+        );
+        assert_eq!(
+            u.handle(Event::Downloaded),
+            vec![Action::StartVerify(r.clone())]
+        );
+        assert_eq!(
+            u.handle(Event::Verified),
+            vec![
+                Action::WaitForQuiet(r.clone()),
+                answer("a", RemoteResult::Waiting(r.version))
+            ]
+        );
+        // Another request while it waits: the same answer, and still no install.
+        assert_eq!(
+            u.handle(remote("b")),
+            vec![answer("b", RemoteResult::Waiting(r.version))]
+        );
+        assert_eq!(u.phase(), &Phase::Waiting(r.clone()));
+        // Only a quiet moment installs, and that answers nobody again.
+        assert_eq!(
+            u.handle(Event::Quiet),
+            vec![Action::StartInstall(r.clone())]
+        );
+        assert_eq!(
+            u.handle(remote("c")),
+            vec![answer("c", RemoteResult::Refused(Refusal::Busy))]
+        );
+    }
+
+    /// #94: `ask` checks now and shows the question; only Install installs.
+    #[test]
+    fn remote_request_in_ask_shows_the_question() {
+        let mut u = Updater::new(V021, UpdateMode::Ask);
+        let r = rel(Version(0, 3, 0));
+        u.handle(remote("a"));
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        assert_eq!(
+            u.handle(Event::Verified),
+            vec![
+                Action::Ask(r.clone()),
+                answer("a", RemoteResult::Asked(r.version))
+            ]
+        );
+        // Asked again: the question is shown again.
+        assert_eq!(
+            u.handle(remote("b")),
+            vec![
+                Action::Ask(r.clone()),
+                answer("b", RemoteResult::Asked(r.version))
+            ]
+        );
+        // Later: the automatic check does not ask again, a request from HA does.
+        assert_eq!(u.handle(Event::Later), vec![Action::Discard]);
+        u.handle(Event::Check { manual: false });
+        assert_eq!(u.handle(Event::Checked(Some(r.clone()))), vec![]);
+        u.handle(remote("c"));
+        assert_eq!(
+            u.handle(Event::Checked(Some(r.clone()))),
+            vec![Action::StartDownload(r.clone())]
+        );
+        u.handle(Event::Downloaded);
+        assert_eq!(
+            u.handle(Event::Verified),
+            vec![
+                Action::Ask(r.clone()),
+                answer("c", RemoteResult::Asked(r.version))
+            ]
+        );
+        // The user's Install installs.
+        assert_eq!(u.handle(Event::Install), vec![Action::StartInstall(r)]);
+    }
+
+    /// #94: up to date, failures and a refused version all end the request.
+    #[test]
+    fn remote_request_final_answers() {
+        for mode in [UpdateMode::Auto, UpdateMode::Ask] {
+            let mut u = Updater::new(V021, mode);
+            // No release, or the same version: up to date. No About-tab status (that is
+            // for the manual check only).
+            u.handle(remote("a"));
+            assert_eq!(
+                u.handle(Event::Checked(None)),
+                vec![answer("a", RemoteResult::UpToDate)]
+            );
+            u.handle(remote("a2"));
+            assert_eq!(
+                u.handle(Event::Checked(Some(rel(V021)))),
+                vec![answer("a2", RemoteResult::UpToDate)]
+            );
+            // A failed check.
+            u.handle(remote("b"));
+            assert_eq!(
+                u.handle(Event::CheckFailed),
+                vec![answer("b", RemoteResult::Failed)]
+            );
+            assert_eq!(u.phase(), &Phase::Idle);
+            // A failed download.
+            let r = rel(Version(0, 3, 0));
+            u.handle(remote("c"));
+            u.handle(Event::Checked(Some(r.clone())));
+            assert_eq!(
+                u.handle(Event::DownloadFailed),
+                vec![
+                    Action::Discard,
+                    Action::Failed,
+                    answer("c", RemoteResult::Failed)
+                ]
+            );
+            // A failed verification refuses the version for the session...
+            u.handle(remote("d"));
+            u.handle(Event::Checked(Some(r.clone())));
+            u.handle(Event::Downloaded);
+            assert_eq!(
+                u.handle(Event::VerifyFailed),
+                vec![
+                    Action::Discard,
+                    Action::Failed,
+                    answer("d", RemoteResult::Failed)
+                ]
+            );
+            // ... and a request does not try it again (a manual check on the PC would).
+            u.handle(remote("e"));
+            assert_eq!(
+                u.handle(Event::Checked(Some(r.clone()))),
+                vec![answer("e", RemoteResult::Refused(Refusal::VersionRefused))]
+            );
+            assert_eq!(u.phase(), &Phase::Idle);
+            // A newer version than the refused one is fine.
+            let newer = rel(Version(0, 3, 1));
+            u.handle(remote("f"));
+            assert_eq!(
+                u.handle(Event::Checked(Some(newer.clone()))),
+                vec![Action::StartDownload(newer)]
+            );
+        }
+    }
+
+    /// #94: a request while the updater is busy is refused, and the running work goes on
+    /// unchanged; a manual check during a request's check is ignored as before.
+    #[test]
+    fn remote_request_while_busy() {
+        let r = rel(Version(0, 3, 0));
+        let mut u = Updater::new(V021, UpdateMode::Auto);
+        u.handle(Event::Check { manual: false });
+        assert_eq!(
+            u.handle(remote("a")),
+            vec![answer("a", RemoteResult::Refused(Refusal::Busy))]
+        );
+        assert_eq!(u.phase(), &Phase::Checking { manual: false });
+        // That scheduled check's result answers nobody.
+        assert_eq!(u.handle(Event::Checked(None)), vec![]);
+        u.handle(Event::Check { manual: true });
+        assert_eq!(
+            u.handle(remote("b")),
+            vec![answer("b", RemoteResult::Refused(Refusal::Busy))]
+        );
+        assert!(u.checking_manually());
+        u.handle(Event::Checked(Some(r.clone())));
+        for ev in [Event::Downloaded, Event::Verified] {
+            assert_eq!(
+                u.handle(remote("c")),
+                vec![answer("c", RemoteResult::Refused(Refusal::Busy))]
+            );
+            u.handle(ev);
+        }
+        // A request's own check: a second request is busy, a manual check is ignored.
+        let mut u = Updater::new(V021, UpdateMode::Ask);
+        u.handle(remote("d"));
+        assert_eq!(
+            u.handle(remote("e")),
+            vec![answer("e", RemoteResult::Refused(Refusal::Busy))]
+        );
+        assert_eq!(u.handle(Event::Check { manual: true }), vec![]);
+        assert_eq!(
+            u.handle(Event::Checked(None)),
+            vec![answer("d", RemoteResult::UpToDate)]
+        );
+        // Switching to off while a request's update downloads: it asks, as with a
+        // manual check, and says so.
+        u.handle(remote("f"));
+        u.handle(Event::Checked(Some(r.clone())));
+        assert_eq!(u.set_mode(UpdateMode::Off), vec![]);
+        u.handle(Event::Downloaded);
+        assert_eq!(
+            u.handle(Event::Verified),
+            vec![
+                Action::Ask(r.clone()),
+                answer("f", RemoteResult::Asked(r.version))
+            ]
+        );
+    }
+
+    /// #94: no request ever makes the updater install by itself: across all modes and
+    /// phases, a request yields no `StartInstall`.
+    #[test]
+    fn remote_request_never_installs() {
+        let r = rel(Version(0, 3, 0));
+        for mode in [UpdateMode::Auto, UpdateMode::Ask, UpdateMode::Off] {
+            let mut u = Updater::new(V021, mode);
+            let steps: Vec<Event> = vec![
+                Event::Check { manual: true },
+                Event::Checked(Some(r.clone())),
+                Event::Downloaded,
+                Event::Verified,
+            ];
+            for ev in steps {
+                let acts = u.handle(remote("x"));
+                assert!(
+                    !acts.iter().any(|a| matches!(a, Action::StartInstall(_))),
+                    "{mode:?} {:?}",
+                    u.phase()
+                );
+                u.handle(ev);
+            }
+            let acts = u.handle(remote("y"));
+            assert!(!acts.iter().any(|a| matches!(a, Action::StartInstall(_))));
+        }
     }
 }

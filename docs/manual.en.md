@@ -161,6 +161,18 @@ With every choice, **Check for updates** on the About tab looks right away. With
 automatically** a found update then still waits for a quiet moment; with the other two
 choices you get the question. Home Assistant cannot change this setting.
 
+**From Home Assistant.** With the [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha),
+the app's update entity in Home Assistant gets an **Install** button. It does the same as
+**Check for updates**, with two differences. It never installs by itself: with **Install
+automatically** a found update still waits for a quiet moment (never during a meeting or
+call), and with **Ask before installing** the question appears on the PC, and only your
+**Install** installs. With **Do not check** Home Assistant's request is refused, and while the
+app is checking, downloading or installing it is refused at once as busy. And a version
+that failed a check or did not start is not tried again (**Check for updates** on the PC
+does try it). Home Assistant sends no download address, file or version: the app always asks
+GitHub itself and checks the download exactly as described below. Only the installed copy
+offers this. See [Update requests from Home Assistant](#update-requests-from-home-assistant).
+
 **Only signed releases.** Only a release that GitHub marks as immutable (its files can no
 longer be changed after publishing) is considered. Before anything is installed, the app
 checks the download in this order, and stops at the first check that fails:
@@ -413,7 +425,8 @@ not count: the app only compares after its own message has come back.
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`).
+`managed_settings`, `ha_discovery_setting`, `meeting`, and `update_install` from the
+installed copy only).
 
 | Topic | Direction | What it holds |
 |---|---|---|
@@ -424,6 +437,8 @@ app lists what it supports in `features` of its `info` message (here: `stats_hou
 | `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
 | `settings/set` | Home Assistant → app | A change of those settings |
 | `settings/result` | app → Home Assistant | Whether the change was applied, and if not, why |
+| `update/install` | Home Assistant → app | Look for an update now (see [Update requests from Home Assistant](#update-requests-from-home-assistant)) |
+| `update/result` | app → Home Assistant | What came of that request |
 | `meeting` | app → Home Assistant, retained | In a meeting: `{"since": "2030-01-07T09:02:13Z", "camera": true, "muted": false}` (`since`: the wall-clock start in UTC, a few seconds after the real start because the app first confirms the meeting; fixed for the whole meeting, so the time since then includes any sleep of the PC; `camera` and `muted` are `null` while Teams does not show them). Empty outside a meeting and after a normal quit. After a crash or power loss the last message stays, so it only counts while `availability` is `online`. No title, no participants |
 
 The app checks every incoming message strictly: a fixed layout, a size limit and a rate
@@ -473,6 +488,40 @@ discovery yourself in the window while a question is open closes that question.
 - With MQTT discovery off, the app removes its own discovery messages (only those of this
   device id) at every connection; the entities then come from the integration. Everything
   under `teamshalink/<device id>/` stays the same. Turning it back on publishes them again.
+
+### Update requests from Home Assistant
+
+Only the installed copy announces `update_install`: a copy started from elsewhere never
+updates itself, and answers a request with `not_available`.
+
+- A request on `update/install` is `{"id": "<request id>"}` (1–64 of `A-Z a-z 0-9 _ -`),
+  at most 256 bytes, and nothing else: no address, file or version.
+- What the app does depends on **Updates** (see [Updating](#updating)), which Home
+  Assistant cannot change. **Install automatically**: it looks right away; a found update
+  is downloaded, checked and installed at the next quiet moment. **Ask before
+  installing**: it looks right away and shows the Install/Later question, also for a
+  version you put off with **Later**. **Do not check**: refused.
+- The app answers on `update/result` with
+  `{"id": "<request id>", "result": "…", "reason": null, "version": null}`:
+  `checking` first when it starts looking (another answer follows), then one of
+  `up_to_date`, `waiting` (with `version`: ready, installs at a quiet moment), `asked`
+  (with `version`: the question is on the PC), `failed` (the check, download or
+  verification failed, or GitHub asked the app to wait before it looks again; the log says
+  why), `disabled` (**Do not check**) or `refused` with a `reason`: `busy` (the app is
+  checking, downloading or installing right now; answered at once, try again in a few
+  minutes), `rate_limited`,
+  `not_available` or `version_refused` (this version failed a check or did not start
+  earlier; the app does not try it again until it restarts).
+- At most 3 requests at once, then one per 10 minutes; a request beyond that is answered
+  `refused` / `rate_limited` (and beyond 5 of those within a few seconds, not at all).
+  Stored (retained) requests and anything that does not match exactly are ignored without
+  an answer.
+- Anyone who may write `teamshalink/<device id>/update/install` on your broker can make the
+  app look for an update now and, with **Ask before installing**, show the question. After
+  **Later** the app throws the download away, so every new request downloads the update
+  again (about 13 MB) and shows the question again: up to about 3 plus 6 per hour.
+  Installing still needs a quiet moment or your **Install**, and only a signed release that
+  passes every check is installed. See [SECURITY.md](../SECURITY.md).
 
 ### Teams log health
 

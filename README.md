@@ -36,7 +36,9 @@ transport between the app and the broker.
   certificate (checksum, Windows signature check, pinned signer, architecture, version,
   product name) from an immutable release, and puts the previous version back if the new
   one does not start. A ready update waits for a quiet moment, or you click **Install now**.
-  You can choose to be asked first, or to turn it off. The update check is one anonymous
+  You can choose to be asked first, or to turn it off. With the companion integration,
+  Home Assistant's update entity can ask the app to look now; it never installs by itself
+  (a quiet moment or your **Install** still decides). The update check is one anonymous
   request a day to the GitHub API; its User-Agent holds only the app name and version, no
   user or PC data, and there is no telemetry. Coming from 0.2.1 or older? Install 0.2.2 once
   by hand; from then on updates arrive by themselves.
@@ -99,7 +101,9 @@ en er gaat niets naar de cloud: alleen de status, en alleen naar je eigen MQTT-b
 
 De geïnstalleerde app **werkt zichzelf bij**, nooit tijdens een vergadering of gesprek, en
 installeert alleen een exe die met het eigen certificaat van het project is ondertekend. Je
-kunt ook kiezen voor eerst vragen, of het uitzetten. Daarvoor vraagt de app eens per dag
+kunt ook kiezen voor eerst vragen, of het uitzetten. Met de companion-integratie kan de
+update-entiteit in Home Assistant de app vragen nu te kijken; installeren gebeurt dan nog
+steeds pas op een rustig moment of na jouw **Installeren**. Voor de controle vraagt de app eens per dag
 anoniem aan de GitHub-API of er een nieuwe versie is; de User-Agent bevat alleen de naam en
 versie van de app, geen gebruikers- of pc-gegevens, en er is geen telemetrie. Heb je 0.2.1
 of ouder? Installeer 0.2.2 één keer met de hand; daarna komen updates vanzelf.

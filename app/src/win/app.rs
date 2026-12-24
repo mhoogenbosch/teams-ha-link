@@ -8,7 +8,7 @@ use std::time::Duration;
 use eframe::egui;
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::engine::{
-    Engine, EngineCmd, EngineConfig, Feature, PlatformEvent, Shared,
+    Engine, EngineCmd, EngineConfig, Feature, PlatformEvent, Shared, UpdateRequester,
 };
 use teams_ha_link::core::files::{
     Loaded, STALE_TMP_AGE, atomic_write, load_or_default, remove_stale_tmp,
@@ -156,6 +156,8 @@ struct EngineStart {
     plat_rx: tokio::sync::mpsc::UnboundedReceiver<PlatformEvent>,
     cmd_rx: tokio::sync::mpsc::UnboundedReceiver<EngineCmd>,
     session_events_ok: bool,
+    /// Home Assistant's update requests go here (#94); `None` without an updater.
+    update_requests: Option<UpdateRequester>,
 }
 
 fn spawn_engine(s: EngineStart) {
@@ -168,6 +170,7 @@ fn spawn_engine(s: EngineStart) {
         plat_rx,
         cmd_rx,
         session_events_ok,
+        update_requests,
     } = s;
     let spawned = std::thread::Builder::new()
         .name("engine".into())
@@ -202,7 +205,10 @@ fn spawn_engine(s: EngineStart) {
                 }
             };
             rt.block_on(async move {
-                let (engine, mqtt_rx) = Engine::new(cfg, platform, shared, settings, stats);
+                let (mut engine, mqtt_rx) = Engine::new(cfg, platform, shared, settings, stats);
+                if let Some(requests) = update_requests {
+                    engine = engine.with_update_requests(requests);
+                }
                 engine.run(cmd_rx, plat_rx, mqtt_rx).await;
             });
         });
@@ -410,24 +416,8 @@ pub fn main() -> ExitCode {
         tracing::warn!(error = %e, "network change notifications unavailable; checking every 30 s");
     }
 
-    let cfg = EngineConfig {
-        data_dir: data_dir.clone(),
-        machine_name: machine_name.clone(),
-        teams_log_dir: paths::teams_log_dir(),
-        windows_dutch: windows_ui_is_dutch(),
-    };
-    spawn_engine(EngineStart {
-        cfg,
-        shared: shared.clone(),
-        settings: settings.clone(),
-        stats,
-        plat_tx,
-        plat_rx,
-        cmd_rx,
-        session_events_ok,
-    });
-
-    // The auto-updater (#2) and, after an update, the one toast that says so.
+    // The auto-updater (#2) and, after an update, the one toast that says so. Started
+    // before the engine, which hands it Home Assistant's update requests (#94).
     let lang = teams_ha_link::core::i18n::Lang::resolve(settings.language, windows_ui_is_dutch());
     if launch.updated {
         let text = teams_ha_link::core::i18n::T::UpdateInstalled
@@ -451,6 +441,7 @@ pub fn main() -> ExitCode {
         super::update::expect_start_confirmation(token, None);
     }
     let (quit_gui, quit_ctx, changed_ctx) = (gui_tx.clone(), gui_ctx.clone(), gui_ctx.clone());
+    let answer_cmd = cmd_tx.clone();
     let updates = super::update::spawn(super::update::UpdaterInit {
         data_dir: data_dir.clone(),
         current_exe: exe.clone(),
@@ -471,6 +462,27 @@ pub fn main() -> ExitCode {
                 c.request_repaint();
             }
         }),
+        answer: Box::new(move |a| {
+            let _ = answer_cmd.send(EngineCmd::UpdateAnswer(a));
+        }),
+    });
+
+    let cfg = EngineConfig {
+        data_dir: data_dir.clone(),
+        machine_name: machine_name.clone(),
+        teams_log_dir: paths::teams_log_dir(),
+        windows_dutch: windows_ui_is_dutch(),
+    };
+    spawn_engine(EngineStart {
+        cfg,
+        shared: shared.clone(),
+        settings: settings.clone(),
+        stats,
+        plat_tx,
+        plat_rx,
+        cmd_rx,
+        session_events_ok,
+        update_requests: updates.requester(),
     });
 
     let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
