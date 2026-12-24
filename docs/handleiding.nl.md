@@ -172,7 +172,8 @@ hetzelfde als **Zoeken naar updates**, met twee verschillen. Hij installeert noo
 zichzelf: bij **Automatisch installeren** wacht een gevonden update nog steeds op een rustig
 moment (nooit tijdens een vergadering of gesprek), en bij **Eerst vragen**
 verschijnt de vraag op de pc en installeert alleen jouw **Installeren**. Bij **Niet zoeken**
-wordt het verzoek van Home Assistant geweigerd. En een versie die een controle niet doorstond
+wordt het verzoek van Home Assistant geweigerd, en terwijl de app zoekt, downloadt of
+installeert meteen als bezig (busy). En een versie die een controle niet doorstond
 of niet startte, probeert hij niet opnieuw (**Zoeken naar updates** op de pc doet dat wel).
 Home Assistant stuurt geen downloadadres, bestand of versie mee: de app vraagt het altijd
 zelf aan GitHub en controleert de download precies zoals hieronder beschreven. Alleen de
@@ -524,8 +525,10 @@ werkt zichzelf nooit bij en beantwoordt een verzoek met `not_available`.
   eerst `checking` als hij gaat kijken (er volgt nog een antwoord), daarna een van
   `up_to_date`, `waiting` (met `version`: klaar, installeert op een rustig moment), `asked`
   (met `version`: de vraag staat op de pc), `failed` (zoeken, downloaden of controleren
-  mislukte; het logboek zegt waarom), `disabled` (**Niet zoeken**) of `refused` met een
-  `reason`: `busy` (hij zoekt, downloadt of installeert al), `rate_limited`,
+  mislukte, of GitHub vroeg de app te wachten voor hij opnieuw kijkt; het logboek zegt
+  waarom), `disabled` (**Niet zoeken**) of `refused` met een `reason`: `busy` (hij zoekt,
+  downloadt of installeert op dit moment; meteen geantwoord, probeer het over een paar
+  minuten opnieuw), `rate_limited`,
   `not_available` of `version_refused` (deze versie doorstond eerder een controle niet of
   startte niet; de app probeert hem pas na een herstart weer).
 - Hooguit 3 verzoeken tegelijk, daarna één per 10 minuten; een verzoek daarboven krijgt
@@ -533,10 +536,11 @@ werkt zichzelf nooit bij en beantwoordt een verzoek met `not_available`.
   antwoord). Opgeslagen (retained) verzoeken en alles wat niet precies klopt, negeert hij
   zonder antwoord.
 - Wie op je broker naar `teamshalink/<apparaat-id>/update/install` mag schrijven, kan de app
-  nu laten zoeken en, bij **Eerst vragen**, de vraag laten tonen. Meer niet:
-  installeren vraagt nog steeds een rustig moment of jouw **Installeren**, en alleen een
-  ondertekende release die elke controle doorstaat wordt geïnstalleerd. Zie
-  [SECURITY.md](../SECURITY.md).
+  nu laten zoeken en, bij **Eerst vragen**, de vraag laten tonen. Na **Later** gooit de app
+  de download weg, dus elk nieuw verzoek downloadt de update opnieuw (zo'n 13 MB) en toont
+  de vraag opnieuw: tot zo'n 3 plus 6 per uur. Installeren vraagt nog steeds een rustig
+  moment of jouw **Installeren**, en alleen een ondertekende release die elke controle
+  doorstaat wordt geïnstalleerd. Zie [SECURITY.md](../SECURITY.md).
 
 ### Gezondheid van het Teams-logboek
 

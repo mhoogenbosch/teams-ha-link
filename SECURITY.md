@@ -144,7 +144,12 @@ the request is refused. A version refused in this session (failed verification, 
 stays refused. The answer on `update/result` holds only the request id, a fixed result
 word, a fixed reason word and the version number. Anyone who may publish to
 `update/install` on the broker can therefore make the app ask GitHub sooner (bounded by
-the rate limit) and, in `ask`, show the question again; nothing more. Limit who may write
+the rate limit; while GitHub itself asks to wait, a request is answered `failed` without
+asking it) and, in `ask`, show the question again. In `ask`, **Later** discards the
+download, so each new request downloads the exe again (about 13 MB) and shows the question
+again: up to about 3 plus 6 per hour downloads and questions. It cannot make the app
+install anything: that still needs a quiet moment (`auto`) or the user's **Install**
+(`ask`), and only a signed release that passes every check above. Limit who may write
 `teamshalink/<device_id>/#` in the broker ACL to Home Assistant and the app, as for the
 other command topics.
 

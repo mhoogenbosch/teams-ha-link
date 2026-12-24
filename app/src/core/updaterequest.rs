@@ -56,7 +56,7 @@ pub fn parse(payload: &[u8]) -> Option<String> {
 /// Why a request was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
-    /// A check, download, verification or install is already running.
+    /// A check, download, verification or install is running right now.
     Busy,
     /// Too many requests: try again later.
     RateLimited,
@@ -77,6 +77,18 @@ impl Refusal {
             Self::VersionRefused => "version_refused",
         }
     }
+}
+
+/// What became of a request handed to the updater ([`super::engine::UpdateRequester`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handover {
+    /// The updater has it and answers it.
+    Passed,
+    /// The updater is checking, downloading, verifying or installing right now: the
+    /// request is not queued but answered `refused`/`busy` at once (#103 review B1).
+    Busy,
+    /// The updater is gone: answered `refused`/`not_available`.
+    Gone,
 }
 
 /// What happened to a request.

@@ -34,11 +34,11 @@ use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing, hour_of};
 use super::tls;
 use super::toast::{self, ToastContent};
 use super::toastimage;
-use super::updaterequest::{Refusal, RemoteAnswer, RemoteResult};
+use super::updaterequest::{Handover, Refusal, RemoteAnswer, RemoteResult};
 
-/// Hands Home Assistant's update request (its id) to the updater (#94). Returns false
-/// when the updater no longer takes requests.
-pub type UpdateRequester = Box<dyn Fn(String) -> bool + Send>;
+/// Hands Home Assistant's update request (its id) to the updater (#94), or says at once
+/// why it cannot ([`Handover`]).
+pub type UpdateRequester = Box<dyn Fn(String) -> Handover + Send>;
 
 /// Main loop period.
 pub const TICK: Duration = Duration::from_secs(1);
@@ -938,7 +938,7 @@ impl<P: Platform> Engine<P> {
 
     /// Lets Home Assistant ask the updater to look for an update (#94): the engine then
     /// announces `update_install` and passes valid, rate-limited requests to `requests`.
-    /// It returns false when the updater is gone (answered `not_available`).
+    /// A busy updater is answered `busy` at once, a gone one `not_available`.
     #[must_use]
     pub fn with_update_requests(mut self, requests: UpdateRequester) -> Self {
         self.update_requests = Some(requests);
@@ -1913,19 +1913,31 @@ impl<P: Platform> Engine<P> {
             }
             return;
         }
-        let passed = match &self.update_requests {
+        let handover = match &self.update_requests {
             Some(requests) => {
                 tracing::info!("Home Assistant asks to look for an update");
                 requests(id.clone())
             }
-            None => false,
+            None => Handover::Gone,
         };
-        if !passed {
-            self.log_ignored(now, "update request: this copy does not update itself");
-            self.publish_update_result(
-                &RemoteAnswer::new(id, RemoteResult::Refused(Refusal::NotAvailable)).payload(),
-            );
-        }
+        let refusal = match handover {
+            Handover::Passed => return,
+            Handover::Busy => {
+                tracing::info!(
+                    result = "refused",
+                    reason = "busy",
+                    "update request from Home Assistant"
+                );
+                Refusal::Busy
+            }
+            Handover::Gone => {
+                self.log_ignored(now, "update request: this copy does not update itself");
+                Refusal::NotAvailable
+            }
+        };
+        self.publish_update_result(
+            &RemoteAnswer::new(id, RemoteResult::Refused(refusal)).payload(),
+        );
     }
 
     /// Shows a rich toast (#59), or answers at once why it is not shown. An image is checked
@@ -2727,13 +2739,8 @@ impl<P: Platform> Engine<P> {
                 self.publish_hourly(None);
             }
             EngineCmd::RefreshNetwork => self.check_network(),
-            EngineCmd::UpdateAnswer(a) => {
-                tracing::info!(
-                    result = a.result.as_str(),
-                    "answering Home Assistant's update request"
-                );
-                self.publish_update_result(&a.payload());
-            }
+            // The updater logs each answer; here it only goes out.
+            EngineCmd::UpdateAnswer(a) => self.publish_update_result(&a.payload()),
             EngineCmd::Shutdown { .. } => {}
         }
     }
@@ -3288,7 +3295,7 @@ mod tests {
     }
 
     impl Engine<Fake> {
-        /// The payloads published on `settings/result` so far.
+        /// The payloads published on `update/result` so far (#94).
         fn update_results(&self) -> Vec<serde_json::Value> {
             let topic = self.topics().update_result();
             self.sent
@@ -3300,6 +3307,7 @@ mod tests {
                 .collect()
         }
 
+        /// The payloads published on `settings/result` so far.
         fn settings_results(&self) -> Vec<serde_json::Value> {
             let topic = self.topics().settings_result();
             self.sent
@@ -4683,7 +4691,7 @@ mod tests {
         let seen = got.clone();
         let mut e = engine().with_update_requests(Box::new(move |id| {
             seen.lock().unwrap().push(id);
-            true
+            Handover::Passed
         }));
         e.on_message(&t.update_install(), br#"{"id":"r2"}"#, false);
         // Retained and invalid requests never reach the updater and get no answer.
@@ -4696,9 +4704,18 @@ mod tests {
         assert_eq!(*got.lock().unwrap(), vec!["r2".to_owned()]);
         assert_eq!(e.update_results().len(), 0);
         // An updater that is gone: not available.
-        let mut e = engine().with_update_requests(Box::new(|_| false));
+        let mut e = engine().with_update_requests(Box::new(|_| Handover::Gone));
         e.on_message(&t.update_install(), br#"{"id":"r5"}"#, false);
         assert_eq!(e.update_results()[0]["reason"], "not_available");
+        // A busy updater (#103 review B1): busy at once, one final answer.
+        let mut e = engine().with_update_requests(Box::new(|_| Handover::Busy));
+        e.on_message(&t.update_install(), br#"{"id":"r6"}"#, false);
+        assert_eq!(
+            e.update_results(),
+            vec![
+                serde_json::json!({"id": "r6", "result": "refused", "reason": "busy", "version": null})
+            ]
+        );
     }
 
     /// #94: 3 requests, then one per 10 minutes; the rest are answered `rate_limited`
@@ -4709,7 +4726,7 @@ mod tests {
         let seen = got.clone();
         let mut e = engine().with_update_requests(Box::new(move |_| {
             *seen.lock().unwrap() += 1;
-            true
+            Handover::Passed
         }));
         let t = e.topics();
         for i in 0..20 {

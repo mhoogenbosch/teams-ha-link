@@ -166,7 +166,8 @@ the app's update entity in Home Assistant gets an **Install** button. It does th
 **Check for updates**, with two differences. It never installs by itself: with **Install
 automatically** a found update still waits for a quiet moment (never during a meeting or
 call), and with **Ask before installing** the question appears on the PC, and only your
-**Install** installs. With **Do not check** Home Assistant's request is refused. And a version
+**Install** installs. With **Do not check** Home Assistant's request is refused, and while the
+app is checking, downloading or installing it is refused at once as busy. And a version
 that failed a check or did not start is not tried again (**Check for updates** on the PC
 does try it). Home Assistant sends no download address, file or version: the app always asks
 GitHub itself and checks the download exactly as described below. Only the installed copy
@@ -505,8 +506,10 @@ updates itself, and answers a request with `not_available`.
   `checking` first when it starts looking (another answer follows), then one of
   `up_to_date`, `waiting` (with `version`: ready, installs at a quiet moment), `asked`
   (with `version`: the question is on the PC), `failed` (the check, download or
-  verification failed; the log says why), `disabled` (**Do not check**) or `refused` with a
-  `reason`: `busy` (already checking, downloading or installing), `rate_limited`,
+  verification failed, or GitHub asked the app to wait before it looks again; the log says
+  why), `disabled` (**Do not check**) or `refused` with a `reason`: `busy` (the app is
+  checking, downloading or installing right now; answered at once, try again in a few
+  minutes), `rate_limited`,
   `not_available` or `version_refused` (this version failed a check or did not start
   earlier; the app does not try it again until it restarts).
 - At most 3 requests at once, then one per 10 minutes; a request beyond that is answered
@@ -514,9 +517,11 @@ updates itself, and answers a request with `not_available`.
   Stored (retained) requests and anything that does not match exactly are ignored without
   an answer.
 - Anyone who may write `teamshalink/<device id>/update/install` on your broker can make the
-  app look for an update now and, with **Ask before installing**, show the question. That
-  is all: installing still needs a quiet moment or your **Install**, and only a signed
-  release that passes every check is installed. See [SECURITY.md](../SECURITY.md).
+  app look for an update now and, with **Ask before installing**, show the question. After
+  **Later** the app throws the download away, so every new request downloads the update
+  again (about 13 MB) and shows the question again: up to about 3 plus 6 per hour.
+  Installing still needs a quiet moment or your **Install**, and only a signed release that
+  passes every check is installed. See [SECURITY.md](../SECURITY.md).
 
 ### Teams log health
 
