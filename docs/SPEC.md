@@ -57,7 +57,10 @@ pausing music during meetings, or knowing whether someone is at their desk.
   before each ask and closes it as soon as the ask is over. The answering thread looks for
   that event per request, before it answers (the asking launch still waits then), and
   passes what it saw to the listener: a request seen with the event (or when that cannot be
-  told) does not open the window later; a launch by the user, which finds no event, does. CI starts the built exe three times (one first instance, two later launches) to
+  told) does not open the window later; a launch by the user, which finds no event, does.
+  So the watch's start is normally recognised per request; in a rare timing case (a
+  repeated signal near the asker's 500 ms re-signal, or an ack left by a killed asker) it
+  can be read as a launch by the user once, and the window then opens once. CI starts the built exe three times (one first instance, two later launches) to
   check this end to end, and that this copy, which is not installed, does not update.
 - The installed copy updates itself from signed GitHub releases (§2a).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource

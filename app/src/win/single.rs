@@ -442,8 +442,11 @@ impl Drop for Answerer {
 
 /// Starts the thread that answers every `Show` of `pair` at once (before the window
 /// exists), so a second launch never waits on a slow start-up. Before it answers, it looks
-/// whether the update watch's start marker exists: the launch that asked is still waiting
-/// for the answer then, so a watch start is certainly seen as one (#102 review N1).
+/// whether the update watch's start marker exists: the launch that asked normally still
+/// waits for the answer then, so a watch start is recognised per request (#102 review N1).
+/// In a rare timing case (a repeated signal near the asker's 500 ms re-signal, or an ack
+/// left by a killed asker) a watch start can be read as a launch by the user once; the
+/// window then opens once, which is harmless.
 fn answer(pair: (HANDLE, HANDLE), tx: Sender<Option<bool>>) -> Option<Answerer> {
     let (show, ack) = (Owned(pair.0), Owned(pair.1));
     // SAFETY: an unnamed manual-reset event, owned by `Owned`.
@@ -1009,15 +1012,17 @@ mod tests {
             .and_then(|mut g| g.take())
             .expect("the first instance answers");
         let wait = Duration::from_secs(5);
-        // The watch's start: marked while it asks, closed as soon as it has its answer.
+        // The watch's start: marked while it asks, closed as soon as it has its answer. The
+        // first message must say it was seen, which only holds when the answering thread
+        // looked before it answered.
         let mark = mark_update_start(pid);
         assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
         drop(mark);
         assert_eq!(rx.recv_timeout(wait), Ok(Some(true)));
-        std::thread::sleep(Duration::from_millis(200));
-        while let Ok(seen) = rx.try_recv() {
-            assert_eq!(seen, Some(true), "a repeated signal of the same ask");
-        }
+        // A repeated signal of the same ask may be handled after the marker was closed
+        // (#102 review R2): drained without a check.
+        std::thread::sleep(Duration::from_millis(600));
+        while rx.try_recv().is_ok() {}
         // A launch by the user afterwards.
         assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
         let seen = rx.recv_timeout(wait).expect("the user's launch");
