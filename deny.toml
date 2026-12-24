@@ -32,6 +32,9 @@ ignore = [
     { id = "RUSTSEC-2026-0382", reason = "rustls-webpki@0.102.8 via rumqttc: error type only, not used for verification" },
     # Unmaintained, no fix upstream yet (#77-#80). Remove when rumqttc moves to the PEM
     # parser in rustls-pki-types, and when accesskit_unix moves to zbus 6.
+    # Checked 2026-12-24: rumqttc 0.25.1 and accesskit_unix 0.24.2 (zbus ^5.19) are still
+    # the latest releases. Upstream work: bytebeamio/rumqtt PRs #1011 and #1074 (rumqttc,
+    # rustls-pemfile), AccessKit/accesskit issue #927 (zbus 6). Re-check by 2027-03-31.
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile@2.2.0 via rumqttc 0.25.1: unmaintained; unused, the app passes its own rustls ClientConfig. Remove when rumqttc upgrades" },
     { id = "RUSTSEC-2026-0370", reason = "zvariant@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names@4.3.5 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
