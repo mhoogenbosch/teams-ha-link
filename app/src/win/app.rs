@@ -246,14 +246,18 @@ pub fn main() -> ExitCode {
         ExitCode::SUCCESS
     };
     // The update watch's own start asks the copy that installed the update for its window
-    // too: mark it, so that copy does not open its window for it later (#102 review B1).
-    if launch.confirm.is_some()
-        && let Some(pid) = launch.handover_pid
-    {
-        super::single::mark_update_start(pid);
-    }
+    // too: it is marked for the time of each ask only, so that copy does not open its window
+    // for it later, but does for a launch by the user (#102 review B1, N1).
+    let acquire_marked = || {
+        let _mark = launch
+            .confirm
+            .as_ref()
+            .and(launch.handover_pid)
+            .and_then(super::single::mark_update_start);
+        acquire()
+    };
     let mut handover_retried = false;
-    let instance = match acquire() {
+    let instance = match acquire_marked() {
         Acquire::First(i) => i,
         // The copy that installed us is still quitting (a slow shortcut, Autostart or
         // engine stop): wait longer for it, then try again, so the handover never ends
@@ -264,7 +268,7 @@ pub fn main() -> ExitCode {
                 .is_some_and(|h| h.wait_for_exit(super::install::HANDOVER_EXTRA_WAIT_MS)) =>
         {
             handover_retried = true;
-            match acquire() {
+            match acquire_marked() {
                 Acquire::First(i) => i,
                 Acquire::AlreadyRunning => return already_running,
             }

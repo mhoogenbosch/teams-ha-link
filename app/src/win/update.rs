@@ -1883,6 +1883,49 @@ mod tests {
         );
     }
 
+    /// A copy whose update was undone only takes the watch report of that update: a stale
+    /// `started` or a report about another version stays on disk for the next start; a
+    /// start (no version given) takes any report (#102 review K1, N2).
+    #[test]
+    fn an_undone_update_takes_only_its_own_report() {
+        let data = std::env::temp_dir().join(format!("thl-report-{:016x}", random_u64()));
+        let dir = update_dir(&data).unwrap();
+        let init = UpdaterInit {
+            data_dir: data.clone(),
+            current_exe: PathBuf::new(),
+            mode: UpdateMode::Auto,
+            lang: Lang::En,
+            shared: Arc::new(Shared::default()),
+            quit: Box::new(|| {}),
+            changed: Box::new(|| {}),
+        };
+        let status = Arc::new(Mutex::new(UpdateStatus::Idle));
+        let v = Version(0, 3, 0);
+        let file = dir.join(upd::WATCH_RESULT);
+        let write = |version, outcome| {
+            fs::write(&file, upd::format_watch_result(version, 1, outcome, "why")).unwrap();
+        };
+        // Only outcomes without a notification, so the test shows no toast.
+        write(v, upd::WatchOutcome::Started);
+        assert!(!report_watch_result(&init, &status, Some(v)));
+        assert!(file.exists(), "a stale started report stays");
+        write(Version(0, 2, 9), upd::WatchOutcome::OldStayed);
+        assert!(!report_watch_result(&init, &status, Some(v)));
+        assert!(file.exists(), "another version's report stays");
+        write(v, upd::WatchOutcome::OldStayed);
+        assert!(report_watch_result(&init, &status, Some(v)));
+        assert!(!file.exists(), "this update's report is taken");
+        assert!(
+            !report_watch_result(&init, &status, Some(v)),
+            "nothing left"
+        );
+        write(v, upd::WatchOutcome::Started);
+        assert!(report_watch_result(&init, &status, None));
+        assert!(!file.exists(), "a start takes any report");
+        assert_eq!(*status.lock().unwrap(), UpdateStatus::Idle);
+        let _ = fs::remove_dir_all(&data);
+    }
+
     /// The download folder refuses to be a link, and stale downloads are removed, but
     /// nothing else in the folder.
     #[test]

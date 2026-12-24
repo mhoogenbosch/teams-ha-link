@@ -52,10 +52,12 @@ pausing music during meetings, or knowing whether someone is at their desk.
   app starts or stops quitting is always logged). Once it is quitting (Quit, or an update
   handing over) it still answers a launch, so the launch gives way, but does not show its
   window; when a quit for an update is called off (below), a launch that asked in the
-  meantime gets the window then. The update watch's own start of the new version asks too;
-  it holds the event `Local\TeamsHaLink-update-start-<pid of the installing copy>` for its
-  whole process, and a launch while that event exists (or when that cannot be told) does
-  not open the window later. CI starts the built exe three times (one first instance, two later launches) to
+  meantime gets the window then. The update watch's own start of the new version asks too:
+  it makes the event `Local\TeamsHaLink-update-start-<pid of the installing copy>` just
+  before each ask and closes it as soon as the ask is over. The answering thread looks for
+  that event per request, before it answers (the asking launch still waits then), and
+  passes what it saw to the listener: a request seen with the event (or when that cannot be
+  told) does not open the window later; a launch by the user, which finds no event, does. CI starts the built exe three times (one first instance, two later launches) to
   check this end to end, and that this copy, which is not installed, does not update.
 - The installed copy updates itself from signed GitHub releases (§2a).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource

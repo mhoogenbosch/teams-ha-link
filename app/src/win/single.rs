@@ -104,7 +104,9 @@ pub struct Instance {
     namespace_handle: Option<Namespace>,
     _mutexes: Handles,
     _answerers: Vec<Answerer>,
-    shows: Mutex<Option<Receiver<()>>>,
+    /// One message per launch that asked for the window: whether the update watch's own
+    /// start marker existed while it asked ([`update_start_marker_exists`]).
+    shows: Mutex<Option<Receiver<Option<bool>>>>,
     squatted: bool,
     events_squatted: bool,
     namespace_error: Option<&'static str>,
@@ -439,8 +441,10 @@ impl Drop for Answerer {
 }
 
 /// Starts the thread that answers every `Show` of `pair` at once (before the window
-/// exists), so a second launch never waits on a slow start-up.
-fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
+/// exists), so a second launch never waits on a slow start-up. Before it answers, it looks
+/// whether the update watch's start marker exists: the launch that asked is still waiting
+/// for the answer then, so a watch start is certainly seen as one (#102 review N1).
+fn answer(pair: (HANDLE, HANDLE), tx: Sender<Option<bool>>) -> Option<Answerer> {
     let (show, ack) = (Owned(pair.0), Owned(pair.1));
     // SAFETY: an unnamed manual-reset event, owned by `Owned`.
     let stop = Arc::new(Owned(
@@ -455,6 +459,7 @@ fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
             // SAFETY: waits on two handles that this thread keeps open.
             let r = unsafe { WaitForMultipleObjects(&handles, false, INFINITE) };
             if r == WAIT_OBJECT_0 {
+                let update_start = update_start_marker_exists();
                 // SAFETY: the ack event is open for the life of this thread.
                 if unsafe { SetEvent(ack.0) }.is_err() {
                     tracing::warn!(
@@ -463,7 +468,7 @@ fn answer(pair: (HANDLE, HANDLE), tx: Sender<()>) -> Option<Answerer> {
                     break;
                 }
                 // Nobody listening yet is fine: the window opens on start anyway.
-                let _ = tx.send(());
+                let _ = tx.send(update_start);
             } else if r.0 == WAIT_OBJECT_0.0 + 1 {
                 break;
             } else {
@@ -717,7 +722,7 @@ impl Instance {
             let mut log = ShowLog::default();
             loop {
                 match rx.recv_timeout(SHOW_LOG_EVERY) {
-                    Ok(()) => {
+                    Ok(update_start) => {
                         let quitting = QUITTING.load(Ordering::Relaxed);
                         if let Some(suppressed) = log.next(Instant::now(), quitting) {
                             tracing::info!(
@@ -728,7 +733,7 @@ impl Instance {
                         }
                         if !quitting {
                             on_show();
-                        } else if show_missed(true, update_start_marker_exists()) {
+                        } else if show_missed(true, update_start) {
                             // A real launch, not the update watch's own start of the new
                             // version, which asks too (#102 review B1).
                             SHOW_MISSED.store(true, Ordering::Relaxed);
@@ -791,18 +796,24 @@ pub fn lock_held() -> Option<bool> {
     }
 }
 
-/// Held by a start with `--confirm-start` (the update watch's start of the new version)
-/// for the rest of its process, before it asks the copy that installed the update for its
-/// window (#102 review B1). That copy then does not open its window for it once its quit is
-/// called off. If the marker cannot be made, the launch still goes on: the single-instance
-/// check matters more than the window.
-pub fn mark_update_start(old_pid: u32) {
+/// Made by a start with `--confirm-start` (the update watch's start of the new version)
+/// just before it asks the copy that installed the update for its window, and closed as
+/// soon as that ask is over (#102 review B1, N1). That copy looks for it per request,
+/// before it answers, and does not open its window for such a request once its quit is
+/// called off; a launch by the user at another moment does not see it. `None` when the
+/// marker cannot be made: the launch still goes on, the single-instance check matters more
+/// than the window.
+pub fn mark_update_start(old_pid: u32) -> Option<UpdateStartMark> {
     let n = wide(&update_start_marker(old_pid));
-    // SAFETY: a manual-reset event with default security and a NUL-terminated name. The
-    // handle is deliberately never closed: it lives until the process ends. On an error
-    // there is no log yet to report to.
-    let _ = unsafe { CreateEventW(None, true, false, PCWSTR(n.as_ptr())) };
+    // SAFETY: a manual-reset event with default security and a NUL-terminated name; closed
+    // by `UpdateStartMark`.
+    unsafe { CreateEventW(None, true, false, PCWSTR(n.as_ptr())) }
+        .ok()
+        .map(|h| UpdateStartMark(Owned(h)))
 }
+
+/// The marker of [`mark_update_start`]; dropping it closes it (the handle is only held).
+pub struct UpdateStartMark(#[expect(dead_code, reason = "held, closed on drop")] Owned);
 
 /// Whether the marker of [`mark_update_start`] for this process exists; `None` when it
 /// cannot be told.
@@ -971,6 +982,50 @@ mod tests {
         assert_eq!(lock_held(), Some(true));
         drop(first);
         assert_eq!(lock_held(), Some(false));
+    }
+
+    /// The update watch's start marker is seen while it exists and not after it is closed,
+    /// and the first instance decides per request: its answer carries what it saw while
+    /// that launch was still waiting, so closing the marker right after the ask does not
+    /// change it, and a later launch is not taken for the watch's start (#102 review N1).
+    #[test]
+    fn the_update_start_marker_is_seen_per_request() {
+        let _serial = SERIAL.lock();
+        let pid = std::process::id();
+        assert_eq!(update_start_marker_exists(), Some(false));
+        let mark = mark_update_start(pid).expect("the marker");
+        assert_eq!(update_start_marker_exists(), Some(true));
+        drop(mark);
+        assert_eq!(update_start_marker_exists(), Some(false));
+
+        // The app itself runs on this desktop: nothing more to test here.
+        let Acquire::First(first) = acquire() else {
+            return;
+        };
+        let rx = first
+            .shows
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .expect("the first instance answers");
+        let wait = Duration::from_secs(5);
+        // The watch's start: marked while it asks, closed as soon as it has its answer.
+        let mark = mark_update_start(pid);
+        assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
+        drop(mark);
+        assert_eq!(rx.recv_timeout(wait), Ok(Some(true)));
+        std::thread::sleep(Duration::from_millis(200));
+        while let Ok(seen) = rx.try_recv() {
+            assert_eq!(seen, Some(true), "a repeated signal of the same ask");
+        }
+        // A launch by the user afterwards.
+        assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
+        let seen = rx.recv_timeout(wait).expect("the user's launch");
+        assert_eq!(seen, Some(false));
+        // What the listener makes of them while the app is quitting.
+        assert!(!show_missed(true, Some(true)), "the watch's start");
+        assert!(show_missed(true, seen), "the user's launch");
+        drop(first);
     }
 
     /// A second process finds the first through the private namespace. In one process the
