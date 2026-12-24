@@ -855,7 +855,7 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
     }
     let mut updater = Updater::new(running, init.mode);
     refuse_rolled_back(&mut updater, &init.data_dir, running);
-    report_watch_result(&init, &status);
+    report_watch_result(&init, &status, None);
     // The deadline and the old-stayed count of a version that is now installed (or older)
     // are over.
     for name in [READY_MARKER, upd::OLD_STAYED_MARKER] {
@@ -947,16 +947,30 @@ fn refuse_rolled_back(updater: &mut Updater, data_dir: &Path, running: Version) 
 
 /// Logs what the update watch reported, once: the file is deleted. Read at the start of
 /// the next run, and by a copy that stayed because its update was undone (#98). A rollback
-/// also shows a notification and the About status (#93 review M-1, nit). True when there
-/// was a report.
-fn report_watch_result(init: &UpdaterInit, status: &Arc<Mutex<UpdateStatus>>) -> bool {
+/// also shows a notification and the About status (#93 review M-1, nit). With `undone`
+/// (the version this copy installed), only that update's report is taken
+/// ([`upd::undone_report_matches`]); another one is left for the next start (#102 review
+/// K1). True when a report was taken.
+fn report_watch_result(
+    init: &UpdaterInit,
+    status: &Arc<Mutex<UpdateStatus>>,
+    undone: Option<Version>,
+) -> bool {
     let Some(text) = read_small(&init.data_dir, upd::WATCH_RESULT, 1024) else {
         return false;
     };
+    let parsed = upd::parse_watch_result(&text);
+    if let Some(installed) = undone
+        && !parsed
+            .as_ref()
+            .is_some_and(|(v, _, o, _)| upd::undone_report_matches(installed, *v, *o))
+    {
+        return false;
+    }
     if let Ok(dir) = update_dir(&init.data_dir) {
         let _ = fs::remove_file(dir.join(upd::WATCH_RESULT));
     }
-    let Some((v, _, outcome, reason)) = upd::parse_watch_result(&text) else {
+    let Some((v, _, outcome, reason)) = parsed else {
         return true;
     };
     let notify = |s: UpdateStatus, text: teams_ha_link::core::i18n::T| {
@@ -1030,10 +1044,14 @@ impl Driver {
     /// refuses the version when the watch wrote it to the rolled-back marker. The watch
     /// writes its report right after the rollback, which this copy noticed first: it is
     /// given a few seconds.
-    fn after_undone(&mut self) {
-        let deadline = Instant::now() + UNDONE_REPORT_WAIT;
-        while !report_watch_result(&self.init, &self.status) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(250));
+    fn after_undone(&mut self, installed: Option<Version>) {
+        if let Some(v) = installed {
+            let deadline = Instant::now() + UNDONE_REPORT_WAIT;
+            while !report_watch_result(&self.init, &self.status, Some(v))
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(250));
+            }
         }
         if let Some(running) = Version::parse(teams_ha_link::core::APP_VERSION) {
             refuse_rolled_back(&mut self.updater, &self.init.data_dir, running);
@@ -1069,9 +1087,13 @@ impl Driver {
                 Ok(UpdateCmd::Answer(true) | UpdateCmd::InstallNow) => Some(Event::Install),
                 Ok(UpdateCmd::Answer(false)) => Some(Event::Later),
                 Ok(UpdateCmd::InstallUndone) => {
+                    let installed = match self.updater.phase() {
+                        Phase::Installing(r) => Some(r.version),
+                        _ => None,
+                    };
                     let actions = self.updater.handle(Event::InstallUndone);
                     self.run_actions(actions, &mut None, &mut throttle);
-                    self.after_undone();
+                    self.after_undone(installed);
                     None
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) if waiting => {
@@ -1521,6 +1543,11 @@ pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
     // ran and failed is refused; one that never got to run (the old copy did not quit, e.g.
     // a menu or dialog was open) is tried again at a later check (#93 review L2), up to
     // MAX_OLD_STAYED times (#98).
+    // A report an earlier watch left (e.g. `started` of the previous update) must not be
+    // taken for this one by a copy that stays (#102 review K1).
+    if let Some(m) = &markers {
+        let _ = fs::remove_file(m.join(upd::WATCH_RESULT));
+    }
     let rolled_back = super::install::roll_back_update();
     let (outcome, refuse) = upd::watch_failure_outcome(failure, rolled_back.is_ok(), old_stayed);
     if refuse && let (Some(d), Some(m)) = (&data_dir, &markers) {
@@ -1546,14 +1573,10 @@ pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
     // Leave exactly one copy running (L-C, #98). After a rollback an old copy that still
     // runs stays: when it gets to its quit it finds the update undone. Only one that was
     // already quitting can still end, within OLD_QUIT_GRACE. When the rollback failed it
-    // cannot stay, so it is waited for as long as it takes (it quits once its menu or
-    // dialog is closed); a version that ran and failed is started at once (the started copy
-    // waits for the old one itself).
-    let end = match (rolled_back.is_ok(), failure) {
-        (true, _) => old.end_within(Some(upd::OLD_QUIT_GRACE)),
-        (false, upd::StartFailure::OldStayed) => old.end_within(None),
-        (false, upd::StartFailure::NewFailed) => upd::OldCopyEnd::Exited(None),
-    };
+    // cannot stay, so it is waited for as long as it takes, whatever the failure (it quits
+    // once its menu or dialog is closed; the wait ends at once when it is already gone), and
+    // only then is a copy started (#102 review K2).
+    let end = old.end_within(upd::old_copy_wait_after_rollback(rolled_back.is_ok()));
     if upd::start_copy_after_rollback(rolled_back.is_ok(), end) {
         let _ = super::install::start_after_rollback(old_pid);
     }

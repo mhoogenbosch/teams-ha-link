@@ -52,7 +52,10 @@ pausing music during meetings, or knowing whether someone is at their desk.
   app starts or stops quitting is always logged). Once it is quitting (Quit, or an update
   handing over) it still answers a launch, so the launch gives way, but does not show its
   window; when a quit for an update is called off (below), a launch that asked in the
-  meantime gets the window then. CI starts the built exe three times (one first instance, two later launches) to
+  meantime gets the window then. The update watch's own start of the new version asks too;
+  it holds the event `Local\TeamsHaLink-update-start-<pid of the installing copy>` for its
+  whole process, and a launch while that event exists (or when that cannot be told) does
+  not open the window later. CI starts the built exe three times (one first instance, two later launches) to
   check this end to end, and that this copy, which is not installed, does not update.
 - The installed copy updates itself from signed GitHub releases (§2a).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource
@@ -167,9 +170,11 @@ pausing music during meetings, or knowing whether someone is at their desk.
   (`OLD_QUIT_GRACE`, for an old copy that was already quitting when the rollback happened)
   and starts the previous exe only if the old copy ended with another code than 0 (4, a
   crash, or unknown); code 0 is the user's Quit, chosen in the menu that was open, and is
-  respected. When the rollback failed, the old copy cannot stay; the watch waits for it
-  without a limit after `old-stayed` (it quits once its menu or dialog closes) and then
-  starts whichever exe is left. Quit chosen in a menu that was open while the update was
+  respected. When the rollback failed, the old copy cannot stay; whatever the failure, the
+  watch waits for it without a limit (it quits once its menu or dialog closes; the wait
+  ends at once when it has already quit) and then starts whichever exe is left. The watch
+  deletes `watch-result.txt` before the rollback, and a copy that stays only takes a report
+  about the version it installed that is not `started`. Quit chosen in a menu that was open while the update was
   still in place (before the rollback) ends in the new version running in the tray, as
   after a successful update.
   Every later start refuses the rolled-back version for its session (until a newer

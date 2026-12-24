@@ -1008,6 +1008,21 @@ pub fn marker_is_for(marker: Option<(Version, u64)>, version: Version) -> bool {
     marker.is_some_and(|(v, _)| v == version)
 }
 
+/// How long the watch waits for an old copy that still runs after a rollback (#98, #102
+/// review K2): [`OLD_QUIT_GRACE`] after a successful rollback (the copy then stays), and
+/// without a limit (`None`) after a failed one, which the old copy cannot notice: it quits
+/// for the update once it gets to it, and only then may another copy start.
+pub fn old_copy_wait_after_rollback(rolled_back: bool) -> Option<Duration> {
+    rolled_back.then_some(OLD_QUIT_GRACE)
+}
+
+/// Whether a watch report is the one a copy that stayed after its update was undone waits
+/// for (#102 review K1): about the version it installed, and not a `started` report that an
+/// earlier, successful update left behind.
+pub fn undone_report_matches(installed: Version, version: Version, outcome: WatchOutcome) -> bool {
+    version == installed && outcome != WatchOutcome::Started
+}
+
 /// What the watch knows about the old copy after waiting for it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OldCopyEnd {
@@ -2669,6 +2684,30 @@ mod tests {
         assert_ne!(EXIT_QUIT_FOR_UPDATE, 2);
         // The grace for a copy that was already quitting is far longer than its quit.
         assert!(OLD_QUIT_GRACE >= crate::core::engine::SHUTDOWN_GUI_WAIT * 10);
+    }
+
+    /// After a rollback the watch waits a short grace for an old copy that can stay, and
+    /// without a limit for one that cannot (failed rollback, any failure: #102 review K2).
+    #[test]
+    fn the_wait_for_the_old_copy_after_a_rollback() {
+        assert_eq!(old_copy_wait_after_rollback(true), Some(OLD_QUIT_GRACE));
+        assert_eq!(old_copy_wait_after_rollback(false), None);
+        // After that wait a failed rollback always starts a copy, so the old copy has quit.
+        assert!(start_copy_after_rollback(
+            false,
+            OldCopyEnd::Exited(Some(4))
+        ));
+    }
+
+    /// A copy whose update was undone only takes the report of that update (#102 review
+    /// K1): not a stale `started` of an earlier update, nor one about another version.
+    #[test]
+    fn an_undone_update_reads_only_its_own_report() {
+        let v = Version(0, 3, 0);
+        for o in WatchOutcome::ALL {
+            assert_eq!(undone_report_matches(v, v, o), o != WatchOutcome::Started);
+            assert!(!undone_report_matches(v, Version(0, 2, 9), o));
+        }
     }
 
     /// An install that was undone because this copy did not quit returns to idle without

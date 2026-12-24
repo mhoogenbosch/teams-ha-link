@@ -144,6 +144,23 @@ pub fn namespace_sddl(user_sid: &str) -> Option<String> {
     is_valid_sid_string(user_sid).then(|| format!("D:P(A;;GA;;;{user_sid})S:(ML;;NWNRNX;;;ME)"))
 }
 
+/// The name of the marker a start with `--confirm-start` (the update watch's own start of
+/// the new version) holds while it asks the running copy for its window (#102 review B1):
+/// session-wide, after the PID of the copy that installed the update, which is the copy
+/// that is asked. Only that copy looks for it, so a start by the user is told apart from the
+/// watch's start.
+pub fn update_start_marker(old_pid: u32) -> String {
+    format!("Local\\TeamsHaLink-update-start-{old_pid}")
+}
+
+/// Whether a launch that asked for the window while this copy was quitting must open the
+/// window once the quit is called off (#98, #102 review B1): only when it is known not to be
+/// the update watch's start (`update_start`: whether the marker of
+/// [`update_start_marker`] exists; `None` when that could not be told).
+pub fn show_missed(quitting: bool, update_start: Option<bool>) -> bool {
+    quitting && update_start == Some(false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -278,5 +295,24 @@ mod tests {
         }
         assert!(!is_valid_sid_string(&format!("S-1-5{}", "-1".repeat(16))));
         assert!(is_valid_sid_string(&format!("S-1-5{}", "-1".repeat(15))));
+    }
+
+    /// Only a launch known not to be the update watch's own start opens the window after a
+    /// called-off quit (#102 review B1); when it cannot be told, the window stays closed.
+    #[test]
+    fn only_a_real_launch_is_remembered_while_quitting() {
+        assert!(show_missed(true, Some(false)));
+        assert!(!show_missed(true, Some(true)));
+        assert!(!show_missed(true, None));
+        for marker in [Some(false), Some(true), None] {
+            assert!(
+                !show_missed(false, marker),
+                "not quitting: shown at once instead"
+            );
+        }
+        assert_eq!(
+            update_start_marker(4321),
+            "Local\\TeamsHaLink-update-start-4321"
+        );
     }
 }

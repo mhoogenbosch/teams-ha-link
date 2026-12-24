@@ -245,6 +245,13 @@ pub fn main() -> ExitCode {
     } else {
         ExitCode::SUCCESS
     };
+    // The update watch's own start asks the copy that installed the update for its window
+    // too: mark it, so that copy does not open its window for it later (#102 review B1).
+    if launch.confirm.is_some()
+        && let Some(pid) = launch.handover_pid
+    {
+        super::single::mark_update_start(pid);
+    }
     let mut handover_retried = false;
     let instance = match acquire() {
         Acquire::First(i) => i,

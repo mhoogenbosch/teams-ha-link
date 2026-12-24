@@ -33,7 +33,8 @@ use std::time::{Duration, Instant};
 
 use teams_ha_link::core::instance::{
     MEDIUM_RID, NAMESPACE_ALIAS, NAMESPACED, Names, SESSION_WIDE, answer_trusted, boundary_name,
-    existing_event_usable, namespace_sddl, object_integrity_rid, sid_integrity_rid,
+    existing_event_usable, namespace_sddl, object_integrity_rid, show_missed, sid_integrity_rid,
+    update_start_marker,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, ERROR_SUCCESS, GetLastError, HANDLE, HLOCAL, LocalFree,
@@ -725,10 +726,12 @@ impl Instance {
                                 "single instance: another launch asked for the window"
                             );
                         }
-                        if quitting {
-                            SHOW_MISSED.store(true, Ordering::Relaxed);
-                        } else {
+                        if !quitting {
                             on_show();
+                        } else if show_missed(true, update_start_marker_exists()) {
+                            // A real launch, not the update watch's own start of the new
+                            // version, which asks too (#102 review B1).
+                            SHOW_MISSED.store(true, Ordering::Relaxed);
                         }
                     }
                     // A quiet spell: the launches not logged so far reach the log (#98).
@@ -785,6 +788,38 @@ pub fn lock_held() -> Option<bool> {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (Some(false), Some(false)) => Some(false),
         _ => None,
+    }
+}
+
+/// Held by a start with `--confirm-start` (the update watch's start of the new version)
+/// for the rest of its process, before it asks the copy that installed the update for its
+/// window (#102 review B1). That copy then does not open its window for it once its quit is
+/// called off. If the marker cannot be made, the launch still goes on: the single-instance
+/// check matters more than the window.
+pub fn mark_update_start(old_pid: u32) {
+    let n = wide(&update_start_marker(old_pid));
+    // SAFETY: a manual-reset event with default security and a NUL-terminated name. The
+    // handle is deliberately never closed: it lives until the process ends. On an error
+    // there is no log yet to report to.
+    let _ = unsafe { CreateEventW(None, true, false, PCWSTR(n.as_ptr())) };
+}
+
+/// Whether the marker of [`mark_update_start`] for this process exists; `None` when it
+/// cannot be told.
+fn update_start_marker_exists() -> Option<bool> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    let n = wide(&update_start_marker(std::process::id()));
+    // SAFETY: opens a named event with SYNCHRONIZE only; closed right away.
+    match unsafe { OpenEventW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(n.as_ptr())) } {
+        Ok(h) => {
+            // SAFETY: the handle opened above.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Some(true)
+        }
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Some(false),
+        Err(_) => None,
     }
 }
 

@@ -114,7 +114,10 @@ described above for the single-instance check). If the old process does not quit
 exit code 4 and first checks by file identity whether the installed exe is its own file
 again, in which case it stays. After a rollback the watch therefore starts the previous exe
 only when the old process has ended (within 60 seconds) with another code than 0, the
-user's own Quit. If the watch itself is killed (sign-out, shutdown, Task Manager) within about 150
+user's own Quit. A copy that stays opens its window for a launch that asked meanwhile,
+except the watch's own start of the new version, which holds a session-wide event
+`Local\TeamsHaLink-update-start-<pid>`; a process that creates that event can only keep the
+window closed. If the watch itself is killed (sign-out, shutdown, Task Manager) within about 150
 seconds, there is no automatic rollback; recovery is manual via
 `teams-ha-link.previous.exe`. An update to a version up to 0.2.1 (which cannot report) is
 watched for 3 seconds by the old process instead. While the installed exe is renamed aside,
