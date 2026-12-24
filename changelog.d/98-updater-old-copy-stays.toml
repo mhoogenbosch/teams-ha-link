@@ -1,4 +1,5 @@
 type = "fixed"
+pr = 102
 
 [en]
 summary = "When an update is undone because the running app did not quit in time (a menu or dialog of it stayed open), that app now simply keeps running, however long the menu or dialog stays open, and its window opens if you started the app in the meantime."
