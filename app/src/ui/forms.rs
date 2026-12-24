@@ -415,6 +415,15 @@ pub fn settings_form(
                 .changed();
             theme::help(ui, T::RemoteSettingsHelp.get(lang));
         });
+        form.row(ui, "", |ui, _| {
+            out.commit |= ui
+                .checkbox(
+                    &mut st.draft.audio_device_name,
+                    T::AudioDeviceName.get(lang),
+                )
+                .changed();
+            theme::help(ui, T::AudioDeviceNameHelp.get(lang));
+        });
     });
 
     theme::card(ui, T::HomeSection.get(lang), |ui| {

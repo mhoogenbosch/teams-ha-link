@@ -11,6 +11,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
 use zeroize::Zeroizing;
 
+use super::audiooutput::{self, AudioOutput};
 use super::backfill;
 use super::backoff;
 use super::commands::{self, Inbound};
@@ -207,6 +208,12 @@ pub trait Platform {
     fn unprotect(&self, blob: &[u8]) -> Result<Zeroizing<Vec<u8>>, PlatformError>;
     /// Features that currently do not work, with the reason.
     fn limitations(&self) -> Vec<(Feature, LimitReason)>;
+    /// The name of the default communications playback device as read by the last
+    /// [`Self::sample`], already cleaned ([`audiooutput::sanitize_name`]); `None` when
+    /// there is none or it cannot be read (#4).
+    fn audio_output_name(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Events delivered by OS notification threads.
@@ -217,6 +224,8 @@ pub enum PlatformEvent {
     Resume,
     NetworkChanged,
     SystemMicChanged,
+    /// The default communications playback device, or its kind or name, changed (#4).
+    AudioOutputChanged,
     /// What happened to a rich toast (#59).
     RichToast {
         serial: u64,
@@ -490,6 +499,7 @@ struct Published {
     camera_in_use: Debounced<Tri>,
     system_mic_muted: Debounced<Tri>,
     session_locked: Debounced<Tri>,
+    audio_output: Debounced<AudioOutput>,
 }
 
 impl Published {
@@ -507,6 +517,7 @@ impl Published {
             system_mic_muted: Debounced::new(Tri::Unknown, Duration::ZERO),
             // Lock state comes from OS events, which do not flap.
             session_locked: Debounced::new(Tri::Unknown, Duration::ZERO),
+            audio_output: Debounced::new(AudioOutput::Unknown, DEBOUNCE),
         }
     }
 
@@ -537,6 +548,9 @@ impl Published {
         if self.presence.update(d.presence, now) {
             changed.push("presence");
         }
+        if self.audio_output.update(d.audio_output, now) {
+            changed.push("audio_output");
+        }
         changed
     }
 
@@ -551,6 +565,7 @@ impl Published {
             camera_in_use: *self.camera_in_use.get(),
             system_mic_muted: *self.system_mic_muted.get(),
             session_locked: *self.session_locked.get(),
+            audio_output: *self.audio_output.get(),
         }
     }
 }
@@ -567,11 +582,12 @@ fn signal_payload(d: &Derived, key: &str) -> Option<&'static str> {
         "system_mic_muted" => d.system_mic_muted.payload(),
         "session_locked" => d.session_locked.payload(),
         "presence" => d.presence.as_str(),
+        "audio_output" => d.audio_output.as_str(),
         _ => return None,
     })
 }
 
-const SIGNAL_KEYS: [&str; 9] = [
+const SIGNAL_KEYS: [&str; 10] = [
     "teams_running",
     "presence",
     "in_meeting",
@@ -581,6 +597,7 @@ const SIGNAL_KEYS: [&str; 9] = [
     "camera_in_use",
     "system_mic_muted",
     "session_locked",
+    "audio_output",
 ];
 
 /// Statistics as (key, payload).
@@ -725,6 +742,12 @@ pub struct Engine<P: Platform> {
     published: Published,
     raw: RawInputs,
     session_locked: Tri,
+    /// The playback device's name from the last sample (#4), and as published: it follows
+    /// the same debounce as the kind.
+    audio_name_raw: Option<String>,
+    audio_name: Debounced<Option<String>>,
+    /// The last `audio_output/attributes` payload sent, so it is only sent on a change.
+    audio_attributes_sent: Option<String>,
     last_summary: Option<Summary>,
     conn: Option<Connection>,
     generation: u64,
@@ -873,6 +896,9 @@ impl<P: Platform> Engine<P> {
             published: Published::new(),
             raw: RawInputs::default(),
             session_locked: Tri::Unknown,
+            audio_name_raw: None,
+            audio_name: Debounced::new(None, DEBOUNCE),
+            audio_attributes_sent: None,
             last_summary: None,
             conn: None,
             generation: 0,
@@ -1266,6 +1292,7 @@ impl<P: Platform> Engine<P> {
             raw.session_locked = self.session_locked;
         }
         self.raw = raw;
+        self.audio_name_raw = self.platform.audio_output_name();
         self.evaluate(now);
         if full {
             let lim = self.platform.limitations();
@@ -1276,6 +1303,9 @@ impl<P: Platform> Engine<P> {
     fn evaluate(&mut self, now: Instant) {
         let derived = self.deriver.derive(&self.raw, &mut self.log_state, now);
         let changed = self.published.update(&derived, now);
+        if self.audio_name.update(self.audio_name_raw.clone(), now) {
+            self.publish_audio_attributes(false);
+        }
         if changed.is_empty() {
             return;
         }
@@ -2638,6 +2668,12 @@ impl<P: Platform> Engine<P> {
                 self.raw.system_mic_muted = raw.system_mic_muted;
                 self.evaluate(Instant::now());
             }
+            PlatformEvent::AudioOutputChanged => {
+                let raw = self.platform.sample(false);
+                self.raw.audio_output = raw.audio_output;
+                self.audio_name_raw = self.platform.audio_output_name();
+                self.evaluate(Instant::now());
+            }
             PlatformEvent::Suspend => {
                 tracing::info!("system is going to sleep");
                 self.save_stats();
@@ -2722,6 +2758,9 @@ impl<P: Platform> Engine<P> {
                 }
                 if old.home_gateway_macs != self.settings.home_gateway_macs {
                     self.check_network();
+                }
+                if old.audio_device_name != self.settings.audio_device_name {
+                    self.publish_audio_attributes(false);
                 }
                 self.manage_connection(mqtt_rx).await;
             }
@@ -2909,6 +2948,42 @@ impl<P: Platform> Engine<P> {
         self.publish_hourly(None);
         self.publish_settings_state();
         self.publish_meeting(true);
+        self.publish_audio_attributes(true);
+    }
+
+    /// Publishes `audio_output/attributes` (#4) when it changed, or always with `force`
+    /// (after a connect). The device name only while the user allows it
+    /// (`audio_device_name`), otherwise `null`.
+    fn publish_audio_attributes(&mut self, force: bool) {
+        let name = self
+            .settings
+            .audio_device_name
+            .then(|| self.audio_name.get().clone())
+            .flatten();
+        let payload = audiooutput::attributes_payload(name.as_deref());
+        if !force && self.audio_attributes_sent.as_deref() == Some(payload.as_str()) {
+            return;
+        }
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().attributes("audio_output"), payload.clone()));
+        }
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            // As in `publish_meeting`: the recorder above stands in for a publish in tests.
+            #[cfg(test)]
+            {
+                self.audio_attributes_sent = Some(payload);
+            }
+            return;
+        };
+        match conn.client.publish(
+            &conn.topics.attributes("audio_output"),
+            payload.as_bytes(),
+            true,
+        ) {
+            Ok(()) => self.audio_attributes_sent = Some(payload),
+            Err(e) => tracing::warn!(error = %e, "audio output attributes publish failed"),
+        }
     }
 
     /// A `meeting` publish that failed is tried again on every tick (pre-release review L4);
@@ -3132,6 +3207,7 @@ mod tests {
         hidden: Vec<u64>,
         plain_hidden: usize,
         rich_fails: bool,
+        audio_name: Option<String>,
     }
 
     impl Platform for Fake {
@@ -3175,6 +3251,9 @@ mod tests {
         fn limitations(&self) -> Vec<(Feature, LimitReason)> {
             vec![]
         }
+        fn audio_output_name(&self) -> Option<String> {
+            self.audio_name.clone()
+        }
     }
 
     fn engine() -> Engine<Fake> {
@@ -3193,6 +3272,77 @@ mod tests {
             Stats::default(),
         )
         .0
+    }
+
+    /// #4: the kind of the playback device is debounced and published as `audio_output`;
+    /// its name goes out as the attribute `device_name`, only on a change, and `null` while
+    /// the user turned `audio_device_name` off.
+    #[test]
+    fn audio_output_and_its_name() {
+        let mut e = engine();
+        let attributes = e.topics().attributes("audio_output");
+        let sent_attributes = |e: &Engine<Fake>| -> Vec<String> {
+            e.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t == attributes)
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        e.platform.raw.audio_output = AudioOutput::Headset;
+        e.platform.audio_name = Some("Headset (Jabra)".into());
+        let t0 = Instant::now();
+        e.sample(false, t0);
+        assert_eq!(e.published.snapshot().audio_output, AudioOutput::Unknown);
+        assert!(sent_attributes(&e).is_empty(), "debounced like the kind");
+        e.sample(false, t0 + DEBOUNCE);
+        assert_eq!(e.published.snapshot().audio_output, AudioOutput::Headset);
+        assert_eq!(
+            e.shared.snapshot().derived.audio_output,
+            AudioOutput::Headset
+        );
+        assert_eq!(
+            signal_payload(&e.published.snapshot(), "audio_output"),
+            Some("headset")
+        );
+        assert_eq!(
+            sent_attributes(&e),
+            [r#"{"device_name":"Headset (Jabra)"}"#]
+        );
+        // The same name again: nothing new goes out.
+        e.sample(false, t0 + DEBOUNCE * 2);
+        assert_eq!(sent_attributes(&e).len(), 1);
+        // Switched to the speakers: the kind and the name follow.
+        e.platform.raw.audio_output = AudioOutput::Speakers;
+        e.platform.audio_name = Some("Speakers (Realtek)".into());
+        e.sample(false, t0 + DEBOUNCE * 3);
+        e.sample(false, t0 + DEBOUNCE * 4);
+        assert_eq!(e.published.snapshot().audio_output, AudioOutput::Speakers);
+        assert_eq!(
+            sent_attributes(&e).last().unwrap(),
+            r#"{"device_name":"Speakers (Realtek)"}"#
+        );
+        // The user turns the name off: `null`, and the kind stays.
+        e.settings.audio_device_name = false;
+        e.publish_audio_attributes(false);
+        assert_eq!(
+            sent_attributes(&e).last().unwrap(),
+            r#"{"device_name":null}"#
+        );
+        e.platform.audio_name = Some("Other name".into());
+        e.sample(false, t0 + DEBOUNCE * 5);
+        e.sample(false, t0 + DEBOUNCE * 6);
+        assert_eq!(sent_attributes(&e).len(), 3, "still null: nothing new");
+        assert_eq!(e.published.snapshot().audio_output, AudioOutput::Speakers);
+        // A device that cannot be read is `unknown`, not the last kind (after the debounce).
+        e.platform.raw.audio_output = AudioOutput::Unknown;
+        e.sample(false, t0 + DEBOUNCE * 7);
+        e.sample(false, t0 + DEBOUNCE * 8);
+        assert_eq!(
+            signal_payload(&e.published.snapshot(), "audio_output"),
+            Some("unknown")
+        );
     }
 
     #[test]

@@ -15,9 +15,12 @@
 //!   (`None`) until the first meeting this app has seen.
 //! * `teams_log_health` (#7): diagnostic `enum`; `teams_log_last_valid`: diagnostic
 //!   `timestamp` of the last log line with a recognised header (never the line itself).
+//! * `audio_output` (#4): `enum` (`headset`, `speakers`, `other`, `unknown`), with the
+//!   attribute `device_name` on `audio_output/attributes` (see [`super::audiooutput`]).
 
 use serde_json::{Map, Value, json};
 
+use super::audiooutput::AudioOutput;
 use super::loghealth::LogHealth;
 use super::presence::Presence;
 use super::{APP_VERSION, REPO_URL, arch_name};
@@ -297,6 +300,16 @@ pub const ENTITIES: &[EntityDef] = &[
         )
     },
     EntityDef {
+        key: "audio_output",
+        component: Component::Sensor,
+        name: "Audio output",
+        icon: "mdi:headset",
+        device_class: Some("enum"),
+        state_class: None,
+        unit: None,
+        diagnostic: false,
+    },
+    EntityDef {
         key: "teams_log_health",
         component: Component::Sensor,
         name: "Teams log health",
@@ -414,6 +427,7 @@ fn enum_options(key: &str) -> Option<Vec<&'static str>> {
     match key {
         "presence" => Some(Presence::ALL.iter().map(|p| p.as_str()).collect()),
         "teams_log_health" => Some(LogHealth::ALL.iter().map(|h| h.as_str()).collect()),
+        "audio_output" => Some(AudioOutput::ALL.iter().map(|o| o.as_str()).collect()),
         _ => None,
     }
 }
@@ -459,7 +473,7 @@ pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
             if let Some(opts) = enum_options(e.key) {
                 m.insert("options".into(), json!(opts));
             }
-            if e.key == "meeting_minutes_today" {
+            if matches!(e.key, "meeting_minutes_today" | "audio_output") {
                 m.insert("json_attributes_topic".into(), json!(t.attributes(e.key)));
             }
         }
@@ -666,6 +680,26 @@ mod tests {
             assert!(v["default_entity_id"].as_str().unwrap().ends_with(&uid));
             assert!(uids.insert(uid));
         }
+    }
+
+    /// #4: `audio_output` is an `enum` sensor with its attributes topic, and an entity key
+    /// in `features`, so the companion creates it only for an app that has it.
+    #[test]
+    fn audio_output_sensor() {
+        let e = ENTITIES.iter().find(|e| e.key == "audio_output").unwrap();
+        let v = config_payload(&t(), "PC", e);
+        assert_eq!(v["device_class"], "enum");
+        assert_eq!(
+            v["options"],
+            json!(["headset", "speakers", "other", "unknown"])
+        );
+        assert_eq!(
+            v["json_attributes_topic"],
+            "teamshalink/my_pc/audio_output/attributes"
+        );
+        assert_eq!(v["state_topic"], "teamshalink/my_pc/audio_output/state");
+        assert!(v.get("entity_category").is_none());
+        assert!(info_payload(&t(), "PC", None, false).contains("\"audio_output\""));
     }
 
     #[test]

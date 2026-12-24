@@ -363,6 +363,10 @@ repair asks the app, and you allow it on the PC (see
 [Settings from Home Assistant](#settings-from-home-assistant)). Turning it off yourself
 while Home Assistant runs makes MQTT drop the device before the integration can read its
 area, name and labels.
+**Send the name of the sound device to Home Assistant** is on by default: the sensor
+**Audio output** then also shows the name of your communications playback device, as
+Windows shows it under Sound. Turn it off to send only the kind (headset, speakers or
+other).
 
 ## 6. Only at home: the home network
 
@@ -401,6 +405,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Microphone in use | binary sensor | Any app records from a microphone |
 | Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
+| Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers`, `other` (for example a monitor over HDMI or a line out) or `unknown`. Taken from the kind of your default **communications** playback device in Windows. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", unless you turn that off (see below) |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
@@ -634,6 +639,55 @@ actions:
       entity_id: media_player.office
 ```
 
+### Lower the office speakers only when the call plays through the PC speakers
+
+With a headset on, the music in the room can stay; with the call on the PC's speakers it
+goes down. Set back to a fixed volume afterwards (change the numbers to your liking).
+
+```yaml
+alias: Office speakers down while the call plays through the PC speakers
+mode: restart
+triggers:
+  - trigger: state
+    entity_id:
+      - binary_sensor.teamshalink_laptop_1234_in_meeting
+      - sensor.teamshalink_laptop_1234_audio_output
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
+actions:
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+            state: "on"
+          - condition: state
+            entity_id: sensor.teamshalink_laptop_1234_audio_output
+            state: speakers
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: media_player.office
+            data:
+              volume_level: 0.05
+      - conditions:
+          - condition: or
+            conditions:
+              - condition: state
+                entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+                state: "off"
+              - condition: state
+                entity_id: sensor.teamshalink_laptop_1234_audio_output
+                state: headset
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: media_player.office
+            data:
+              volume_level: 0.3
+```
+
+The state `unknown` changes nothing: the speakers stay where they are.
+
 ### Mute your microphone with a button
 
 ```yaml
@@ -860,6 +914,10 @@ Start-menu shortcut "Teams HA Link".
   the newest, and downloads that release from GitHub. The request is anonymous: no
   account, no device id, no PC or user name; the User-Agent only says `TeamsHaLink/` and
   the app version. **Updates → Do not check** turns this off.
+- For **Audio output** the app reads only the kind and the name of your communications
+  playback device from Windows, never any sound. The name (as Windows shows it, at most 64
+  characters) goes to your broker unless you turn off **Send the name of the sound device
+  to Home Assistant**.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

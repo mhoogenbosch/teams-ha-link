@@ -7,6 +7,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Duration;
 
+use teams_ha_link::core::audiooutput::AudioOutput;
 use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::signals::{RawInputs, Tri};
@@ -28,6 +29,9 @@ pub struct WinPlatform {
     uia: Option<UiaProbe>,
     teams_pids: HashSet<u32>,
     ui_muted: Option<bool>,
+    /// The default communications playback device as last read (#4): read again on a
+    /// device notification and on every full evaluation.
+    output: (AudioOutput, Option<String>),
     limits: BTreeMap<u8, (Feature, LimitReason)>,
     /// For the outcome of rich toasts (#59).
     tx: UnboundedSender<PlatformEvent>,
@@ -55,6 +59,7 @@ impl WinPlatform {
             uia: None,
             teams_pids: HashSet::new(),
             ui_muted: None,
+            output: (AudioOutput::Unknown, None),
             limits: BTreeMap::new(),
             tx: tx.clone(),
             rich: HashMap::new(),
@@ -175,7 +180,16 @@ impl Platform for WinPlatform {
                 Ok(m) => raw.system_mic_muted = Tri::from_bool(m),
                 Err(e) => mic_err = Some(e),
             }
+            // Where the sound of calls goes (#4). `output_changed` is always asked, so a
+            // notification is taken also when a full evaluation reads the device anyway.
+            if a.output_changed() || full {
+                self.output = a.output().unwrap_or_else(|e| {
+                    tracing::debug!(error = %e, "could not read the playback device");
+                    (AudioOutput::Unknown, None)
+                });
+            }
         }
+        raw.audio_output = self.output.0;
         match audio_err {
             Some(e) => self.limit(Feature::AudioSessions, &e),
             None if self.audio.is_some() => self.ok(Feature::AudioSessions),
@@ -304,5 +318,9 @@ impl Platform for WinPlatform {
 
     fn limitations(&self) -> Vec<(Feature, LimitReason)> {
         self.limits.values().cloned().collect()
+    }
+
+    fn audio_output_name(&self) -> Option<String> {
+        self.output.1.clone()
     }
 }

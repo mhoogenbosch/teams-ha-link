@@ -7,7 +7,7 @@ A small Windows tray app that shows your Microsoft Teams status in Home Assistan
 It reads Teams' own local log files plus a few Windows signals and publishes the derived
 state to **your own MQTT broker**. Home Assistant picks it up from there: presence, in a
 meeting, Teams microphone muted, camera on, microphone and camera in use, session locked,
-and meeting statistics. You can also mute the Windows microphone and send a notification
+where the sound of calls goes (headset or speakers), and meeting statistics. You can also mute the Windows microphone and send a notification
 to the PC from Home Assistant.
 
 **How it fits together:** Teams HA Link on the PC → your MQTT broker (for example
@@ -76,7 +76,8 @@ Teams HA Link is een kleine Windows-app in het systeemvak die je Microsoft Teams
 naar Home Assistant stuurt. De app leest de eigen logbestanden van Teams en een paar
 Windows-signalen, en publiceert de status naar **je eigen MQTT-broker**. Home Assistant
 haalt hem daar op: aanwezigheid, in een vergadering, microfoon gedempt in Teams, camera aan,
-en statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de
+waar het geluid van gesprekken uit komt (headset of speakers), en statistieken over je
+vergadertijd. Vanuit Home Assistant kun je ook de
 Windows-microfoon dempen en een melding op de pc laten verschijnen.
 
 **Zo hangt het samen:** Teams HA Link op de pc → je MQTT-broker (bijvoorbeeld Mosquitto) →

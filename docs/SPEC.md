@@ -239,6 +239,7 @@ Teams message content, and never needs Teams credentials.
 | `camera_in_use` | Any app uses the webcam | Media Foundation sensor activity monitor (`MFCreateSensorActivityMonitor`): any process with `GetStreamingState` true on any camera. Fallback: the same registry rules under `...\ConsentStore\webcam`. `mfplat.dll`/`mfsensorgroup.dll` are loaded at run time from System32 (never imported statically), so Windows N without Media Feature Pack falls back to the registry. `unknown` until the first report, at most 3 s after start. The private `CapabilityAccessManager.db` is never read |
 | `system_mic_muted` | Windows-level mute of the default **communications** capture device | Core Audio `IAudioEndpointVolume`, with change notifications. **Controllable from HA** (switch). |
 | `session_locked` | Windows session locked | `WTSRegisterSessionNotification` (WM_WTSSESSION_CHANGE) |
+| `audio_output` | Where the sound of calls goes (#4): `headset`, `speakers`, `other`, `unknown` | Core Audio: the default **communications** render endpoint (`GetDefaultAudioEndpoint(eRender, eCommunications)`), its `PKEY_AudioEndpoint_FormFactor`: `Headset`, `Headphones` and `Handset` → `headset`; `Speakers` → `speakers`; every other form factor (line level, S/PDIF, HDMI display, remote network device, unknown form factor, a value a newer Windows adds) → `other`. No such endpoint, or the form factor cannot be read: `unknown`. Re-read on `IMMNotificationClient` notifications (default communications render device changed, a device removed or its state changed, the form factor or friendly name changed; a burst is one event) and on every full evaluation (15 s). Debounced like the other signals. The endpoint's `PKEY_Device_FriendlyName` goes out as the attribute `device_name` on `audio_output/attributes` (`{"device_name": "<name>"|null}`), cleaned (control and Unicode format characters removed, white space collapsed, at most 64 characters, `core/audiooutput.rs`) and only while the setting `audio_device_name` (default on) allows it, otherwise `null`. Only endpoint properties are read, never audio |
 | meeting totals | Minutes in meetings and number of meetings, today and this ISO week (Mon–Sun, local time) | Counted by the app from `in_meeting` transitions, persisted in `stats.json` so totals survive restarts and time away from home. A meeting shorter than 60 s does not count as a meeting (but its minutes do). Midnight / week rollover handled even if the PC slept through it. See §3a. |
 
 ### 3a. Offline-proof meeting statistics
@@ -286,6 +287,11 @@ Rules for all signals:
   - binary_sensor: `teams_running`, `in_meeting`, `teams_mic_muted`, `video_on`,
     `mic_in_use`, `camera_in_use`, `session_locked` (with sensible `device_class`/icons)
   - sensor: `presence` (`device_class: enum` with the option list above),
+    `audio_output` (#4: `device_class: enum`, options `headset`, `speakers`, `other`,
+    `unknown`; `json_attributes_topic` `audio_output/attributes` with `device_name`). It is
+    an entity key in `features` like every other entity, so a companion that does not know
+    it skips it (and logs that once), and a companion that knows it creates it only for an
+    app that lists it,
     `meeting_minutes_today`, `meeting_minutes_week` (unit `min`, `state_class: total`,
     resets reflected via `last_reset` or as `measurement` — pick what HA's statistics
     handle correctly and document it), `meetings_today`, `meetings_week`;

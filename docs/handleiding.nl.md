@@ -374,6 +374,10 @@ reparatiemelding vraagt het de app, en jij staat het toe op de pc (zie
 [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)). Zet je hem zelf
 uit terwijl Home Assistant draait, dan haalt MQTT het apparaat weg voordat de integratie de
 ruimte, naam en labels kan overnemen.
+**Naam van het geluidsapparaat naar Home Assistant sturen** staat standaard aan: de sensor
+**Audio output** (in de integratie: Audio-uitvoer) toont dan ook de naam van je
+communicatie-afspeelapparaat, zoals Windows die bij Geluid laat zien. Zet het uit om alleen
+het soort te sturen (headset, speakers of anders).
 
 ## 6. Alleen thuis: het thuisnetwerk
 
@@ -413,6 +417,7 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Microphone in use | binaire sensor | Een app neemt op met een microfoon |
 | Camera in use | binaire sensor | Een app gebruikt een camera |
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
+| Audio output | sensor | Waar het geluid van gesprekken uit komt: `headset` (ook een koptelefoon), `speakers`, `other` (bijvoorbeeld een beeldscherm via HDMI of een lijnuitgang) of `unknown` (onbekend). Volgt uit het soort van je standaard-afspeelapparaat voor **communicatie** in Windows. Het attribuut `device_name` bevat de naam, bijvoorbeeld "Headset (Jabra Evolve2 65)", tenzij je dat uitzet (zie hieronder) |
 | System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |
@@ -656,6 +661,56 @@ actions:
       entity_id: media_player.werkkamer
 ```
 
+### Kantoorspeakers alleen zachter als het gesprek uit de pc-speakers komt
+
+Met een headset op mag de muziek in de kamer blijven; komt het gesprek uit de speakers van
+de pc, dan gaat hij zachter. Daarna terug naar een vast volume (pas de getallen naar wens
+aan).
+
+```yaml
+alias: Kantoorspeakers zachter als het gesprek uit de pc-speakers komt
+mode: restart
+triggers:
+  - trigger: state
+    entity_id:
+      - binary_sensor.teamshalink_laptop_1234_in_meeting
+      - sensor.teamshalink_laptop_1234_audio_output
+    not_from: [unavailable, unknown]
+    not_to: [unavailable, unknown]
+actions:
+  - choose:
+      - conditions:
+          - condition: state
+            entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+            state: "on"
+          - condition: state
+            entity_id: sensor.teamshalink_laptop_1234_audio_output
+            state: speakers
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: media_player.kantoor
+            data:
+              volume_level: 0.05
+      - conditions:
+          - condition: or
+            conditions:
+              - condition: state
+                entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+                state: "off"
+              - condition: state
+                entity_id: sensor.teamshalink_laptop_1234_audio_output
+                state: headset
+        sequence:
+          - action: media_player.volume_set
+            target:
+              entity_id: media_player.kantoor
+            data:
+              volume_level: 0.3
+```
+
+De stand `unknown` verandert niets: de speakers blijven zoals ze zijn.
+
 ### Microfoon dempen met een knop
 
 ```yaml
@@ -886,6 +941,10 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   release de nieuwste is, en downloadt die release van GitHub. Het verzoek is anoniem: geen
   account, geen apparaat-id, geen pc- of gebruikersnaam; de User-Agent zegt alleen
   `TeamsHaLink/` en de versie van de app. **Updates → Niet zoeken** zet dit uit.
+- Voor **Audio output** leest de app alleen het soort en de naam van je
+  communicatie-afspeelapparaat uit Windows, nooit geluid. De naam (zoals Windows hem toont,
+  hooguit 64 tekens) gaat naar je broker, tenzij je **Naam van het geluidsapparaat naar Home
+  Assistant sturen** uitzet.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

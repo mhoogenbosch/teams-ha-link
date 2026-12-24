@@ -141,6 +141,9 @@ pub struct Settings {
     /// The auto-updater (#2): looks for a new release on GitHub at start and once a day.
     /// Sends nothing about the user or the PC.
     pub update_mode: UpdateMode,
+    /// Publish the name of the default communications playback device as the attribute
+    /// `device_name` of `audio_output` (#4). Off: only its kind (headset, speakers, other).
+    pub audio_device_name: bool,
 }
 
 impl Default for Settings {
@@ -169,6 +172,7 @@ impl Default for Settings {
             remote_settings: true,
             settings_revision: 0,
             update_mode: UpdateMode::Auto,
+            audio_device_name: true,
         }
     }
 }
