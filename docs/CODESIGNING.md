@@ -197,7 +197,7 @@ release that is signed with the new certificate:
 
 An app that missed the release of step 3 (for example a PC that was off for months) refuses
 the newer release and keeps running; its user updates once by hand (manual, "Updating by
-hand"). The same holds for any release before the updater existed (up to 0.2.x).
+hand"). The same holds for any release before the updater existed (up to 0.2.1).
 
 ## Rotation and revocation
 

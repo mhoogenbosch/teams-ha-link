@@ -211,7 +211,8 @@ bewaker hem, zet de vorige exe terug en start die in het systeemvak. Een melding
 de update niet startte; de app installeert die versie niet vanzelf opnieuw (**Zoeken naar
 updates** probeert het nog wel). Stopt in plaats daarvan de oude versie niet binnen 2 minuten
 (bijvoorbeeld omdat er een menu of venster van open staat), dan wordt de update op dezelfde
-manier teruggedraaid, zonder melding, en later opnieuw geprobeerd. Versies tot en met 0.2.1 kunnen zich niet melden: bij een
+manier teruggedraaid, zonder melding, en later opnieuw geprobeerd; sluit je dat menu of venster
+(binnen 30 minuten), dan stopt de app en start hij vanzelf opnieuw in het systeemvak. Versies tot en met 0.2.1 kunnen zich niet melden: bij een
 update naar zo'n versie kijkt de app alleen of hij 3 seconden blijft draaien. Wordt de
 bewaker zelf in die eerste minuten gestopt (afmelden, afsluiten, of beëindigen in
 Taakbeheer), dan wordt er niets vanzelf teruggezet: werkt de nieuwe versie niet, start dan
@@ -240,7 +241,7 @@ vervangt). Zo ga je terug:
    versie mag vervangen; kies **Vervangen**.
 
 **Met de hand bijwerken.** Dit werkt altijd, en het is de route voor versies tot en met
-0.2.x, die zichzelf nog niet bijwerken, of als **Updates** uit staat:
+0.2.1, die zichzelf nog niet bijwerken, of als **Updates** uit staat:
 
 1. Sluit de draaiende app af: klik met de rechtermuisknop op het pictogram in het systeemvak
    en kies **Afsluiten**. Het venster sluiten is niet genoeg: de app blijft dan in het

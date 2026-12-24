@@ -38,7 +38,8 @@ transport between the app and the broker.
   one does not start. A ready update waits for a quiet moment, or you click **Install now**.
   You can choose to be asked first, or to turn it off. The update check is one anonymous
   request a day to the GitHub API; its User-Agent holds only the app name and version, no
-  user or PC data, and there is no telemetry.
+  user or PC data, and there is no telemetry. Coming from 0.2.1 or older? Install 0.2.2 once
+  by hand; from then on updates arrive by themselves.
 - 100% Rust, MIT licence.
 
 Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/handleiding.nl.md).
@@ -100,7 +101,8 @@ De geïnstalleerde app **werkt zichzelf bij**, nooit tijdens een vergadering of 
 installeert alleen een exe die met het eigen certificaat van het project is ondertekend. Je
 kunt ook kiezen voor eerst vragen, of het uitzetten. Daarvoor vraagt de app eens per dag
 anoniem aan de GitHub-API of er een nieuwe versie is; de User-Agent bevat alleen de naam en
-versie van de app, geen gebruikers- of pc-gegevens, en er is geen telemetrie.
+versie van de app, geen gebruikers- of pc-gegevens, en er is geen telemetrie. Heb je 0.2.1
+of ouder? Installeer 0.2.2 één keer met de hand; daarna komen updates vanzelf.
 
 Lees de [handleiding](docs/handleiding.nl.md) om te beginnen.
 

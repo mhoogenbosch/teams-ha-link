@@ -145,7 +145,10 @@ pausing music during meetings, or knowing whether someone is at their desk.
   release); the next start logs the watch result once, deletes it, and after a rollback
   shows a toast and status that the update did not start. If the watch is killed (sign-out,
   shutdown, Task Manager) within about 150 s there is no automatic rollback; recovery is
-  manual with `teams-ha-link.previous.exe`. Updates (automatic and Install now) start the
+  manual with `teams-ha-link.previous.exe`. Killed during the `old-stayed` wait (up to
+  30 minutes), the rollback is already done but nothing is started; the old copy quits once
+  its menu or dialog closes, and the app is started by hand (or at the next sign-in by
+  Autostart). Updates (automatic and Install now) start the
   new version in the tray (`--autostart`). An update to 0.2.1 or older is started by the
   old copy and must still run after 3 s, else the same rollback happens in the old copy,
   which keeps running.

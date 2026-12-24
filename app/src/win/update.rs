@@ -1294,10 +1294,13 @@ mod local_test {
 /// `--watch-update <pid> <version>` (#93 review M-1), run from the previous exe while the
 /// copy with `old_pid` quits: starts the new installed version with a random token and
 /// waits until it reports a complete start through the event named after it. If it exits
-/// first, does not report within [`upd::START_CONFIRM_WAIT`] after the old copy quit, or
-/// the old copy does not quit, the new version is stopped, the previous exe put back and
-/// started in the tray, and the version written to [`upd::ROLLED_BACK_MARKER`] so it is
-/// not installed again by itself. Runs without the single-instance lock, a window or the
+/// first or does not report within [`upd::START_CONFIRM_WAIT`] after the old copy quit, the
+/// new version is stopped, the previous exe put back and started in the tray, and the
+/// version written to [`upd::ROLLED_BACK_MARKER`] so it is not installed again by itself.
+/// If the old copy does not quit within [`upd::OLD_EXIT_WAIT`] (`old-stayed`), the previous
+/// exe is put back too, but the version is not refused (it never ran): the watch waits up
+/// to [`upd::OLD_STAYED_WAIT`] for the old copy and then starts the previous exe, and a
+/// later check tries the version again. Runs without the single-instance lock, a window or the
 /// log (the new version owns those); [`upd::WATCH_RESULT`] tells the next run what
 /// happened. In every outcome some copy is left running.
 pub fn watch_update(old_pid: u32, version: Version) -> std::process::ExitCode {
