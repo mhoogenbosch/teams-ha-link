@@ -823,6 +823,10 @@ pub enum Event {
     InstallFailed,
     /// The updated copy did not keep running; the previous exe was put back.
     HandoverFailed,
+    /// This copy was busy (a menu or dialog open) while it was asked to quit for the
+    /// install, and the watch undid the update in the meantime: this copy stays (#98).
+    /// Whether the version is refused comes from the watch's markers, not from here.
+    InstallUndone,
 }
 
 /// What the driver must do next.
@@ -869,9 +873,22 @@ pub const START_CONFIRM_DELAY: Duration = Duration::from_secs(5);
 pub const START_CONFIRM_WAIT: Duration = Duration::from_secs(30);
 /// How long the watch waits for the old copy to quit (it saves its state first).
 pub const OLD_EXIT_WAIT: Duration = Duration::from_secs(120);
-/// After an old copy did not quit within [`OLD_EXIT_WAIT`] (busy GUI thread), how long the
-/// watch still waits for it before it starts the previous version again.
-pub const OLD_STAYED_WAIT: Duration = Duration::from_secs(30 * 60);
+/// After a rollback, how long the watch still waits for an old copy that runs (#98). An
+/// old copy that handles the quit after the rollback sees that the update was undone and
+/// stays (it never quits for it), so only a copy that was already quitting when the
+/// rollback happened can still end: its quit is bounded (a few seconds), and this leaves
+/// a wide margin.
+pub const OLD_QUIT_GRACE: Duration = Duration::from_secs(60);
+/// The exit code of a copy that quits to hand over to an update (#98), so the watch can
+/// tell it from the user's own Quit (code 0). Only the watch reads it, and the watch runs
+/// from the same exe as that copy, so the two always agree on it.
+pub const EXIT_QUIT_FOR_UPDATE: u8 = 4;
+/// After this many `old-stayed` outcomes for one version, the version is refused like a
+/// rolled-back one, with the notification (#98): a cause that keeps the old copy from
+/// quitting would otherwise repeat the cycle silently on every start.
+pub const MAX_OLD_STAYED: u64 = 3;
+/// The file in the update folder that counts `old-stayed` outcomes: `vX.Y.Z <count>`.
+pub const OLD_STAYED_MARKER: &str = "old-stayed.txt";
 
 /// A fresh token for `--confirm-start`: 64 bits from the system's secure random source.
 pub fn confirm_token() -> Option<String> {
@@ -914,9 +931,24 @@ pub enum WatchOutcome {
     /// The old copy did not quit in time (busy, e.g. an open menu or dialog): the previous
     /// version was put back, but the new one never ran, so it is tried again later.
     OldStayed,
+    /// As [`Self::OldStayed`], for the [`MAX_OLD_STAYED`]th time for this version: it is
+    /// refused from then on, like a rolled-back version (#98).
+    OldStayedRefused,
+    /// The new version reported a complete start (#98: a successful start leaves a trace).
+    Started,
 }
 
 impl WatchOutcome {
+    const ALL: [Self; 7] = [
+        Self::RolledBack,
+        Self::RollbackFailed,
+        Self::AlreadyRunning,
+        Self::Unwatched,
+        Self::OldStayed,
+        Self::OldStayedRefused,
+        Self::Started,
+    ];
+
     fn as_str(self) -> &'static str {
         match self {
             Self::RolledBack => "rolled-back",
@@ -924,6 +956,8 @@ impl WatchOutcome {
             Self::AlreadyRunning => "already-running",
             Self::Unwatched => "unwatched",
             Self::OldStayed => "old-stayed",
+            Self::OldStayedRefused => "old-stayed-refused",
+            Self::Started => "started",
         }
     }
 }
@@ -938,14 +972,63 @@ pub enum StartFailure {
 }
 
 /// What the watch records after a failed start, given whether putting the previous
-/// version back worked: the outcome, and whether the version is refused from then on
-/// (written to [`ROLLED_BACK_MARKER`]). Only a version that ran and failed is refused.
-pub fn watch_failure_outcome(failure: StartFailure, rolled_back: bool) -> (WatchOutcome, bool) {
+/// version back worked and how many times the old copy has now stayed for this version
+/// ([`next_old_stayed_count`], counting this time): the outcome, and whether the version is
+/// refused from then on (written to [`ROLLED_BACK_MARKER`]). A version that ran and failed
+/// is refused; one that never got to run because the old copy did not quit is refused only
+/// the [`MAX_OLD_STAYED`]th time (#98).
+pub fn watch_failure_outcome(
+    failure: StartFailure,
+    rolled_back: bool,
+    old_stayed: u64,
+) -> (WatchOutcome, bool) {
     match (failure, rolled_back) {
         (_, false) => (WatchOutcome::RollbackFailed, false),
         (StartFailure::NewFailed, true) => (WatchOutcome::RolledBack, true),
+        (StartFailure::OldStayed, true) if old_stayed >= MAX_OLD_STAYED => {
+            (WatchOutcome::OldStayedRefused, true)
+        }
         (StartFailure::OldStayed, true) => (WatchOutcome::OldStayed, false),
     }
+}
+
+/// The `old-stayed` count of `version` including this time, from [`OLD_STAYED_MARKER`]
+/// (`vX.Y.Z <count>`): one more when the marker is about this version, else 1.
+pub fn next_old_stayed_count(marker: Option<(Version, u64)>, version: Version) -> u64 {
+    match marker {
+        Some((v, n)) if v == version => n.saturating_add(1),
+        _ => 1,
+    }
+}
+
+/// Whether a `vX.Y.Z <number>` marker is about `version`, so the watch only deletes the
+/// marker of the version it watched (#98: after a rollback, `ready-since.txt` of another
+/// version stays).
+pub fn marker_is_for(marker: Option<(Version, u64)>, version: Version) -> bool {
+    marker.is_some_and(|(v, _)| v == version)
+}
+
+/// What the watch knows about the old copy after waiting for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OldCopyEnd {
+    /// It still runs.
+    Running,
+    /// It has quit, with this exit code (`None`: unknown, e.g. it had quit before the watch
+    /// opened it).
+    Exited(Option<u32>),
+}
+
+/// Whether the watch starts the installed exe (or the previous one) after a rollback
+/// (#98), so exactly one copy is left running:
+/// * rollback failed: always (as before; the started copy waits for the old one);
+/// * the old copy still runs after [`OLD_QUIT_GRACE`]: no. It quits for the update only
+///   after it sees that the update is still in place, so from now on it stays: starting
+///   another copy next to it would only show "did not quit" after 105 s;
+/// * it quit with code 0: no, that is the user's own Quit (chosen in a menu that was open,
+///   after the update was undone);
+/// * it quit any other way ([`EXIT_QUIT_FOR_UPDATE`], a crash, unknown): yes.
+pub fn start_copy_after_rollback(rolled_back: bool, old: OldCopyEnd) -> bool {
+    !rolled_back || !matches!(old, OldCopyEnd::Running | OldCopyEnd::Exited(Some(0)))
 }
 
 /// The watch result file's text. The reason is kept to one line of at most 300 bytes.
@@ -978,15 +1061,7 @@ pub fn parse_watch_result(text: &str) -> Option<(Version, u64, WatchOutcome, Str
         return None;
     }
     let (word, reason) = line.split_once(' ').unwrap_or((line, ""));
-    let outcome = [
-        WatchOutcome::RolledBack,
-        WatchOutcome::RollbackFailed,
-        WatchOutcome::AlreadyRunning,
-        WatchOutcome::Unwatched,
-        WatchOutcome::OldStayed,
-    ]
-    .into_iter()
-    .find(|o| o.as_str() == word)?;
+    let outcome = WatchOutcome::ALL.into_iter().find(|o| o.as_str() == word)?;
     Some((version, at, outcome, reason.to_owned()))
 }
 
@@ -1126,6 +1201,10 @@ impl Updater {
                 self.declined = Some(r.version);
                 (Phase::Idle, vec![A::Discard])
             }
+            // The install was undone because this copy did not quit in time (#98): back to
+            // idle, so a later check can try again. Not counted as a failed attempt here:
+            // the watch counts these per version across restarts.
+            (Phase::Installing(_), Event::InstallUndone) => (Phase::Idle, vec![A::Discard]),
             // Anything else does not fit the current phase and is ignored.
             (p, _) => (p, vec![]),
         };
@@ -2478,29 +2557,145 @@ mod tests {
                 "the old copy did not quit".into()
             ))
         );
+        for o in WatchOutcome::ALL {
+            let text = format_watch_result(v, 7, o, "why");
+            assert_eq!(parse_watch_result(&text), Some((v, 7, o, "why".into())));
+        }
+        assert_eq!(
+            parse_watch_result("v0.3.0 1\nstarted\n"),
+            Some((v, 1, WatchOutcome::Started, String::new()))
+        );
         let t = confirm_token().expect("system random");
         assert!(crate::core::install::is_confirm_token(&t));
         assert_ne!(Some(t), confirm_token());
     }
 
     /// Only a version that ran and failed is refused; an old copy that did not quit in
-    /// time puts the previous version back without refusing the new one (#93 review L2).
+    /// time puts the previous version back without refusing the new one (#93 review L2),
+    /// until it happened `MAX_OLD_STAYED` times for that version (#98).
     #[test]
     fn watch_failure_outcomes() {
         assert_eq!(
-            watch_failure_outcome(StartFailure::NewFailed, true),
+            watch_failure_outcome(StartFailure::NewFailed, true, 0),
             (WatchOutcome::RolledBack, true)
         );
         assert_eq!(
-            watch_failure_outcome(StartFailure::OldStayed, true),
+            watch_failure_outcome(StartFailure::OldStayed, true, 1),
             (WatchOutcome::OldStayed, false)
         );
+        assert_eq!(
+            watch_failure_outcome(StartFailure::OldStayed, true, MAX_OLD_STAYED - 1),
+            (WatchOutcome::OldStayed, false)
+        );
+        assert_eq!(
+            watch_failure_outcome(StartFailure::OldStayed, true, MAX_OLD_STAYED),
+            (WatchOutcome::OldStayedRefused, true)
+        );
+        assert_eq!(
+            watch_failure_outcome(StartFailure::OldStayed, true, u64::MAX),
+            (WatchOutcome::OldStayedRefused, true)
+        );
         for f in [StartFailure::NewFailed, StartFailure::OldStayed] {
-            assert_eq!(
-                watch_failure_outcome(f, false),
-                (WatchOutcome::RollbackFailed, false)
-            );
+            for n in [0, 1, MAX_OLD_STAYED, u64::MAX] {
+                assert_eq!(
+                    watch_failure_outcome(f, false, n),
+                    (WatchOutcome::RollbackFailed, false)
+                );
+            }
         }
+    }
+
+    /// The old-stayed count is per version and survives restarts through its marker (#98).
+    #[test]
+    fn old_stayed_is_counted_per_version() {
+        let v = Version(0, 3, 0);
+        let mut marker = None;
+        let mut outcomes = Vec::new();
+        for _ in 0..MAX_OLD_STAYED {
+            let n = next_old_stayed_count(marker, v);
+            // Written in the ready marker's format and read back, as the watch does.
+            marker = parse_ready_marker(&format_ready_marker(v, n));
+            outcomes.push(watch_failure_outcome(StartFailure::OldStayed, true, n));
+        }
+        assert_eq!(
+            outcomes,
+            vec![
+                (WatchOutcome::OldStayed, false),
+                (WatchOutcome::OldStayed, false),
+                (WatchOutcome::OldStayedRefused, true),
+            ]
+        );
+        // Another version starts again at 1, and a broken count cannot overflow.
+        assert_eq!(next_old_stayed_count(marker, Version(0, 3, 1)), 1);
+        assert_eq!(next_old_stayed_count(None, v), 1);
+        assert_eq!(next_old_stayed_count(Some((v, u64::MAX)), v), u64::MAX);
+        // The notification (T::UpdateNotQuit) names these numbers.
+        assert_eq!(MAX_OLD_STAYED, 3);
+        assert_eq!(OLD_EXIT_WAIT, Duration::from_secs(120));
+    }
+
+    /// After a rollback the watch deletes only the markers of the version it watched (#98).
+    #[test]
+    fn markers_are_matched_by_version() {
+        let v = Version(0, 3, 0);
+        assert!(marker_is_for(Some((v, 1)), v));
+        assert!(!marker_is_for(Some((Version(0, 3, 1), 1)), v));
+        assert!(!marker_is_for(None, v));
+    }
+
+    /// After a rollback, exactly one copy is left running (#98): a copy is started unless
+    /// the old copy still runs (it stays, now that the update is undone) or the user quit
+    /// it; a failed rollback always starts one.
+    #[test]
+    fn a_copy_is_started_after_a_rollback_only_when_none_runs() {
+        use OldCopyEnd::{Exited, Running};
+        let quit_for_update = Some(u32::from(EXIT_QUIT_FOR_UPDATE));
+        assert!(start_copy_after_rollback(true, Exited(quit_for_update)));
+        assert!(start_copy_after_rollback(true, Exited(None)));
+        assert!(start_copy_after_rollback(true, Exited(Some(2))), "a crash");
+        assert!(!start_copy_after_rollback(true, Exited(Some(0))), "Quit");
+        assert!(!start_copy_after_rollback(true, Running));
+        for end in [
+            Running,
+            Exited(None),
+            Exited(Some(0)),
+            Exited(quit_for_update),
+        ] {
+            assert!(start_copy_after_rollback(false, end));
+        }
+        // The exit codes the watch tells apart differ from each other and from a crash.
+        assert_ne!(EXIT_QUIT_FOR_UPDATE, 0);
+        assert_ne!(EXIT_QUIT_FOR_UPDATE, EXIT_ALREADY_RUNNING);
+        assert_ne!(EXIT_QUIT_FOR_UPDATE, 2);
+        // The grace for a copy that was already quitting is far longer than its quit.
+        assert!(OLD_QUIT_GRACE >= crate::core::engine::SHUTDOWN_GUI_WAIT * 10);
+    }
+
+    /// An install that was undone because this copy did not quit returns to idle without
+    /// refusing the version, so a later check tries it again (#98).
+    #[test]
+    fn an_undone_install_goes_back_to_idle() {
+        let r = rel(Version(0, 3, 0));
+        let mut u = Updater::new(Version(0, 2, 2), UpdateMode::Auto);
+        u.handle(Event::Check { manual: false });
+        u.handle(Event::Checked(Some(r.clone())));
+        u.handle(Event::Downloaded);
+        u.handle(Event::Verified);
+        u.handle(Event::Quiet);
+        assert_eq!(u.phase(), &Phase::Installing(r.clone()));
+        assert_eq!(u.handle(Event::InstallUndone), vec![Action::Discard]);
+        assert_eq!(u.phase(), &Phase::Idle);
+        assert_eq!(u.attempts_for(r.version), 0);
+        // Not refused: the next automatic check downloads it again.
+        u.handle(Event::Check { manual: false });
+        assert_eq!(
+            u.handle(Event::Checked(Some(r.clone()))),
+            vec![Action::StartDownload(r.clone())]
+        );
+        // Out of place, it changes nothing.
+        let mut idle = Updater::new(Version(0, 2, 2), UpdateMode::Auto);
+        assert_eq!(idle.handle(Event::InstallUndone), vec![]);
+        assert_eq!(idle.phase(), &Phase::Idle);
     }
 
     #[test]

@@ -28,7 +28,7 @@
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 use teams_ha_link::core::instance::{
@@ -706,24 +706,41 @@ impl Instance {
     }
 
     /// Spawns a thread that calls `on_show` whenever another launch signals us, unless this
-    /// process is quitting ([`stop_showing`]). The launch is still answered, so it gives way.
+    /// process is quitting ([`stop_showing`]). The launch is still answered, so it gives way;
+    /// if the quit is called off ([`resume_showing`]), the window is shown then (#98, L3).
     pub fn listen(&self, on_show: impl Fn() + Send + 'static) {
         let Some(rx) = self.shows.lock().ok().and_then(|mut g| g.take()) else {
             return;
         };
         std::thread::spawn(move || {
             let mut log = ShowLog::default();
-            for () in rx {
-                let quitting = QUITTING.load(Ordering::Relaxed);
-                if let Some(suppressed) = log.next(Instant::now()) {
-                    tracing::info!(
-                        suppressed,
-                        quitting,
-                        "single instance: another launch asked for the window"
-                    );
-                }
-                if !quitting {
-                    on_show();
+            loop {
+                match rx.recv_timeout(SHOW_LOG_EVERY) {
+                    Ok(()) => {
+                        let quitting = QUITTING.load(Ordering::Relaxed);
+                        if let Some(suppressed) = log.next(Instant::now(), quitting) {
+                            tracing::info!(
+                                suppressed,
+                                quitting,
+                                "single instance: another launch asked for the window"
+                            );
+                        }
+                        if quitting {
+                            SHOW_MISSED.store(true, Ordering::Relaxed);
+                        } else {
+                            on_show();
+                        }
+                    }
+                    // A quiet spell: the launches not logged so far reach the log (#98).
+                    Err(RecvTimeoutError::Timeout) => {
+                        if let Some(suppressed) = log.flush(Instant::now()) {
+                            tracing::info!(
+                                suppressed,
+                                "single instance: more launches asked for the window"
+                            );
+                        }
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
                 }
             }
         });
@@ -734,35 +751,105 @@ impl Instance {
 /// version): a launch in that time is answered but the window is not shown, so it does not
 /// pop up while the app goes away.
 static QUITTING: AtomicBool = AtomicBool::new(false);
+/// A launch asked for the window while [`QUITTING`] was set.
+static SHOW_MISSED: AtomicBool = AtomicBool::new(false);
 
 /// Called when this process starts to quit.
 pub fn stop_showing() {
     QUITTING.store(true, Ordering::Relaxed);
 }
 
+/// Called when a quit for an update is called off because the update was undone (#98):
+/// launches show the window again. Returns whether a launch asked for it in the meantime,
+/// so the caller can show it now.
+pub fn resume_showing() -> bool {
+    QUITTING.store(false, Ordering::Relaxed);
+    SHOW_MISSED.swap(false, Ordering::Relaxed)
+}
+
+/// Whether a copy of the app holds the single-instance lock, without asking it for its
+/// window (#98): the update watch uses it to see whether the copy that a start of the new
+/// version found is still there. `None` when it cannot tell. Only the existence of the
+/// mutexes is checked: a launch only gives way to an instance that answered, so the
+/// caller learns from the new version's exit code that one answered, and from this that one
+/// still holds the lock.
+pub fn lock_held() -> Option<bool> {
+    let session_wide = mutex_exists(SESSION_WIDE.mutex);
+    // The namespaced names resolve only while this process has the namespace open.
+    let namespaced = open_namespace().ok().and_then(|ns| {
+        let held = mutex_exists(NAMESPACED.mutex);
+        drop(ns);
+        held
+    });
+    match (namespaced, session_wide) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), Some(false)) => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether a named mutex exists; `None` for an error other than "not found".
+fn mutex_exists(name: &str) -> Option<bool> {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    use windows::Win32::System::Threading::OpenMutexW;
+    let n = wide(name);
+    // SAFETY: opens a named mutex with SYNCHRONIZE only (no ownership is taken); the
+    // handle is closed right away.
+    match unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(n.as_ptr())) } {
+        Ok(h) => {
+            // SAFETY: the handle opened above.
+            unsafe {
+                let _ = CloseHandle(h);
+            }
+            Some(true)
+        }
+        Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => Some(false),
+        Err(_) => None,
+    }
+}
+
 /// At most one log line per [`SHOW_LOG_EVERY`] for launches that ask for the window; the
-/// next line says how many were not logged.
+/// next line says how many were not logged. A change between quitting and not quitting is
+/// always logged, and after a quiet spell the launches not logged yet are reported (#98).
 #[derive(Default)]
 struct ShowLog {
     last: Option<Instant>,
     suppressed: u32,
+    quitting: Option<bool>,
 }
 
 const SHOW_LOG_EVERY: Duration = Duration::from_secs(10);
 
 impl ShowLog {
     /// `Some(suppressed since the last line)` when this launch is logged.
-    fn next(&mut self, now: Instant) -> Option<u32> {
+    fn next(&mut self, now: Instant, quitting: bool) -> Option<u32> {
         match self.last {
-            Some(t) if now.saturating_duration_since(t) < SHOW_LOG_EVERY => {
+            Some(t)
+                if self.quitting == Some(quitting)
+                    && now.saturating_duration_since(t) < SHOW_LOG_EVERY =>
+            {
                 self.suppressed = self.suppressed.saturating_add(1);
                 None
             }
             _ => {
                 self.last = Some(now);
+                self.quitting = Some(quitting);
                 Some(std::mem::take(&mut self.suppressed))
             }
         }
+    }
+
+    /// `Some(suppressed)` when launches were left out and [`SHOW_LOG_EVERY`] has passed
+    /// since the last line; they count as logged from then on.
+    fn flush(&mut self, now: Instant) -> Option<u32> {
+        let due = self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) >= SHOW_LOG_EVERY);
+        if !due || self.suppressed == 0 {
+            return None;
+        }
+        self.last = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
     }
 }
 
@@ -845,7 +932,10 @@ mod tests {
         assert!(matches!(acquire(), Acquire::AlreadyRunning));
         assert!(matches!(ask_owner(&NAMESPACED), Owner::Answered));
         assert!(matches!(ask_owner(&SESSION_WIDE), Owner::Answered));
+        // The update watch's check sees the lock without asking for the window (#98).
+        assert_eq!(lock_held(), Some(true));
         drop(first);
+        assert_eq!(lock_held(), Some(false));
     }
 
     /// A second process finds the first through the private namespace. In one process the
@@ -916,11 +1006,34 @@ mod tests {
     fn show_requests_are_logged_at_most_once_per_ten_seconds() {
         let t0 = Instant::now();
         let mut log = ShowLog::default();
-        assert_eq!(log.next(t0), Some(0));
-        assert_eq!(log.next(t0 + Duration::from_secs(1)), None);
-        assert_eq!(log.next(t0 + Duration::from_secs(9)), None);
-        assert_eq!(log.next(t0 + Duration::from_secs(10)), Some(2));
-        assert_eq!(log.next(t0 + Duration::from_secs(25)), Some(0));
+        assert_eq!(log.next(t0, false), Some(0));
+        assert_eq!(log.next(t0 + Duration::from_secs(1), false), None);
+        assert_eq!(log.next(t0 + Duration::from_secs(9), false), None);
+        assert_eq!(log.next(t0 + Duration::from_secs(10), false), Some(2));
+        assert_eq!(log.next(t0 + Duration::from_secs(25), false), Some(0));
+    }
+
+    /// The last launches of a burst reach the log after a quiet spell, and a change to or
+    /// from quitting is never left out (#98).
+    #[test]
+    fn suppressed_launches_and_quitting_reach_the_log() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut log = ShowLog::default();
+        assert_eq!(log.flush(t0), None, "nothing logged yet");
+        assert_eq!(log.next(t0, false), Some(0));
+        assert_eq!(log.next(t0 + s(1), false), None);
+        assert_eq!(log.next(t0 + s(2), false), None);
+        assert_eq!(log.flush(t0 + s(9)), None, "not quiet long enough yet");
+        assert_eq!(log.flush(t0 + s(12)), Some(2));
+        assert_eq!(log.flush(t0 + s(30)), None, "already reported");
+        // Quitting starts within 10 s of the last line: logged at once, with the count.
+        assert_eq!(log.next(t0 + s(31), false), Some(0));
+        assert_eq!(log.next(t0 + s(32), false), None);
+        assert_eq!(log.next(t0 + s(33), true), Some(1));
+        assert_eq!(log.next(t0 + s(34), true), None);
+        // And the quit is called off: logged at once again.
+        assert_eq!(log.next(t0 + s(35), false), Some(1));
     }
 
     /// Stops the child of `a_second_process_finds_the_first` however that test ends, so a

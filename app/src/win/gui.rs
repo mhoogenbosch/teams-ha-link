@@ -15,6 +15,7 @@ use teams_ha_link::core::install::{
     install_progress, install_steps, run_repair,
 };
 use teams_ha_link::core::settings::{ManagedEdits, Settings, Theme, to_hex};
+use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
 use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
@@ -242,6 +243,12 @@ impl GuiApp {
     }
 
     fn quit(&mut self, save: bool) -> ! {
+        self.quit_with(save, 0)
+    }
+
+    /// Quits with `code`: 0 for the user's own Quit, [`EXIT_QUIT_FOR_UPDATE`] for a quit that
+    /// hands over to an update, so the update watch can tell the two apart (#98).
+    fn quit_with(&mut self, save: bool, code: u8) -> ! {
         // A launch from now on gives way without bringing up the window of a quitting app.
         super::single::stop_showing();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -254,7 +261,7 @@ impl GuiApp {
         // Remove the tray icon before exiting so no ghost icon stays behind.
         self.tray = None;
         tracing::info!("quit");
-        std::process::exit(0);
+        std::process::exit(i32::from(code));
     }
 
     fn toggle_autostart(&mut self, on: bool) {
@@ -1105,9 +1112,21 @@ impl eframe::App for GuiApp {
                     self.flush_pending();
                     let _ = done.send(());
                 }
+                // The update watch may have undone the update while this copy was busy
+                // (a menu or dialog was open for 2 minutes): then this copy stays, and a
+                // launch that asked for the window in the meantime gets it now (#98).
+                GuiMsg::QuitForUpdate if super::install::update_undone() => {
+                    tracing::info!(
+                        "the update was undone while this copy was busy (a menu or dialog was open); staying on this version"
+                    );
+                    if super::single::resume_showing() {
+                        Self::show_window(ctx);
+                    }
+                    self.updates.send(UpdateCmd::InstallUndone);
+                }
                 GuiMsg::QuitForUpdate => {
                     self.flush_pending();
-                    self.quit(true);
+                    self.quit_with(true, EXIT_QUIT_FOR_UPDATE);
                 }
                 GuiMsg::Menu(id) => {
                     if let Some(a) = self.tray.as_ref().and_then(|t| t.action_for(&id)) {
@@ -1220,5 +1239,6 @@ fn update_status_text(s: UpdateStatus, lang: Lang) -> Option<String> {
         UpdateStatus::RolledBack(v) => {
             Some(T::UpdateRolledBack.get(lang).replace("{}", &v.to_string()))
         }
+        UpdateStatus::NotQuit(v) => Some(T::UpdateNotQuit.get(lang).replace("{}", &v.to_string())),
     }
 }

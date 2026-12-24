@@ -106,7 +106,15 @@ previous exe back, starts it (or, if that fails, whichever exe is left), and rec
 version in `update\rolled-back.txt` so it is not installed again by itself; the reason goes
 to `update\watch-result.txt`, which the next run logs once and deletes. A new process that
 finds another copy running exits with code 3, which the watch does not treat as a failed
-start. If the watch itself is killed (sign-out, shutdown, Task Manager) within about 150
+start; before it starts the new version a second time, the watch only checks whether a
+single-instance mutex still exists (it does not ask for a window), so a process of the same
+user that holds those names can make it skip that second start (inside the trust boundary
+described above for the single-instance check). If the old process does not quit within
+2 minutes, the update is undone in the same way; the old process quits for an update with
+exit code 4 and first checks by file identity whether the installed exe is its own file
+again, in which case it stays. After a rollback the watch therefore starts the previous exe
+only when the old process has ended (within 60 seconds) with another code than 0, the
+user's own Quit. If the watch itself is killed (sign-out, shutdown, Task Manager) within about 150
 seconds, there is no automatic rollback; recovery is manual via
 `teams-ha-link.previous.exe`. An update to a version up to 0.2.1 (which cannot report) is
 watched for 3 seconds by the old process instead. While the installed exe is renamed aside,

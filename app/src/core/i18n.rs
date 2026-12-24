@@ -222,6 +222,7 @@ strings! {
     UpdateWaiting => "Version {} is ready and installs at a quiet moment.", "Versie {} staat klaar en wordt op een rustig moment geïnstalleerd.";
     UpdateStillWaiting => "Checked just now: version {} is ready and still waits for a quiet moment (no meeting or call, camera and microphone free).", "Net gekeken: versie {} staat klaar en wacht nog op een rustig moment (geen vergadering of gesprek, camera en microfoon vrij).";
     UpdateRolledBack => "Version {} did not start, so the previous version was put back. It is not installed again by itself; Check for updates tries again.", "Versie {} startte niet, dus de vorige versie is teruggezet. Hij wordt niet vanzelf opnieuw geïnstalleerd; Zoeken naar updates probeert het opnieuw.";
+    UpdateNotQuit => "Version {} could not be installed: the running copy did not quit within 2 minutes, 3 times (a menu or dialog of it stayed open). It is not installed again by itself; Check for updates tries again.", "Versie {} kon niet worden geïnstalleerd: de draaiende kopie sloot 3 keer niet binnen 2 minuten af (er stond een menu of venster van open). Hij wordt niet vanzelf opnieuw geïnstalleerd; Zoeken naar updates probeert het opnieuw.";
     UpdateAvailable => "Teams HA Link {} is available", "Teams HA Link {} is beschikbaar";
     InstallUpdateNow => "Install now", "Nu installeren";
     TrayInstallUpdate => "Install update {} now", "Update {} nu installeren";

@@ -47,9 +47,12 @@ pausing music during meetings, or knowing whether someone is at their desk.
   mutexes, answering threads) is held for the whole process. At start the log says which
   path decided ("single instance: this is the first instance", `decided_by`), and the
   running instance logs launches that asked for its window (at most one line per 10 s,
-  with the number left out since the last line). Once it is quitting (Quit, or an update
+  with the number left out since the last line; after 10 s without a launch, the number
+  left out so far is logged as "more launches asked for the window", and a launch while the
+  app starts or stops quitting is always logged). Once it is quitting (Quit, or an update
   handing over) it still answers a launch, so the launch gives way, but does not show its
-  window. CI starts the built exe three times (one first instance, two later launches) to
+  window; when a quit for an update is called off (below), a launch that asked in the
+  meantime gets the window then. CI starts the built exe three times (one first instance, two later launches) to
   check this end to end, and that this copy, which is not installed, does not update.
 - The installed copy updates itself from signed GitHub releases (§2a).
 - Must stay Authenticode-signable (Certum Open Source): embed version info resource
@@ -126,29 +129,56 @@ pausing music during meetings, or knowing whether someone is at their desk.
   (`EXIT_ALREADY_RUNNING`). The watch holds a handle to the old copy: when the new exe
   exits with code 3, it waits for the old copy to quit (within the same 120 s) and starts
   the new exe once more, because the copy it found may have been the old one quitting
-  slowly (one wait decides: gone → start again, not gone → `old-stayed` below); if the
-  second start finds another copy again, the watch records
+  slowly (one wait decides: gone → start again, not gone → `old-stayed` below). Before it
+  starts again it checks, without asking for a window, whether a single-instance mutex
+  (namespaced or session-wide) still exists: with the old copy gone, that is another copy
+  (e.g. one run from a download), so the watch records `already-running` without a second
+  start, which would only raise that copy's window again; when it cannot tell, it starts
+  again. If the second start finds another copy again, the watch records
   `already-running` and leaves it alone. The watch waits for the old
   copy to quit (at most 120 s), then 30 s for the event; the new process exiting, a timeout
   or the old copy not quitting ends in a rollback: stop the new process, delete the new exe
   (or rename it to `teams-ha-link.failed.exe`, deleted at the next start), rename the
   previous exe back, start the installed exe (or, if missing, the previous exe) with
-  `--autostart --handover <old pid>` in every case, write `update\rolled-back.txt`
-  (`vX.Y.Z <seconds>`) after a successful rollback of a version that ran (not when only
-  the old copy did not quit: that is `old-stayed`, logged without a toast, and the version
-  is tried again at a later check; the watch then waits up to 30 minutes more for the old
-  copy, which quits once its menu or dialog is closed, before it starts the previous exe), and write `update\watch-result.txt` (`vX.Y.Z <seconds>`
-  + `rolled-back|rollback-failed|already-running|unwatched|old-stayed <reason>`). The old
-  process is opened once (SYNCHRONIZE + limited query): the handle whose image folder is
-  checked is the one the watch waits on.
+  `--autostart --handover <old pid>` unless a copy still runs (below), write
+  `update\rolled-back.txt` (`vX.Y.Z <seconds>`) after a successful rollback of a version
+  that ran (not when only the old copy did not quit: that is `old-stayed`, logged without a
+  toast, and the version is tried again at a later check), and write
+  `update\watch-result.txt` (`vX.Y.Z <seconds>` +
+  `rolled-back|rollback-failed|already-running|unwatched|old-stayed|old-stayed-refused|started
+  <reason>`; `started` after a confirmed start, with "after a second start" when it took
+  two). `old-stayed` is counted per version in `update\old-stayed.txt` (`vX.Y.Z <count>`,
+  written before the rollback); the third time (`MAX_OLD_STAYED`) the outcome is
+  `old-stayed-refused`, the version goes into `rolled-back.txt` like a rolled-back one, and
+  the toast and About status say that the running copy did not quit 3 times. The count is
+  deleted after a confirmed start of that version, when it is refused, and at a start of
+  that version or newer. After a rollback the watch deletes `ready-since.txt` and
+  `old-stayed.txt` only when they are about the version it watched. The old process is
+  opened once (SYNCHRONIZE + limited query): the handle whose image folder is checked is
+  the one the watch waits on, and the one whose exit code it reads.
+  A copy that quits for an update exits with code 4 (`EXIT_QUIT_FOR_UPDATE`), the user's
+  Quit with 0. Before it quits for the update, the old copy checks whether the installed exe
+  is its own file again (file identity): then the watch has undone the update while it was
+  busy (a menu or dialog open for 2 minutes), and it stays instead: it shows its window
+  again on a launch (and at once if a launch asked while it was quitting), its updater goes
+  back to idle, reads the watch result (waiting up to 5 s for it) and refuses the version
+  if the watch wrote it to `rolled-back.txt`. So after a successful rollback the watch does
+  not start a copy next to an old copy that still runs: it waits at most 60 s
+  (`OLD_QUIT_GRACE`, for an old copy that was already quitting when the rollback happened)
+  and starts the previous exe only if the old copy ended with another code than 0 (4, a
+  crash, or unknown); code 0 is the user's Quit, chosen in the menu that was open, and is
+  respected. When the rollback failed, the old copy cannot stay; the watch waits for it
+  without a limit after `old-stayed` (it quits once its menu or dialog closes) and then
+  starts whichever exe is left. Quit chosen in a menu that was open while the update was
+  still in place (before the rollback) ends in the new version running in the tray, as
+  after a successful update.
   Every later start refuses the rolled-back version for its session (until a newer
   release); the next start logs the watch result once, deletes it, and after a rollback
   shows a toast and status that the update did not start. If the watch is killed (sign-out,
   shutdown, Task Manager) within about 150 s there is no automatic rollback; recovery is
-  manual with `teams-ha-link.previous.exe`. Killed during the `old-stayed` wait (up to
-  30 minutes), the rollback is already done but nothing is started; the old copy quits once
-  its menu or dialog closes, and the app is started by hand (or at the next sign-in by
-  Autostart). Updates (automatic and Install now) start the
+  manual with `teams-ha-link.previous.exe`. Killed after a rollback, during the wait of up
+  to 60 s, nothing is started only if the old copy was quitting at that moment; an old copy
+  that is still busy stays and needs nothing. Updates (automatic and Install now) start the
   new version in the tray (`--autostart`). An update to 0.2.1 or older is started by the
   old copy and must still run after 3 s, else the same rollback happens in the old copy,
   which keeps running.

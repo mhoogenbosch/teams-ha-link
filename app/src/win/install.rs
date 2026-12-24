@@ -525,6 +525,13 @@ pub fn start_after_rollback(old_pid: u32) -> Result<(), String> {
         .map_err(|e| format!("start the previous version: {e}"))
 }
 
+/// Whether the installed exe is this program's own file again (#98): the update this copy
+/// installed was undone by the watch (the previous exe, which is this file, was renamed
+/// back) while this copy was too busy to quit. Then it must not quit for that update.
+pub fn update_undone() -> bool {
+    target().is_some_and(|t| is_plain_file(&t) && is_own_exe(&t))
+}
+
 /// The install folder, when it is not a link.
 fn install_folder() -> Option<PathBuf> {
     let dir = target()?.parent()?.to_path_buf();
@@ -685,6 +692,20 @@ impl Handover {
     pub fn wait_for_exit(&self, ms: u32) -> bool {
         // SAFETY: waits on a process handle with SYNCHRONIZE rights that we own.
         unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+
+    /// The exit code of the process once it has exited; `None` while it runs or when it
+    /// cannot be read. Needs the limited query right the handle is opened with.
+    pub fn exit_code(&self) -> Option<u32> {
+        use windows::Win32::System::Threading::GetExitCodeProcess;
+        if !self.wait_for_exit(0) {
+            return None;
+        }
+        let mut code = 0u32;
+        // SAFETY: a process handle with PROCESS_QUERY_LIMITED_INFORMATION that we own, and
+        // a writable u32.
+        unsafe { GetExitCodeProcess(self.0, &raw mut code) }.ok()?;
+        Some(code)
     }
 }
 
