@@ -44,6 +44,19 @@ impl TokenBucket {
         Self::new(3, Duration::from_secs(10))
     }
 
+    /// Update requests from the companion (#94): bursts of up to 3, then one per 10
+    /// minutes. A request can start a check against GitHub's API (60 requests an hour per
+    /// address without a token), so this stays far below that.
+    pub const fn update_requests() -> Self {
+        Self::new(3, Duration::from_secs(10 * 60))
+    }
+
+    /// `rate_limited` answers on `update/result` (#94): one per 2 s, bursts of up to 5.
+    /// Beyond that a request is dropped without an answer.
+    pub const fn update_answers() -> Self {
+        Self::new(5, Duration::from_secs(2))
+    }
+
     /// Microphone commands: two per second.
     pub const fn mic_commands() -> Self {
         Self::new(2, Duration::from_millis(500))

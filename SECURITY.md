@@ -134,6 +134,20 @@ there was no such moment for 24 hours does it install at the first moment withou
 meeting or call. Home Assistant cannot trigger an install or change
 the **Updates** setting.
 
+Home Assistant can only ask the installed copy to look for an update now (#94, capability
+`update_install`, topic `teamshalink/<device_id>/update/install`): `{"id": "<request id>"}`,
+at most 256 bytes, live (retained requests are ignored), 3 at once and then one per 10
+minutes. The request holds no URL, path, file or version; the app runs its own check,
+download and verification exactly as above. It never installs because of it: in `auto` the
+update still waits for a quiet moment, in `ask` the user's **Install** decides, and in `off`
+the request is refused. A version refused in this session (failed verification, rollback)
+stays refused. The answer on `update/result` holds only the request id, a fixed result
+word, a fixed reason word and the version number. Anyone who may publish to
+`update/install` on the broker can therefore make the app ask GitHub sooner (bounded by
+the rate limit) and, in `ask`, show the question again; nothing more. Limit who may write
+`teamshalink/<device_id>/#` in the broker ACL to Home Assistant and the app, as for the
+other command topics.
+
 What this protects against: a compromised network, proxy or DNS, a changed GitHub answer,
 and a release asset replaced by someone without the signing key. It does not protect
 against a compromised signing key (see the key handling in CODESIGNING.md).

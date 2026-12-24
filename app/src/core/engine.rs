@@ -34,6 +34,11 @@ use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing, hour_of};
 use super::tls;
 use super::toast::{self, ToastContent};
 use super::toastimage;
+use super::updaterequest::{Refusal, RemoteAnswer, RemoteResult};
+
+/// Hands Home Assistant's update request (its id) to the updater (#94). Returns false
+/// when the updater no longer takes requests.
+pub type UpdateRequester = Box<dyn Fn(String) -> bool + Send>;
 
 /// Main loop period.
 pub const TICK: Duration = Duration::from_secs(1);
@@ -230,6 +235,8 @@ pub enum EngineCmd {
         edits: ManagedEdits,
     },
     SetMqttEnabled(bool),
+    /// The updater's answer to Home Assistant's update request (#94), for `update/result`.
+    UpdateAnswer(RemoteAnswer),
     ResetStats,
     RefreshNetwork,
     /// Publish offline, disconnect, save, then acknowledge. `save` = false when the app data
@@ -774,6 +781,13 @@ pub struct Engine<P: Platform> {
     prepared_rx: Option<UnboundedReceiver<Prepared>>,
     /// Answers on `toast/result` without a shown toast (#71 review).
     answer_limit: TokenBucket,
+    /// Hands Home Assistant's update requests to the updater (#94); `None` when this copy
+    /// does not update itself. Only then is `update_install` announced.
+    update_requests: Option<UpdateRequester>,
+    /// Update requests from the companion (#94).
+    update_limit: TokenBucket,
+    /// `rate_limited` answers on `update/result` (#94).
+    update_answer_limit: TokenBucket,
     /// What the engine published on its own result and summary topics, for the tests.
     #[cfg(test)]
     sent: Mutex<Vec<(String, String)>>,
@@ -888,6 +902,9 @@ impl<P: Platform> Engine<P> {
             image_generation: 0,
             image_decode: toastimage::sanitize,
             answer_limit: TokenBucket::toast_answers(),
+            update_requests: None,
+            update_limit: TokenBucket::update_requests(),
+            update_answer_limit: TokenBucket::update_answers(),
             #[cfg(test)]
             sent: Mutex::new(Vec::new()),
             republish: Coalescer::republish(),
@@ -917,6 +934,15 @@ impl<P: Platform> Engine<P> {
             log_valid_published: false,
         };
         (e, mqtt_rx)
+    }
+
+    /// Lets Home Assistant ask the updater to look for an update (#94): the engine then
+    /// announces `update_install` and passes valid, rate-limited requests to `requests`.
+    /// It returns false when the updater is gone (answered `not_available`).
+    #[must_use]
+    pub fn with_update_requests(mut self, requests: UpdateRequester) -> Self {
+        self.update_requests = Some(requests);
+        self
     }
 
     fn device_id(&self) -> String {
@@ -1870,7 +1896,35 @@ impl<P: Platform> Engine<P> {
             }
             Ok(Inbound::HaStatus { online: false }) => {}
             Ok(Inbound::Info { installation }) => self.on_peer_info(installation.as_deref()),
+            Ok(Inbound::UpdateInstall { id }) => self.on_update_install(id, now),
             Err(r) => self.log_ignored(now, r.as_str()),
+        }
+    }
+
+    /// Home Assistant asks to look for an update now (#94). The updater decides and
+    /// answers; here only the rate limit and a copy without an updater are answered.
+    fn on_update_install(&mut self, id: String, now: Instant) {
+        if !self.update_limit.try_take(now) {
+            self.log_ignored(now, "update request: too many requests");
+            if self.update_answer_limit.try_take(now) {
+                self.publish_update_result(
+                    &RemoteAnswer::new(id, RemoteResult::Refused(Refusal::RateLimited)).payload(),
+                );
+            }
+            return;
+        }
+        let passed = match &self.update_requests {
+            Some(requests) => {
+                tracing::info!("Home Assistant asks to look for an update");
+                requests(id.clone())
+            }
+            None => false,
+        };
+        if !passed {
+            self.log_ignored(now, "update request: this copy does not update itself");
+            self.publish_update_result(
+                &RemoteAnswer::new(id, RemoteResult::Refused(Refusal::NotAvailable)).payload(),
+            );
         }
     }
 
@@ -2500,6 +2554,22 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// Publishes an answer to an update request (#94), not retained. Without a connection
+    /// it is lost: the companion then sees its own timeout.
+    fn publish_update_result(&self, payload: &str) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().update_result(), payload.to_owned()));
+        }
+        if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
+            && let Err(e) =
+                conn.client
+                    .publish(&conn.topics.update_result(), payload.as_bytes(), false)
+        {
+            tracing::warn!(error = %e, "update result publish failed");
+        }
+    }
+
     /// Our retained info topic changed: another installation with the same device id (#19).
     fn on_peer_info(&mut self, installation: Option<&str>) {
         let Some(other) = installation else {
@@ -2657,6 +2727,13 @@ impl<P: Platform> Engine<P> {
                 self.publish_hourly(None);
             }
             EngineCmd::RefreshNetwork => self.check_network(),
+            EngineCmd::UpdateAnswer(a) => {
+                tracing::info!(
+                    result = a.result.as_str(),
+                    "answering Home Assistant's update request"
+                );
+                self.publish_update_result(&a.payload());
+            }
             EngineCmd::Shutdown { .. } => {}
         }
     }
@@ -2807,6 +2884,7 @@ impl<P: Platform> Engine<P> {
             &conn.topics,
             &self.cfg.machine_name,
             self.settings.installation(),
+            self.update_requests.is_some(),
         );
         if let Err(e) = conn
             .client
@@ -3211,6 +3289,17 @@ mod tests {
 
     impl Engine<Fake> {
         /// The payloads published on `settings/result` so far.
+        fn update_results(&self) -> Vec<serde_json::Value> {
+            let topic = self.topics().update_result();
+            self.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t == topic)
+                .map(|(_, p)| serde_json::from_str(p).unwrap())
+                .collect()
+        }
+
         fn settings_results(&self) -> Vec<serde_json::Value> {
             let topic = self.topics().settings_result();
             self.sent
@@ -4575,5 +4664,85 @@ mod tests {
             assert!(discovery::ENTITIES.iter().any(|e| e.key == k), "{k}");
         }
         assert!(history_payload(&s).starts_with("{\"history\""));
+    }
+
+    /// #94: without an updater, a request is answered `not_available` and nothing else
+    /// happens; with one, it is handed over with its id and the updater answers.
+    #[test]
+    fn update_requests_go_to_the_updater() {
+        let mut e = engine();
+        let t = e.topics();
+        e.on_message(&t.update_install(), br#"{"id":"r1"}"#, false);
+        assert_eq!(
+            e.update_results(),
+            vec![
+                serde_json::json!({"id": "r1", "result": "refused", "reason": "not_available", "version": null})
+            ]
+        );
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let seen = got.clone();
+        let mut e = engine().with_update_requests(Box::new(move |id| {
+            seen.lock().unwrap().push(id);
+            true
+        }));
+        e.on_message(&t.update_install(), br#"{"id":"r2"}"#, false);
+        // Retained and invalid requests never reach the updater and get no answer.
+        e.on_message(&t.update_install(), br#"{"id":"r3"}"#, true);
+        e.on_message(
+            &t.update_install(),
+            br#"{"id":"r4","url":"https://evil.example/x.exe"}"#,
+            false,
+        );
+        assert_eq!(*got.lock().unwrap(), vec!["r2".to_owned()]);
+        assert_eq!(e.update_results().len(), 0);
+        // An updater that is gone: not available.
+        let mut e = engine().with_update_requests(Box::new(|_| false));
+        e.on_message(&t.update_install(), br#"{"id":"r5"}"#, false);
+        assert_eq!(e.update_results()[0]["reason"], "not_available");
+    }
+
+    /// #94: 3 requests, then one per 10 minutes; the rest are answered `rate_limited`
+    /// (themselves limited) and never reach the updater.
+    #[test]
+    fn update_requests_are_rate_limited() {
+        let got = Arc::new(Mutex::new(0u32));
+        let seen = got.clone();
+        let mut e = engine().with_update_requests(Box::new(move |_| {
+            *seen.lock().unwrap() += 1;
+            true
+        }));
+        let t = e.topics();
+        for i in 0..20 {
+            let p = format!(r#"{{"id":"r{i}"}}"#);
+            e.on_message(&t.update_install(), p.as_bytes(), false);
+        }
+        assert_eq!(*got.lock().unwrap(), 3);
+        let answers = e.update_results();
+        assert_eq!(answers.len(), 5);
+        for a in &answers {
+            assert_eq!(a["result"], "refused");
+            assert_eq!(a["reason"], "rate_limited");
+        }
+        assert_eq!(answers[0]["id"], "r3");
+    }
+
+    /// #94: the updater's answers go out on `update/result`.
+    #[tokio::test(flavor = "current_thread")]
+    async fn update_answers_are_published() {
+        let (mut e, mut rx) = cmd_engine(Settings::default());
+        e.on_cmd(
+            EngineCmd::UpdateAnswer(RemoteAnswer::new(
+                "r1",
+                RemoteResult::Waiting(crate::core::install::Version(0, 3, 0)),
+            )),
+            &mut rx,
+        )
+        .await;
+        assert_eq!(
+            e.update_results(),
+            vec![
+                serde_json::json!({"id": "r1", "result": "waiting", "reason": null, "version": "0.3.0"})
+            ]
+        );
     }
 }

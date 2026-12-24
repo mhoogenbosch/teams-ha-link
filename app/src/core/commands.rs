@@ -17,6 +17,9 @@
 //!   [`MAX_SETTINGS_SET`](super::managed::MAX_SETTINGS_SET); see [`super::managed`].
 //! * `toast/rich`, `toast/send` and `settings/set` also have a pre-limit in the connection
 //!   task ([`pre_limits`], #81): a flood is dropped there before it is parsed.
+//! * An update request (#94) on `update/install` is exactly `{"id": "<request id>"}` and at
+//!   most [`MAX_UPDATE_REQUEST`](super::updaterequest::MAX_UPDATE_REQUEST) bytes; see
+//!   [`super::updaterequest`]. It carries no URL, path, file or version.
 
 use serde::Deserialize;
 
@@ -25,6 +28,7 @@ use super::managed;
 use super::ratelimit::TokenBucket;
 use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
+use super::updaterequest;
 
 /// Maximum inbound payload (SPEC: 2 KiB).
 pub const MAX_PAYLOAD: usize = 2048;
@@ -61,6 +65,10 @@ pub enum Inbound {
     /// An unreadable `settings/set` whose revision was readable: answered with an error.
     SettingsRefused {
         revision: u64,
+    },
+    /// Home Assistant asks to look for an update now (#94).
+    UpdateInstall {
+        id: String,
     },
 }
 
@@ -179,7 +187,8 @@ pub fn parse_message(
             || topic == topics.toast_command()
             || topic == topics.stats_request()
             || topic == topics.toast_rich()
-            || topic == topics.settings_set())
+            || topic == topics.settings_set()
+            || topic == topics.update_install())
     {
         return Err(Reject::Retained);
     }
@@ -230,6 +239,11 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
     }
     if topic == topics.stats_request() {
         return parse_stats_request(payload);
+    }
+    if topic == topics.update_install() {
+        return updaterequest::parse(payload)
+            .map(|id| Inbound::UpdateInstall { id })
+            .ok_or(Reject::BadPayload);
     }
     if topic == topics.toast_command() {
         let text = std::str::from_utf8(payload).map_err(|_| Reject::NotUtf8)?;
@@ -532,6 +546,35 @@ mod tests {
             Ok(Inbound::RichToast(r)) => assert_eq!(r.content.message, "xy"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// #94: an update request is live only and exact; nothing in it is a URL or a file.
+    #[test]
+    fn update_install_topic() {
+        let t = t();
+        let topic = t.update_install();
+        assert_eq!(topic, "teamshalink/pc/update/install");
+        assert!(t.subscriptions().contains(&topic));
+        assert_eq!(
+            parse_message(&t, &topic, br#"{"id":"r1"}"#, false),
+            Ok(Inbound::UpdateInstall { id: "r1".into() })
+        );
+        assert_eq!(
+            parse_message(&t, &topic, br#"{"id":"r1"}"#, true),
+            Err(Reject::Retained)
+        );
+        for bad in [
+            &br#"{"id":"r1","url":"https://evil.example/a.exe"}"#[..],
+            br#"{"id":"r1","version":"9.9.9"}"#,
+            br#"{"id":"../x"}"#,
+            b"ON",
+            b"",
+        ] {
+            assert_eq!(parse(&t, &topic, bad), Err(Reject::BadPayload));
+        }
+        // Over the 2 KiB topic limit: refused before it is read.
+        let big = vec![b' '; MAX_PAYLOAD + 1];
+        assert_eq!(parse(&t, &topic, &big), Err(Reject::TooLarge));
     }
 
     #[test]

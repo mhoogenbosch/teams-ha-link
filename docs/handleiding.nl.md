@@ -166,6 +166,18 @@ Bij elke keuze kijkt **Zoeken naar updates** op het tabblad Over meteen. Bij **A
 installeren** wacht een gevonden update dan nog steeds op een rustig moment; bij de andere
 twee keuzes krijg je de vraag. Home Assistant kan deze instelling niet wijzigen.
 
+**Vanuit Home Assistant.** Met de [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha)
+krijgt de update-entiteit van de app in Home Assistant een knop **Installeren**. Die doet
+hetzelfde als **Zoeken naar updates**, met twee verschillen. Hij installeert nooit uit
+zichzelf: bij **Automatisch installeren** wacht een gevonden update nog steeds op een rustig
+moment (nooit tijdens een vergadering of gesprek), en bij **Eerst vragen**
+verschijnt de vraag op de pc en installeert alleen jouw **Installeren**. Bij **Niet zoeken**
+wordt het verzoek van Home Assistant geweigerd. En een versie die een controle niet doorstond
+of niet startte, probeert hij niet opnieuw (**Zoeken naar updates** op de pc doet dat wel).
+Home Assistant stuurt geen downloadadres, bestand of versie mee: de app vraagt het altijd
+zelf aan GitHub en controleert de download precies zoals hieronder beschreven. Alleen de
+geïnstalleerde kopie biedt dit. Zie [Updateverzoeken vanuit Home Assistant](#updateverzoeken-vanuit-home-assistant).
+
 **Alleen ondertekende releases.** Alleen een release die GitHub als onveranderlijk (immutable)
 markeert, komt in aanmerking: de bestanden ervan kunnen na publicatie niet meer worden
 gewijzigd. Voordat er iets geïnstalleerd wordt, controleert de app de download in deze
@@ -426,7 +438,8 @@ teruggekomen.
 De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`).
+`managed_settings`, `ha_discovery_setting`, `meeting`, en alleen bij de geïnstalleerde kopie
+`update_install`).
 
 | Topic | Richting | Inhoud |
 |---|---|---|
@@ -437,6 +450,8 @@ In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_
 | `settings/state` | app → Home Assistant, retained | De instellingen die Home Assistant mag wijzigen (zie [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)) |
 | `settings/set` | Home Assistant → app | Een wijziging van die instellingen |
 | `settings/result` | app → Home Assistant | Of de wijziging is doorgevoerd, en zo niet, waarom |
+| `update/install` | Home Assistant → app | Zoek nu naar een update (zie [Updateverzoeken vanuit Home Assistant](#updateverzoeken-vanuit-home-assistant)) |
+| `update/result` | app → Home Assistant | Wat er van dat verzoek kwam |
 | `meeting` | app → Home Assistant, retained | In een vergadering: `{"since": "2030-01-07T09:02:13Z", "camera": true, "muted": false}` (`since`: het begin op de klok, in UTC, een paar seconden na het echte begin omdat de app de vergadering eerst bevestigt; vast voor de hele vergadering, dus de tijd sindsdien telt ook een slaapstand van de pc mee; `camera` en `muted` zijn `null` zolang Teams ze niet toont). Leeg buiten een vergadering en na een nette afsluiting. Na een crash of stroomuitval blijft het laatste bericht staan, dus het telt alleen zolang `availability` `online` is. Geen titel, geen deelnemers |
 
 De app controleert elk binnenkomend bericht streng: een vaste opbouw, een maximale grootte en
@@ -490,6 +505,38 @@ vraag.
   (alleen die van dit apparaat-id); de entiteiten komen dan van de integratie. Alles onder
   `teamshalink/<apparaat-id>/` blijft hetzelfde. Zet je hem weer aan, dan publiceert de app
   ze opnieuw.
+
+### Updateverzoeken vanuit Home Assistant
+
+Alleen de geïnstalleerde kopie meldt `update_install`: een kopie die je van elders start,
+werkt zichzelf nooit bij en beantwoordt een verzoek met `not_available`.
+
+- Een verzoek op `update/install` is `{"id": "<verzoek-id>"}` (1–64 tekens uit
+  `A-Z a-z 0-9 _ -`), hooguit 256 bytes, en verder niets: geen adres, bestand of versie.
+- Wat de app doet, hangt af van **Updates** (zie [Bijwerken](#bijwerken)), en die
+  instelling kan Home Assistant niet wijzigen. **Automatisch installeren**: hij kijkt meteen;
+  een gevonden update wordt gedownload, gecontroleerd en op het volgende rustige moment
+  geïnstalleerd. **Eerst vragen**: hij kijkt meteen en toont de vraag
+  Installeren/Later, ook voor een versie die je met **Later** had uitgesteld. **Niet
+  zoeken**: geweigerd.
+- De app antwoordt op `update/result` met
+  `{"id": "<verzoek-id>", "result": "…", "reason": null, "version": null}`:
+  eerst `checking` als hij gaat kijken (er volgt nog een antwoord), daarna een van
+  `up_to_date`, `waiting` (met `version`: klaar, installeert op een rustig moment), `asked`
+  (met `version`: de vraag staat op de pc), `failed` (zoeken, downloaden of controleren
+  mislukte; het logboek zegt waarom), `disabled` (**Niet zoeken**) of `refused` met een
+  `reason`: `busy` (hij zoekt, downloadt of installeert al), `rate_limited`,
+  `not_available` of `version_refused` (deze versie doorstond eerder een controle niet of
+  startte niet; de app probeert hem pas na een herstart weer).
+- Hooguit 3 verzoeken tegelijk, daarna één per 10 minuten; een verzoek daarboven krijgt
+  `refused` / `rate_limited` (en boven 5 daarvan binnen een paar seconden helemaal geen
+  antwoord). Opgeslagen (retained) verzoeken en alles wat niet precies klopt, negeert hij
+  zonder antwoord.
+- Wie op je broker naar `teamshalink/<apparaat-id>/update/install` mag schrijven, kan de app
+  nu laten zoeken en, bij **Eerst vragen**, de vraag laten tonen. Meer niet:
+  installeren vraagt nog steeds een rustig moment of jouw **Installeren**, en alleen een
+  ondertekende release die elke controle doorstaat wordt geïnstalleerd. Zie
+  [SECURITY.md](../SECURITY.md).
 
 ### Gezondheid van het Teams-logboek
 

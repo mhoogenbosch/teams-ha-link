@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
 use teams_ha_link::core::backoff::random_u64;
-use teams_ha_link::core::engine::Shared;
+use teams_ha_link::core::engine::{Shared, UpdateRequester};
 use teams_ha_link::core::i18n::Lang;
 use teams_ha_link::core::ratelimit::LogThrottle;
 use teams_ha_link::core::update::{
@@ -26,6 +26,7 @@ use teams_ha_link::core::update::{
     MAX_SHA256_BYTES, Phase, Policy, QuietGate, Release, Schedule, SignerFacts, UpdateMode,
     Updater, VerifyError, Version,
 };
+use teams_ha_link::core::updaterequest::RemoteAnswer;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Networking::WinHttp::{
     WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_DISABLE_AUTHENTICATION, WINHTTP_DISABLE_COOKIES,
@@ -744,8 +745,8 @@ fn cert_name(cert: &windows::Win32::Security::Cryptography::CERT_CONTEXT, issuer
     super::util::from_wide(&buf[..(n as usize).min(buf.len())])
 }
 
-/// A request from the GUI or a toast to the updater thread.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A request from the GUI, a toast or Home Assistant to the updater thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateCmd {
     /// "Check for updates" was clicked.
     CheckNow,
@@ -758,6 +759,9 @@ pub enum UpdateCmd {
     /// The window was asked to quit for the install, but the watch had undone the update
     /// by the time it got to it (a menu or dialog was open): this copy stays (#98).
     InstallUndone,
+    /// Home Assistant asks to look for an update now (#94), with its request id. Never
+    /// installs by itself (see `Updater::handle`).
+    Remote(String),
 }
 
 /// What the updater is doing, for the About tab.
@@ -810,6 +814,13 @@ impl UpdateHandle {
     pub fn status(&self) -> UpdateStatus {
         self.status.lock().map(|s| *s).unwrap_or_default()
     }
+
+    /// Hands Home Assistant's update requests to this updater (#94); `None` when this copy
+    /// does not update itself (then the app does not announce `update_install`).
+    pub fn requester(&self) -> Option<UpdateRequester> {
+        let tx = self.tx.clone()?;
+        Some(Box::new(move |id| tx.send(UpdateCmd::Remote(id)).is_ok()))
+    }
 }
 
 /// What the updater thread needs from the app.
@@ -824,6 +835,8 @@ pub struct UpdaterInit {
     pub quit: Box<dyn Fn() + Send>,
     /// Called when the status changed (repaint the window).
     pub changed: Box<dyn Fn() + Send>,
+    /// Sends an answer to Home Assistant's update request (#94) to the engine.
+    pub answer: Box<dyn Fn(RemoteAnswer) + Send>,
 }
 
 /// Starts the updater (#2): the first check after 1–10 minutes, then every 24 hours, and on
@@ -1079,6 +1092,7 @@ impl Driver {
             };
             let event = match rx.recv_timeout(timeout) {
                 Ok(UpdateCmd::CheckNow) => Some(Event::Check { manual: true }),
+                Ok(UpdateCmd::Remote(id)) => Some(Event::Remote { id }),
                 Ok(UpdateCmd::SetMode(m)) => {
                     let actions = self.updater.set_mode(m);
                     self.run_actions(actions, &mut None, &mut throttle);
@@ -1253,6 +1267,14 @@ impl Driver {
                 }
                 Action::StillWaiting(v) => {
                     self.set_status(UpdateStatus::StillWaiting(v));
+                    continue;
+                }
+                Action::Answer(a) => {
+                    tracing::info!(
+                        result = a.result.as_str(),
+                        "update request from Home Assistant"
+                    );
+                    (self.init.answer)(a);
                     continue;
                 }
             };
@@ -1883,6 +1905,28 @@ mod tests {
         );
     }
 
+    /// #94: only a running updater takes Home Assistant's requests (and only then is
+    /// `update_install` announced); a request reaches it as `UpdateCmd::Remote`.
+    #[test]
+    fn requests_from_home_assistant_reach_only_a_running_updater() {
+        let status = Arc::new(Mutex::new(UpdateStatus::NotInstalled));
+        let off = UpdateHandle {
+            tx: None,
+            status: status.clone(),
+        };
+        assert!(off.requester().is_none());
+        let (tx, rx) = mpsc::channel();
+        let on = UpdateHandle {
+            tx: Some(tx),
+            status,
+        };
+        let requests = on.requester().unwrap();
+        assert!(requests("r1".into()));
+        assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r1".into())));
+        drop(rx);
+        assert!(!requests("r2".into()), "the updater thread is gone");
+    }
+
     /// A copy whose update was undone only takes the watch report of that update: a stale
     /// `started` or a report about another version stays on disk for the next start; a
     /// start (no version given) takes any report (#102 review K1, N2).
@@ -1898,6 +1942,7 @@ mod tests {
             shared: Arc::new(Shared::default()),
             quit: Box::new(|| {}),
             changed: Box::new(|| {}),
+            answer: Box::new(|_| {}),
         };
         let status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let v = Version(0, 3, 0);

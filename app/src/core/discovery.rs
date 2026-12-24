@@ -115,6 +115,16 @@ impl Topics {
         format!("{}/toast/result", self.base())
     }
 
+    /// Home Assistant asks to look for an update now (#94, `update_install`).
+    pub fn update_install(&self) -> String {
+        format!("{}/update/install", self.base())
+    }
+
+    /// The answers to `update/install` (#94), not retained.
+    pub fn update_result(&self) -> String {
+        format!("{}/update/result", self.base())
+    }
+
     /// HA's birth/LWT topic.
     pub fn ha_status(&self) -> String {
         format!("{}/status", self.discovery_prefix)
@@ -142,6 +152,7 @@ impl Topics {
             self.stats_request(),
             self.toast_rich(),
             self.settings_set(),
+            self.update_install(),
         ]
     }
 }
@@ -363,14 +374,26 @@ pub const CAPABILITIES: &[&str] = &[
     "meeting",
 ];
 
+/// Protocol 2 capability (#94): `update/install` and `update/result` (see
+/// [`super::updaterequest`]). Listed after [`CAPABILITIES`], and only by a copy whose
+/// updater runs (the installed copy); a copy started from elsewhere never updates itself.
+pub const CAP_UPDATE_INSTALL: &str = "update_install";
+
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
-/// lists the entity keys this version publishes, then its protocol 2 [`CAPABILITIES`].
-pub fn info_payload(t: &Topics, pc_name: &str, installation: Option<&str>) -> String {
+/// lists the entity keys this version publishes, then its protocol 2 [`CAPABILITIES`],
+/// then [`CAP_UPDATE_INSTALL`] when `update_install` (the updater runs).
+pub fn info_payload(
+    t: &Topics,
+    pc_name: &str,
+    installation: Option<&str>,
+    update_install: bool,
+) -> String {
     let features: Vec<&str> = ENTITIES
         .iter()
         .map(|e| e.key)
         .chain(CAPABILITIES.iter().copied())
+        .chain(update_install.then_some(CAP_UPDATE_INSTALL))
         .collect();
     let mut v = json!({
         "protocol": INFO_PROTOCOL,
@@ -497,7 +520,8 @@ mod tests {
     #[test]
     fn info_payload_layout() {
         assert_eq!(t().info(), "teamshalink/my_pc/info");
-        let v: Value = serde_json::from_str(&info_payload(&t(), "MY-PC", Some("a1b2c3"))).unwrap();
+        let v: Value =
+            serde_json::from_str(&info_payload(&t(), "MY-PC", Some("a1b2c3"), false)).unwrap();
         let obj = v.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -533,6 +557,25 @@ mod tests {
         assert!(features.contains(&"meeting"));
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
+        assert!(!features.contains(&CAP_UPDATE_INSTALL));
+    }
+
+    /// #94: `update_install` is listed only by a copy whose updater runs, after the other
+    /// capabilities.
+    #[test]
+    fn update_install_capability_follows_the_updater() {
+        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, true)).unwrap();
+        let features = v["features"].as_array().unwrap();
+        assert_eq!(features.len(), ENTITIES.len() + CAPABILITIES.len() + 1);
+        assert_eq!(features.last().unwrap(), CAP_UPDATE_INSTALL);
+        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, false)).unwrap();
+        assert!(
+            !v["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f == CAP_UPDATE_INSTALL)
+        );
     }
 
     /// #59: the companion v0.1.2 (protocol 1) must keep working. It accepts only
@@ -545,6 +588,7 @@ mod tests {
             &Topics::new(&long, "homeassistant"),
             &long,
             Some("0123456789abcdef"),
+            true,
         );
         assert!(p.len() <= 4096, "{} bytes", p.len());
         let v: Value = serde_json::from_str(&p).unwrap();
@@ -585,10 +629,12 @@ mod tests {
         assert_eq!(t.meeting(), "teamshalink/my_pc/meeting");
         assert_eq!(t.settings_set(), "teamshalink/my_pc/settings/set");
         assert_eq!(t.settings_result(), "teamshalink/my_pc/settings/result");
-        assert_eq!(t.subscriptions().len(), 7);
+        assert_eq!(t.update_install(), "teamshalink/my_pc/update/install");
+        assert_eq!(t.update_result(), "teamshalink/my_pc/update/result");
+        assert_eq!(t.subscriptions().len(), 8);
         // Everything the app subscribes to or publishes stays in its own namespace (the
         // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
-        let published = [t.toast_result(), t.settings_result()];
+        let published = [t.toast_result(), t.settings_result(), t.update_result()];
         for topic in t
             .subscriptions()
             .iter()
@@ -646,7 +692,7 @@ mod tests {
             assert_eq!(v["state_class"], "measurement", "{key}");
             assert!(v.get("entity_category").is_none(), "{key}");
         }
-        let features = info_payload(&t(), "PC", None);
+        let features = info_payload(&t(), "PC", None, false);
         assert!(features.contains("\"current_meeting_minutes\""));
         assert!(features.contains("\"minutes_since_last_meeting\""));
     }
@@ -670,7 +716,7 @@ mod tests {
         assert_eq!(l["device_class"], "timestamp");
         assert_eq!(l["entity_category"], "diagnostic");
         assert!(l.get("options").is_none());
-        let features = info_payload(&t(), "PC", None);
+        let features = info_payload(&t(), "PC", None, false);
         assert!(features.contains("\"teams_log_health\""));
         assert!(features.contains("\"teams_log_last_valid\""));
     }
