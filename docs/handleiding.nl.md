@@ -403,7 +403,10 @@ gewone), hoogstens 10 tegelijk; **Weggooien** gooit ze weg. Een melding met knop
 getoond wordt, antwoordt `suppressed`, zodat de automatisering die hem stuurde verdergaat.
 Meldingen van de app die op het scherm staan als je begint te delen, worden weggehaald. Zet
 je het herkennen uit, dan wordt niets tegengehouden en verdwijnt de sensor, net als bij Idle
-minutes.
+minutes. Een camerapopup (een venster met een grote foto, zie
+[Een camerapopup met een grote foto](#een-camerapopup-met-een-grote-foto)) wacht nooit: zolang
+je deelt verschijnt hij helemaal niet. **Camerapopups tonen tijdens een gesprek** (standaard
+aan) houdt hem tijdens elk gesprek weg als je het uitzet.
 
 ## 6. Alleen thuis: het thuisnetwerk
 
@@ -472,8 +475,8 @@ teruggekomen.
 De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`, en alleen bij de geïnstalleerde kopie
-`update_install`).
+`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, en alleen bij de
+geïnstalleerde kopie `update_install`).
 
 | Topic | Richting | Inhoud |
 |---|---|---|
@@ -481,6 +484,8 @@ In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_
 | `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: stuur de uren vanaf dit hele UTC-uur opnieuw |
 | `toast/rich` | Home Assistant → app | Een melding met een afbeelding en hooguit drie knoppen (zie [Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)) |
 | `toast/result` | app → Home Assistant | De afloop: welke knop, of waarom hij eindigde |
+| `popup/show` | Home Assistant → app | Een camerapopup: een venster met een grote foto (zie [Een camerapopup met een grote foto](#een-camerapopup-met-een-grote-foto)) |
+| `popup/result` | app → Home Assistant | Waarom de popup eindigde, of waarom hij niet verscheen |
 | `settings/state` | app → Home Assistant, retained | De instellingen die Home Assistant mag wijzigen (zie [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)) |
 | `settings/set` | Home Assistant → app | Een wijziging van die instellingen |
 | `settings/result` | app → Home Assistant | Of de wijziging is doorgevoerd, en zo niet, waarom |
@@ -910,6 +915,143 @@ houdt de app meldingen tegen (**Scherm delen in Teams herkennen**), maar delen v
 apps ziet hij niet. Stuur camerabeelden alleen als niemand anders meekijkt, bijvoorbeeld met
 voorwaarden in de automatisering dat `in_meeting` en `session_locked` van deze pc `off` zijn.
 
+### Een camerapopup met een grote foto
+
+Een Windows-melding is maar zo breed als Windows hem maakt, dus een deurbelfoto daarin is
+klein. Een camerapopup is een eigen venster van de app met een titel en een grote foto,
+rechtsonder op je hoofdscherm, net boven de taakbalk. Hij pakt nooit het toetsenbord af van
+het venster waarin je typt. Hij sluit vanzelf na zijn tijd, of als je erop klikt. Esc sluit
+hem niet: de popup krijgt het toetsenbord nooit (daarvoor zou een toetsenbordhook nodig zijn,
+en die gebruikt de app niet). Er zijn geen knoppen, en er wordt niets op de pc gestart of
+geopend. Eén popup tegelijk: een nieuwe vervangt de popup die op het scherm staat.
+
+Met de [companion-integratie](#voor-de-companion-integratie) (v0.3.0 of later) is dit de
+actie `teams_ha_link.show_popup`: die maakt zelf de camerafoto.
+
+```yaml
+alias: Deurbelfoto op de pc
+mode: single
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.voordeur_deurbel
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # de pc, gekozen in de editor
+      title: Voordeur
+      camera: camera.voordeur
+      timeout: 20
+      width: 800
+```
+
+De trigger heeft geen `not_from: [unavailable, unknown]` nodig: `from: "off"` laat een
+deurbel die terugkomt uit unavailable of unknown al buiten, dus een herverbinding toont geen
+oude bezoeker. Voorwaarden voor scherm delen, een vergrendelde pc of een focussessie heb je
+niet nodig: dat controleert de app zelf (zie hieronder).
+
+**Terugvallen op een melding.** Verschijnt de popup niet (`suppressed`, zie hieronder), dan
+kan de automatisering in plaats daarvan een gewone melding sturen. De popup antwoordt
+`suppressed` meteen, dus de melding komt niet te laat; een melding volgt tijdens het delen
+haar eigen regels (**Meldingen tijdens delen**) en heeft hier geen foto. Met `mode: restart`
+begint een tweede keer aanbellen opnieuw: de nieuwe popup vervangt de oude.
+
+```yaml
+alias: Deurbel op de pc, een melding als de popup niet kan
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.voordeur_deurbel
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # de pc, gekozen in de editor
+      title: Voordeur
+      camera: camera.voordeur
+    response_variable: popup
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'suppressed' }}"
+    then:
+      - action: teams_ha_link.send_toast
+        data:
+          device_id: 0123456789abcdef0123456789abcdef
+          title: Voordeur
+          message: Er staat iemand voor de deur
+```
+
+In plaats van `response_variable` kun je ook in een andere automatisering reageren op het
+event `teams_ha_link_popup_result` (met `device_id`, `id` en `reason`).
+
+Zonder de integratie stuur je JSON naar `popup/show` en luister je op `popup/result`:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: teamshalink/laptop_1234/popup/show
+  payload: >-
+    {"id": "deur-1", "title": "Voordeur", "image": "<base64 JPEG>",
+     "timeout": 20, "width": 800}
+```
+
+- `id`: 1 tot 64 letters, cijfers, `_` of `-`. Alleen om het antwoord te koppelen.
+- `title` (optioneel): getoond als platte tekst op één regel.
+- `image` (verplicht): een PNG of JPEG als base64, hooguit 1 MiB (het hele bericht hooguit
+  1,5 MiB), hooguit 4096 pixels per zijde en hooguit 8,3 megapixel (4K, 3840 × 2160). De app
+  haalt nooit een URL op. Hij leest de foto zelf in het geheugen en bewaart hem op hooguit
+  1920 pixels aan de langste zijde (een grotere foto wordt één keer verkleind); die wordt
+  nooit naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
+- `timeout` (optioneel): 5 tot 120 seconden, standaard 15.
+- `width` (optioneel): de breedte van de foto in pixels bij 100 % schermschaal, 240 tot 1600,
+  standaard 640. Bij 150 % schaal wordt 640 dan 960 schermpixels. De hoogte volgt uit de foto.
+  De popup blijft altijd binnen 90 % van de breedte en hoogte van het werkgebied van je
+  hoofdscherm (een waarde groter dan je scherm geeft gewoon de grootste popup die past), en
+  een kleine foto wordt hooguit twee keer vergroot: daarboven wordt hij alleen waziger.
+
+Het antwoord op `teamshalink/laptop_1234/popup/result` is bijvoorbeeld
+`{"id": "deur-1", "reason": "timeout"}`, precies één per verzoek: `clicked` (je klikte erop),
+`timeout` (vanzelf gesloten), `replaced` (een nieuwere popup nam zijn plaats in; de open
+popup blijft staan tot de nieuwere foto door de controle is, dus een kapotte nieuwere foto
+antwoordt alleen zelf `invalid`), `suppressed`
+(niet getoond, of weggehaald: zie hieronder; ook te veel verzoeken of Windows kon hem niet
+tonen), `duplicate` (een popup met deze `id` staat nog open en antwoordt zelf; negeer dit
+antwoord) of `invalid` (geweigerd, bijvoorbeeld een `width` buiten 240–1600 of een foto die
+geen PNG of JPEG is). De tijd begint pas als de popup op het scherm staat; een grote foto
+controleren duurt minder dan een seconde, hooguit 10 seconden (dan `suppressed`).
+
+**Wanneer hij niet verschijnt.** De popup wacht nooit in een rij: een oude deurbelfoto heeft
+geen zin. Hij antwoordt meteen `suppressed`, of sluit als hij al op het scherm staat, zolang:
+
+- je in Teams je scherm deelt, voor zover de app dat ziet (**Scherm delen in Teams
+  herkennen**, naar beste kunnen: zie [De eerste verbinding](#5-de-eerste-verbinding); tijdens een gesprek kijkt
+  de app eerst opnieuw naar het Teams-venster, waardoor de popup tot 3 seconden later kan
+  komen). Of **Meldingen tijdens delen** op daarna tonen of weggooien staat, maakt voor
+  popups niet uit. Daarnaast vraagt het popupvenster Windows om het buiten schermopnamen te
+  houden (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 en later), zodat het venster in de
+  meeste apps die je scherm delen, ook apps die de app niet herkent, ontbreekt in de opname:
+  je ziet wat erachter staat. Op oudere Windows valt de app terug op `WDA_MONITOR`, dat in
+  plaats daarvan een zwart vlak toont;
+- de pc vergrendeld is, de schermbeveiliging loopt of een andere gebruiker is aangemeld;
+- Windows rust wil: een focussessie (Windows 11, die zet Niet storen aan), een app of game op
+  volledig scherm (ook een PowerPoint-diavoorstelling of een video op volledig scherm), of de
+  presentatiemodus. Niet storen dat je met de hand aanzet zonder focussessie heeft geen
+  openbare Windows-API, dus dat ziet de app niet. Een verpakte app in een venster
+  (Instellingen, de nieuwe Teams) of een open Startmenu telt niet mee. In het logboek van de
+  app staat welke bron om rust vroeg;
+- je in een gesprek zit en **Camerapopups tonen tijdens een gesprek** uit hebt gezet
+  (standaard aan).
+
+Als de app het niet weet (bijvoorbeeld omdat het Teams-venster niet te lezen is), wordt de
+popup getoond.
+
+Popups hebben dezelfde limieten als uitgebreide meldingen (met eigen emmers): ongeveer één per 2 seconden, pieken tot
+5, en meer dan 10 tegelijk (daarna meer dan één per seconde) worden zonder lezen en zonder
+antwoord weggegooid. De foto gaat over je broker, net als die van een uitgebreide melding:
+zie [Privacy](#13-privacy).
+
 ## 10. Het venster en het pictogram
 
 Aan het pictogram zie je in één oogopslag hoe het ervoor staat:
@@ -1055,6 +1197,10 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   in de Teams-vensters (dezelfde blik die de dempknop leest) en kijkt of **Delen stoppen**
   erbij staat. Hij maakt of ziet nooit een schermbeeld; alleen aan, uit of onbekend gaat naar
   je broker. **Scherm delen in Teams herkennen** zet het uit.
+- De foto van een camerapopup gaat over je broker (net als die van een uitgebreide melding),
+  dus wie daar `teamshalink/<apparaat-id>/popup/show` mag lezen, kan hem zien; bescherm je
+  broker met TLS en een ACL. Op de pc blijft de foto alleen in het geheugen: hij wordt nooit
+  naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

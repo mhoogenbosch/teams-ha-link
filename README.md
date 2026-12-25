@@ -8,8 +8,8 @@ It reads Teams' own local log files plus a few Windows signals and publishes the
 state to **your own MQTT broker**. Home Assistant picks it up from there: presence, in a
 meeting, Teams microphone muted, camera on, microphone and camera in use, session locked,
 where the sound of calls goes (headset or speakers), minutes since your last keyboard,
-mouse, touch or pen input, whether you share your screen in Teams, and meeting statistics. You can also mute the Windows microphone and send a notification
-to the PC from Home Assistant.
+mouse, touch or pen input, whether you share your screen in Teams, and meeting statistics. You can also mute the Windows microphone, send a notification
+to the PC, and show a camera popup with a large picture (for example the doorbell) from Home Assistant.
 
 **How it fits together:** Teams HA Link on the PC → your MQTT broker (for example
 Mosquitto) → the [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. MQTT is always the
@@ -19,7 +19,9 @@ transport between the app and the broker.
   HACS (as a custom repository). It finds each PC by itself and, with app 0.2.0 or newer
   and integration 0.2.0 or newer, owns that PC's entities: one device per PC, with update
   check, repairs, automation triggers, a person-level "in a meeting on any device" sensor,
-  and toasts with a camera picture and buttons. Moving an existing PC over keeps every
+  toasts with a camera picture and buttons, and camera popups (a window with a large
+  picture that never takes the focus, and is not shown while you share your screen, while
+  the PC is locked or with Do not disturb). Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
   [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
 - **Without the integration** the app still works on its own: with **Create the entities
@@ -80,7 +82,8 @@ haalt hem daar op: aanwezigheid, in een vergadering, microfoon gedempt in Teams,
 waar het geluid van gesprekken uit komt (headset of speakers), minuten sinds je laatste
 invoer (toetsenbord, muis, aanraking of pen), of je je scherm deelt in Teams, en
 statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de
-Windows-microfoon dempen en een melding op de pc laten verschijnen.
+Windows-microfoon dempen, een melding op de pc laten verschijnen en een camerapopup met een
+grote foto tonen (bijvoorbeeld de deurbel).
 
 **Zo hangt het samen:** Teams HA Link op de pc → je MQTT-broker (bijvoorbeeld Mosquitto) →
 de [integratie Teams HA Link](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. Tussen app en broker gaat het altijd
@@ -90,7 +93,9 @@ via MQTT.
   (als custom repository). Die vindt elke pc vanzelf en beheert, met app 0.2.0 of nieuwer
   en integratie 0.2.0 of nieuwer, de entiteiten van die pc: één apparaat per pc, met
   updatecontrole, reparatiemeldingen, triggers voor automatiseringen, een sensor "in een
-  vergadering op een van je apparaten" per persoon, en meldingen met camerabeeld en knoppen.
+  vergadering op een van je apparaten" per persoon, meldingen met camerabeeld en knoppen, en
+  camerapopups (een venster met een grote foto dat nooit de focus pakt, en niet verschijnt
+  terwijl je je scherm deelt, als de pc vergrendeld is of bij Niet storen).
   Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
   langetermijnstatistiek behouden.
 - **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**

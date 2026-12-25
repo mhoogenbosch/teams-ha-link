@@ -16,6 +16,7 @@ pub mod msgwin;
 pub mod network;
 pub mod paths;
 pub mod platform;
+pub mod popup;
 pub mod process;
 pub mod shell;
 pub mod shortcut;

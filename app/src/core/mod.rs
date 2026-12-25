@@ -23,6 +23,7 @@ pub mod managed;
 pub mod meeting;
 pub mod mqtt;
 pub mod netgate;
+pub mod popup;
 pub mod presence;
 pub mod probe;
 pub mod proctree;

@@ -17,6 +17,9 @@
 //!   [`MAX_SETTINGS_SET`](super::managed::MAX_SETTINGS_SET); see [`super::managed`].
 //! * `toast/rich`, `toast/send` and `settings/set` also have a pre-limit in the connection
 //!   task ([`pre_limits`], #81): a flood is dropped there before it is parsed.
+//! * A camera popup (#101) on `popup/show` may be up to
+//!   [`MAX_POPUP_PAYLOAD`](super::popup::MAX_POPUP_PAYLOAD) and has a pre-limit like
+//!   `toast/rich`; see [`super::popup`].
 //! * An update request (#94) on `update/install` is exactly `{"id": "<request id>"}` and at
 //!   most [`MAX_UPDATE_REQUEST`](super::updaterequest::MAX_UPDATE_REQUEST) bytes; see
 //!   [`super::updaterequest`]. It carries no URL, path, file or version.
@@ -25,6 +28,7 @@ use serde::Deserialize;
 
 use super::discovery::Topics;
 use super::managed;
+use super::popup::{self, MAX_POPUP_PAYLOAD, PopupRequest};
 use super::ratelimit::TokenBucket;
 use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
@@ -68,6 +72,12 @@ pub enum Inbound {
     },
     /// Home Assistant asks to look for an update now (#94).
     UpdateInstall {
+        id: String,
+    },
+    /// A camera popup (#101).
+    Popup(Box<PopupRequest>),
+    /// A refused popup with a valid id: answered with `invalid` (#101).
+    PopupRefused {
         id: String,
     },
 }
@@ -154,6 +164,7 @@ pub fn payload_limits(topics: &Topics) -> Vec<(String, usize)> {
     vec![
         (topics.toast_rich(), MAX_RICH_TOAST_PAYLOAD),
         (topics.settings_set(), managed::MAX_SETTINGS_SET),
+        (topics.popup_show(), MAX_POPUP_PAYLOAD),
     ]
 }
 
@@ -164,6 +175,7 @@ pub fn pre_limits(topics: &Topics) -> Vec<(String, TokenBucket)> {
         (topics.toast_rich(), TokenBucket::pre_toasts()),
         (topics.toast_command(), TokenBucket::pre_toasts()),
         (topics.settings_set(), TokenBucket::pre_settings()),
+        (topics.popup_show(), TokenBucket::pre_toasts()),
     ]
 }
 
@@ -188,7 +200,8 @@ pub fn parse_message(
             || topic == topics.stats_request()
             || topic == topics.toast_rich()
             || topic == topics.settings_set()
-            || topic == topics.update_install())
+            || topic == topics.update_install()
+            || topic == topics.popup_show())
     {
         return Err(Reject::Retained);
     }
@@ -205,6 +218,13 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
             Ok(t) => Ok(Inbound::RichToast(Box::new(t))),
             Err(richtoast::Refused { id: Some(id) }) => Ok(Inbound::RichToastRefused { id }),
             Err(richtoast::Refused { id: None }) => Err(Reject::BadPayload),
+        };
+    }
+    if topic == topics.popup_show() {
+        return match popup::parse(payload, clean) {
+            Ok(r) => Ok(Inbound::Popup(Box::new(r))),
+            Err(popup::Refused { id: Some(id) }) => Ok(Inbound::PopupRefused { id }),
+            Err(popup::Refused { id: None }) => Err(Reject::BadPayload),
         };
     }
     if topic == topics.settings_set() {
@@ -549,6 +569,50 @@ mod tests {
     }
 
     /// #94: an update request is live only and exact; nothing in it is a URL or a file.
+    #[test]
+    fn popup_show_topic() {
+        let t = t();
+        let topic = t.popup_show();
+        assert_eq!(topic, "teamshalink/pc/popup/show");
+        assert_eq!(t.popup_result(), "teamshalink/pc/popup/result");
+        assert!(t.subscriptions().contains(&topic));
+        let img = super::super::toastimage::tests::b64(&super::super::toastimage::tests::png_of(
+            2,
+            2,
+            png::ColorType::Rgb,
+        ));
+        let ok = format!(r#"{{"id":"p1","title":"Door\u202e","image":"{img}","width":400}}"#);
+        match parse_message(&t, &topic, ok.as_bytes(), false) {
+            Ok(Inbound::Popup(r)) => {
+                assert_eq!((r.id.as_str(), r.width), ("p1", 400));
+                // Bidi controls are cleaned out of the title like in a toast.
+                assert_eq!(r.title.as_deref(), Some("Door"));
+            }
+            other => panic!("{other:?}"),
+        }
+        // A live command only.
+        assert_eq!(
+            parse_message(&t, &topic, ok.as_bytes(), true),
+            Err(Reject::Retained)
+        );
+        assert_eq!(
+            parse_message(&t, &topic, br#"{"id":"p1","image":"x","width":20}"#, false),
+            Ok(Inbound::PopupRefused { id: "p1".into() })
+        );
+        assert_eq!(
+            parse_message(&t, &topic, b"{}", false),
+            Err(Reject::BadPayload)
+        );
+        // Its own payload limit, above the 2 KiB of other topics and the toast's 512 KiB,
+        // and a pre-limit in the connection task.
+        let limits = payload_limits(&t);
+        assert_eq!(payload_limit(&limits, &topic), MAX_POPUP_PAYLOAD);
+        const { assert!(MAX_POPUP_PAYLOAD > MAX_RICH_TOAST_PAYLOAD) };
+        let big = vec![b' '; MAX_POPUP_PAYLOAD + 1];
+        assert_eq!(parse(&t, &topic, &big), Err(Reject::TooLarge));
+        assert!(pre_limits(&t).iter().any(|(x, _)| *x == topic));
+    }
+
     #[test]
     fn update_install_topic() {
         let t = t();

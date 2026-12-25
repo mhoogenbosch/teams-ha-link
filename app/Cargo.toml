@@ -59,6 +59,9 @@ windows = { version = "=0.101.0", features = [
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
+  # Camera popups (#101): FocusSessionManager.IsFocusActive (read only, no Limited Access
+  # Feature) for Do not disturb through a Focus session.
+  "UI_Shell",
   # Is a camera still plugged in (pre-release review M1).
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_Properties",
