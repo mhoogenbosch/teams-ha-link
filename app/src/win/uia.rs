@@ -15,7 +15,9 @@
 //!
 //! The labels come with the search itself (a cache request for the name), so a window costs
 //! one call into Teams instead of one per button (#3 review K4). Every look is timed: at
-//! debug level always, as a warning (at most once a minute) when it takes over a second.
+//! debug level always, as a warning (at most once a minute) when it takes over a second,
+//! and as an info summary (count, average, slowest) at most once a minute, because the log
+//! file only keeps info and up.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
@@ -239,6 +241,41 @@ pub struct UiaReading {
 
 type ProbeResult = Result<UiaReading, PlatformError>;
 
+/// The look durations of the last minute, for one info line a minute (#3 review K4).
+struct LookTiming {
+    since: Instant,
+    looks: u64,
+    total_ms: u64,
+    max_ms: u64,
+}
+
+impl LookTiming {
+    const EVERY: Duration = Duration::from_secs(60);
+
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            looks: 0,
+            total_ms: 0,
+            max_ms: 0,
+        }
+    }
+
+    /// Adds one look; once a minute has passed, returns (looks, average, slowest) and
+    /// starts over.
+    fn add(&mut self, ms: u64, now: Instant) -> Option<(u64, u64, u64)> {
+        self.looks += 1;
+        self.total_ms = self.total_ms.saturating_add(ms);
+        self.max_ms = self.max_ms.max(ms);
+        if now.saturating_duration_since(self.since) < Self::EVERY {
+            return None;
+        }
+        let out = (self.looks, self.total_ms / self.looks, self.max_ms);
+        *self = Self::new(now);
+        Some(out)
+    }
+}
+
 /// What the worker is asked to look at.
 struct Request {
     pids: HashSet<u32>,
@@ -264,6 +301,7 @@ impl UiaProbe {
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let uia = Uia::new();
                 let mut slow = LogThrottle::new(Duration::from_secs(60));
+                let mut timing = LookTiming::new(Instant::now());
                 while let Ok(req) = rx.recv() {
                     let started = Instant::now();
                     let result = match &uia {
@@ -276,6 +314,9 @@ impl UiaProbe {
                     tracing::debug!(ms, share = req.share, "UI Automation look");
                     if took > SLOW_LOOK && slow.note(Instant::now()) {
                         tracing::warn!(ms, share = req.share, "UI Automation look was slow");
+                    }
+                    if let Some((looks, avg_ms, max_ms)) = timing.add(ms, Instant::now()) {
+                        tracing::info!(looks, avg_ms, max_ms, "UI Automation looks (last minute)");
                     }
                     worker_slot
                         .lock()
@@ -322,6 +363,20 @@ impl UiaProbe {
 #[cfg(test)]
 mod tests {
     use super::muted_from_label;
+
+    #[test]
+    fn look_timing_sums_up_once_a_minute() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut t = super::LookTiming::new(t0);
+        assert_eq!(t.add(100, t0), None);
+        assert_eq!(t.add(300, t0 + Duration::from_secs(30)), None);
+        assert_eq!(
+            t.add(200, t0 + Duration::from_secs(60)),
+            Some((3, 200, 300))
+        );
+        assert_eq!(t.add(50, t0 + Duration::from_secs(61)), None);
+    }
 
     #[test]
     fn labels() {
