@@ -11,6 +11,7 @@
 //! memory while the popup is open, and is dropped when it closes.
 
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::Duration;
 
@@ -30,16 +31,16 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     HWND_MESSAGE, HWND_TOPMOST, IDC_HAND, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
     RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetWindowPos, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WINDOW_EX_STYLE, WM_APP,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_PAINT, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -356,11 +357,19 @@ fn open(serial: u64, view: Box<PopupView>) {
             });
         }
     });
-    // SAFETY: our own window. A failed capture exclusion (Windows before 10 2004) leaves
-    // the popup as it is; the share detection of #3 still applies.
+    // SAFETY: our own window. Without the capture exclusion (Windows before 10 2004)
+    // WDA_MONITOR still makes captures show a black area instead of the picture (review
+    // N2); if that fails too the popup stays as it is, and the share detection of #3
+    // still applies.
     unsafe {
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE).is_err() {
-            tracing::debug!("the popup could not be excluded from screen capture");
+            if SetWindowDisplayAffinity(hwnd, WDA_MONITOR).is_ok() {
+                tracing::info!(
+                    "the popup could not be left out of screen captures; captures show it black"
+                );
+            } else {
+                tracing::info!("the popup could not be protected from screen captures");
+            }
         }
         let _ = SetTimer(Some(hwnd), SAFETY_TIMER, safety_ms, None);
         if let Err(e) = SetWindowPos(
@@ -508,30 +517,82 @@ fn paint(hwnd: HWND) {
 /// a full-screen app or game, presentation mode, or the screen saver / a locked or
 /// switched-away session. `None` when neither source answers. A manual Do not disturb
 /// without a Focus session has no public API and is not seen.
+///
+/// `QUNS_APP` ("a Windows Store app is running") does not count: on Windows 10 and 11 a
+/// packaged app such as Settings or the new Teams runs in a window, and a full-screen one
+/// already gives `QUNS_BUSY` (review K2). When it says quiet, the raw sources are logged
+/// (no title or picture), so a popup that never shows can be traced to its source.
 pub fn quiet() -> Option<bool> {
     // SAFETY: a plain query without arguments.
-    let busy = unsafe { SHQueryUserNotificationState() }.ok().map(|s| {
+    let state = match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => Some(state),
+        Err(e) => {
+            log_once(&QUNS_FAILED, || {
+                tracing::warn!(error = %e, "Windows' notification state is not available");
+            });
+            None
+        }
+    };
+    let busy = state.map(|s| {
         [
             QUNS_NOT_PRESENT,
             QUNS_BUSY,
             QUNS_RUNNING_D3D_FULL_SCREEN,
             QUNS_PRESENTATION_MODE,
-            QUNS_APP,
         ]
         .contains(&s)
     });
     let focus = focus_active();
-    match (busy, focus) {
+    let quiet = match (busy, focus) {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (None, None) => None,
         _ => Some(false),
+    };
+    if quiet == Some(true) {
+        tracing::info!(
+            notification_state = state.map(|s| s.0),
+            focus_session = ?focus,
+            "Windows wants quiet: no camera popup"
+        );
+    }
+    quiet
+}
+
+static QUNS_FAILED: AtomicBool = AtomicBool::new(false);
+static FOCUS_UNSEEN: AtomicBool = AtomicBool::new(false);
+
+/// Runs `log` the first time only, so a source that never answers is logged once.
+fn log_once(flag: &AtomicBool, log: impl FnOnce()) {
+    if !flag.swap(true, Ordering::Relaxed) {
+        log();
     }
 }
 
 /// A Focus session is on (Windows 11 24H2 and later; `None` before, or when it fails).
+/// Why Focus is never seen is logged once (review K2).
 fn focus_active() -> Option<bool> {
-    if !FocusSessionManager::IsSupported().ok()? {
-        return None;
+    let result = FocusSessionManager::IsSupported().and_then(|supported| {
+        if supported {
+            FocusSessionManager::GetDefault()?.IsFocusActive().map(Some)
+        } else {
+            Ok(None)
+        }
+    });
+    match result {
+        Ok(Some(active)) => Some(active),
+        Ok(None) => {
+            log_once(&FOCUS_UNSEEN, || {
+                tracing::info!(
+                    "Focus sessions cannot be read on this Windows (Windows 11 24H2 and later)"
+                );
+            });
+            None
+        }
+        Err(e) => {
+            log_once(&FOCUS_UNSEEN, || {
+                tracing::warn!(error = %e, "could not read whether a Focus session is on");
+            });
+            None
+        }
     }
-    FocusSessionManager::GetDefault().ok()?.IsFocusActive().ok()
 }

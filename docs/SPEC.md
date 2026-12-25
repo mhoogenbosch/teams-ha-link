@@ -400,20 +400,26 @@ Rules for all signals:
     1440 JPEG snapshot at high quality is 0.4–0.8 MiB), 4096 px per side and 8.3 MP (4K UHD,
     33 MB as RGBA), decoded on one popup image thread (a picture whose popup was replaced
     before its turn is skipped; a panic is `invalid`; a check over 10 s is `suppressed`, and
-    no second thread starts while the given-up one runs). Memory only: never written to disk
+    no second thread starts while the given-up one runs). A picture above 1920 px on its
+    longest side is box-scaled down once on that thread (`popup::MAX_KEPT_SIDE`), so the
+    window keeps at most 14.7 MB and each repaint scales from that. Memory only: never written to disk
     (unlike a rich toast's PNG) or logged (`Debug` prints no pixels), dropped when the popup
     ends. Outbound `popup/result` (not retained) `{"id", "reason"}`, exactly one per request:
     `clicked`, `timeout`, `replaced`, `suppressed`, `duplicate` (this `id` is open; that one
     answers) or `invalid`. Answers without a popup are rate limited like rich toasts; the
     final answer of a popup (clicked, timeout, replaced, taken away) is not. **One popup at a
-    time**: a new one replaces the current one (on the screen or still being checked), which
-    is answered `replaced`. **Privacy gate** (`popup::blocked`), checked on arrival, after the
+    time**: a new one replaces the current one, which is answered `replaced`: one still being
+    checked at once, one on the screen only once the new picture passed its checks and is
+    about to be shown (until then it keeps its own timeout, click and gate; a refused new
+    picture leaves it on the screen). **Privacy gate** (`popup::blocked`), checked on arrival, after the
     picture check and on every tick while shown: the screen is shared (the toast gate of
     #3; any mode, never queued: an old doorbell picture is of no use; during a call it first
     waits for a fresh look at the Teams window, at most 3 s), the session is locked, Windows
     wants quiet (`SHQueryUserNotificationState`: not present, busy/full-screen, D3D full
-    screen, presentation mode, immersive app; or `FocusSessionManager.IsFocusActive` on
-    Windows 11 24H2+; quiet time after a first sign-in is ignored; a manual Do not disturb
+    screen, presentation mode; not `QUNS_APP`, which windowed packaged apps such as Settings
+    or the new Teams can give; or `FocusSessionManager.IsFocusActive` on Windows 11 24H2+;
+    a quiet answer is logged with the raw state and the Focus result, a source that never
+    answers once; quiet time after a first sign-in is ignored; a manual Do not disturb
     without a Focus session has no public API), a confirmation question, or a call while the
     setting `popup_in_meeting` (default on) is off. Then `suppressed` at once, or the popup
     closes with `suppressed`; sharing that begins, a lock, sleep and shutdown close it at
@@ -422,7 +428,8 @@ Rules for all signals:
     WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, shown with `SWP_NOACTIVATE`, `MA_NOACTIVATE` on
     clicks, so it never takes the focus (and so Esc cannot reach it: that would need a
     keyboard hook, which the app does not use; a click closes it). `WDA_EXCLUDEFROMCAPTURE`
-    keeps it out of screen captures (Windows 10 2004+). Bottom-right of the primary
+    keeps it out of screen captures (Windows 10 2004+); failing that `WDA_MONITOR` makes it
+    black there (logged). Bottom-right of the primary
     display's work area (above the taskbar), 12 px margin, title strip 32 px, DPI from
     `GetDpiForMonitor` (per-monitor v2); the picture gets `width` × DPI/96 px, at most 2× its
     own size, and the whole popup at most 90 % of the work area in each direction, aspect

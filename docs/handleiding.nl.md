@@ -948,8 +948,43 @@ actions:
 
 De trigger heeft geen `not_from: [unavailable, unknown]` nodig: `from: "off"` laat een
 deurbel die terugkomt uit unavailable of unknown al buiten, dus een herverbinding toont geen
-oude bezoeker. Voorwaarden voor scherm delen, een vergrendelde pc of Niet storen heb je niet
-nodig: dat controleert de app zelf (zie hieronder).
+oude bezoeker. Voorwaarden voor scherm delen, een vergrendelde pc of een focussessie heb je
+niet nodig: dat controleert de app zelf (zie hieronder).
+
+**Terugvallen op een melding.** Verschijnt de popup niet (`suppressed`, zie hieronder), dan
+kan de automatisering in plaats daarvan een gewone melding sturen. De popup antwoordt
+`suppressed` meteen, dus de melding komt niet te laat; een melding volgt tijdens het delen
+haar eigen regels (**Meldingen tijdens delen**) en heeft hier geen foto. Met `mode: restart`
+begint een tweede keer aanbellen opnieuw: de nieuwe popup vervangt de oude.
+
+```yaml
+alias: Deurbel op de pc, een melding als de popup niet kan
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.voordeur_deurbel
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # de pc, gekozen in de editor
+      title: Voordeur
+      camera: camera.voordeur
+    response_variable: popup
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'suppressed' }}"
+    then:
+      - action: teams_ha_link.send_toast
+        data:
+          device_id: 0123456789abcdef0123456789abcdef
+          title: Voordeur
+          message: Er staat iemand voor de deur
+```
+
+In plaats van `response_variable` kun je ook in een andere automatisering reageren op het
+event `teams_ha_link_popup_result` (met `device_id`, `id` en `reason`).
 
 Zonder de integratie stuur je JSON naar `popup/show` en luister je op `popup/result`:
 
@@ -966,8 +1001,9 @@ data:
 - `title` (optioneel): getoond als platte tekst op één regel.
 - `image` (verplicht): een PNG of JPEG als base64, hooguit 1 MiB (het hele bericht hooguit
   1,5 MiB), hooguit 4096 pixels per zijde en hooguit 8,3 megapixel (4K, 3840 × 2160). De app
-  haalt nooit een URL op. Hij leest de foto zelf in het geheugen; die wordt nooit naar schijf
-  of naar het logboek geschreven, en is weg zodra de popup sluit.
+  haalt nooit een URL op. Hij leest de foto zelf in het geheugen en bewaart hem op hooguit
+  1920 pixels aan de langste zijde (een grotere foto wordt één keer verkleind); die wordt
+  nooit naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
 - `timeout` (optioneel): 5 tot 120 seconden, standaard 15.
 - `width` (optioneel): de breedte van de foto in pixels bij 100 % schermschaal, 240 tot 1600,
   standaard 640. Bij 150 % schaal wordt 640 dan 960 schermpixels. De hoogte volgt uit de foto.
@@ -977,7 +1013,9 @@ data:
 
 Het antwoord op `teamshalink/laptop_1234/popup/result` is bijvoorbeeld
 `{"id": "deur-1", "reason": "timeout"}`, precies één per verzoek: `clicked` (je klikte erop),
-`timeout` (vanzelf gesloten), `replaced` (een nieuwere popup nam zijn plaats in), `suppressed`
+`timeout` (vanzelf gesloten), `replaced` (een nieuwere popup nam zijn plaats in; de open
+popup blijft staan tot de nieuwere foto door de controle is, dus een kapotte nieuwere foto
+antwoordt alleen zelf `invalid`), `suppressed`
 (niet getoond, of weggehaald: zie hieronder; ook te veel verzoeken of Windows kon hem niet
 tonen), `duplicate` (een popup met deze `id` staat nog open en antwoordt zelf; negeer dit
 antwoord) of `invalid` (geweigerd, bijvoorbeeld een `width` buiten 240–1600 of een foto die
@@ -987,24 +1025,29 @@ controleren duurt minder dan een seconde, hooguit 10 seconden (dan `suppressed`)
 **Wanneer hij niet verschijnt.** De popup wacht nooit in een rij: een oude deurbelfoto heeft
 geen zin. Hij antwoordt meteen `suppressed`, of sluit als hij al op het scherm staat, zolang:
 
-- je in Teams je scherm deelt (**Scherm delen in Teams herkennen**; tijdens een gesprek kijkt
+- je in Teams je scherm deelt, voor zover de app dat ziet (**Scherm delen in Teams
+  herkennen**, naar beste kunnen: zie [De eerste verbinding](#5-de-eerste-verbinding); tijdens een gesprek kijkt
   de app eerst opnieuw naar het Teams-venster, waardoor de popup tot 3 seconden later kan
   komen). Of **Meldingen tijdens delen** op daarna tonen of weggooien staat, maakt voor
   popups niet uit. Daarnaast vraagt het popupvenster Windows om het buiten schermopnamen te
-  houden (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 en later), zodat de meeste apps die je
-  scherm delen, ook apps die de app niet herkent, een lege plek zien in plaats van de foto;
+  houden (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 en later), zodat het venster in de
+  meeste apps die je scherm delen, ook apps die de app niet herkent, ontbreekt in de opname:
+  je ziet wat erachter staat. Op oudere Windows valt de app terug op `WDA_MONITOR`, dat in
+  plaats daarvan een zwart vlak toont;
 - de pc vergrendeld is, de schermbeveiliging loopt of een andere gebruiker is aangemeld;
 - Windows rust wil: een focussessie (Windows 11, die zet Niet storen aan), een app of game op
   volledig scherm (ook een PowerPoint-diavoorstelling of een video op volledig scherm), of de
   presentatiemodus. Niet storen dat je met de hand aanzet zonder focussessie heeft geen
-  openbare Windows-API, dus dat ziet de app niet;
+  openbare Windows-API, dus dat ziet de app niet. Een verpakte app in een venster
+  (Instellingen, de nieuwe Teams) of een open Startmenu telt niet mee. In het logboek van de
+  app staat welke bron om rust vroeg;
 - je in een gesprek zit en **Camerapopups tonen tijdens een gesprek** uit hebt gezet
   (standaard aan).
 
 Als de app het niet weet (bijvoorbeeld omdat het Teams-venster niet te lezen is), wordt de
 popup getoond.
 
-Popups delen de limieten van uitgebreide meldingen: ongeveer één per 2 seconden, pieken tot
+Popups hebben dezelfde limieten als uitgebreide meldingen (met eigen emmers): ongeveer één per 2 seconden, pieken tot
 5, en meer dan 10 tegelijk (daarna meer dan één per seconde) worden zonder lezen en zonder
 antwoord weggegooid. De foto gaat over je broker, net als die van een uitgebreide melding:
 zie [Privacy](#13-privacy).

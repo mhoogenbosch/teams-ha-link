@@ -981,6 +981,11 @@ pub struct Engine<P: Platform> {
     update_answer_limit: TokenBucket,
     /// The camera popup that is being prepared or on the screen (#101).
     popup: Option<CurrentPopup>,
+    /// The popup still on the screen while a newer one is checked (#101 review N1): it is
+    /// answered `replaced` only once the newer one is about to be shown, and comes back
+    /// as `popup` when the newer one fails. Always `Shown`, and only while `popup` is
+    /// `Decoding` or `Checking`.
+    popup_prev: Option<CurrentPopup>,
     popup_serial: u64,
     /// Popup requests (#101), like rich toasts.
     popup_limit: TokenBucket,
@@ -1125,6 +1130,7 @@ impl<P: Platform> Engine<P> {
             update_limit: TokenBucket::update_requests(),
             update_answer_limit: TokenBucket::update_answers(),
             popup: None,
+            popup_prev: None,
             popup_serial: 0,
             popup_limit: TokenBucket::toasts(),
             popup_answer_limit: TokenBucket::toast_answers(),
@@ -2178,7 +2184,7 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::Popup(r)) => self.on_popup_request(*r, now),
             Ok(Inbound::PopupRefused { id }) => {
                 self.log_ignored(now, "popup refused");
-                let reason = if self.popup.as_ref().is_some_and(|p| p.id == id) {
+                let reason = if self.popup_open_with(&id) {
                     popup::Reason::Duplicate
                 } else {
                     popup::Reason::Invalid
@@ -2610,9 +2616,7 @@ impl<P: Platform> Engine<P> {
     /// The app stops: remove the waiting rich toasts, which can no longer be answered, and
     /// tell Home Assistant so (`suppressed`) while the connection is still up (#71 review).
     fn end_rich_toasts(&mut self) {
-        if self.popup.is_some() {
-            self.finish_popup(popup::Reason::Suppressed);
-        }
+        self.end_popups(popup::Reason::Suppressed);
         for (serial, p) in self.rich.drain() {
             self.platform.hide_rich_toast(serial);
             remove_file_quietly(p.image.as_deref());
@@ -2844,7 +2848,7 @@ impl<P: Platform> Engine<P> {
         }
         if self.popup.is_some() {
             tracing::info!("screen sharing began: closing the camera popup");
-            self.finish_popup(popup::Reason::Suppressed);
+            self.end_popups(popup::Reason::Suppressed);
         }
         self.toast_on_screen_until = None;
     }
@@ -2866,12 +2870,19 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// Whether a popup with this id is open: on the screen, or being checked.
+    fn popup_open_with(&self, id: &str) -> bool {
+        self.popup.as_ref().is_some_and(|p| p.id == id)
+            || self.popup_prev.as_ref().is_some_and(|p| p.id == id)
+    }
+
     /// A camera popup from Home Assistant (#101). It is shown at once or answered at once:
     /// never queued, an old doorbell picture is of no use. A new popup replaces the
-    /// current one, which is answered `replaced`.
+    /// current one, which is answered `replaced`, but only once the new picture passed
+    /// its checks (review N1): a broken new picture leaves a good popup on the screen.
     fn on_popup_request(&mut self, r: PopupRequest, now: Instant) {
         // Before the rate limit: the open popup with this id answers for itself.
-        if self.popup.as_ref().is_some_and(|p| p.id == r.id) {
+        if self.popup_open_with(&r.id) {
             self.log_ignored(now, "popup: its id is still open");
             self.answer_popup_refusal(&r.id, popup::Reason::Duplicate, now);
             return;
@@ -2886,9 +2897,19 @@ impl<P: Platform> Engine<P> {
             self.answer_popup_refusal(&r.id, popup::Reason::Suppressed, now);
             return;
         }
-        if self.popup.is_some() {
-            tracing::info!("a new camera popup replaces the current one");
+        if self
+            .popup
+            .as_ref()
+            .is_some_and(|p| !matches!(p.stage, PopupStage::Shown { .. }))
+        {
+            // A popup still being checked: the newer one wins at once. A popup on the
+            // screen behind it comes back as `popup` here.
+            tracing::info!("a new camera popup replaces the one being checked");
             self.finish_popup(popup::Reason::Replaced);
+        }
+        if self.popup.is_some() {
+            // On the screen: it stays until the new picture is about to be shown.
+            self.popup_prev = self.popup.take();
         }
         self.popup_serial = self.popup_serial.wrapping_add(1).max(1);
         let serial = self.popup_serial;
@@ -2907,6 +2928,7 @@ impl<P: Platform> Engine<P> {
         );
         if !self.queue_popup_image(serial, image) {
             self.answer_popup_refusal(&id, popup::Reason::Suppressed, now);
+            self.popup = self.popup_prev.take();
             return;
         }
         self.popup = Some(CurrentPopup {
@@ -3056,6 +3078,11 @@ impl<P: Platform> Engine<P> {
         let Some(serial) = self.popup.as_ref().map(|p| p.serial) else {
             return;
         };
+        if let Some(prev) = self.popup_prev.take() {
+            tracing::info!("a new camera popup replaces the current one");
+            self.platform.hide_popup(prev.serial);
+            self.publish_popup_result(&popup::result_payload(&prev.id, popup::Reason::Replaced));
+        }
         let deadline = now + view.timeout;
         match self.platform.show_popup(serial, view) {
             Ok(()) => {
@@ -3086,6 +3113,20 @@ impl<P: Platform> Engine<P> {
     /// screen closes at its timeout, or as soon as it may no longer be there (sharing,
     /// locked, Do not disturb, a call with popups during calls off).
     fn popup_tick(&mut self, now: Instant) {
+        if let Some(PopupStage::Shown { deadline }) = self.popup_prev.as_ref().map(|p| &p.stage) {
+            let reason = if now >= *deadline {
+                tracing::info!("camera popup closed: its time is up");
+                Some(popup::Reason::Timeout)
+            } else if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+                tracing::info!(reason = block.as_str(), "camera popup taken away");
+                Some(popup::Reason::Suppressed)
+            } else {
+                None
+            };
+            if let Some(reason) = reason {
+                self.end_prev_popup(reason);
+            }
+        }
         let Some(p) = self.popup.as_ref() else {
             return;
         };
@@ -3134,6 +3175,15 @@ impl<P: Platform> Engine<P> {
 
     /// The window reported a click, or that it could not be shown (#101).
     fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+        let reason = match outcome {
+            popup::Outcome::Clicked => popup::Reason::Clicked,
+            popup::Outcome::Failed => popup::Reason::Suppressed,
+        };
+        if self.popup_prev.as_ref().is_some_and(|p| p.serial == serial) {
+            tracing::info!(outcome = ?outcome, "camera popup ended");
+            self.end_prev_popup(reason);
+            return;
+        }
         let shown = self
             .popup
             .as_ref()
@@ -3142,10 +3192,6 @@ impl<P: Platform> Engine<P> {
             // A late click on a popup that already ended.
             return;
         }
-        let reason = match outcome {
-            popup::Outcome::Clicked => popup::Reason::Clicked,
-            popup::Outcome::Failed => popup::Reason::Suppressed,
-        };
         tracing::info!(outcome = ?outcome, "camera popup ended");
         self.finish_popup(reason);
     }
@@ -3170,6 +3216,24 @@ impl<P: Platform> Engine<P> {
             PopupStage::Shown { .. } => self.platform.hide_popup(p.serial),
         }
         self.publish_popup_result(&popup::result_payload(&p.id, reason));
+        // A popup that waited on the screen behind this one is the current one again.
+        self.popup = self.popup_prev.take();
+    }
+
+    /// Ends the popup that waited on the screen behind a newer one, with its one answer.
+    fn end_prev_popup(&mut self, reason: popup::Reason) {
+        if let Some(prev) = self.popup_prev.take() {
+            self.platform.hide_popup(prev.serial);
+            self.publish_popup_result(&popup::result_payload(&prev.id, reason));
+        }
+    }
+
+    /// Ends every popup, the one on the screen and one being checked, each with `reason`.
+    fn end_popups(&mut self, reason: popup::Reason) {
+        self.end_prev_popup(reason);
+        while self.popup.is_some() {
+            self.finish_popup(reason);
+        }
     }
 
     /// An answer without a popup (refused, rate limited, duplicate): rate limited like the
@@ -3578,7 +3642,7 @@ impl<P: Platform> Engine<P> {
                 self.raw.session_locked = self.session_locked;
                 if l && self.popup.is_some() {
                     tracing::info!("session locked: closing the camera popup");
-                    self.finish_popup(popup::Reason::Suppressed);
+                    self.end_popups(popup::Reason::Suppressed);
                 }
                 self.evaluate(Instant::now());
             }
@@ -3596,9 +3660,7 @@ impl<P: Platform> Engine<P> {
             PlatformEvent::Suspend => {
                 tracing::info!("system is going to sleep");
                 // Answered while the connection is still up.
-                if self.popup.is_some() {
-                    self.finish_popup(popup::Reason::Suppressed);
-                }
+                self.end_popups(popup::Reason::Suppressed);
                 self.save_stats();
                 self.go_offline(mqtt_rx, false).await;
             }
@@ -6737,12 +6799,16 @@ mod tests {
         pump_popups(&mut e, t0);
         let first = e.platform.popups[0].0;
         send_popup(&mut e, "b", "");
-        assert_eq!(answers_for(&e, "a"), ["replaced"]);
-        assert_eq!(e.platform.popups_hidden, [first]);
+        // a stays on the screen until a newer picture passed its checks (review N1).
+        assert_eq!(answers_for(&e, "a").len(), 0);
+        assert_eq!(e.platform.popups_hidden.len(), 0);
         // Replaced while its picture is still being checked.
         send_popup(&mut e, "c", "");
         assert_eq!(answers_for(&e, "b"), ["replaced"]);
+        assert_eq!(answers_for(&e, "a").len(), 0);
         pump_popups(&mut e, t0);
+        assert_eq!(answers_for(&e, "a"), ["replaced"]);
+        assert_eq!(e.platform.popups_hidden, [first]);
         assert_eq!(e.platform.popups.len(), 2, "only a and c were shown");
         assert_eq!(e.popup.as_ref().unwrap().id, "c");
         e.popup_tick(t0 + Duration::from_secs(15));
@@ -6752,6 +6818,74 @@ mod tests {
         e.on_popup_image(2, late, t0);
         assert_eq!(e.platform.popups.len(), 2);
         assert_eq!(popup_answers(&e).len(), 3);
+    }
+
+    /// Review N1: a broken new picture leaves the good popup on the screen; only the new
+    /// request answers `invalid`.
+    #[test]
+    fn a_broken_new_picture_leaves_the_popup_on_the_screen() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        let first = e.platform.popups[0].0;
+        let gif = toastimage::tests::b64(b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x00");
+        let p = format!(r#"{{"id":"g","image":"{gif}"}}"#);
+        let t = e.topics();
+        e.on_message(&t.popup_show(), p.as_bytes(), false);
+        // While g is checked, a's id is still open.
+        send_popup(&mut e, "a", "");
+        assert_eq!(answers_for(&e, "a"), ["duplicate"]);
+        pump_popups(&mut e, t0);
+        assert_eq!(answers_for(&e, "g"), ["invalid"]);
+        assert_eq!(answers_for(&e, "a"), ["duplicate"]);
+        assert_eq!(e.platform.popups_hidden.len(), 0);
+        assert!(e.popup_prev.is_none());
+        let cur = e.popup.as_ref().unwrap();
+        assert_eq!(cur.id, "a");
+        assert!(matches!(cur.stage, PopupStage::Shown { .. }));
+        // It still answers for itself.
+        e.on_popup_outcome(first, popup::Outcome::Clicked);
+        assert_eq!(answers_for(&e, "a"), ["duplicate", "clicked"]);
+        assert_eq!(e.platform.popups_hidden, [first]);
+        assert!(e.popup.is_none());
+    }
+
+    /// Review N1: the popup on the screen keeps its own timeout and click while a newer
+    /// one is checked, and both end when the PC locks, each with one answer.
+    #[test]
+    fn the_popup_behind_a_newer_one_keeps_its_own_life() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", r#","timeout":5"#);
+        pump_popups(&mut e, t0);
+        let first = e.platform.popups[0].0;
+        send_popup(&mut e, "b", "");
+        e.popup_tick(t0 + Duration::from_secs(6));
+        assert_eq!(answers_for(&e, "a"), ["timeout"]);
+        assert_eq!(e.platform.popups_hidden, [first]);
+        pump_popups(&mut e, t0);
+        assert_eq!(
+            answers_for(&e, "a"),
+            ["timeout"],
+            "no replaced after its timeout"
+        );
+        assert_eq!(e.platform.popups.len(), 2);
+
+        // A click on the popup behind a newer one.
+        let second = e.platform.popups[1].0;
+        send_popup(&mut e, "c", "");
+        e.on_popup_outcome(second, popup::Outcome::Clicked);
+        assert_eq!(answers_for(&e, "b"), ["clicked"]);
+
+        // Locking ends the one on the screen and the one being checked.
+        pump_popups(&mut e, t0);
+        send_popup(&mut e, "d", "");
+        e.end_popups(popup::Reason::Suppressed);
+        assert_eq!(answers_for(&e, "c"), ["suppressed"]);
+        assert_eq!(answers_for(&e, "d"), ["suppressed"]);
+        assert!(e.popup.is_none() && e.popup_prev.is_none());
+        assert_eq!(popup_answers(&e).len(), 4);
     }
 
     #[test]

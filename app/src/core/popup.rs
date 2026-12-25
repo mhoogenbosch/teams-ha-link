@@ -248,9 +248,21 @@ impl PopupImage {
     }
 }
 
-/// Checks and decodes a received picture for the popup (on the popup image thread).
+/// Longest side of the picture the window keeps (review K3). A larger picture is scaled
+/// down once on the popup image thread, so the window holds at most 1920 × 1920 × 4 =
+/// 14.7 MB (8.3 MB for 16:9) instead of 33 MB for 4K, and every repaint scales from that.
+/// A fixed side and not the screen: the image thread does not know the monitor, and the
+/// companion integration never sends more than 1920 px. On screen nothing is lost for a
+/// popup up to 1920 px wide; larger popups (`width` above 960 at 200 % scale) are scaled
+/// up from it, at most twice, like any other picture.
+pub const MAX_KEPT_SIDE: usize = 1920;
+
+/// Checks and decodes a received picture for the popup (on the popup image thread), and
+/// scales it down to [`MAX_KEPT_SIDE`] when larger.
 pub fn prepare(bytes: &[u8]) -> Result<PopupImage, ImageError> {
-    toastimage::decode(bytes, LIMITS).map(PopupImage::from_rgba)
+    toastimage::decode(bytes, LIMITS)
+        .map(|img| toastimage::shrink_to(img, MAX_KEPT_SIDE))
+        .map(PopupImage::from_rgba)
 }
 
 /// What the window shows.
@@ -372,7 +384,7 @@ impl Block {
             Block::Question => "a confirmation question is open",
             Block::Sharing => "the screen is shared",
             Block::Locked => "the session is locked",
-            Block::Quiet => "Do not disturb, Focus or a full-screen app",
+            Block::Quiet => "a Focus session, a full-screen app or presentation mode",
             Block::Meeting => "in a call, and popups during calls are off",
         }
     }
@@ -573,15 +585,29 @@ mod tests {
         const { assert!(MAX_IMAGE_BYTES.div_ceil(3) * 4 + 1024 < MAX_POPUP_PAYLOAD) };
     }
 
+    /// Review K3: only a picture above 1920 px is scaled down, aspect kept, and a
+    /// portrait picture by its height.
+    #[test]
+    fn large_pictures_are_kept_at_most_1920_px() {
+        let fits = prepare(&png_of(1920, 1080, png::ColorType::Rgb)).unwrap();
+        assert_eq!((fits.width, fits.height), (1920, 1080));
+        let portrait = prepare(&png_of(1500, 4000, png::ColorType::Grayscale)).unwrap();
+        assert_eq!((portrait.width, portrait.height), (720, 1920));
+        assert_eq!(portrait.bgrx.len(), 720 * 1920 * 4);
+        let small = prepare(&png_of(640, 360, png::ColorType::Rgb)).unwrap();
+        assert_eq!((small.width, small.height), (640, 360));
+    }
+
     #[test]
     fn pictures_are_checked_with_the_popup_caps() {
         // 4K UHD is accepted, which a toast refuses (above its 4 MP).
         let uhd = png_of(3840, 2160, png::ColorType::Grayscale);
         assert!(uhd.len() < MAX_IMAGE_BYTES, "{}", uhd.len());
+        // Kept at most 1920 px on its longest side (review K3): 8.3 MB instead of 33 MB.
         let out = prepare(&uhd).unwrap();
         assert_eq!(
             (out.width, out.height, out.bgrx.len()),
-            (3840, 2160, 3840 * 2160 * 4)
+            (1920, 1080, 1920 * 1080 * 4)
         );
         assert_eq!(toastimage::sanitize(&uhd), Err(ImageError::Dimensions));
         // Above 8.3 MP, or a side above 4096: refused before decoding.

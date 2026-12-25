@@ -925,8 +925,43 @@ actions:
 
 The trigger needs no `not_from: [unavailable, unknown]`: `from: "off"` already leaves out a
 doorbell that comes back from unavailable or unknown, so a reconnect does not show an old
-visitor. You do not need conditions for screen sharing, a locked PC or Do not disturb: the
-app checks that itself (see below).
+visitor. You do not need conditions for screen sharing, a locked PC or a Focus session:
+the app checks that itself (see below).
+
+**Falling back to a toast.** When the popup is not shown (`suppressed`, see below), the
+automation can send a plain toast instead. The popup answers `suppressed` at once, so the
+toast is not late; a toast follows its own rules while you share (**Toasts while sharing**)
+and has no picture here. `mode: restart` lets a second ring start over: the new popup
+replaces the old one.
+
+```yaml
+alias: Doorbell on the PC, a toast when the popup cannot show
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.front_door_doorbell
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # pick the PC in the editor
+      title: Front door
+      camera: camera.front_door
+    response_variable: popup
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'suppressed' }}"
+    then:
+      - action: teams_ha_link.send_toast
+        data:
+          device_id: 0123456789abcdef0123456789abcdef
+          title: Front door
+          message: Someone is at the front door
+```
+
+Instead of `response_variable` you can also react to the event
+`teams_ha_link_popup_result` (with `device_id`, `id` and `reason`) in another automation.
 
 Without the integration, publish JSON to `popup/show` and listen on `popup/result`:
 
@@ -943,7 +978,8 @@ data:
 - `title` (optional): shown as plain text on one line.
 - `image` (required): a PNG or JPEG as base64, at most 1 MiB (the whole message at most
   1.5 MiB), at most 4096 pixels per side and at most 8.3 megapixels (4K, 3840 × 2160). The app
-  never fetches a URL. It reads the picture itself in memory; it is never written to disk or
+  never fetches a URL. It reads the picture itself in memory and keeps it at most 1920 pixels
+  on its longest side (a larger picture is scaled down once); it is never written to disk or
   to the log, and it is gone once the popup closes.
 - `timeout` (optional): 5 to 120 seconds, default 15.
 - `width` (optional): the width of the picture in pixels at 100 % display scaling, 240 to
@@ -954,7 +990,9 @@ data:
 
 The answer on `teamshalink/laptop_1234/popup/result` is, for example,
 `{"id": "door-1", "reason": "timeout"}`, exactly one per request: `clicked` (you clicked it),
-`timeout` (it closed by itself), `replaced` (a newer popup took its place), `suppressed` (not
+`timeout` (it closed by itself), `replaced` (a newer popup took its place; the open popup
+stays until the newer picture passed its checks, so a broken newer picture only answers
+`invalid` itself), `suppressed` (not
 shown, or taken away: see below; also too many requests or Windows could not show it),
 `duplicate` (a popup with this `id` is still open and answers itself; ignore this answer) or
 `invalid` (refused, for example a `width` outside 240–1600 or a picture that is not a PNG or
@@ -964,22 +1002,27 @@ under a second, at most 10 seconds (then `suppressed`).
 **When it is not shown.** The popup is never queued: an old doorbell picture is no use. It
 answers `suppressed` straight away, or closes when it is already on the screen, while:
 
-- you share your screen in Teams (**Detect screen sharing in Teams**; during a call the app
+- you share your screen in Teams, as far as the app can see that (**Detect screen sharing
+  in Teams**, best effort: see [First connection](#5-first-connection); during a call the app
   first takes a fresh look at the Teams window, which can delay the popup by up to 3
   seconds). Whether **Toasts while sharing** says show afterwards or drop does not matter for
   popups. On top of that the popup window asks Windows to keep it out of screen captures
-  (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 and later), so most screen sharing apps, also
-  those the app cannot detect, see an empty spot instead of the picture;
+  (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 and later), so in most screen sharing apps,
+  also those the app cannot detect, the window is missing from the recording: you see what
+  is behind it. On older Windows the app falls back to `WDA_MONITOR`, which shows a black
+  area instead;
 - the PC is locked, the screen saver runs or another user is signed in;
 - Windows wants quiet: a Focus session (Windows 11, which turns Do not disturb on), a
   full-screen app or game (also a PowerPoint slide show or a video in full screen), or
   presentation mode. Do not disturb switched on by hand without a Focus session has no
-  public Windows API, so the app cannot see it;
+  public Windows API, so the app cannot see it. A packaged app in a window (Settings, the
+  new Teams) or an open Start menu does not count. The app's log says which source asked
+  for quiet;
 - you are in a call and turned **Show camera popups during a call** off (on by default).
 
 When the app cannot tell (for example the Teams window cannot be read), the popup is shown.
 
-Popups share the rate limits of rich notifications: about one every 2 seconds, bursts of up
+Popups have the same limits as rich notifications (in buckets of their own): about one every 2 seconds, bursts of up
 to 5, and more than 10 at once (then more than one per second) are dropped without reading
 and without an answer. The picture travels over your broker, like that of a rich
 notification: see [Privacy](#13-privacy).

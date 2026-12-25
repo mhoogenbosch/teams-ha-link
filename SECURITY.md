@@ -62,10 +62,11 @@ not to be.
   1 MiB, 4096 px per side and 8.3 MP, decoded in Rust before any pixel is drawn) and keeps it
   in memory only: it is never written to disk or to the log, and it is dropped when the
   popup closes. The window never takes the focus, has no buttons, starts and opens nothing,
-  and asks Windows to keep it out of screen captures. It is not shown while the screen is
-  shared in Teams (never queued), while the session is locked, or while Windows wants quiet
-  (a Focus session, a full-screen app, presentation mode); a manual Do not disturb without
-  a Focus session has no public API and is not seen.
+  and asks Windows to leave it out of screen captures (or, on older Windows, to show it
+  black there). It is not shown while the screen is shared in Teams, as far as the app can
+  see that (best effort, see above; never queued), while the session is locked, or while
+  Windows wants quiet (a Focus session, a full-screen app, presentation mode); a manual Do
+  not disturb without a Focus session has no public API and is not seen.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

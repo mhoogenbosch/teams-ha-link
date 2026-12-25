@@ -215,12 +215,18 @@ fn decode_jpeg(bytes: &[u8], l: Limits) -> Result<Rgba, ImageError> {
 
 /// Box-filter scaling so that neither side exceeds [`MAX_SIDE`].
 fn shrink(img: Rgba) -> Rgba {
+    shrink_to(img, MAX_SIDE)
+}
+
+/// Box-filter scaling so that neither side exceeds `max_side` (the camera popup, #101,
+/// uses a larger side than a toast). A picture that already fits is returned as it is.
+pub fn shrink_to(img: Rgba, max_side: usize) -> Rgba {
     let longest = img.width.max(img.height);
-    if longest <= MAX_SIDE {
+    if longest <= max_side {
         return img;
     }
-    let nw = (img.width * MAX_SIDE / longest).max(1);
-    let nh = (img.height * MAX_SIDE / longest).max(1);
+    let nw = (img.width * max_side / longest).max(1);
+    let nh = (img.height * max_side / longest).max(1);
     let mut out = vec![0u8; nw * nh * 4];
     for y in 0..nh {
         let y0 = y * img.height / nh;
