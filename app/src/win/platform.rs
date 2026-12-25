@@ -228,6 +228,12 @@ impl Platform for WinPlatform {
         let mic = raw.teams_capture_active == Tri::On;
         let in_call = mic || (self.share_on && self.meeting_hint);
         if in_call {
+            // A call known only from the log (#3) goes on after the microphone closed: the
+            // mute button is only trusted with an open microphone, so its value goes at
+            // once, not at the next finished look up to 15 s later (#107 point 6).
+            if !mic {
+                self.ui_muted = None;
+            }
             if let Some(u) = self.uia.as_ref() {
                 if full {
                     u.request(&self.teams_pids, self.share_on);
@@ -402,6 +408,8 @@ impl Platform for WinPlatform {
         if r.is_err() {
             // The thread is gone: the next popup starts a new one.
             self.popup = None;
+        } else {
+            super::popup::log_shown();
         }
         r
     }

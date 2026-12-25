@@ -381,13 +381,16 @@ effort, not a guarantee: a share that just began can take a few seconds (up to a
 be noticed, sharing from other apps is not seen, and when the app cannot tell, the
 notification is shown. Once sharing was seen in a call, the app keeps holding notifications
 back until Teams clearly shows that sharing stopped (for at least 5 seconds) or the call
-ends; a moment in which the Teams window cannot be read does not count as stopped. During a
+has ended (also for at least 5 seconds); a moment in which the Teams window cannot be read
+does not count as stopped. During a
 call a new notification can be up to 3 seconds late: the app first takes a fresh look at the
 Teams window.
 **Toasts while sharing** chooses what happens to those notifications:
 **Show afterwards (if still current)** (the default) shows them once sharing ends, but only
 within their own time (the `timeout` of a notification with buttons, 60 seconds for an
-ordinary one), at most 10 at a time; **Drop** throws them away. A notification with buttons
+ordinary one). At most 10 wait; once sharing ends they are shown in order, with
+at most 5 notifications with buttons open at the same time (the rest follow as those are
+answered). **Drop** throws them away. A notification with buttons
 that is not shown answers `suppressed`, so the automation that sent it goes on. Notifications
 of the app that are on screen when you start sharing are taken away. Turn the detection
 off and nothing is held back, and the sensor goes away like Idle minutes.
@@ -433,9 +436,9 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Microphone in use | binary sensor | Any app records from a microphone |
 | Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
-| Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers` (also a monitor or TV over HDMI or DisplayPort; a headphone jack on such a monitor cannot be told apart and counts as `speakers` too), `other` (for example a line out or S/PDIF) or `unknown`. Taken from the kind of your **default communications device** for playback in Windows (Sound settings). If you pick another speaker in Teams under Settings → Devices, the sensor can differ from what Teams plays on. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", only when you turn that on (see above); otherwise it is empty |
+| Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers` (also a monitor or TV over HDMI or DisplayPort; a headphone jack on such a monitor cannot be told apart and counts as `speakers` too), `other` (for example a line out or S/PDIF) or `unknown`. Taken from the kind of your **default communications device** for playback in Windows (Sound settings). If you pick another speaker in Teams under Settings → Devices, the sensor can differ from what Teams plays on. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", only when you turn that on (see above); otherwise it is `null` |
 | Idle minutes | sensor (min) | Whole minutes since your last keyboard, mouse, touch or pen input (rounded down), from Windows (`GetLastInputInfo`). Goes up at most once a minute and back to 0 as soon as you do something. Counted per Windows session: it keeps counting while the screen is locked or over Remote Desktop, and also while the PC sleeps or hibernates (after waking it shows, for example, 480 until your first input), and input from a tool (a mouse jiggler, remote-control software) counts as yours. After about 49.7 days without input it starts again (the Windows counter wraps). `unknown` when Windows does not say. Can be turned off (see above) |
-| Screen sharing | binary sensor | You share your screen (or a window or PowerPoint) in a Teams call: Teams shows its **Stop sharing** button. `off` outside a call. Once `on`, it stays `on` until Teams shows for at least 5 seconds that sharing stopped, or the call ends. `unknown` during a call when the app cannot read the Teams window (for example Teams in another language than English or Dutch). Sharing from other apps (Zoom, a browser, OBS), Teams in a browser and projecting with Win+P are not seen. It may take up to about 15 seconds before a share that just started shows here. Can be turned off (see above) |
+| Screen sharing | binary sensor | You share your screen (or a window or PowerPoint) in a Teams call: Teams shows its **Stop sharing** button. `off` outside a call. Once `on`, it stays `on` until Teams shows for at least 5 seconds that sharing stopped, or the call has ended for at least 5 seconds. `unknown` during a call when the app cannot read the Teams window (for example Teams in another language than English or Dutch). Sharing from other apps (Zoom, a browser, OBS), Teams in a browser and projecting with Win+P are not seen. It may take up to about 15 seconds before a share that just started shows here. Can be turned off (see above) |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
@@ -932,7 +935,12 @@ the app checks that itself (see below).
 automation can send a plain toast instead. The popup answers `suppressed` at once, so the
 toast is not late; a toast follows its own rules while you share (**Toasts while sharing**)
 and has no picture here. `mode: restart` lets a second ring start over: the new popup
-replaces the old one.
+replaces the old one. `continue_on_error: true` keeps the automation going when
+`show_popup` itself fails (the camera gives no picture, the PC is offline): then
+`popup` is not set, and the toast follows too. The error still shows in the automation's
+trace and in the log. A mistake in the action's data (for example a `width` outside
+240–1600) still stops the automation. With the PC offline the toast fails as well; send a
+notification to your phone for that case.
 
 ```yaml
 alias: Doorbell on the PC, a toast when the popup cannot show
@@ -949,9 +957,10 @@ actions:
       title: Front door
       camera: camera.front_door
     response_variable: popup
+    continue_on_error: true
   - if:
       - condition: template
-        value_template: "{{ popup.reason == 'suppressed' }}"
+        value_template: "{{ popup is not defined or popup.reason == 'suppressed' }}"
     then:
       - action: teams_ha_link.send_toast
         data:
@@ -1017,7 +1026,7 @@ answers `suppressed` straight away, or closes when it is already on the screen, 
   presentation mode. Do not disturb switched on by hand without a Focus session has no
   public Windows API, so the app cannot see it. A packaged app in a window (Settings, the
   new Teams) or an open Start menu does not count. The app's log says which source asked
-  for quiet;
+  for quiet, and for every popup that is shown it notes what Windows said;
 - you are in a call and turned **Show camera popups during a call** off (on by default).
 
 When the app cannot tell (for example the Teams window cannot be read), the popup is shown.

@@ -393,13 +393,16 @@ wat er op het scherm staat. Dit is een zo goed mogelijke poging, geen garantie: 
 begonnen deelsessie kan een paar seconden (tot ongeveer 15) onopgemerkt blijven, delen vanuit
 andere apps ziet de app niet, en als de app het niet weet, wordt de melding getoond. Heeft de
 app in een gesprek eenmaal gezien dat je deelt, dan houdt hij meldingen tegen tot Teams
-duidelijk laat zien dat het delen gestopt is (minstens 5 seconden) of het gesprek eindigt; een
-moment waarop het Teams-venster niet te lezen is, telt niet als gestopt. Tijdens een gesprek
+duidelijk laat zien dat het delen gestopt is (minstens 5 seconden) of het gesprek voorbij is
+(ook minstens 5 seconden); een moment waarop het Teams-venster niet te lezen is, telt niet als
+gestopt. Tijdens een gesprek
 kan een nieuwe melding tot 3 seconden later komen: de app kijkt eerst opnieuw naar het
 Teams-venster. **Meldingen tijdens delen** bepaalt wat er met die meldingen
 gebeurt: **Daarna tonen (als nog actueel)** (standaard) toont ze als het delen stopt, maar
 alleen binnen hun eigen tijd (de `timeout` van een melding met knoppen, 60 seconden voor een
-gewone), hoogstens 10 tegelijk; **Weggooien** gooit ze weg. Een melding met knoppen die niet
+gewone). Er wachten er hoogstens 10; als het delen stopt, verschijnen ze op volgorde, met
+hoogstens 5 meldingen met knoppen tegelijk open (de rest volgt zodra die beantwoord zijn).
+**Weggooien** gooit ze weg. Een melding met knoppen die niet
 getoond wordt, antwoordt `suppressed`, zodat de automatisering die hem stuurde verdergaat.
 Meldingen van de app die op het scherm staan als je begint te delen, worden weggehaald. Zet
 je het herkennen uit, dan wordt niets tegengehouden en verdwijnt de sensor, net als bij Idle
@@ -446,9 +449,9 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Microphone in use | binaire sensor | Een app neemt op met een microfoon |
 | Camera in use | binaire sensor | Een app gebruikt een camera |
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
-| Audio output | sensor | Waar het geluid van gesprekken uit komt: `headset` (ook een koptelefoon), `speakers` (ook een beeldscherm of tv via HDMI of DisplayPort; een koptelefoonaansluiting op zo'n beeldscherm is daarvan niet te onderscheiden en telt ook als `speakers`), `other` (bijvoorbeeld een lijnuitgang of S/PDIF) of `unknown` (onbekend). Volgt uit het soort van je **standaardapparaat voor communicatie** bij afspelen in Windows (Geluidsinstellingen). Kies je in Teams bij Instellingen → Apparaten een andere luidspreker, dan kan de sensor afwijken van waar Teams op speelt. Het attribuut `device_name` bevat de naam, bijvoorbeeld "Headset (Jabra Evolve2 65)", alleen als je dat aanzet (zie hierboven); anders is het leeg |
+| Audio output | sensor | Waar het geluid van gesprekken uit komt: `headset` (ook een koptelefoon), `speakers` (ook een beeldscherm of tv via HDMI of DisplayPort; een koptelefoonaansluiting op zo'n beeldscherm is daarvan niet te onderscheiden en telt ook als `speakers`), `other` (bijvoorbeeld een lijnuitgang of S/PDIF) of `unknown` (onbekend). Volgt uit het soort van je **standaardapparaat voor communicatie** bij afspelen in Windows (Geluidsinstellingen). Kies je in Teams bij Instellingen → Apparaten een andere luidspreker, dan kan de sensor afwijken van waar Teams op speelt. Het attribuut `device_name` bevat de naam, bijvoorbeeld "Headset (Jabra Evolve2 65)", alleen als je dat aanzet (zie hierboven); anders is het `null` |
 | Idle minutes | sensor (min) | Hele minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen (naar beneden afgerond), uit Windows (`GetLastInputInfo`). Gaat hooguit één keer per minuut omhoog en meteen terug naar 0 zodra je iets doet. Telt per Windows-sessie: ook bij een vergrendeld scherm of via Extern bureaublad loopt hij gewoon door, en ook tijdens slaapstand of sluimerstand (na het wekken staat er bijvoorbeeld 480 tot je eerste invoer), en invoer van een hulpmiddel (een muis-jiggler, software voor overname op afstand) telt mee als jouw invoer. Na ongeveer 49,7 dagen zonder invoer begint hij opnieuw (de teller van Windows loopt dan over). `unknown` als Windows het niet zegt. Uit te zetten (zie hierboven) |
-| Screen sharing | binaire sensor | Je deelt je scherm (of een venster of PowerPoint) in een Teams-gesprek: Teams toont de knop **Delen stoppen**. `off` buiten een gesprek. Eenmaal `on`, blijft hij `on` tot Teams minstens 5 seconden laat zien dat het delen gestopt is, of het gesprek eindigt. `unknown` tijdens een gesprek als de app het Teams-venster niet kan lezen (bijvoorbeeld Teams in een andere taal dan Engels of Nederlands). Delen vanuit andere apps (Zoom, een browser, OBS), Teams in een browser en projecteren met Win+P ziet hij niet. Het kan tot ongeveer 15 seconden duren voor een net begonnen deelsessie hier staat. Uit te zetten (zie hierboven) |
+| Screen sharing | binaire sensor | Je deelt je scherm (of een venster of PowerPoint) in een Teams-gesprek: Teams toont de knop **Delen stoppen**. `off` buiten een gesprek. Eenmaal `on`, blijft hij `on` tot Teams minstens 5 seconden laat zien dat het delen gestopt is, of het gesprek minstens 5 seconden voorbij is. `unknown` tijdens een gesprek als de app het Teams-venster niet kan lezen (bijvoorbeeld Teams in een andere taal dan Engels of Nederlands). Delen vanuit andere apps (Zoom, een browser, OBS), Teams in een browser en projecteren met Win+P ziet hij niet. Het kan tot ongeveer 15 seconden duren voor een net begonnen deelsessie hier staat. Uit te zetten (zie hierboven) |
 | System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |
@@ -955,7 +958,13 @@ niet nodig: dat controleert de app zelf (zie hieronder).
 kan de automatisering in plaats daarvan een gewone melding sturen. De popup antwoordt
 `suppressed` meteen, dus de melding komt niet te laat; een melding volgt tijdens het delen
 haar eigen regels (**Meldingen tijdens delen**) en heeft hier geen foto. Met `mode: restart`
-begint een tweede keer aanbellen opnieuw: de nieuwe popup vervangt de oude.
+begint een tweede keer aanbellen opnieuw: de nieuwe popup vervangt de oude. Met
+`continue_on_error: true` gaat de automatisering door als `show_popup` zelf een fout geeft
+(de camera levert geen foto, de pc is offline): dan is `popup` niet gezet en volgt de
+melding ook. De fout blijft zichtbaar in de trace van de automatisering en in het logboek.
+Een fout in de gegevens van de actie (bijvoorbeeld een `width` buiten 240–1600) stopt de
+automatisering nog steeds. Is de pc offline, dan mislukt de melding ook; stuur voor dat geval
+een melding naar je telefoon.
 
 ```yaml
 alias: Deurbel op de pc, een melding als de popup niet kan
@@ -972,9 +981,10 @@ actions:
       title: Voordeur
       camera: camera.voordeur
     response_variable: popup
+    continue_on_error: true
   - if:
       - condition: template
-        value_template: "{{ popup.reason == 'suppressed' }}"
+        value_template: "{{ popup is not defined or popup.reason == 'suppressed' }}"
     then:
       - action: teams_ha_link.send_toast
         data:
@@ -1040,7 +1050,7 @@ geen zin. Hij antwoordt meteen `suppressed`, of sluit als hij al op het scherm s
   presentatiemodus. Niet storen dat je met de hand aanzet zonder focussessie heeft geen
   openbare Windows-API, dus dat ziet de app niet. Een verpakte app in een venster
   (Instellingen, de nieuwe Teams) of een open Startmenu telt niet mee. In het logboek van de
-  app staat welke bron om rust vroeg;
+  app staat welke bron om rust vroeg, en bij elke getoonde popup wat Windows zei;
 - je in een gesprek zit en **Camerapopups tonen tijdens een gesprek** uit hebt gezet
   (standaard aan).
 

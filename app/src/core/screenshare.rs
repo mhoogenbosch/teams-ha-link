@@ -148,15 +148,23 @@ pub fn gate(enabled: bool, sharing: Tri, mode: SharingToasts) -> Gate {
 
 /// Holds on to "sharing" within a call (#3 review K5). Once sharing was seen, the state
 /// stays on until the Teams window has said "not sharing" for [`OFF_CONFIRM`] without a
-/// break and in two looks in a row, or the call ends. An unknown reading in between (the window could not be read,
-/// the probe was slow) keeps it on: in the middle of a share, unknown is most likely still
-/// sharing. Before sharing was seen in a call, unknown stays unknown (fail-open). The
-/// result goes to the sensor and to the toast decision alike; on is taken at once.
+/// break and in two looks in a row, or the call has been over for [`OFF_CONFIRM`] without
+/// a break. An unknown reading in between (the window could not be read, the probe was
+/// slow) keeps it on: in the middle of a share, unknown is most likely still sharing.
+/// Before sharing was seen in a call, unknown stays unknown (fail-open). The result goes
+/// to the sensor and to the toast decision alike; on is taken at once.
+///
+/// The end of the call is confirmed too (#107 point 7): the latch is fed the raw
+/// `in_meeting` of every sample, not the debounced one, so one short "no call" blip would
+/// otherwise end the share and release the held toasts while the share goes on. No look
+/// is required for it: outside a call the window is not looked at.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Latch {
     latched: bool,
     /// Since when, and from which look, the window says "not sharing".
     off_since: Option<(Instant, u64)>,
+    /// Since when there is no call, while sharing is latched.
+    call_over_since: Option<Instant>,
 }
 
 impl Latch {
@@ -164,17 +172,27 @@ impl Latch {
     /// the finished looks at the Teams window, so a reading from a new look can be told
     /// from the same answer read again.
     pub fn update(&mut self, reading: Tri, in_meeting: Tri, look: u64, now: Instant) -> Tri {
+        if in_meeting != Tri::Off {
+            self.call_over_since = None;
+        }
         match reading {
             Tri::On => {
                 self.latched = true;
                 self.off_since = None;
+                self.call_over_since = None;
                 Tri::On
             }
             Tri::Off if !self.latched => Tri::Off,
             Tri::Off if in_meeting == Tri::Off => {
-                // The call ended (or Teams stopped): no share can go on.
-                self.reset();
-                Tri::Off
+                // The call ended (or Teams stopped): no share can go on, once that holds
+                // for `OFF_CONFIRM`. A blip back to a call (or to unknown) starts it over.
+                let since = *self.call_over_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= OFF_CONFIRM {
+                    self.reset();
+                    Tri::Off
+                } else {
+                    Tri::On
+                }
             }
             Tri::Off => {
                 let (since, first) = *self.off_since.get_or_insert((now, look));
@@ -382,10 +400,38 @@ mod tests {
         assert_eq!(l.update(Off, On, 31, t0 + s(29)), On, "the same look");
         assert_eq!(l.update(Off, On, 32, t0 + s(30)), Off);
         assert!(!l.confirming());
-        // The call ends: off at once.
+        // The call ends: off once that held for 5 s (#107 point 7).
         assert_eq!(l.update(On, On, 9, t0 + s(20)), On);
-        assert_eq!(l.update(Off, Off, 10, t0 + s(21)), Off);
-        assert_eq!(l.update(Unknown, Unknown, 11, t0 + s(22)), Unknown);
+        assert_eq!(l.update(Off, Off, 10, t0 + s(21)), On, "just ended");
+        assert_eq!(l.update(Off, Off, 10, t0 + s(25)), On, "4 s");
+        assert_eq!(l.update(Off, Off, 10, t0 + s(26)), Off, "5 s");
+        assert_eq!(l.update(Unknown, Unknown, 11, t0 + s(27)), Unknown);
+    }
+
+    /// #107 point 7: a short "no call" blip of the raw `in_meeting` while sharing is
+    /// latched does not end it; neither does a blip that comes back as unknown. A call
+    /// that is really over ends it within `OFF_CONFIRM`, without any new look.
+    #[test]
+    fn a_blip_of_the_call_does_not_end_the_share() {
+        use Tri::{Off, On, Unknown};
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut l = Latch::default();
+        assert_eq!(l.update(On, On, 1, t0), On);
+        // 4 s without a call, then the call is back (the window is not read yet).
+        assert_eq!(l.update(Off, Off, 1, t0 + s(1)), On);
+        assert_eq!(l.update(Off, Off, 1, t0 + s(5)), On);
+        assert_eq!(l.update(Unknown, On, 1, t0 + s(6)), On, "back in the call");
+        // A new blip starts its own 5 s, not counting the first one.
+        assert_eq!(l.update(Off, Off, 1, t0 + s(7)), On);
+        assert_eq!(l.update(Off, Off, 1, t0 + s(11)), On);
+        assert_eq!(l.update(Unknown, Unknown, 1, t0 + s(12)), On, "unknown");
+        assert_eq!(l.update(Off, Off, 1, t0 + s(13)), On);
+        assert_eq!(l.update(Off, Off, 1, t0 + s(17)), On, "4 s");
+        // Really over: off after 5 s, the same look all the while.
+        assert_eq!(l.update(Off, Off, 1, t0 + s(18)), Off);
+        assert!(!l.confirming());
+        assert_eq!(l.update(Off, Off, 1, t0 + s(19)), Off);
     }
 
     /// #3 review K5b: unknown after sharing was seen in this call stays sharing, until a
