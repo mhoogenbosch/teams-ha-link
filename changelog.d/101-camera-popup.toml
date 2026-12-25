@@ -1,0 +1,10 @@
+type = "new"
+pr = 110
+
+[en]
+summary = "Home Assistant can show a camera popup on the PC: a window with a large picture (for example the doorbell) in the bottom-right corner that never takes the focus and closes after its time or with a click."
+detail = "It is not shown while you share your screen in Teams, while the PC is locked, or with a Focus session or a full-screen app, and you can keep it away during calls too; the picture stays in memory only. With the companion integration this is the action teams_ha_link.show_popup, with a width you choose."
+
+[nl]
+summary = "Home Assistant kan een camerapopup op de pc tonen: een venster met een grote foto (bijvoorbeeld de deurbel) rechtsonder dat nooit de focus pakt en sluit na zijn tijd of met een klik."
+detail = "Hij verschijnt niet terwijl je in Teams je scherm deelt, als de pc vergrendeld is, of bij een focussessie of een app op volledig scherm, en je kunt hem ook tijdens gesprekken weghouden; de foto blijft alleen in het geheugen. Met de companion-integratie is dit de actie teams_ha_link.show_popup, met een breedte die je zelf kiest."

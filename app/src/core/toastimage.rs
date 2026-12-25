@@ -19,6 +19,24 @@ pub const MAX_PIXELS: usize = 4 * 1024 * 1024;
 /// Largest side of the PNG the app writes for the toast.
 pub const MAX_SIDE: usize = 768;
 
+/// Caps on a received image, checked before any pixel is decoded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+    /// Largest decoded file.
+    pub max_bytes: usize,
+    /// Largest width or height.
+    pub max_dimension: usize,
+    /// Largest number of pixels.
+    pub max_pixels: usize,
+}
+
+/// The caps of a rich toast's image.
+pub const TOAST_LIMITS: Limits = Limits {
+    max_bytes: MAX_IMAGE_BYTES,
+    max_dimension: MAX_DIMENSION,
+    max_pixels: MAX_PIXELS,
+};
+
 /// Why an image was refused. Holds no image data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageError {
@@ -33,6 +51,11 @@ pub enum ImageError {
 /// Strict standard base64 (RFC 4648 §4) with padding: no whitespace, no URL alphabet, no
 /// data after the padding, and the unused bits of the last character must be zero.
 pub fn decode_base64(s: &str) -> Result<Vec<u8>, ImageError> {
+    decode_base64_max(s, MAX_IMAGE_BYTES)
+}
+
+/// [`decode_base64`] with its own cap on the decoded size (`max`).
+pub fn decode_base64_max(s: &str, max: usize) -> Result<Vec<u8>, ImageError> {
     fn val(c: u8) -> Option<u8> {
         match c {
             b'A'..=b'Z' => Some(c - b'A'),
@@ -47,7 +70,7 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, ImageError> {
     if b.is_empty() || !b.len().is_multiple_of(4) {
         return Err(ImageError::Base64);
     }
-    if b.len() / 4 * 3 > MAX_IMAGE_BYTES + 2 {
+    if b.len() / 4 * 3 > max + 2 {
         return Err(ImageError::TooLarge);
     }
     let mut out = Vec::with_capacity(b.len() / 4 * 3);
@@ -78,7 +101,7 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, ImageError> {
             }
         }
     }
-    if out.len() > MAX_IMAGE_BYTES {
+    if out.len() > max {
         return Err(ImageError::TooLarge);
     }
     Ok(out)
@@ -87,23 +110,31 @@ pub fn decode_base64(s: &str) -> Result<Vec<u8>, ImageError> {
 const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: &[u8] = b"\xff\xd8\xff";
 
-fn check_dimensions(w: usize, h: usize) -> Result<(), ImageError> {
-    if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION || w * h > MAX_PIXELS {
+fn check_dimensions(w: usize, h: usize, l: Limits) -> Result<(), ImageError> {
+    if w == 0 || h == 0 || w > l.max_dimension || h > l.max_dimension || w * h > l.max_pixels {
         return Err(ImageError::Dimensions);
     }
     Ok(())
 }
 
-/// RGBA pixels.
-struct Rgba {
-    width: usize,
-    height: usize,
-    data: Vec<u8>,
+/// RGBA pixels, 4 bytes per pixel, rows top to bottom.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Rgba {
+    pub width: usize,
+    pub height: usize,
+    pub data: Vec<u8>,
 }
 
-fn decode_png(bytes: &[u8]) -> Result<Rgba, ImageError> {
+/// Never prints the pixels (a picture must not reach a log).
+impl std::fmt::Debug for Rgba {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Rgba({}x{})", self.width, self.height)
+    }
+}
+
+fn decode_png(bytes: &[u8], l: Limits) -> Result<Rgba, ImageError> {
     let limits = png::Limits {
-        bytes: MAX_PIXELS * 8,
+        bytes: l.max_pixels * 8,
     };
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
@@ -112,9 +143,9 @@ fn decode_png(bytes: &[u8]) -> Result<Rgba, ImageError> {
         let info = reader.info();
         (info.width as usize, info.height as usize)
     };
-    check_dimensions(w, h)?;
+    check_dimensions(w, h, l)?;
     let size = reader.output_buffer_size().ok_or(ImageError::Dimensions)?;
-    if size > MAX_PIXELS * 4 {
+    if size > l.max_pixels * 4 {
         return Err(ImageError::Dimensions);
     }
     let mut buf = vec![0u8; size];
@@ -122,7 +153,7 @@ fn decode_png(bytes: &[u8]) -> Result<Rgba, ImageError> {
         .next_frame(&mut buf)
         .map_err(|_| ImageError::Decode)?;
     let (fw, fh) = (frame.width as usize, frame.height as usize);
-    check_dimensions(fw, fh)?;
+    check_dimensions(fw, fh, l)?;
     let src = buf.get(..frame.buffer_size()).ok_or(ImageError::Decode)?;
     let data = match frame.color_type {
         png::ColorType::Rgba => src.to_vec(),
@@ -152,13 +183,13 @@ fn decode_png(bytes: &[u8]) -> Result<Rgba, ImageError> {
     })
 }
 
-fn decode_jpeg(bytes: &[u8]) -> Result<Rgba, ImageError> {
+fn decode_jpeg(bytes: &[u8], l: Limits) -> Result<Rgba, ImageError> {
     use zune_jpeg::zune_core::bytestream::ZCursor;
     use zune_jpeg::zune_core::colorspace::ColorSpace;
     use zune_jpeg::zune_core::options::DecoderOptions;
     let options = DecoderOptions::default()
-        .set_max_width(MAX_DIMENSION)
-        .set_max_height(MAX_DIMENSION)
+        .set_max_width(l.max_dimension)
+        .set_max_height(l.max_dimension)
         // Only the portable code paths: no SIMD intrinsics behind `unsafe`.
         .set_use_unsafe(false)
         .jpeg_set_out_colorspace(ColorSpace::RGBA);
@@ -166,7 +197,7 @@ fn decode_jpeg(bytes: &[u8]) -> Result<Rgba, ImageError> {
     decoder.decode_headers().map_err(|_| ImageError::Decode)?;
     let info = decoder.info().ok_or(ImageError::Decode)?;
     let (w, h) = (usize::from(info.width), usize::from(info.height));
-    check_dimensions(w, h)?;
+    check_dimensions(w, h, l)?;
     let size = decoder.output_buffer_size().ok_or(ImageError::Decode)?;
     if size != w * h * 4 {
         return Err(ImageError::Decode);
@@ -236,20 +267,26 @@ fn encode_png(img: &Rgba) -> Result<Vec<u8>, ImageError> {
     Ok(out)
 }
 
+/// Checks a received image against `limits` and decodes it to RGBA. Only PNG and JPEG,
+/// recognised by their signature; the size and the dimensions are checked before any
+/// pixel is decoded.
+pub fn decode(bytes: &[u8], limits: Limits) -> Result<Rgba, ImageError> {
+    if bytes.len() > limits.max_bytes {
+        return Err(ImageError::TooLarge);
+    }
+    if bytes.starts_with(PNG_SIGNATURE) {
+        decode_png(bytes, limits)
+    } else if bytes.starts_with(JPEG_SIGNATURE) {
+        decode_jpeg(bytes, limits)
+    } else {
+        Err(ImageError::NotPngOrJpeg)
+    }
+}
+
 /// Checks and decodes a received image and returns a fresh PNG of at most [`MAX_SIDE`]
 /// pixels per side.
 pub fn sanitize(bytes: &[u8]) -> Result<Vec<u8>, ImageError> {
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(ImageError::TooLarge);
-    }
-    let img = if bytes.starts_with(PNG_SIGNATURE) {
-        decode_png(bytes)?
-    } else if bytes.starts_with(JPEG_SIGNATURE) {
-        decode_jpeg(bytes)?
-    } else {
-        return Err(ImageError::NotPngOrJpeg);
-    };
-    encode_png(&shrink(img))
+    encode_png(&shrink(decode(bytes, TOAST_LIMITS)?))
 }
 
 #[cfg(test)]

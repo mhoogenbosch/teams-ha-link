@@ -391,6 +391,10 @@ ordinary one), at most 10 at a time; **Drop** throws them away. A notification w
 that is not shown answers `suppressed`, so the automation that sent it goes on. Notifications
 of the app that are on screen when you start sharing are taken away. Turn the detection
 off and nothing is held back, and the sensor goes away like Idle minutes.
+A camera popup (a window with a large picture, see
+[A camera popup with a large picture](#a-camera-popup-with-a-large-picture)) is never held
+back: while you share it is not shown at all. **Show camera popups during a call** (on by
+default) keeps it away during every call when you turn it off.
 
 ## 6. Only at home: the home network
 
@@ -457,8 +461,8 @@ not count: the app only compares after its own message has come back.
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`, and `update_install` from the
-installed copy only).
+`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, and `update_install`
+from the installed copy only).
 
 | Topic | Direction | What it holds |
 |---|---|---|
@@ -466,6 +470,8 @@ installed copy only).
 | `stats/request` | Home Assistant → app | `{"since": "2030-01-07T09:00:00Z"}`: send the hours from this whole UTC hour on again |
 | `toast/rich` | Home Assistant → app | A notification with a picture and up to three buttons (see [A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)) |
 | `toast/result` | app → Home Assistant | The outcome: which button, or why it ended |
+| `popup/show` | Home Assistant → app | A camera popup: a window with a large picture (see [A camera popup with a large picture](#a-camera-popup-with-a-large-picture)) |
+| `popup/result` | app → Home Assistant | Why the popup ended, or why it was not shown |
 | `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
 | `settings/set` | Home Assistant → app | A change of those settings |
 | `settings/result` | app → Home Assistant | Whether the change was applied, and if not, why |
@@ -886,6 +892,98 @@ seen. Send camera
 pictures only when nobody else can see them, for example with conditions in the automation
 that `in_meeting` and `session_locked` of this PC are `off`.
 
+### A camera popup with a large picture
+
+A Windows notification is only as wide as Windows makes it, so a doorbell picture in it is
+small. A camera popup is a window of the app itself with a title and a large picture, in the
+bottom-right corner of your main screen, just above the taskbar. It never takes the keyboard
+from the window you are typing in. It closes by itself after its time, or when you click it.
+Esc does not close it: the popup never gets the keyboard (it would need a keyboard hook, which
+the app does not use). There are no buttons, and nothing on the PC is started or opened. One
+popup at a time: a new one replaces the one on the screen.
+
+With the [companion integration](#for-the-companion-integration) (v0.3.0 or later) this is
+the action `teams_ha_link.show_popup`: it takes the camera snapshot itself.
+
+```yaml
+alias: Doorbell picture on the PC
+mode: single
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.front_door_doorbell
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # the PC, picked in the editor
+      title: Front door
+      camera: camera.front_door
+      timeout: 20
+      width: 800
+```
+
+The trigger needs no `not_from: [unavailable, unknown]`: `from: "off"` already leaves out a
+doorbell that comes back from unavailable or unknown, so a reconnect does not show an old
+visitor. You do not need conditions for screen sharing, a locked PC or Do not disturb: the
+app checks that itself (see below).
+
+Without the integration, publish JSON to `popup/show` and listen on `popup/result`:
+
+```yaml
+action: mqtt.publish
+data:
+  topic: teamshalink/laptop_1234/popup/show
+  payload: >-
+    {"id": "door-1", "title": "Front door", "image": "<base64 JPEG>",
+     "timeout": 20, "width": 800}
+```
+
+- `id`: 1 to 64 letters, digits, `_` or `-`. Only used to match the answer.
+- `title` (optional): shown as plain text on one line.
+- `image` (required): a PNG or JPEG as base64, at most 1 MiB (the whole message at most
+  1.5 MiB), at most 4096 pixels per side and at most 8.3 megapixels (4K, 3840 × 2160). The app
+  never fetches a URL. It reads the picture itself in memory; it is never written to disk or
+  to the log, and it is gone once the popup closes.
+- `timeout` (optional): 5 to 120 seconds, default 15.
+- `width` (optional): the width of the picture in pixels at 100 % display scaling, 240 to
+  1600, default 640. At 150 % scaling 640 becomes 960 screen pixels. The height follows from
+  the picture. The popup always stays within 90 % of the width and height of the work area of
+  your main screen (a value larger than your screen simply gives the largest popup that fits),
+  and a small picture is enlarged at most twice: beyond that it only gets blurrier.
+
+The answer on `teamshalink/laptop_1234/popup/result` is, for example,
+`{"id": "door-1", "reason": "timeout"}`, exactly one per request: `clicked` (you clicked it),
+`timeout` (it closed by itself), `replaced` (a newer popup took its place), `suppressed` (not
+shown, or taken away: see below; also too many requests or Windows could not show it),
+`duplicate` (a popup with this `id` is still open and answers itself; ignore this answer) or
+`invalid` (refused, for example a `width` outside 240–1600 or a picture that is not a PNG or
+JPEG). The time only starts once the popup is on the screen; checking a large picture takes
+under a second, at most 10 seconds (then `suppressed`).
+
+**When it is not shown.** The popup is never queued: an old doorbell picture is no use. It
+answers `suppressed` straight away, or closes when it is already on the screen, while:
+
+- you share your screen in Teams (**Detect screen sharing in Teams**; during a call the app
+  first takes a fresh look at the Teams window, which can delay the popup by up to 3
+  seconds). Whether **Toasts while sharing** says show afterwards or drop does not matter for
+  popups. On top of that the popup window asks Windows to keep it out of screen captures
+  (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 and later), so most screen sharing apps, also
+  those the app cannot detect, see an empty spot instead of the picture;
+- the PC is locked, the screen saver runs or another user is signed in;
+- Windows wants quiet: a Focus session (Windows 11, which turns Do not disturb on), a
+  full-screen app or game (also a PowerPoint slide show or a video in full screen), or
+  presentation mode. Do not disturb switched on by hand without a Focus session has no
+  public Windows API, so the app cannot see it;
+- you are in a call and turned **Show camera popups during a call** off (on by default).
+
+When the app cannot tell (for example the Teams window cannot be read), the popup is shown.
+
+Popups share the rate limits of rich notifications: about one every 2 seconds, bursts of up
+to 5, and more than 10 at once (then more than one per second) are dropped without reading
+and without an answer. The picture travels over your broker, like that of a rich
+notification: see [Privacy](#13-privacy).
+
 ## 10. The window and the tray icon
 
 The tray icon shows the state at a glance:
@@ -1027,6 +1125,10 @@ Start-menu shortcut "Teams HA Link".
   the Teams windows (the same look that reads the mute button) and checks whether **Stop
   sharing** is among them. It never captures or sees the screen; only on, off or unknown
   goes to your broker. **Detect screen sharing in Teams** turns it off.
+- A camera popup's picture travels over your broker (like that of a rich notification), so
+  anyone who may read `teamshalink/<device id>/popup/show` there can see it; protect your
+  broker with TLS and an ACL. On the PC the picture stays in memory only: it is never written
+  to disk or to the log, and it is gone once the popup closes.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

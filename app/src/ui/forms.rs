@@ -461,6 +461,12 @@ pub fn settings_form(
             });
             theme::help(ui, T::SharingToastsHelp.get(lang));
         });
+        form.row(ui, "", |ui, _| {
+            out.commit |= ui
+                .checkbox(&mut st.draft.popup_in_meeting, T::PopupInMeeting.get(lang))
+                .changed();
+            theme::help(ui, T::PopupInMeetingHelp.get(lang));
+        });
     });
 
     theme::card(ui, T::HomeSection.get(lang), |ui| {

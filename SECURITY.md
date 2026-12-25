@@ -55,6 +55,17 @@ not to be.
   when toasts stay held until Teams clearly shows that sharing stopped or the call ends. The setting **Detect screen sharing in Teams** (on by default) turns it
   off: then nothing is looked for, no toast is held back, the MQTT discovery entity is
   removed and the retained state cleared.
+- A camera popup (#101) shows a picture that Home Assistant sends over MQTT (base64 PNG or
+  JPEG, never a link the app fetches). The picture travels over the user's broker like that
+  of a rich toast, so anyone who may read `teamshalink/<device_id>/popup/show` can see it:
+  use TLS and a broker ACL. The app checks it like a rich toast's picture (signature, at most
+  1 MiB, 4096 px per side and 8.3 MP, decoded in Rust before any pixel is drawn) and keeps it
+  in memory only: it is never written to disk or to the log, and it is dropped when the
+  popup closes. The window never takes the focus, has no buttons, starts and opens nothing,
+  and asks Windows to keep it out of screen captures. It is not shown while the screen is
+  shared in Teams (never queued), while the session is locked, or while Windows wants quiet
+  (a Focus session, a full-screen app, presentation mode); a manual Do not disturb without
+  a Focus session has no public API and is not seen.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

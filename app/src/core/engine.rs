@@ -27,6 +27,7 @@ use super::managed;
 use super::meeting;
 use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
 use super::netgate;
+use super::popup::{self, PopupImage, PopupRequest, PopupView};
 use super::presence::Presence;
 use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
 use super::richtoast::{self, Outcome, Pending, RichToast, Tracker};
@@ -243,6 +244,23 @@ pub trait Platform {
     /// knows a call from the Teams log. The platform then looks for screen sharing even
     /// when Teams has no open microphone (joined without audio).
     fn set_meeting_hint(&mut self, _in_meeting: bool) {}
+    /// Shows camera popup `serial` (#101) in place of any popup on the screen. The window
+    /// never takes the focus. A click comes back as [`PlatformEvent::Popup`] with the same
+    /// `serial`; the engine closes it at its timeout with [`Self::hide_popup`].
+    fn show_popup(&mut self, _serial: u64, _view: PopupView) -> Result<(), PlatformError> {
+        Err(PlatformError::Other(
+            "no popup window on this platform".into(),
+        ))
+    }
+    /// Closes popup `serial` if it is still on the screen, and lets go of its picture.
+    fn hide_popup(&mut self, _serial: u64) {}
+    /// Whether Windows wants quiet now (#101): Do not disturb through a Focus session, a
+    /// full-screen app, presentation mode or the screen saver. `None` when it cannot say.
+    /// Read when a popup arrives and on every tick while one is on the screen, so it must
+    /// be cheap and never block.
+    fn popup_quiet(&mut self) -> Option<bool> {
+        None
+    }
 }
 
 /// Events delivered by OS notification threads.
@@ -259,6 +277,11 @@ pub enum PlatformEvent {
     RichToast {
         serial: u64,
         outcome: Outcome,
+    },
+    /// What happened to a camera popup (#101).
+    Popup {
+        serial: u64,
+        outcome: popup::Outcome,
     },
 }
 
@@ -796,6 +819,57 @@ fn decode_guarded(decode: ImageDecode, bytes: &[u8]) -> Result<Vec<u8>, toastima
     })
 }
 
+/// A popup picture checked on the popup image thread (#101): the popup's serial and the
+/// picture, ready to draw.
+type PopupDecoded = (u64, Result<PopupImage, toastimage::ImageError>);
+
+/// The function that checks and decodes a popup picture ([`popup::prepare`]; the tests put
+/// a stand-in here).
+type PopupDecode = fn(&[u8]) -> Result<PopupImage, toastimage::ImageError>;
+
+/// How long a popup may wait for its picture check before it is answered `suppressed`
+/// (#101). A 4K JPEG takes well under a second; the companion waits the popup's timeout
+/// plus 20 s.
+const POPUP_DECODE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The popup image thread (#101): one picture at a time. A picture whose popup was
+/// replaced before its turn is skipped (`latest`).
+struct PopupWorker {
+    jobs: std::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    /// The serial of the popup whose picture is wanted; 0 for none.
+    latest: Arc<std::sync::atomic::AtomicU64>,
+    /// Cleared by the thread itself when it ends.
+    alive: Arc<AtomicBool>,
+}
+
+/// Where the current popup is (#101).
+#[derive(Debug)]
+enum PopupStage {
+    /// Its picture is being checked.
+    Decoding { deadline: Instant },
+    /// During a call it waits up to [`screenshare::CHECK_WAIT`] for a fresh look at the
+    /// Teams window (#3), so a share that just began is not missed.
+    Checking {
+        view: PopupView,
+        until: Instant,
+        look: u64,
+    },
+    /// On the screen until `deadline`.
+    Shown { deadline: Instant },
+}
+
+/// The one popup (#101). Whoever takes it out of [`Engine::popup`] answers it: so every
+/// request gets exactly one answer.
+#[derive(Debug)]
+struct CurrentPopup {
+    serial: u64,
+    id: String,
+    title: Option<String>,
+    width: u32,
+    timeout: Duration,
+    stage: PopupStage,
+}
+
 /// The engine state.
 pub struct Engine<P: Platform> {
     cfg: EngineConfig,
@@ -905,6 +979,20 @@ pub struct Engine<P: Platform> {
     update_limit: TokenBucket,
     /// `rate_limited` answers on `update/result` (#94).
     update_answer_limit: TokenBucket,
+    /// The camera popup that is being prepared or on the screen (#101).
+    popup: Option<CurrentPopup>,
+    popup_serial: u64,
+    /// Popup requests (#101), like rich toasts.
+    popup_limit: TokenBucket,
+    /// Answers on `popup/result` without a popup (#101), like rich toasts.
+    popup_answer_limit: TokenBucket,
+    popup_worker: Option<PopupWorker>,
+    /// The `alive` flag of a popup image thread given up because a check took too long:
+    /// no second thread next to it.
+    popup_abandoned: Option<Arc<AtomicBool>>,
+    popup_decode: PopupDecode,
+    popup_tx: UnboundedSender<PopupDecoded>,
+    popup_rx: Option<UnboundedReceiver<PopupDecoded>>,
     /// What the engine published on its own result and summary topics, for the tests.
     #[cfg(test)]
     sent: Mutex<Vec<(String, String)>>,
@@ -973,6 +1061,7 @@ impl<P: Platform> Engine<P> {
     ) -> (Self, MqttRx) {
         let (mqtt_tx, mqtt_rx) = mqtt::channel();
         let (prepared_tx, prepared_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (popup_tx, popup_rx) = tokio::sync::mpsc::unbounded_channel();
         let now = Instant::now();
         let long_ago = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
         let tailer = cfg.teams_log_dir.clone().map(LogTailer::new);
@@ -1035,6 +1124,15 @@ impl<P: Platform> Engine<P> {
             update_requests: None,
             update_limit: TokenBucket::update_requests(),
             update_answer_limit: TokenBucket::update_answers(),
+            popup: None,
+            popup_serial: 0,
+            popup_limit: TokenBucket::toasts(),
+            popup_answer_limit: TokenBucket::toast_answers(),
+            popup_worker: None,
+            popup_abandoned: None,
+            popup_decode: popup::prepare,
+            popup_tx,
+            popup_rx: Some(popup_rx),
             #[cfg(test)]
             sent: Mutex::new(Vec::new()),
             republish: Coalescer::republish(),
@@ -1102,7 +1200,9 @@ impl<P: Platform> Engine<P> {
         mut mqtt_rx: MqttRx,
     ) {
         self.startup();
-        let Some(mut prepared_rx) = self.prepared_rx.take() else {
+        let (Some(mut prepared_rx), Some(mut popup_rx)) =
+            (self.prepared_rx.take(), self.popup_rx.take())
+        else {
             return;
         };
         let mut tick = tokio::time::interval(TICK);
@@ -1131,6 +1231,9 @@ impl<P: Platform> Engine<P> {
                 Some(ev) = plat_rx.recv() => self.on_platform(ev, &mut mqtt_rx).await,
                 Some((serial, image)) = prepared_rx.recv() => {
                     self.on_image_ready(serial, image, Instant::now());
+                }
+                Some((serial, image)) = popup_rx.recv() => {
+                    self.on_popup_image(serial, image, Instant::now());
                 }
                 Some((g, ev)) = mqtt_rx.recv() => self.on_mqtt(g, ev),
             }
@@ -1197,6 +1300,7 @@ impl<P: Platform> Engine<P> {
         }
         self.expire_rich_toasts(now);
         self.expire_confirmation(now);
+        self.popup_tick(now);
         let wall = SystemTime::now();
         let mono = now.saturating_duration_since(self.last_tick);
         let wall_elapsed = wall
@@ -1248,6 +1352,7 @@ impl<P: Platform> Engine<P> {
         if full
             || now.saturating_duration_since(self.last_sample) >= SAMPLE_EVERY
             || self.share_check_until.is_some()
+            || self.popup_checking()
         {
             self.last_sample = now;
             if full {
@@ -2070,6 +2175,16 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::HaStatus { online: false }) => {}
             Ok(Inbound::Info { installation }) => self.on_peer_info(installation.as_deref()),
             Ok(Inbound::UpdateInstall { id }) => self.on_update_install(id, now),
+            Ok(Inbound::Popup(r)) => self.on_popup_request(*r, now),
+            Ok(Inbound::PopupRefused { id }) => {
+                self.log_ignored(now, "popup refused");
+                let reason = if self.popup.as_ref().is_some_and(|p| p.id == id) {
+                    popup::Reason::Duplicate
+                } else {
+                    popup::Reason::Invalid
+                };
+                self.answer_popup_refusal(&id, reason, now);
+            }
             Err(r) => self.log_ignored(now, r.as_str()),
         }
     }
@@ -2495,6 +2610,9 @@ impl<P: Platform> Engine<P> {
     /// The app stops: remove the waiting rich toasts, which can no longer be answered, and
     /// tell Home Assistant so (`suppressed`) while the connection is still up (#71 review).
     fn end_rich_toasts(&mut self) {
+        if self.popup.is_some() {
+            self.finish_popup(popup::Reason::Suppressed);
+        }
         for (serial, p) in self.rich.drain() {
             self.platform.hide_rich_toast(serial);
             remove_file_quietly(p.image.as_deref());
@@ -2724,7 +2842,344 @@ impl<P: Platform> Engine<P> {
                 richtoast::Reason::Suppressed,
             ));
         }
+        if self.popup.is_some() {
+            tracing::info!("screen sharing began: closing the camera popup");
+            self.finish_popup(popup::Reason::Suppressed);
+        }
         self.toast_on_screen_until = None;
+    }
+
+    /// What decides whether a camera popup may be on the screen now (#101).
+    fn popup_conditions(&mut self, now: Instant) -> popup::Conditions {
+        let locked = if self.session_locked == Tri::Unknown {
+            self.raw.session_locked
+        } else {
+            self.session_locked
+        };
+        popup::Conditions {
+            question: self.confirm_quiet(now),
+            sharing: self.toast_gate_now(),
+            locked,
+            quiet: self.platform.popup_quiet(),
+            in_meeting: *self.published.in_meeting.get(),
+            in_meeting_allowed: self.settings.popup_in_meeting,
+        }
+    }
+
+    /// A camera popup from Home Assistant (#101). It is shown at once or answered at once:
+    /// never queued, an old doorbell picture is of no use. A new popup replaces the
+    /// current one, which is answered `replaced`.
+    fn on_popup_request(&mut self, r: PopupRequest, now: Instant) {
+        // Before the rate limit: the open popup with this id answers for itself.
+        if self.popup.as_ref().is_some_and(|p| p.id == r.id) {
+            self.log_ignored(now, "popup: its id is still open");
+            self.answer_popup_refusal(&r.id, popup::Reason::Duplicate, now);
+            return;
+        }
+        if !self.popup_limit.try_take(now) {
+            self.log_ignored(now, "popup: too many requests");
+            self.answer_popup_refusal(&r.id, popup::Reason::Suppressed, now);
+            return;
+        }
+        if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+            tracing::info!(reason = block.as_str(), "camera popup not shown");
+            self.answer_popup_refusal(&r.id, popup::Reason::Suppressed, now);
+            return;
+        }
+        if self.popup.is_some() {
+            tracing::info!("a new camera popup replaces the current one");
+            self.finish_popup(popup::Reason::Replaced);
+        }
+        self.popup_serial = self.popup_serial.wrapping_add(1).max(1);
+        let serial = self.popup_serial;
+        let PopupRequest {
+            id,
+            title,
+            image,
+            timeout,
+            width,
+        } = r;
+        tracing::info!(
+            bytes = image.len(),
+            width,
+            timeout_s = timeout.as_secs(),
+            "camera popup requested"
+        );
+        if !self.queue_popup_image(serial, image) {
+            self.answer_popup_refusal(&id, popup::Reason::Suppressed, now);
+            return;
+        }
+        self.popup = Some(CurrentPopup {
+            serial,
+            id,
+            title,
+            width,
+            timeout,
+            stage: PopupStage::Decoding {
+                deadline: now + POPUP_DECODE_TIMEOUT,
+            },
+        });
+    }
+
+    /// Hands a popup picture to the popup image thread; starts it when needed (once more
+    /// when it is gone). `false` when no thread can take it.
+    fn queue_popup_image(&mut self, serial: u64, image: Vec<u8>) -> bool {
+        let mut job = (serial, image);
+        for _ in 0..2 {
+            if self.popup_worker.is_none() && !self.start_popup_worker() {
+                return false;
+            }
+            let Some(w) = &self.popup_worker else {
+                return false;
+            };
+            w.latest.store(serial, Ordering::Release);
+            match w.jobs.send(job) {
+                Ok(()) => return true,
+                Err(std::sync::mpsc::SendError(back)) => {
+                    tracing::warn!("the popup image thread is gone; starting a new one");
+                    self.popup_worker = None;
+                    job = back;
+                }
+            }
+        }
+        false
+    }
+
+    fn start_popup_worker(&mut self) -> bool {
+        if let Some(alive) = &self.popup_abandoned {
+            if alive.load(Ordering::Acquire) {
+                tracing::info!("camera popup refused: the previous picture check still runs");
+                return false;
+            }
+            self.popup_abandoned = None;
+        }
+        let (jobs, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let alive = Arc::new(AtomicBool::new(true));
+        let (want, guard) = (latest.clone(), AliveGuard(alive.clone()));
+        let tx = self.popup_tx.clone();
+        let decode = self.popup_decode;
+        let spawned = std::thread::Builder::new()
+            .name("popup-images".into())
+            .spawn(move || {
+                let _guard = guard;
+                for (serial, bytes) in rx {
+                    // Replaced before its turn: not worth the work.
+                    if want.load(Ordering::Acquire) != serial {
+                        continue;
+                    }
+                    let result = std::panic::catch_unwind(|| decode(&bytes)).unwrap_or_else(|_| {
+                        tracing::warn!("the popup picture check panicked; the picture is refused");
+                        Err(toastimage::ImageError::Decode)
+                    });
+                    drop(bytes);
+                    if tx.send((serial, result)).is_err() {
+                        break;
+                    }
+                }
+            });
+        match spawned {
+            Ok(_) => {
+                self.popup_worker = Some(PopupWorker {
+                    jobs,
+                    latest,
+                    alive,
+                });
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not start the popup image thread");
+                false
+            }
+        }
+    }
+
+    /// The picture of popup `serial` was checked (#101): show it, or refuse it.
+    fn on_popup_image(
+        &mut self,
+        serial: u64,
+        image: Result<PopupImage, toastimage::ImageError>,
+        now: Instant,
+    ) {
+        let decoding = self
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.serial == serial && matches!(p.stage, PopupStage::Decoding { .. }));
+        if !decoding {
+            // Replaced, given up or ended meanwhile: the picture just goes.
+            return;
+        }
+        match image {
+            Ok(image) => {
+                let Some(p) = self.popup.as_ref() else {
+                    return;
+                };
+                let view = PopupView {
+                    title: p.title.clone(),
+                    image,
+                    width: p.width,
+                    timeout: p.timeout,
+                };
+                self.popup_check_then_show(view, now);
+            }
+            Err(e) => {
+                self.log_ignored(now, "popup: picture refused");
+                tracing::debug!(reason = ?e, "popup picture refused");
+                self.finish_popup(popup::Reason::Invalid);
+            }
+        }
+    }
+
+    /// During a call, first a fresh look at the Teams window (#3): the regular look is
+    /// only every 15 s, and a share that just began must not get the picture.
+    fn popup_check_then_show(&mut self, view: PopupView, now: Instant) {
+        if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+            tracing::info!(reason = block.as_str(), "camera popup not shown");
+            self.finish_popup(popup::Reason::Suppressed);
+            return;
+        }
+        if self.settings.screen_sharing && self.platform.request_share_check() {
+            let look = self.platform.share_looks();
+            if let Some(p) = self.popup.as_mut() {
+                p.stage = PopupStage::Checking {
+                    view,
+                    until: now + screenshare::CHECK_WAIT,
+                    look,
+                };
+            }
+            return;
+        }
+        self.display_popup(view, now);
+    }
+
+    fn display_popup(&mut self, view: PopupView, now: Instant) {
+        let Some(serial) = self.popup.as_ref().map(|p| p.serial) else {
+            return;
+        };
+        let deadline = now + view.timeout;
+        match self.platform.show_popup(serial, view) {
+            Ok(()) => {
+                tracing::info!("camera popup shown");
+                if let Some(p) = self.popup.as_mut() {
+                    p.stage = PopupStage::Shown { deadline };
+                }
+                // Sharing that begins now is caught within seconds (#3).
+                self.on_screen_until(deadline);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "camera popup could not be shown");
+                self.finish_popup(popup::Reason::Suppressed);
+            }
+        }
+    }
+
+    /// Whether the popup waits for a fresh look at the Teams window: then every tick
+    /// samples (#3).
+    fn popup_checking(&self) -> bool {
+        self.popup
+            .as_ref()
+            .is_some_and(|p| matches!(p.stage, PopupStage::Checking { .. }))
+    }
+
+    /// On the tick (#101): a picture check that takes too long is given up, a popup that
+    /// waited for its look at the Teams window is shown or refused, and a popup on the
+    /// screen closes at its timeout, or as soon as it may no longer be there (sharing,
+    /// locked, Do not disturb, a call with popups during calls off).
+    fn popup_tick(&mut self, now: Instant) {
+        let Some(p) = self.popup.as_ref() else {
+            return;
+        };
+        match &p.stage {
+            PopupStage::Decoding { deadline } if now >= *deadline => {
+                tracing::warn!("the popup picture check takes too long; giving up");
+                if let Some(w) = self.popup_worker.take() {
+                    w.latest.store(0, Ordering::Release);
+                    self.popup_abandoned = Some(w.alive);
+                }
+                self.finish_popup(popup::Reason::Suppressed);
+            }
+            PopupStage::Decoding { .. } => {}
+            PopupStage::Checking { until, look, .. } => {
+                if now < *until && self.platform.share_looks() == *look {
+                    return;
+                }
+                // Take the picture out; the stage is set again right below (shown, or the
+                // popup ends).
+                let Some(cur) = self.popup.as_mut() else {
+                    return;
+                };
+                let PopupStage::Checking { view, .. } =
+                    std::mem::replace(&mut cur.stage, PopupStage::Decoding { deadline: now })
+                else {
+                    return;
+                };
+                if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+                    tracing::info!(reason = block.as_str(), "camera popup not shown");
+                    self.finish_popup(popup::Reason::Suppressed);
+                } else {
+                    self.display_popup(view, now);
+                }
+            }
+            PopupStage::Shown { deadline } => {
+                if now >= *deadline {
+                    tracing::info!("camera popup closed: its time is up");
+                    self.finish_popup(popup::Reason::Timeout);
+                } else if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+                    tracing::info!(reason = block.as_str(), "camera popup taken away");
+                    self.finish_popup(popup::Reason::Suppressed);
+                }
+            }
+        }
+    }
+
+    /// The window reported a click, or that it could not be shown (#101).
+    fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+        let shown = self
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.serial == serial && matches!(p.stage, PopupStage::Shown { .. }));
+        if !shown {
+            // A late click on a popup that already ended.
+            return;
+        }
+        let reason = match outcome {
+            popup::Outcome::Clicked => popup::Reason::Clicked,
+            popup::Outcome::Failed => popup::Reason::Suppressed,
+        };
+        tracing::info!(outcome = ?outcome, "camera popup ended");
+        self.finish_popup(reason);
+    }
+
+    /// Ends the current popup with its one answer: closes the window, lets go of the
+    /// picture, and publishes `reason` (not rate limited: one popup at a time, and the
+    /// requests were rate limited when they came in).
+    fn finish_popup(&mut self, reason: popup::Reason) {
+        let Some(p) = self.popup.take() else {
+            return;
+        };
+        match p.stage {
+            PopupStage::Decoding { .. } => {
+                // Its picture, if still queued, is skipped.
+                if let Some(w) = &self.popup_worker {
+                    let _ =
+                        w.latest
+                            .compare_exchange(p.serial, 0, Ordering::AcqRel, Ordering::Acquire);
+                }
+            }
+            PopupStage::Checking { .. } => {}
+            PopupStage::Shown { .. } => self.platform.hide_popup(p.serial),
+        }
+        self.publish_popup_result(&popup::result_payload(&p.id, reason));
+    }
+
+    /// An answer without a popup (refused, rate limited, duplicate): rate limited like the
+    /// answers of rich toasts, so a flood of bad requests cannot flood `popup/result`.
+    fn answer_popup_refusal(&mut self, id: &str, reason: popup::Reason, now: Instant) {
+        if self.popup_answer_limit.try_take(now) {
+            self.publish_popup_result(&popup::result_payload(id, reason));
+        } else {
+            self.log_ignored(now, "popup answer: too many");
+        }
     }
 
     /// The user turned the screen-sharing detection on or off (#3): the platform, the
@@ -3056,6 +3511,22 @@ impl<P: Platform> Engine<P> {
         }
     }
 
+    /// Publishes the answer to a camera popup (#101), not retained. Without a connection it
+    /// is lost: the companion then sees its own deadline.
+    fn publish_popup_result(&self, payload: &str) {
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().popup_result(), payload.to_owned()));
+        }
+        if let Some(conn) = self.conn.as_ref().filter(|c| c.connected)
+            && let Err(e) =
+                conn.client
+                    .publish(&conn.topics.popup_result(), payload.as_bytes(), false)
+        {
+            tracing::warn!(error = %e, "popup result publish failed");
+        }
+    }
+
     /// Our retained info topic changed: another installation with the same device id (#19).
     fn on_peer_info(&mut self, installation: Option<&str>) {
         let Some(other) = installation else {
@@ -3105,6 +3576,10 @@ impl<P: Platform> Engine<P> {
             PlatformEvent::SessionLocked(l) => {
                 self.session_locked = Tri::from_bool(l);
                 self.raw.session_locked = self.session_locked;
+                if l && self.popup.is_some() {
+                    tracing::info!("session locked: closing the camera popup");
+                    self.finish_popup(popup::Reason::Suppressed);
+                }
                 self.evaluate(Instant::now());
             }
             PlatformEvent::SystemMicChanged => {
@@ -3120,6 +3595,10 @@ impl<P: Platform> Engine<P> {
             }
             PlatformEvent::Suspend => {
                 tracing::info!("system is going to sleep");
+                // Answered while the connection is still up.
+                if self.popup.is_some() {
+                    self.finish_popup(popup::Reason::Suppressed);
+                }
                 self.save_stats();
                 self.go_offline(mqtt_rx, false).await;
             }
@@ -3129,6 +3608,7 @@ impl<P: Platform> Engine<P> {
             }
             PlatformEvent::NetworkChanged => self.check_network(),
             PlatformEvent::RichToast { serial, outcome } => self.on_rich_toast(serial, outcome),
+            PlatformEvent::Popup { serial, outcome } => self.on_popup_outcome(serial, outcome),
         }
     }
 
@@ -3757,6 +4237,11 @@ mod tests {
         looks_frozen: bool,
         /// The last `set_meeting_hint` (#3 review K1).
         meeting_hint: Option<bool>,
+        /// Camera popups shown (#101), their closes, and what `popup_quiet` says.
+        popups: Vec<(u64, PopupView)>,
+        popups_hidden: Vec<u64>,
+        popup_fails: bool,
+        quiet: Option<bool>,
     }
 
     impl Platform for Fake {
@@ -3822,6 +4307,19 @@ mod tests {
         }
         fn set_meeting_hint(&mut self, in_meeting: bool) {
             self.meeting_hint = Some(in_meeting);
+        }
+        fn show_popup(&mut self, serial: u64, view: PopupView) -> Result<(), PlatformError> {
+            if self.popup_fails {
+                return Err(PlatformError::Other("no window".into()));
+            }
+            self.popups.push((serial, view));
+            Ok(())
+        }
+        fn hide_popup(&mut self, serial: u64) {
+            self.popups_hidden.push(serial);
+        }
+        fn popup_quiet(&mut self) -> Option<bool> {
+            self.quiet
         }
     }
 
@@ -6104,5 +6602,422 @@ mod tests {
                 serde_json::json!({"id": "r1", "result": "waiting", "reason": null, "version": "0.3.0"})
             ]
         );
+    }
+
+    // ---- Camera popups (#101) ----
+
+    fn popup_engine() -> Engine<Fake> {
+        let mut e = engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.popup_answer_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e
+    }
+
+    fn popup_png() -> String {
+        toastimage::tests::b64(&toastimage::tests::png_of(32, 18, png::ColorType::Rgb))
+    }
+
+    fn send_popup(e: &mut Engine<Fake>, id: &str, extra: &str) {
+        let t = e.topics();
+        let p = format!(
+            r#"{{"id":"{id}","title":"Door","image":"{}"{extra}}}"#,
+            popup_png()
+        );
+        e.on_message(&t.popup_show(), p.as_bytes(), false);
+    }
+
+    /// Waits for checked popup pictures from the image thread and hands them over, until
+    /// no popup is being decoded any more.
+    fn pump_popups(e: &mut Engine<Fake>, now: Instant) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while e
+            .popup
+            .as_ref()
+            .is_some_and(|p| matches!(p.stage, PopupStage::Decoding { .. }))
+        {
+            assert!(
+                Instant::now() < deadline,
+                "no picture from the image thread"
+            );
+            let got = e.popup_rx.as_mut().unwrap().try_recv();
+            match got {
+                Ok((serial, image)) => e.on_popup_image(serial, image, now),
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+
+    /// Every `popup/result` so far, as (id, reason).
+    fn popup_answers(e: &Engine<Fake>) -> Vec<(String, String)> {
+        let topic = e.topics().popup_result();
+        e.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == topic)
+            .map(|(_, p)| {
+                let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                assert_eq!(v.as_object().unwrap().len(), 2, "{p}");
+                (
+                    v["id"].as_str().unwrap().to_owned(),
+                    v["reason"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect()
+    }
+
+    fn answers_for(e: &Engine<Fake>, id: &str) -> Vec<String> {
+        popup_answers(e)
+            .into_iter()
+            .filter(|(i, _)| i == id)
+            .map(|(_, r)| r)
+            .collect()
+    }
+
+    /// #101: a popup is shown with its title, width and picture, closes at its timeout,
+    /// and is answered exactly once.
+    #[test]
+    fn popup_shows_and_times_out_with_one_answer() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", r#","timeout":20,"width":1200"#);
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups.len(), 1);
+        let (serial, view) = &e.platform.popups[0];
+        assert_eq!(view.title.as_deref(), Some("Door"));
+        assert_eq!(view.width, 1200);
+        assert_eq!(view.timeout, Duration::from_secs(20));
+        assert_eq!((view.image.width, view.image.height), (32, 18));
+        let serial = *serial;
+        assert_eq!(popup_answers(&e).len(), 0, "no answer while it is open");
+        // Sharing that begins now is watched for (#3).
+        assert!(e.toast_on_screen_until.is_some());
+        e.popup_tick(t0 + Duration::from_secs(19));
+        assert_eq!(e.platform.popups_hidden.len(), 0);
+        e.popup_tick(t0 + Duration::from_secs(20));
+        assert_eq!(e.platform.popups_hidden, [serial]);
+        assert_eq!(answers_for(&e, "a"), ["timeout"]);
+        // Nothing more on later ticks, nor for a late click.
+        e.popup_tick(t0 + Duration::from_secs(30));
+        e.on_popup_outcome(serial, popup::Outcome::Clicked);
+        assert_eq!(popup_answers(&e).len(), 1);
+    }
+
+    #[test]
+    fn popup_click_closes_it() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        let serial = e.platform.popups[0].0;
+        // An event for another popup changes nothing.
+        e.on_popup_outcome(serial + 7, popup::Outcome::Clicked);
+        assert_eq!(popup_answers(&e).len(), 0);
+        e.on_popup_outcome(serial, popup::Outcome::Clicked);
+        assert_eq!(answers_for(&e, "a"), ["clicked"]);
+        assert_eq!(e.platform.popups_hidden, [serial]);
+        e.on_popup_outcome(serial, popup::Outcome::Clicked);
+        e.popup_tick(t0 + Duration::from_secs(60));
+        assert_eq!(popup_answers(&e).len(), 1);
+        // A window that cannot be shown: suppressed.
+        e.platform.popup_fails = true;
+        send_popup(&mut e, "b", "");
+        pump_popups(&mut e, t0);
+        assert_eq!(answers_for(&e, "b"), ["suppressed"]);
+        assert!(e.popup.is_none());
+    }
+
+    /// #101: one popup at a time; a new one replaces the current one, on the screen or
+    /// still being checked, and each gets exactly one answer.
+    #[test]
+    fn a_new_popup_replaces_the_current_one() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        let first = e.platform.popups[0].0;
+        send_popup(&mut e, "b", "");
+        assert_eq!(answers_for(&e, "a"), ["replaced"]);
+        assert_eq!(e.platform.popups_hidden, [first]);
+        // Replaced while its picture is still being checked.
+        send_popup(&mut e, "c", "");
+        assert_eq!(answers_for(&e, "b"), ["replaced"]);
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups.len(), 2, "only a and c were shown");
+        assert_eq!(e.popup.as_ref().unwrap().id, "c");
+        e.popup_tick(t0 + Duration::from_secs(15));
+        assert_eq!(answers_for(&e, "c"), ["timeout"]);
+        // A late picture of b changes nothing.
+        let late = popup::prepare(&toastimage::tests::png_of(2, 2, png::ColorType::Rgb));
+        e.on_popup_image(2, late, t0);
+        assert_eq!(e.platform.popups.len(), 2);
+        assert_eq!(popup_answers(&e).len(), 3);
+    }
+
+    #[test]
+    fn a_popup_with_the_open_id_is_a_duplicate() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        send_popup(&mut e, "a", "");
+        assert_eq!(answers_for(&e, "a"), ["duplicate"]);
+        assert_eq!(e.platform.popups.len(), 1, "the open one stays");
+        e.popup_tick(t0 + Duration::from_secs(15));
+        assert_eq!(answers_for(&e, "a"), ["duplicate", "timeout"]);
+    }
+
+    #[test]
+    fn refused_popups_are_answered_invalid() {
+        let mut e = popup_engine();
+        let t = e.topics();
+        let t0 = Instant::now();
+        e.on_message(
+            &t.popup_show(),
+            br#"{"id":"w","image":"AAAA","width":5000}"#,
+            false,
+        );
+        assert_eq!(answers_for(&e, "w"), ["invalid"]);
+        // A picture that is no PNG or JPEG: refused after the check.
+        let gif = toastimage::tests::b64(b"GIF89a\x01\x00\x01\x00\x00\x00\x00\x00");
+        let p = format!(r#"{{"id":"g","image":"{gif}"}}"#);
+        e.on_message(&t.popup_show(), p.as_bytes(), false);
+        pump_popups(&mut e, t0);
+        assert_eq!(answers_for(&e, "g"), ["invalid"]);
+        assert_eq!(e.platform.popups.len(), 0);
+        // Without a usable id there is nobody to answer.
+        e.on_message(&t.popup_show(), br#"{"image":"AAAA"}"#, false);
+        assert_eq!(popup_answers(&e).len(), 2);
+    }
+
+    /// #101: never shown while the screen is shared (no queue), the session is locked,
+    /// Windows wants quiet, or in a call with popups during calls off.
+    #[test]
+    fn popups_are_suppressed_by_the_privacy_rules() {
+        let t0 = Instant::now();
+        // Sharing, in either toast mode: answered at once, nothing queued or decoded.
+        for mode in [
+            screenshare::SharingToasts::Queue,
+            screenshare::SharingToasts::Drop,
+        ] {
+            let mut e = sharing_engine();
+            e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+            e.settings.sharing_toasts = mode;
+            window_says(&mut e, Some(true), t0);
+            send_popup(&mut e, "s", "");
+            assert_eq!(answers_for(&e, "s"), ["suppressed"], "{mode:?}");
+            assert!(e.popup.is_none() && e.popup_worker.is_none());
+            assert_eq!(e.held.len(), 0, "never queued");
+        }
+        // Locked.
+        let mut e = popup_engine();
+        e.session_locked = Tri::On;
+        send_popup(&mut e, "l", "");
+        assert_eq!(answers_for(&e, "l"), ["suppressed"]);
+        // Do not disturb / full screen.
+        let mut e = popup_engine();
+        e.platform.quiet = Some(true);
+        send_popup(&mut e, "q", "");
+        assert_eq!(answers_for(&e, "q"), ["suppressed"]);
+        // Unknown states show it.
+        let mut e = popup_engine();
+        e.platform.quiet = None;
+        send_popup(&mut e, "u", "");
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups.len(), 1);
+        // In a call: shown by default, suppressed with the setting off.
+        assert!(Settings::default().popup_in_meeting);
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        window_says(&mut e, Some(false), t0);
+        window_says(&mut e, Some(false), t0 + DEBOUNCE);
+        assert_eq!(*e.published.in_meeting.get(), Tri::On);
+        e.settings.popup_in_meeting = false;
+        send_popup(&mut e, "m", "");
+        assert_eq!(answers_for(&e, "m"), ["suppressed"]);
+        e.settings.popup_in_meeting = true;
+        send_popup(&mut e, "m2", "");
+        pump_popups(&mut e, t0 + DEBOUNCE);
+        // In a call it first asks for a fresh look at the Teams window (none on its way
+        // here, so it is shown at once).
+        assert!(e.platform.share_checks > 0);
+        assert_eq!(e.platform.popups.len(), 1);
+    }
+
+    /// #101: a popup on the screen goes as soon as it may no longer be there.
+    #[test]
+    fn a_shown_popup_is_taken_away() {
+        let t0 = Instant::now();
+        // Sharing begins.
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        window_says(&mut e, Some(false), t0);
+        send_popup(&mut e, "s", "");
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups.len(), 1);
+        window_says(&mut e, Some(true), t0 + Duration::from_secs(1));
+        assert_eq!(answers_for(&e, "s"), ["suppressed"]);
+        assert_eq!(e.platform.popups_hidden.len(), 1);
+        // The session locks: see `locking_the_session_closes_the_popup`.
+        // Do not disturb comes on: the next tick.
+        let mut e = popup_engine();
+        send_popup(&mut e, "q", "");
+        pump_popups(&mut e, t0);
+        e.platform.quiet = Some(true);
+        e.popup_tick(t0 + Duration::from_secs(1));
+        assert_eq!(answers_for(&e, "q"), ["suppressed"]);
+        assert_eq!(e.platform.popups_hidden.len(), 1);
+        // The app stops.
+        let mut e = popup_engine();
+        send_popup(&mut e, "x", "");
+        pump_popups(&mut e, t0);
+        e.end_rich_toasts();
+        assert_eq!(answers_for(&e, "x"), ["suppressed"]);
+        // Also while its picture is still being checked.
+        let mut e = popup_engine();
+        send_popup(&mut e, "y", "");
+        e.end_rich_toasts();
+        assert_eq!(answers_for(&e, "y"), ["suppressed"]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn locking_the_session_closes_the_popup() {
+        let mut e = popup_engine();
+        let (_tx, mut rx) = mqtt::channel();
+        let t0 = Instant::now();
+        send_popup(&mut e, "l", "");
+        pump_popups(&mut e, t0);
+        e.on_platform(PlatformEvent::SessionLocked(true), &mut rx)
+            .await;
+        assert_eq!(answers_for(&e, "l"), ["suppressed"]);
+        assert_eq!(e.platform.popups_hidden.len(), 1);
+        e.on_platform(
+            PlatformEvent::Popup {
+                serial: e.platform.popups[0].0,
+                outcome: popup::Outcome::Clicked,
+            },
+            &mut rx,
+        )
+        .await;
+        assert_eq!(popup_answers(&e).len(), 1, "a late click is ignored");
+    }
+
+    /// #101 with #3: during a call the popup waits for a fresh look at the Teams window;
+    /// a look that finds sharing refuses it, one that does not shows it.
+    #[test]
+    fn during_a_call_a_popup_waits_for_a_fresh_look() {
+        let t0 = Instant::now();
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.platform.share_check_ok = true;
+        e.platform.looks_frozen = true;
+        window_says(&mut e, Some(false), t0);
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        assert!(e.popup_checking());
+        e.popup_tick(t0 + Duration::from_secs(1));
+        assert_eq!(e.platform.popups.len(), 0, "the look is not in yet");
+        // The look comes in and finds sharing.
+        e.platform.looks_frozen = false;
+        window_says(&mut e, Some(true), t0 + Duration::from_secs(1));
+        e.popup_tick(t0 + Duration::from_secs(1));
+        assert_eq!(answers_for(&e, "a"), ["suppressed"]);
+        assert_eq!(e.platform.popups.len(), 0);
+        // Another call where the look finds no sharing.
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.platform.share_check_ok = true;
+        e.platform.looks_frozen = true;
+        window_says(&mut e, Some(false), t0);
+        send_popup(&mut e, "b", "");
+        pump_popups(&mut e, t0);
+        assert!(e.popup_checking());
+        // No answer within the wait: shown after it.
+        e.popup_tick(t0 + screenshare::CHECK_WAIT);
+        assert_eq!(e.platform.popups.len(), 1);
+        assert_eq!(popup_answers(&e).len(), 0);
+    }
+
+    /// #101: a picture check that hangs is given up (`suppressed`), and while that thread
+    /// still runs no second one is started.
+    #[test]
+    fn a_hanging_picture_check_is_given_up() {
+        static STARTED: AtomicBool = AtomicBool::new(false);
+        fn slow(_: &[u8]) -> Result<PopupImage, toastimage::ImageError> {
+            STARTED.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(300));
+            Err(toastimage::ImageError::Decode)
+        }
+        let mut e = popup_engine();
+        e.popup_decode = slow;
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        // The check has begun (and hangs) before the engine gives up on it.
+        let wait = Instant::now() + Duration::from_secs(5);
+        while !STARTED.load(Ordering::Acquire) {
+            assert!(Instant::now() < wait);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        e.popup_tick(t0 + POPUP_DECODE_TIMEOUT + Duration::from_secs(1));
+        assert_eq!(answers_for(&e, "a"), ["suppressed"]);
+        send_popup(&mut e, "b", "");
+        assert_eq!(
+            answers_for(&e, "b"),
+            ["suppressed"],
+            "the old check still runs"
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        e.popup_decode = popup::prepare;
+        send_popup(&mut e, "c", "");
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups.len(), 1);
+    }
+
+    /// #101: the rate limits; answers without a popup are limited too.
+    #[test]
+    fn popup_requests_are_rate_limited() {
+        let mut e = engine();
+        for i in 0..8 {
+            e.platform.quiet = Some(true);
+            send_popup(&mut e, &format!("r{i}"), "");
+        }
+        // Five requests pass the request limit, then answers stop at their own limit.
+        assert_eq!(popup_answers(&e).len(), 5);
+    }
+
+    /// #101: the picture stays in memory: nothing is written to the data folder.
+    #[test]
+    fn popups_write_nothing_to_disk() {
+        let dir = std::env::temp_dir().join(format!("thl-popup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = EngineConfig {
+            data_dir: dir.clone(),
+            machine_name: "TEST-PC".into(),
+            teams_log_dir: None,
+            windows_dutch: false,
+        };
+        let (mut e, _rx) = Engine::new(
+            cfg,
+            Fake::default(),
+            Arc::new(Shared::default()),
+            Settings::default(),
+            Stats::default(),
+        );
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups.len(), 1);
+        e.popup_tick(t0 + Duration::from_secs(15));
+        let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(files.len(), 0, "{files:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #101: `popup_image` is announced in `features`, without a new `protocol`.
+    #[test]
+    fn popup_image_is_a_capability() {
+        assert!(discovery::CAPABILITIES.contains(&discovery::CAP_POPUP_IMAGE));
+        assert_eq!(discovery::INFO_PROTOCOL, 1);
     }
 }

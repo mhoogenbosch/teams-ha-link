@@ -10,6 +10,7 @@ use std::time::Duration;
 use teams_ha_link::core::audiooutput::AudioOutput;
 use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
+use teams_ha_link::core::popup::PopupView;
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
 use tokio::sync::mpsc::UnboundedSender;
@@ -18,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::audio::Audio;
 use super::camera::CameraMonitor;
+use super::popup::PopupHost;
 use super::uia::UiaProbe;
 use super::{consent, dpapi, network, process, toast};
 use teams_ha_link::core::probe::ProbeStatus;
@@ -53,6 +55,8 @@ pub struct WinPlatform {
     plain: std::collections::VecDeque<ToastNotification>,
     /// Tag of the next plain toast.
     plain_tag: u64,
+    /// The camera popup window's thread (#101), started at the first popup.
+    popup: Option<PopupHost>,
 }
 
 /// How many plain toasts are kept for [`Platform::hide_plain_toasts`].
@@ -81,6 +85,7 @@ impl WinPlatform {
             rich: HashMap::new(),
             plain: std::collections::VecDeque::new(),
             plain_tag: 0,
+            popup: None,
         };
         match Audio::new(tx) {
             Ok(a) => p.audio = Some(a),
@@ -384,5 +389,30 @@ impl Platform for WinPlatform {
 
     fn set_meeting_hint(&mut self, in_meeting: bool) {
         self.meeting_hint = in_meeting;
+    }
+
+    fn show_popup(&mut self, serial: u64, view: PopupView) -> Result<(), PlatformError> {
+        if self.popup.is_none() {
+            self.popup = Some(PopupHost::start(self.tx.clone())?);
+        }
+        let Some(host) = self.popup.as_ref() else {
+            return Err(PlatformError::Other("no popup window".into()));
+        };
+        let r = host.show(serial, view);
+        if r.is_err() {
+            // The thread is gone: the next popup starts a new one.
+            self.popup = None;
+        }
+        r
+    }
+
+    fn hide_popup(&mut self, serial: u64) {
+        if let Some(host) = self.popup.as_ref() {
+            host.hide(serial);
+        }
+    }
+
+    fn popup_quiet(&mut self) -> Option<bool> {
+        super::popup::quiet()
     }
 }

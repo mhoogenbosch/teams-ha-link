@@ -163,6 +163,10 @@ pub struct Settings {
     /// end (while still current) or dropped. Rich toasts that are not shown are answered
     /// `suppressed`.
     pub sharing_toasts: SharingToasts,
+    /// Show camera popups from Home Assistant during a call (#101). On by default; off: a
+    /// popup that arrives while `in_meeting` is on is answered `suppressed`, and one on the
+    /// screen closes when a call begins.
+    pub popup_in_meeting: bool,
 }
 
 impl Default for Settings {
@@ -195,6 +199,7 @@ impl Default for Settings {
             idle_minutes: true,
             screen_sharing: true,
             sharing_toasts: SharingToasts::Queue,
+            popup_in_meeting: true,
         }
     }
 }

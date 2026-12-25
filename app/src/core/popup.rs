@@ -1,0 +1,843 @@
+//! Camera popups (#101): a borderless window with a title and a large camera picture,
+//! larger than a Windows toast allows (Windows sets the toast's width, and an inline image
+//! fills just that).
+//!
+//! Inbound on `teamshalink/<device_id>/popup/show` (live only, at most
+//! [`MAX_POPUP_PAYLOAD`] bytes):
+//!
+//! ```json
+//! {"id": "3f2b…", "title": "Front door", "image": "<base64 PNG or JPEG>",
+//!  "timeout": 15, "width": 640}
+//! ```
+//!
+//! Outbound on `teamshalink/<device_id>/popup/result` (not retained), exactly one per
+//! request:
+//!
+//! ```json
+//! {"id": "3f2b…", "reason": "timeout"}
+//! ```
+//!
+//! * `id`: 1–64 of `A-Z a-z 0-9 _ -`, as for a rich toast; only used to match the answer.
+//! * `title` (optional): cleaned like a toast title, on one line.
+//! * `image` (required): the picture itself, never a link. Checked like a rich toast's
+//!   image (PNG or JPEG by signature, size and dimensions capped before any pixel is
+//!   decoded, decoded in Rust), with caps that fit a larger picture ([`LIMITS`]). Kept in
+//!   memory only: never written to disk, never logged.
+//! * `timeout`: whole seconds, [`MIN_TIMEOUT_SECS`]–[`MAX_TIMEOUT_SECS`], default
+//!   [`DEFAULT_TIMEOUT_SECS`].
+//! * `width`: the picture's width in logical pixels (scaled with the display's DPI),
+//!   [`MIN_WIDTH`]–[`MAX_WIDTH`], default [`DEFAULT_WIDTH`]. The height follows from the
+//!   picture. The app always keeps the popup within 90 % of the primary display's work
+//!   area, and enlarges a picture at most [`MAX_UPSCALE`] times ([`layout`]).
+//! * `reason`: `clicked` (the user clicked the popup), `timeout` (it closed by itself),
+//!   `replaced` (a newer popup took its place), `suppressed` (not shown, or taken away:
+//!   the screen is shared, the session is locked, Do not disturb or a full-screen app, a
+//!   call with "Show camera popups during a call" off, too many requests, Windows could not
+//!   show it, the app stops), `duplicate` (a popup with this `id` is still open; that one
+//!   answers later) or `invalid` (a valid `id`, but the request or its picture was
+//!   refused).
+//!
+//! One popup at a time. It never takes the keyboard focus: the window cannot be activated,
+//! so Esc cannot reach it either; a click closes it. No buttons, and nothing on the PC is
+//! started or opened.
+
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::json;
+
+use super::richtoast::valid_id;
+use super::screenshare::Gate;
+use super::signals::Tri;
+use super::toastimage::{self, ImageError, Limits, Rgba};
+
+/// Largest decoded picture: a 2560 × 1440 JPEG snapshot at a high quality is 0.4–0.8 MiB.
+pub const MAX_IMAGE_BYTES: usize = 1024 * 1024;
+/// The caps on the picture, checked before any pixel is decoded. 4K UHD (3840 × 2160,
+/// 8.3 MP, 33 MB as RGBA) is the largest camera snapshot that makes sense on a PC screen;
+/// a 4096 px side covers DCI 4K. A rich toast keeps its smaller caps (4 MP, 384 KiB).
+pub const LIMITS: Limits = Limits {
+    max_bytes: MAX_IMAGE_BYTES,
+    max_dimension: 4096,
+    max_pixels: 3840 * 2160,
+};
+/// Maximum `popup/show` payload: the base64 picture (4/3 of [`MAX_IMAGE_BYTES`]) plus its
+/// JSON, with room to spare.
+pub const MAX_POPUP_PAYLOAD: usize = 1536 * 1024;
+pub const MIN_TIMEOUT_SECS: u64 = 5;
+pub const MAX_TIMEOUT_SECS: u64 = 120;
+pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
+/// Narrower than this the picture is no larger than a toast's: send a toast instead.
+pub const MIN_WIDTH: u32 = 240;
+/// Wider than this fills most of any common screen; the app still keeps the popup within
+/// 90 % of the work area.
+pub const MAX_WIDTH: u32 = 1600;
+pub const DEFAULT_WIDTH: u32 = 640;
+/// A picture is enlarged at most this many times its own size: up to twice still helps to
+/// see who is at the door on a high-DPI screen, beyond that it only magnifies blur.
+pub const MAX_UPSCALE: f64 = 2.0;
+/// Share of the work area the popup may take, in each direction.
+pub const SCREEN_SHARE: f64 = 0.9;
+const MAX_TITLE_CHARS: usize = 120;
+
+/// A validated popup request. The picture is still the received file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PopupRequest {
+    pub id: String,
+    pub title: Option<String>,
+    pub image: Vec<u8>,
+    pub timeout: Duration,
+    pub width: u32,
+}
+
+/// Never prints the picture (#101: never in a log).
+impl std::fmt::Debug for PopupRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PopupRequest")
+            .field("id", &self.id)
+            .field(
+                "title_chars",
+                &self.title.as_ref().map(|t| t.chars().count()),
+            )
+            .field("image_bytes", &self.image.len())
+            .field("timeout", &self.timeout)
+            .field("width", &self.width)
+            .finish()
+    }
+}
+
+/// A refused request; `id` is set when it had a valid id, so it can be answered `invalid`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PopupJson {
+    id: String,
+    #[serde(default)]
+    title: Option<String>,
+    image: String,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(default)]
+    width: Option<u32>,
+}
+
+/// Parses a `popup/show` payload. `clean` is the text cleaner of toasts (control and bidi
+/// characters out, length capped).
+pub fn parse(
+    payload: &[u8],
+    clean: impl Fn(&str, usize) -> String,
+) -> Result<PopupRequest, Refused> {
+    if payload.len() > MAX_POPUP_PAYLOAD {
+        return Err(Refused { id: None });
+    }
+    let value: serde_json::Value =
+        serde_json::from_slice(payload).map_err(|_| Refused { id: None })?;
+    let id = value
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| valid_id(s))
+        .map(str::to_owned);
+    let refused = || Refused { id: id.clone() };
+    let j: PopupJson = serde_json::from_value(value).map_err(|_| refused())?;
+    if !valid_id(&j.id) {
+        return Err(refused());
+    }
+    let title = j
+        .title
+        .map(|t| clean(&t.replace('\n', " "), MAX_TITLE_CHARS))
+        .filter(|t| !t.is_empty());
+    let timeout = match j.timeout {
+        None => Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        Some(s) if (MIN_TIMEOUT_SECS..=MAX_TIMEOUT_SECS).contains(&s) => Duration::from_secs(s),
+        Some(_) => return Err(refused()),
+    };
+    let width = match j.width {
+        None => DEFAULT_WIDTH,
+        Some(w) if (MIN_WIDTH..=MAX_WIDTH).contains(&w) => w,
+        Some(_) => return Err(refused()),
+    };
+    let image = toastimage::decode_base64_max(&j.image, MAX_IMAGE_BYTES).map_err(|_| refused())?;
+    Ok(PopupRequest {
+        id: j.id,
+        title,
+        image,
+        timeout,
+        width,
+    })
+}
+
+/// Why a popup ended, or was not shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reason {
+    Clicked,
+    Timeout,
+    Replaced,
+    Suppressed,
+    Duplicate,
+    Invalid,
+}
+
+impl Reason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Reason::Clicked => "clicked",
+            Reason::Timeout => "timeout",
+            Reason::Replaced => "replaced",
+            Reason::Suppressed => "suppressed",
+            Reason::Duplicate => "duplicate",
+            Reason::Invalid => "invalid",
+        }
+    }
+}
+
+/// The `popup/result` payload.
+pub fn result_payload(id: &str, reason: Reason) -> String {
+    json!({ "id": id, "reason": reason.as_str() }).to_string()
+}
+
+/// What the window reported about a shown popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The user clicked it.
+    Clicked,
+    /// Windows could not show it.
+    Failed,
+}
+
+/// The background of the popup; a transparent picture is put on it.
+pub const BACKGROUND: [u8; 3] = [0x20, 0x20, 0x20];
+
+/// A checked picture, ready to draw: 32-bit BGRX (the X byte is 0), rows top to bottom,
+/// transparency already put on [`BACKGROUND`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct PopupImage {
+    pub width: usize,
+    pub height: usize,
+    pub bgrx: Vec<u8>,
+}
+
+/// Never prints the pixels.
+impl std::fmt::Debug for PopupImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PopupImage({}x{})", self.width, self.height)
+    }
+}
+
+impl PopupImage {
+    fn from_rgba(img: Rgba) -> Self {
+        let mut bgrx = img.data;
+        for px in bgrx.as_chunks_mut::<4>().0 {
+            let alpha = u32::from(px[3]);
+            let mix = |c: u8, bg: u8| {
+                ((u32::from(c) * alpha + u32::from(bg) * (255 - alpha) + 127) / 255) as u8
+            };
+            let red = mix(px[0], BACKGROUND[0]);
+            let green = mix(px[1], BACKGROUND[1]);
+            let blue = mix(px[2], BACKGROUND[2]);
+            *px = [blue, green, red, 0];
+        }
+        Self {
+            width: img.width,
+            height: img.height,
+            bgrx,
+        }
+    }
+}
+
+/// Checks and decodes a received picture for the popup (on the popup image thread).
+pub fn prepare(bytes: &[u8]) -> Result<PopupImage, ImageError> {
+    toastimage::decode(bytes, LIMITS).map(PopupImage::from_rgba)
+}
+
+/// What the window shows.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopupView {
+    pub title: Option<String>,
+    pub image: PopupImage,
+    /// The picture's wanted width in logical pixels.
+    pub width: u32,
+    pub timeout: Duration,
+}
+
+/// A rectangle in physical pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl Rect {
+    pub fn width(&self) -> i32 {
+        self.right - self.left
+    }
+    pub fn height(&self) -> i32 {
+        self.bottom - self.top
+    }
+}
+
+/// Where the window goes and what is drawn where, in physical pixels; `title` and `image`
+/// are relative to the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Layout {
+    pub window: Rect,
+    pub title: Option<Rect>,
+    pub image: Rect,
+    /// Font height of the title.
+    pub font_px: i32,
+}
+
+fn px(logical: f64, scale: f64) -> i32 {
+    (logical * scale).round() as i32
+}
+
+/// Lays the popup out in the bottom-right corner of `work` (the primary display's work
+/// area, so above the taskbar) at `dpi`. The picture gets `width` logical pixels, at most
+/// [`MAX_UPSCALE`] times its own width, and the whole popup at most [`SCREEN_SHARE`] of
+/// the work area in each direction; the aspect ratio is kept.
+pub fn layout(
+    img_w: usize,
+    img_h: usize,
+    width: u32,
+    dpi: u32,
+    work: Rect,
+    has_title: bool,
+) -> Layout {
+    let scale = f64::from(dpi.max(48)) / 96.0;
+    let margin = px(12.0, scale);
+    let pad = px(4.0, scale).max(1);
+    let title_h = if has_title { px(32.0, scale) } else { 0 };
+    let (iw, ih) = (img_w.max(1) as f64, img_h.max(1) as f64);
+    let mut w = (f64::from(width) * scale).min(iw * MAX_UPSCALE);
+    let avail_w = f64::from(work.width()) * SCREEN_SHARE - f64::from(2 * pad);
+    let avail_h = f64::from(work.height()) * SCREEN_SHARE - f64::from(2 * pad + title_h);
+    let mut h = w * ih / iw;
+    let fit = (avail_w / w).min(avail_h / h).min(1.0);
+    if fit > 0.0 {
+        w *= fit;
+        h *= fit;
+    }
+    let w = (w.round() as i32).max(1);
+    let h = (h.round() as i32).max(1);
+    let win_w = w + 2 * pad;
+    let win_h = h + 2 * pad + title_h;
+    let left = (work.right - margin - win_w).max(work.left);
+    let top = (work.bottom - margin - win_h).max(work.top);
+    Layout {
+        window: Rect {
+            left,
+            top,
+            right: left + win_w,
+            bottom: top + win_h,
+        },
+        title: has_title.then_some(Rect {
+            left: pad + px(4.0, scale),
+            top: 0,
+            right: win_w - pad - px(4.0, scale),
+            bottom: title_h,
+        }),
+        image: Rect {
+            left: pad,
+            top: title_h + pad,
+            right: pad + w,
+            bottom: title_h + pad + h,
+        },
+        font_px: px(15.0, scale),
+    }
+}
+
+/// Why a popup is not shown (or is taken away), for the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Block {
+    /// A confirmation question of the app is open (or just ended).
+    Question,
+    /// The screen is shared (#3).
+    Sharing,
+    /// The Windows session is locked.
+    Locked,
+    /// Do not disturb, Focus, presentation mode or a full-screen app.
+    Quiet,
+    /// A call, while the user turned popups during calls off.
+    Meeting,
+}
+
+impl Block {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Block::Question => "a confirmation question is open",
+            Block::Sharing => "the screen is shared",
+            Block::Locked => "the session is locked",
+            Block::Quiet => "Do not disturb, Focus or a full-screen app",
+            Block::Meeting => "in a call, and popups during calls are off",
+        }
+    }
+}
+
+/// What decides whether a popup may be on the screen now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Conditions {
+    pub question: bool,
+    /// The toast decision of #3 ([`super::screenshare::gate`]): anything but `Show` means
+    /// sharing. A popup is never queued: an old doorbell picture is of no use.
+    pub sharing: Gate,
+    pub locked: Tri,
+    /// `None` when Windows does not say.
+    pub quiet: Option<bool>,
+    pub in_meeting: Tri,
+    /// The setting "Show camera popups during a call".
+    pub in_meeting_allowed: bool,
+}
+
+/// The first reason the popup may not be shown, or `None`. Unknown states show it
+/// (fail-open, like the toasts of #3), except that a known share always wins.
+pub fn blocked(c: Conditions) -> Option<Block> {
+    if c.question {
+        Some(Block::Question)
+    } else if c.sharing != Gate::Show {
+        Some(Block::Sharing)
+    } else if c.locked == Tri::On {
+        Some(Block::Locked)
+    } else if c.quiet == Some(true) {
+        Some(Block::Quiet)
+    } else if !c.in_meeting_allowed && c.in_meeting == Tri::On {
+        Some(Block::Meeting)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::toastimage::tests::{b64, png_of, tiny_jpeg};
+    use super::*;
+
+    fn clean(s: &str, max: usize) -> String {
+        s.chars()
+            .filter(|c| *c == '\n' || !c.is_control())
+            .take(max)
+            .collect::<String>()
+            .trim()
+            .to_owned()
+    }
+
+    fn p(payload: &str) -> Result<PopupRequest, Refused> {
+        parse(payload.as_bytes(), clean)
+    }
+
+    fn img() -> String {
+        b64(&png_of(4, 3, png::ColorType::Rgb))
+    }
+
+    #[test]
+    fn full_and_minimal_requests() {
+        let r = p(&format!(
+            r#"{{"id":"door-1","title":"Front\ndoor","image":"{}","timeout":120,"width":1600}}"#,
+            img()
+        ))
+        .unwrap();
+        assert_eq!(r.id, "door-1");
+        assert_eq!(r.title.as_deref(), Some("Front door"));
+        assert!(r.image.starts_with(b"\x89PNG"));
+        assert_eq!(r.timeout, Duration::from_secs(120));
+        assert_eq!(r.width, 1600);
+        let r = p(&format!(r#"{{"id":"a","image":"{}"}}"#, img())).unwrap();
+        assert_eq!(r.title, None);
+        assert_eq!(r.timeout, Duration::from_secs(DEFAULT_TIMEOUT_SECS));
+        assert_eq!(r.width, DEFAULT_WIDTH);
+        // Explicit nulls are the same as leaving them out; an empty title is none.
+        let r = p(&format!(
+            r#"{{"id":"a","image":"{}","title":" ","timeout":null,"width":null}}"#,
+            img()
+        ))
+        .unwrap();
+        assert_eq!((r.title, r.width), (None, DEFAULT_WIDTH));
+        let r = p(&format!(
+            r#"{{"id":"a","image":"{}","width":240,"timeout":5}}"#,
+            img()
+        ))
+        .unwrap();
+        assert_eq!((r.width, r.timeout), (240, Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn refused_requests_say_their_id_when_it_is_valid() {
+        let with_id = Refused {
+            id: Some("x1".into()),
+        };
+        let without = Refused { id: None };
+        let i = img();
+        for (payload, want) in [
+            // Unknown fields: no buttons, no link, no actions.
+            (
+                format!(r#"{{"id":"x1","image":"{i}","buttons":[]}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","url":"http://x"}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","height":300}}"#),
+                &with_id,
+            ),
+            // No picture, or not base64, or a link instead of a picture.
+            (r#"{"id":"x1"}"#.to_owned(), &with_id),
+            (r#"{"id":"x1","image":null}"#.to_owned(), &with_id),
+            (r#"{"id":"x1","image":"not base64!"}"#.to_owned(), &with_id),
+            (
+                r#"{"id":"x1","image":"http://cam/snap.jpg"}"#.to_owned(),
+                &with_id,
+            ),
+            // Timeout and width out of range or of the wrong type.
+            (
+                format!(r#"{{"id":"x1","image":"{i}","timeout":4}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","timeout":121}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","timeout":15.5}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","timeout":"15"}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","width":239}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","width":1601}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","width":-640}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","width":640.5}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","width":"640"}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","width":4294967296}}"#),
+                &with_id,
+            ),
+            (
+                format!(r#"{{"id":"x1","image":"{i}","title":5}}"#),
+                &with_id,
+            ),
+            // No usable id.
+            (format!(r#"{{"image":"{i}"}}"#), &without),
+            (format!(r#"{{"id":"a b","image":"{i}"}}"#), &without),
+            (format!(r#"{{"id":"","image":"{i}"}}"#), &without),
+            ("[1]".to_owned(), &without),
+            ("not json".to_owned(), &without),
+            (String::new(), &without),
+        ] {
+            assert_eq!(&p(&payload).unwrap_err(), want, "{payload}");
+        }
+        let big = vec![b' '; MAX_POPUP_PAYLOAD + 1];
+        assert_eq!(parse(&big, clean).unwrap_err(), without);
+    }
+
+    #[test]
+    fn the_picture_may_be_larger_than_a_toasts() {
+        // Over the toast's 384 KiB, within the popup's 1 MiB.
+        let mut bytes = png_of(1, 1, png::ColorType::Rgb);
+        bytes.resize(600 * 1024, 0);
+        let r = p(&format!(r#"{{"id":"a","image":"{}"}}"#, b64(&bytes))).unwrap();
+        assert_eq!(r.image.len(), 600 * 1024);
+        // Over 1 MiB: refused before anything else.
+        bytes.resize(MAX_IMAGE_BYTES + 3, 0);
+        let payload = format!(r#"{{"id":"a","image":"{}"}}"#, b64(&bytes));
+        assert!(payload.len() < MAX_POPUP_PAYLOAD, "{}", payload.len());
+        assert_eq!(
+            p(&payload).unwrap_err(),
+            Refused {
+                id: Some("a".into())
+            }
+        );
+        // The largest base64 picture fits in the payload limit.
+        const { assert!(MAX_IMAGE_BYTES.div_ceil(3) * 4 + 1024 < MAX_POPUP_PAYLOAD) };
+    }
+
+    #[test]
+    fn pictures_are_checked_with_the_popup_caps() {
+        // 4K UHD is accepted, which a toast refuses (above its 4 MP).
+        let uhd = png_of(3840, 2160, png::ColorType::Grayscale);
+        assert!(uhd.len() < MAX_IMAGE_BYTES, "{}", uhd.len());
+        let out = prepare(&uhd).unwrap();
+        assert_eq!(
+            (out.width, out.height, out.bgrx.len()),
+            (3840, 2160, 3840 * 2160 * 4)
+        );
+        assert_eq!(toastimage::sanitize(&uhd), Err(ImageError::Dimensions));
+        // Above 8.3 MP, or a side above 4096: refused before decoding.
+        let bomb = png_of(3000, 3000, png::ColorType::Grayscale);
+        assert_eq!(prepare(&bomb), Err(ImageError::Dimensions));
+        let wide = png_of(5000, 1, png::ColorType::Grayscale);
+        assert_eq!(prepare(&wide), Err(ImageError::Dimensions));
+        // Other formats by signature, broken files.
+        for other in [
+            &b"GIF89a\x01\x00\x01\x00"[..],
+            b"<svg/>",
+            b"RIFF\0\0\0\0WEBP",
+            b"",
+        ] {
+            assert!(prepare(other).is_err(), "{other:?}");
+        }
+        let png_ok = png_of(16, 16, png::ColorType::Rgb);
+        assert_eq!(
+            prepare(&png_ok[..png_ok.len() / 2]),
+            Err(ImageError::Decode)
+        );
+        assert_eq!(prepare(&tiny_jpeg()).unwrap().width, 8);
+    }
+
+    #[test]
+    fn transparency_is_put_on_the_background() {
+        // One fully transparent and one opaque red pixel.
+        let mut out = Vec::new();
+        let mut enc = png::Encoder::new(&mut out, 2, 1);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut w = enc.write_header().unwrap();
+        w.write_image_data(&[255, 255, 255, 0, 255, 0, 0, 255])
+            .unwrap();
+        w.finish().unwrap();
+        let img = prepare(&out).unwrap();
+        assert_eq!(
+            img.bgrx,
+            [BACKGROUND[2], BACKGROUND[1], BACKGROUND[0], 0, 0, 0, 255, 0]
+        );
+    }
+
+    #[test]
+    fn debug_output_holds_no_picture() {
+        let r = p(&format!(
+            r#"{{"id":"a","title":"Door","image":"{}"}}"#,
+            img()
+        ))
+        .unwrap();
+        let s = format!("{r:?}");
+        assert!(s.contains("image_bytes") && !s.contains("137, 80"), "{s}");
+        assert!(!s.contains("Door"), "not even the title: {s}");
+        let i = prepare(&png_of(4, 3, png::ColorType::Rgb)).unwrap();
+        assert_eq!(format!("{i:?}"), "PopupImage(4x3)");
+    }
+
+    fn work_1080() -> Rect {
+        // 1920 x 1080 with a 48 px taskbar at the bottom.
+        Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1032,
+        }
+    }
+
+    #[test]
+    fn layout_in_the_bottom_right_corner_above_the_taskbar() {
+        let l = layout(1920, 1080, 640, 96, work_1080(), true);
+        assert_eq!(l.image.width(), 640);
+        assert_eq!(l.image.height(), 360);
+        assert_eq!(l.window.right, 1920 - 12);
+        assert_eq!(l.window.bottom, 1032 - 12);
+        assert_eq!(l.window.width(), 640 + 8);
+        assert_eq!(l.window.height(), 360 + 8 + 32);
+        assert_eq!(l.title.unwrap().height(), 32);
+        // Without a title there is no title strip.
+        let l = layout(1920, 1080, 640, 96, work_1080(), false);
+        assert!(l.title.is_none());
+        assert_eq!((l.image.top, l.window.height()), (4, 368));
+        // A taskbar on the left or at the top: the work area says where.
+        let w = Rect {
+            left: 64,
+            top: 40,
+            right: 1920,
+            bottom: 1080,
+        };
+        let l = layout(1920, 1080, 400, 96, w, true);
+        assert_eq!((l.window.right, l.window.bottom), (1908, 1068));
+        // A primary display that is not at 0,0 in the virtual desktop.
+        let w = Rect {
+            left: -2560,
+            top: 0,
+            right: 0,
+            bottom: 1400,
+        };
+        let l = layout(1920, 1080, 640, 96, w, true);
+        assert_eq!(l.window.right, -12);
+    }
+
+    #[test]
+    fn layout_scales_with_the_dpi() {
+        // 150 %: 640 logical = 960 physical, margins and title scale too.
+        let w = Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2088,
+        };
+        let l = layout(2560, 1440, 640, 144, w, true);
+        assert_eq!((l.image.width(), l.image.height()), (960, 540));
+        assert_eq!(l.window.right, 3840 - 18);
+        assert_eq!(l.title.unwrap().height(), 48);
+        assert_eq!(l.font_px, 23);
+        // 200 % with width 1200: 2400 physical.
+        let l = layout(3840, 2160, 1200, 192, w, true);
+        assert_eq!(l.image.width(), 2400);
+    }
+
+    #[test]
+    fn layout_stays_within_the_screen_and_keeps_the_aspect() {
+        // Width 1600 on a 1366 x 728 work area: at most 90 % in each direction.
+        let w = Rect {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+        };
+        let l = layout(1920, 1080, 1600, 96, w, true);
+        assert!(f64::from(l.window.width()) <= 1366.0 * SCREEN_SHARE + 1.0);
+        assert!(f64::from(l.window.height()) <= 728.0 * SCREEN_SHARE + 1.0);
+        let ratio = f64::from(l.image.width()) / f64::from(l.image.height());
+        assert!((ratio - 16.0 / 9.0).abs() < 0.01, "{ratio}");
+        assert!(l.window.left >= 0 && l.window.top >= 0);
+        // A tall picture is limited by the height.
+        let l = layout(1080, 1920, 1200, 96, work_1080(), false);
+        assert!(f64::from(l.window.height()) <= 1032.0 * SCREEN_SHARE + 1.0);
+        let ratio = f64::from(l.image.height()) / f64::from(l.image.width());
+        assert!((ratio - 16.0 / 9.0).abs() < 0.02, "{ratio}");
+    }
+
+    #[test]
+    fn small_pictures_are_enlarged_at_most_twice() {
+        let l = layout(320, 180, 1200, 96, work_1080(), true);
+        assert_eq!((l.image.width(), l.image.height()), (640, 360));
+        // Within twice: the wanted width.
+        let l = layout(640, 360, 1000, 96, work_1080(), true);
+        assert_eq!(l.image.width(), 1000);
+        // A tiny picture stays tiny rather than a blur.
+        let l = layout(8, 8, 640, 96, work_1080(), false);
+        assert_eq!(l.image.width(), 16);
+    }
+
+    #[test]
+    fn blocking_rules() {
+        let ok = Conditions {
+            question: false,
+            sharing: Gate::Show,
+            locked: Tri::Off,
+            quiet: Some(false),
+            in_meeting: Tri::On,
+            in_meeting_allowed: true,
+        };
+        assert_eq!(blocked(ok), None);
+        // Unknown states show it (fail-open).
+        assert_eq!(
+            blocked(Conditions {
+                locked: Tri::Unknown,
+                quiet: None,
+                in_meeting: Tri::Unknown,
+                ..ok
+            }),
+            None
+        );
+        // Sharing, held or dropped for toasts alike: never queued for a popup.
+        assert_eq!(
+            blocked(Conditions {
+                sharing: Gate::Hold,
+                ..ok
+            }),
+            Some(Block::Sharing)
+        );
+        assert_eq!(
+            blocked(Conditions {
+                sharing: Gate::Drop,
+                ..ok
+            }),
+            Some(Block::Sharing)
+        );
+        assert_eq!(
+            blocked(Conditions {
+                locked: Tri::On,
+                ..ok
+            }),
+            Some(Block::Locked)
+        );
+        assert_eq!(
+            blocked(Conditions {
+                quiet: Some(true),
+                ..ok
+            }),
+            Some(Block::Quiet)
+        );
+        assert_eq!(
+            blocked(Conditions {
+                question: true,
+                ..ok
+            }),
+            Some(Block::Question)
+        );
+        // Calls: only with the setting off, and only a known call.
+        let no_calls = Conditions {
+            in_meeting_allowed: false,
+            ..ok
+        };
+        assert_eq!(blocked(no_calls), Some(Block::Meeting));
+        assert_eq!(
+            blocked(Conditions {
+                in_meeting: Tri::Unknown,
+                ..no_calls
+            }),
+            None
+        );
+        assert_eq!(
+            blocked(Conditions {
+                in_meeting: Tri::Off,
+                ..no_calls
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn reasons_are_the_documented_strings() {
+        let all = [
+            Reason::Clicked,
+            Reason::Timeout,
+            Reason::Replaced,
+            Reason::Suppressed,
+            Reason::Duplicate,
+            Reason::Invalid,
+        ];
+        let names: Vec<_> = all.iter().map(|r| r.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "clicked",
+                "timeout",
+                "replaced",
+                "suppressed",
+                "duplicate",
+                "invalid"
+            ]
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&result_payload("i", Reason::Replaced)).unwrap();
+        assert_eq!(v, json!({"id": "i", "reason": "replaced"}));
+    }
+}

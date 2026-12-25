@@ -94,6 +94,16 @@ impl Topics {
         vec![self.stats_hourly(), self.settings_state(), self.meeting()]
     }
 
+    /// A camera popup (#101): a window with a large picture.
+    pub fn popup_show(&self) -> String {
+        format!("{}/popup/show", self.base())
+    }
+
+    /// The one answer to a `popup/show` (#101), not retained.
+    pub fn popup_result(&self) -> String {
+        format!("{}/popup/result", self.base())
+    }
+
     /// Rich toast with image and buttons (#59).
     pub fn toast_rich(&self) -> String {
         format!("{}/toast/rich", self.base())
@@ -162,6 +172,7 @@ impl Topics {
             self.toast_rich(),
             self.settings_set(),
             self.update_install(),
+            self.popup_show(),
         ]
     }
 }
@@ -390,13 +401,19 @@ pub const INFO_PROTOCOL: u32 = 1;
 ///   [`super::managed`]).
 /// * `ha_discovery_setting`: the managed setting `ha_discovery` exists (#70).
 /// * `meeting`: retained `meeting` (see [`super::meeting`]).
+/// * `popup_image` (#101): `popup/show` and `popup/result` (see [`super::popup`]). New
+///   topics, not a new layout: like `update_install` it needs no new `protocol`.
 pub const CAPABILITIES: &[&str] = &[
     "stats_hourly",
     "toast_rich",
     "managed_settings",
     "ha_discovery_setting",
     "meeting",
+    CAP_POPUP_IMAGE,
 ];
+
+/// Protocol 2 capability (#101): camera popups, see [`super::popup`].
+pub const CAP_POPUP_IMAGE: &str = "popup_image";
 
 /// Protocol 2 capability (#94): `update/install` and `update/result` (see
 /// [`super::updaterequest`]). Listed after [`CAPABILITIES`], and only by a copy whose
@@ -632,6 +649,7 @@ mod tests {
         assert!(features.contains(&"meeting"));
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
+        assert!(features.contains(&CAP_POPUP_IMAGE));
         assert!(!features.contains(&CAP_UPDATE_INSTALL));
     }
 
@@ -709,10 +727,17 @@ mod tests {
         assert_eq!(t.settings_result(), "teamshalink/my_pc/settings/result");
         assert_eq!(t.update_install(), "teamshalink/my_pc/update/install");
         assert_eq!(t.update_result(), "teamshalink/my_pc/update/result");
-        assert_eq!(t.subscriptions().len(), 8);
+        assert_eq!(t.popup_show(), "teamshalink/my_pc/popup/show");
+        assert_eq!(t.popup_result(), "teamshalink/my_pc/popup/result");
+        assert_eq!(t.subscriptions().len(), 9);
         // Everything the app subscribes to or publishes stays in its own namespace (the
         // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
-        let published = [t.toast_result(), t.settings_result(), t.update_result()];
+        let published = [
+            t.toast_result(),
+            t.settings_result(),
+            t.update_result(),
+            t.popup_result(),
+        ];
         for topic in t
             .subscriptions()
             .iter()

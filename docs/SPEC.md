@@ -385,6 +385,50 @@ Rules for all signals:
     **Fail-open**: an unknown state shows the toast (otherwise every toast would wait
     whenever the Teams window cannot be read, also when nobody shares), except under the
     latch. The app's own confirmation question is not held.
+  - `popup_image` (#101, `core/popup.rs`, window in `win/popup.rs`): a camera popup, a
+    picture larger than a toast allows (Windows sets the toast's width; a hero image is
+    even smaller). New topics, not a new `info` layout: like `update_install` it needs no
+    new `protocol`, so older companions keep working and the companion turns its action on
+    only when `popup_image` is in `features`. Inbound `popup/show` `{"id", "title"?,
+    "image", "timeout"?, "width"?}` (`deny_unknown_fields`; `id` as for `toast/rich`;
+    `title` cleaned like a toast title, one line; `image` required, base64 PNG/JPEG, never a
+    URL; `timeout` 5–120 s, default 15; `width` 240–1600 logical px, default 640; anything
+    out of range is `invalid`), at most 1.5 MiB (the client's packet limit is 2 MiB),
+    pre-limit like `toast/rich` (10, then one per second), engine limit like rich toasts (5,
+    then one per 2 s; over it `suppressed`), retained ignored. The picture is checked like a
+    rich toast's (`core/toastimage.rs`) with its own caps: at most 1 MiB decoded (a 2560 ×
+    1440 JPEG snapshot at high quality is 0.4–0.8 MiB), 4096 px per side and 8.3 MP (4K UHD,
+    33 MB as RGBA), decoded on one popup image thread (a picture whose popup was replaced
+    before its turn is skipped; a panic is `invalid`; a check over 10 s is `suppressed`, and
+    no second thread starts while the given-up one runs). Memory only: never written to disk
+    (unlike a rich toast's PNG) or logged (`Debug` prints no pixels), dropped when the popup
+    ends. Outbound `popup/result` (not retained) `{"id", "reason"}`, exactly one per request:
+    `clicked`, `timeout`, `replaced`, `suppressed`, `duplicate` (this `id` is open; that one
+    answers) or `invalid`. Answers without a popup are rate limited like rich toasts; the
+    final answer of a popup (clicked, timeout, replaced, taken away) is not. **One popup at a
+    time**: a new one replaces the current one (on the screen or still being checked), which
+    is answered `replaced`. **Privacy gate** (`popup::blocked`), checked on arrival, after the
+    picture check and on every tick while shown: the screen is shared (the toast gate of
+    #3; any mode, never queued: an old doorbell picture is of no use; during a call it first
+    waits for a fresh look at the Teams window, at most 3 s), the session is locked, Windows
+    wants quiet (`SHQueryUserNotificationState`: not present, busy/full-screen, D3D full
+    screen, presentation mode, immersive app; or `FocusSessionManager.IsFocusActive` on
+    Windows 11 24H2+; quiet time after a first sign-in is ignored; a manual Do not disturb
+    without a Focus session has no public API), a confirmation question, or a call while the
+    setting `popup_in_meeting` (default on) is off. Then `suppressed` at once, or the popup
+    closes with `suppressed`; sharing that begins, a lock, sleep and shutdown close it at
+    once. Unknown states show it (fail-open). While a popup is on the screen the Teams window
+    is looked at every sample (2 s). **Window**: `WS_POPUP`, `WS_EX_TOPMOST |
+    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`, shown with `SWP_NOACTIVATE`, `MA_NOACTIVATE` on
+    clicks, so it never takes the focus (and so Esc cannot reach it: that would need a
+    keyboard hook, which the app does not use; a click closes it). `WDA_EXCLUDEFROMCAPTURE`
+    keeps it out of screen captures (Windows 10 2004+). Bottom-right of the primary
+    display's work area (above the taskbar), 12 px margin, title strip 32 px, DPI from
+    `GetDpiForMonitor` (per-monitor v2); the picture gets `width` × DPI/96 px, at most 2× its
+    own size, and the whole popup at most 90 % of the work area in each direction, aspect
+    kept (`popup::layout`). No buttons, nothing started or opened. The window thread closes
+    it by itself 10 s after its timeout should the engine's close not arrive; the answer is
+    always the engine's.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
@@ -455,7 +499,8 @@ Rules for all signals:
     certificate" (explicit warning text: encrypted but not verified), optional CA file,
     discovery prefix, device id, home gateway MACs, start with Windows, theme
     (System/Light/Dark, following Windows live when System), language (System/English/
-    Nederlands), updates (Install automatically/Ask before installing/Do not check, §2a).
+    Nederlands), updates (Install automatically/Ask before installing/Do not check, §2a),
+    show camera popups during a call (#101).
   - **About**: version, architecture, licence, link to the repository and manual, "Check
     for updates" with the updater's status, "Open log folder", "Copy diagnostics" (no
     secrets in it).
@@ -477,7 +522,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or
-   URLs from MQTT are opened. Toast text is escaped. Command floods are dropped in the
+   URLs from MQTT are opened. Toast text is escaped. Pictures from MQTT (rich toasts,
+   camera popups) are bytes, never URLs, checked and decoded in Rust; a camera popup's
+   picture stays in memory only. Command floods are dropped in the
    connection task before parsing (§4, #81).
 4. **No arbitrary execution**: the app never launches other programs except Explorer to open
    its own log folder, the default browser for the fixed repository/manual URLs, and its own

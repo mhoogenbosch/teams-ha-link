@@ -40,8 +40,9 @@ use super::settings::{Protocol, Transport};
 /// so this is far above anything we accept; payloads over their topic's limit
 /// ([`MqttParams::payload_limits`], otherwise
 /// [`MAX_PAYLOAD`](super::commands::MAX_PAYLOAD)) and topics over [`MAX_TOPIC`] are ignored
-/// here instead. 1 MiB: room for a rich toast of 512 KiB (#59).
-const MAX_INCOMING_PACKET: usize = 1024 * 1024;
+/// here instead. 2 MiB: room for a camera popup of 1.5 MiB (#101; a rich toast is at most
+/// 512 KiB, #59).
+const MAX_INCOMING_PACKET: usize = 2 * 1024 * 1024;
 /// Longest topic we look at.
 pub const MAX_TOPIC: usize = 512;
 const MAX_OUTGOING_PACKET: usize = 64 * 1024;
