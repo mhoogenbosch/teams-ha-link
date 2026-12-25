@@ -128,7 +128,9 @@ pausing music during meetings, or knowing whether someone is at their desk.
   its answer yet: the driver sets a flag around those blocking steps, a passed request
   claims that flag itself (compare-and-swap) before it is handed over, and the engine answers
   without queuing the request (`win::update::hand_over`); the driver gives the claim back
-  once it has answered (`Driver::request`, every answer path, #104). A request that still
+  once it has answered (`Driver::request`, every answer path, #104). A guard clears the flag
+  also when the updater thread panics, so later requests are not answered `busy` for good
+  but find the thread gone (`BusyClaim`). A request that still
   reaches a non-idle state machine is answered `busy` there. While GitHub's rate
   limit asks to wait (the last check got a rate-limit answer), a request that would start a
   check is answered `failed` at once, without asking GitHub (`Driver::remote`). In `ask`,

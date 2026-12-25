@@ -853,6 +853,19 @@ fn hand_over(tx: &mpsc::Sender<UpdateCmd>, busy: &AtomicBool, id: String) -> Han
     }
 }
 
+/// Clears the busy flag when dropped: on every normal way out, and also when the updater
+/// thread panics in between (the release build unwinds, there is no `catch_unwind`). A
+/// flag left set after a panic would answer every later request `busy` for good; cleared,
+/// the next request finds the thread gone and [`hand_over`] answers it as such (#105
+/// review K1).
+struct BusyClaim(Arc<AtomicBool>);
+
+impl Drop for BusyClaim {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
 /// What the updater thread needs from the app.
 pub struct UpdaterInit {
     pub data_dir: PathBuf,
@@ -1153,19 +1166,21 @@ impl Driver {
     /// Handles a request that [`hand_over`] passed, until it has its answer (`checking` is
     /// not one: the final answer follows), then gives back the claim `hand_over` took. Every
     /// way through here answers the request exactly once, so the flag is never left set
-    /// (#104). Returns what a check that ran means for the schedule.
+    /// (#104); a [`BusyClaim`] gives it back, also when this panics. Returns what a check
+    /// that ran means for the schedule.
     fn request(
         &mut self,
         id: String,
         now: Instant,
         throttle: &mut LogThrottle,
     ) -> Option<CheckResult> {
+        let claim = BusyClaim(self.busy.clone());
         let mut checked = None;
         if let Some(event) = self.remote(id, now) {
             let actions = self.updater.handle(event);
             self.run_actions(actions, &mut checked, throttle);
         }
-        self.busy.store(false, AtomicOrdering::SeqCst);
+        drop(claim);
         checked
     }
 
@@ -1242,7 +1257,7 @@ impl Driver {
     /// verification or install until this returns, the updater is busy: Home Assistant's
     /// requests are answered `busy` at once ([`hand_over`]). The flag is cleared here only
     /// when this set it: when a request's claim set it, [`Self::request`] clears it after
-    /// the answer (#104).
+    /// the answer (#104). A [`BusyClaim`] clears it, also when a step panics.
     fn run_actions(
         &mut self,
         actions: Vec<Action>,
@@ -1250,9 +1265,9 @@ impl Driver {
         throttle: &mut LogThrottle,
     ) {
         let mut queue: VecDeque<Action> = actions.into();
-        let mut set_here = false;
+        let mut claim: Option<BusyClaim> = None;
         while let Some(action) = queue.pop_front() {
-            if !set_here
+            if claim.is_none()
                 && matches!(
                     action,
                     Action::StartCheck
@@ -1260,8 +1275,9 @@ impl Driver {
                         | Action::StartVerify(_)
                         | Action::StartInstall(_)
                 )
+                && !self.busy.swap(true, AtomicOrdering::SeqCst)
             {
-                set_here = !self.busy.swap(true, AtomicOrdering::SeqCst);
+                claim = Some(BusyClaim(self.busy.clone()));
             }
             let ev = match action {
                 Action::StartCheck => {
@@ -1394,9 +1410,7 @@ impl Driver {
             };
             queue.extend(self.updater.handle(ev));
         }
-        if set_here {
-            self.busy.store(false, AtomicOrdering::SeqCst);
-        }
+        drop(claim);
         if matches!(self.updater.phase(), Phase::Idle)
             && matches!(
                 self.status.lock().map(|s| *s).unwrap_or_default(),
@@ -2233,6 +2247,96 @@ mod tests {
         assert!(!busy.load(AtomicOrdering::SeqCst));
         assert_eq!(hand_over(&tx, &busy, "r3".into()), Handover::Passed);
         assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r3".into())));
+    }
+
+    /// #105 review N3: a blocking step while a passed request already holds the claim
+    /// leaves the flag set afterwards: only `Driver::request` gives that claim back, after
+    /// the request's answer.
+    #[test]
+    fn a_blocking_step_keeps_a_claim_it_did_not_take() {
+        let (tx, _rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(UpdateMode::Auto, Box::new(|_| {}), busy.clone(), tx.clone());
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        let r = Release {
+            version: Version(99, 0, 0),
+            summary: "s".into(),
+            exe_size: 1,
+        };
+        d.updater.handle(Event::Check { manual: false });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        d.run_actions(vec![Action::StartVerify(r)], &mut None, &mut throttle);
+        assert!(
+            busy.load(AtomicOrdering::SeqCst),
+            "r1's claim stays until r1 is answered"
+        );
+        assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Busy);
+    }
+
+    /// #105 review K1: a panic in the updater thread, inside a request or inside a blocking
+    /// step it started itself, does not leave the flag set; with the thread gone, the next
+    /// request is answered `Gone` instead of `busy` for good.
+    #[test]
+    fn a_panic_in_the_driver_gives_the_claim_back() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let r = Release {
+            version: Version(99, 0, 0),
+            summary: "s".into(),
+            exe_size: 1,
+        };
+        // Inside a request: the answer panics.
+        let (tx, rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(
+            UpdateMode::Off,
+            Box::new(|_| panic!("test: answer panics")),
+            busy.clone(),
+            tx.clone(),
+        );
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        let _ = rx.try_recv();
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        let now = Instant::now();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| d.request(
+                "r1".into(),
+                now,
+                &mut throttle
+            )))
+            .is_err()
+        );
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "cleared after the panic"
+        );
+        drop((d, rx));
+        assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Gone);
+
+        // Inside a blocking step the driver claimed itself: the verification's answer panics.
+        let (tx, _rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(
+            UpdateMode::Auto,
+            Box::new(|_| panic!("test: answer panics")),
+            busy.clone(),
+            tx,
+        );
+        d.updater.handle(Event::Remote { id: "r3".into() });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                d.run_actions(vec![Action::StartVerify(r)], &mut None, &mut throttle);
+            }))
+            .is_err()
+        );
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "cleared after the panic"
+        );
     }
 
     /// #103 review K2: while GitHub's rate limit asks to wait, a request that would start a
