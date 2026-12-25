@@ -1,4 +1,5 @@
-//! Minutes since the last keyboard or mouse input in this Windows session (#5), from
+//! Minutes since the last keyboard, mouse, touch or pen input in this Windows session (#5),
+//! from
 //! `GetLastInputInfo`: only the time of the last input event, which Windows keeps anyway.
 //! No hooks, no raw input: the app never sees which key or button it was.
 
@@ -16,8 +17,9 @@ pub fn idle_minutes() -> Option<u32> {
     if !unsafe { GetLastInputInfo(&mut info) }.as_bool() {
         return None;
     }
-    // Read after the last input time, so `now` is never before it (except across the
-    // 49.7-day wrap, which the wrapping subtraction handles).
+    // Read after the last input time, so `now` is normally not before it; when it still
+    // is (an input in between), `minutes_between` gives 0 (#108 review K1). The 49.7-day
+    // wrap is handled by the wrapping subtraction.
     // SAFETY: no arguments, cannot fail.
     let now = unsafe { GetTickCount() };
     Some(idle::minutes_between(info.dwTime, now))

@@ -17,7 +17,7 @@
 //!   `timestamp` of the last log line with a recognised header (never the line itself).
 //! * `audio_output` (#4): `enum` (`headset`, `speakers`, `other`, `unknown`), with the
 //!   attribute `device_name` on `audio_output/attributes` (see [`super::audiooutput`]).
-//! * `idle_minutes` (#5): `measurement`, minutes since the last keyboard or mouse input (see
+//! * `idle_minutes` (#5): `measurement`, minutes since the last keyboard, mouse, touch or pen input (see
 //!   [`super::idle`]). The only entity the user can turn off (setting `idle_minutes`, on by
 //!   default): then it leaves `features` and its config is cleared like with discovery off.
 
@@ -313,7 +313,7 @@ pub const ENTITIES: &[EntityDef] = &[
         diagnostic: false,
     },
     EntityDef {
-        icon: "mdi:keyboard-off-outline",
+        icon: "mdi:account-clock-outline",
         ..minutes("idle_minutes", "Idle minutes", MEASUREMENT)
     },
     EntityDef {
@@ -851,7 +851,7 @@ mod tests {
         assert_eq!(v["unit_of_measurement"], "min");
         assert_eq!(v["device_class"], "duration");
         assert_eq!(v["state_class"], "measurement");
-        assert_eq!(v["icon"], "mdi:keyboard-off-outline");
+        assert_eq!(v["icon"], "mdi:account-clock-outline");
         assert_eq!(v["state_topic"], "teamshalink/my_pc/idle_minutes/state");
         assert!(v.get("entity_category").is_none());
         assert!(v.get("json_attributes_topic").is_none());

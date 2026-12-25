@@ -380,9 +380,10 @@ speakers of anders). Zet het aan om ook de naam van je communicatie-afspeelappar
 tonen, zoals Windows die bij Geluid laat zien.
 **Inactieve minuten naar Home Assistant sturen** staat standaard aan: de sensor **Idle
 minutes** (in de integratie: Inactieve minuten) telt de minuten sinds je laatste
-toetsenbord- of muisinvoer. Het is alleen dat ene getal, net als Session locked een signaal
-over activiteit aan de pc, dus de app zet hem gewoon aan. Zet je het uit, dan leest de app
-niets meer en verdwijnt de entiteit (met MQTT-discovery haalt de app hem weg; bij de
+invoer met toetsenbord, muis, aanraking of pen. Het is één getal en gaat alleen naar je
+eigen broker, maar de geschiedenis in de recorder van Home Assistant laat wel zien wanneer
+je actief bent aan de pc (een activiteitsprofiel); zet het uit als je dat niet wilt. Zet
+je het uit, dan leest de app niets meer en verdwijnt de entiteit (met MQTT-discovery haalt de app hem weg; bij de
 integratie Teams HA Link wordt hij onbeschikbaar en kun je hem daarna verwijderen).
 
 ## 6. Alleen thuis: het thuisnetwerk
@@ -424,7 +425,7 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Camera in use | binaire sensor | Een app gebruikt een camera |
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
 | Audio output | sensor | Waar het geluid van gesprekken uit komt: `headset` (ook een koptelefoon), `speakers` (ook een beeldscherm of tv via HDMI of DisplayPort; een koptelefoonaansluiting op zo'n beeldscherm is daarvan niet te onderscheiden en telt ook als `speakers`), `other` (bijvoorbeeld een lijnuitgang of S/PDIF) of `unknown` (onbekend). Volgt uit het soort van je **standaardapparaat voor communicatie** bij afspelen in Windows (Geluidsinstellingen). Kies je in Teams bij Instellingen → Apparaten een andere luidspreker, dan kan de sensor afwijken van waar Teams op speelt. Het attribuut `device_name` bevat de naam, bijvoorbeeld "Headset (Jabra Evolve2 65)", alleen als je dat aanzet (zie hierboven); anders is het leeg |
-| Idle minutes | sensor (min) | Hele minuten sinds je laatste toetsenbord- of muisinvoer (naar beneden afgerond), uit Windows (`GetLastInputInfo`). Gaat hooguit één keer per minuut omhoog en meteen terug naar 0 zodra je iets doet. Telt per Windows-sessie: ook bij een vergrendeld scherm of via Extern bureaublad loopt hij gewoon door, en invoer van een hulpmiddel (een muis-jiggler, software voor overname op afstand) telt mee als jouw invoer. Na ongeveer 49,7 dagen zonder invoer begint hij opnieuw (de teller van Windows loopt dan over). `unknown` als Windows het niet zegt. Uit te zetten (zie hierboven) |
+| Idle minutes | sensor (min) | Hele minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen (naar beneden afgerond), uit Windows (`GetLastInputInfo`). Gaat hooguit één keer per minuut omhoog en meteen terug naar 0 zodra je iets doet. Telt per Windows-sessie: ook bij een vergrendeld scherm of via Extern bureaublad loopt hij gewoon door, en ook tijdens slaapstand of sluimerstand (na het wekken staat er bijvoorbeeld 480 tot je eerste invoer), en invoer van een hulpmiddel (een muis-jiggler, software voor overname op afstand) telt mee als jouw invoer. Na ongeveer 49,7 dagen zonder invoer begint hij opnieuw (de teller van Windows loopt dan over). `unknown` als Windows het niet zegt. Uit te zetten (zie hierboven) |
 | System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |
@@ -721,7 +722,7 @@ van de app) moet ze wel zachter zetten.
 
 ### Bureaulamp uit als je even niet achter de pc zit
 
-Na tien minuten zonder toetsenbord- of muisinvoer, en niet in een vergadering (luisteren
+Na tien minuten zonder invoer (toetsenbord, muis, aanraking of pen), en niet in een vergadering (luisteren
 naar een vergadering zonder te typen telt niet als weg), gaat de bureaulamp uit.
 
 ```yaml
@@ -987,10 +988,11 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   communicatie-afspeelapparaat uit Windows, nooit geluid. De naam (zoals Windows hem toont,
   hooguit 64 tekens) gaat alleen naar je broker als je **Naam van het geluidsapparaat naar
   Home Assistant sturen** aanzet (standaard uit).
-- Voor **Idle minutes** vraagt de app Windows alleen *wanneer* je laatste toetsenbord- of
-  muisinvoer was (`GetLastInputInfo`). Er zijn geen hooks: de app ziet nooit welke toets of
-  knop het was en slaat niets op; alleen het aantal minuten gaat naar je broker. Staat
-  standaard aan; **Inactieve minuten naar Home Assistant sturen** zet het uit.
+- Voor **Idle minutes** vraagt de app Windows alleen *wanneer* je laatste invoer met
+  toetsenbord, muis, aanraking of pen was (`GetLastInputInfo`). Er zijn geen hooks: de app
+  ziet nooit welke toets of knop het was en slaat niets op; alleen het aantal minuten gaat
+  naar je eigen broker. De geschiedenis in Home Assistant laat wel zien wanneer je actief
+  bent. Staat standaard aan; **Inactieve minuten naar Home Assistant sturen** zet het uit.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

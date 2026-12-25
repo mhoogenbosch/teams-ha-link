@@ -36,11 +36,13 @@ not to be.
   characters) is not sent unless the user turns on the setting **Send the name of the sound
   device to Home Assistant** (off by default).
 - It never logs keystrokes or installs input hooks. For the `idle_minutes` sensor it asks
-  Windows only for the time of the last keyboard or mouse input (`GetLastInputInfo`) and
-  sends the whole minutes since then, nothing else. That is on by default, because one
-  number about activity at the PC tells no more than `session_locked` does; the setting
-  **Send the idle minutes to Home Assistant** turns it off, and then nothing is read and the
-  entity is removed.
+  Windows only for the time of the last keyboard, mouse, touch or pen input
+  (`GetLastInputInfo`) and sends the whole minutes since then, nothing else, and only to
+  the user's own broker. That is on by default: it is one number, but a series of those
+  minutes in Home Assistant's recorder does show when the user is active (an activity
+  profile). The setting **Send the idle minutes to Home Assistant** turns it off: then
+  nothing is read, the app removes its MQTT discovery entity and clears the retained state;
+  with the companion integration the entity becomes unavailable.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 
