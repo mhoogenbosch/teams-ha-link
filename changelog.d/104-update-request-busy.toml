@@ -1,0 +1,8 @@
+type = "fixed"
+pr = 105
+
+[en]
+summary = "When Home Assistant asks the app to look for an update twice in quick succession, the second request is now answered busy at once instead of waiting for the first one."
+
+[nl]
+summary = "Vraagt Home Assistant de app twee keer vlak na elkaar naar een update te kijken, dan krijgt het tweede verzoek nu meteen bezig (busy) als antwoord in plaats van te wachten op het eerste."

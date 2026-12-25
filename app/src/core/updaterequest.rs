@@ -84,8 +84,9 @@ impl Refusal {
 pub enum Handover {
     /// The updater has it and answers it.
     Passed,
-    /// The updater is checking, downloading, verifying or installing right now: the
-    /// request is not queued but answered `refused`/`busy` at once (#103 review B1).
+    /// The updater is checking, downloading, verifying or installing right now, or an
+    /// earlier request has not had its answer yet: the request is not queued but answered
+    /// `refused`/`busy` at once (#103 review B1, #104).
     Busy,
     /// The updater is gone: answered `refused`/`not_available`.
     Gone,

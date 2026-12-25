@@ -803,7 +803,8 @@ impl UpdateStatus {
 pub struct UpdateHandle {
     tx: Option<mpsc::Sender<UpdateCmd>>,
     status: Arc<Mutex<UpdateStatus>>,
-    /// True while the updater thread checks, downloads, verifies or installs ([`hand_over`]).
+    /// True while a request from Home Assistant waits for its answer, or while the updater
+    /// thread checks, downloads, verifies or installs ([`hand_over`]).
     busy: Arc<AtomicBool>,
 }
 
@@ -828,17 +829,40 @@ impl UpdateHandle {
 }
 
 /// Hands a request from Home Assistant to the updater thread, unless that thread is inside
-/// a check, download, verification or install right now: it does those steps without
-/// looking at its channel, so a request would only wait there and be answered later.
-/// Such a request is answered `busy` at once instead and never queued (#103 review B1).
+/// a check, download, verification or install right now, or an earlier request has not had
+/// its answer yet: the thread does those steps without looking at its channel, so a request
+/// would only wait there and be answered later. Such a request is answered `busy` at once
+/// instead and never queued (#103 review B1).
+///
+/// A passed request claims the flag here, before it is sent, so a second request right
+/// after it is `busy` even when the thread has not woken up yet (#104). The thread clears
+/// the claim once it has answered that request ([`Driver::request`]); a request that could
+/// not be passed gives it back at once.
 fn hand_over(tx: &mpsc::Sender<UpdateCmd>, busy: &AtomicBool, id: String) -> Handover {
-    if busy.load(AtomicOrdering::SeqCst) {
+    if busy
+        .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+        .is_err()
+    {
         return Handover::Busy;
     }
     if tx.send(UpdateCmd::Remote(id)).is_ok() {
         Handover::Passed
     } else {
+        busy.store(false, AtomicOrdering::SeqCst);
         Handover::Gone
+    }
+}
+
+/// Clears the busy flag when dropped: on every normal way out, and also when the updater
+/// thread panics in between (the release build unwinds, there is no `catch_unwind`). A
+/// flag left set after a panic would answer every later request `busy` for good; cleared,
+/// the next request finds the thread gone and [`hand_over`] answers it as such (#105
+/// review K1).
+struct BusyClaim(Arc<AtomicBool>);
+
+impl Drop for BusyClaim {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
     }
 }
 
@@ -939,7 +963,8 @@ struct Driver {
     ready_since: u64,
     status: Arc<Mutex<UpdateStatus>>,
     tx: mpsc::Sender<UpdateCmd>,
-    /// Set while a check, download, verification or install runs ([`hand_over`]).
+    /// Set while a request from Home Assistant waits for its answer, and while a check,
+    /// download, verification or install runs ([`hand_over`]).
     busy: Arc<AtomicBool>,
     /// Until when GitHub's rate limit asked to wait, after the last check ([`Self::remote`]).
     rate_limited_until: Option<Instant>,
@@ -1057,6 +1082,25 @@ fn report_watch_result(
     true
 }
 
+/// After a step of the updater thread: the next scheduled check, from the check that ran if
+/// one did, and the summary of failed checks that were not logged one by one.
+fn after_step(
+    checked: Option<CheckResult>,
+    schedule: &mut Schedule,
+    next_check: &mut Instant,
+    throttle: &mut LogThrottle,
+) {
+    if let Some(result) = checked {
+        *next_check = Instant::now() + schedule.after(result, random_u64());
+    } else if Instant::now() >= *next_check {
+        // Not due to a check that ran (e.g. the setting is off): look again later.
+        *next_check = Instant::now() + upd::CHECK_INTERVAL;
+    }
+    if let Some(n) = throttle.take_summary(Instant::now()) {
+        tracing::warn!(count = n, "more update checks failed");
+    }
+}
+
 impl Driver {
     /// The start of the 24-hour deadline for `version`, from the marker in the update
     /// folder when it is about this version, else now (and the marker is written).
@@ -1119,6 +1163,27 @@ impl Driver {
         Some(Event::Remote { id })
     }
 
+    /// Handles a request that [`hand_over`] passed, until it has its answer (`checking` is
+    /// not one: the final answer follows), then gives back the claim `hand_over` took. Every
+    /// way through here answers the request exactly once, so the flag is never left set
+    /// (#104); a [`BusyClaim`] gives it back, also when this panics. Returns what a check
+    /// that ran means for the schedule.
+    fn request(
+        &mut self,
+        id: String,
+        now: Instant,
+        throttle: &mut LogThrottle,
+    ) -> Option<CheckResult> {
+        let claim = BusyClaim(self.busy.clone());
+        let mut checked = None;
+        if let Some(event) = self.remote(id, now) {
+            let actions = self.updater.handle(event);
+            self.run_actions(actions, &mut checked, throttle);
+        }
+        drop(claim);
+        checked
+    }
+
     fn set_status(&self, s: UpdateStatus) {
         if let Ok(mut st) = self.status.lock() {
             *st = s;
@@ -1139,7 +1204,11 @@ impl Driver {
             };
             let event = match rx.recv_timeout(timeout) {
                 Ok(UpdateCmd::CheckNow) => Some(Event::Check { manual: true }),
-                Ok(UpdateCmd::Remote(id)) => self.remote(id, Instant::now()),
+                Ok(UpdateCmd::Remote(id)) => {
+                    let checked = self.request(id, Instant::now(), &mut throttle);
+                    after_step(checked, &mut schedule, &mut next_check, &mut throttle);
+                    continue;
+                }
                 Ok(UpdateCmd::SetMode(m)) => {
                     let actions = self.updater.set_mode(m);
                     self.run_actions(actions, &mut None, &mut throttle);
@@ -1179,22 +1248,16 @@ impl Driver {
             let mut checked = None;
             let actions = self.updater.handle(event);
             self.run_actions(actions, &mut checked, &mut throttle);
-            if let Some(result) = checked {
-                next_check = Instant::now() + schedule.after(result, random_u64());
-            } else if Instant::now() >= next_check {
-                // Not due to a check that ran (e.g. the setting is off): look again later.
-                next_check = Instant::now() + upd::CHECK_INTERVAL;
-            }
-            if let Some(n) = throttle.take_summary(Instant::now()) {
-                tracing::warn!(count = n, "more update checks failed");
-            }
+            after_step(checked, &mut schedule, &mut next_check, &mut throttle);
         }
     }
 
     /// Runs actions and the events they cause until the state machine waits again.
     /// `checked` is set when a check ran, for the schedule. From the first check, download,
     /// verification or install until this returns, the updater is busy: Home Assistant's
-    /// requests are answered `busy` at once ([`hand_over`]).
+    /// requests are answered `busy` at once ([`hand_over`]). The flag is cleared here only
+    /// when this set it: when a request's claim set it, [`Self::request`] clears it after
+    /// the answer (#104). A [`BusyClaim`] clears it, also when a step panics.
     fn run_actions(
         &mut self,
         actions: Vec<Action>,
@@ -1202,15 +1265,19 @@ impl Driver {
         throttle: &mut LogThrottle,
     ) {
         let mut queue: VecDeque<Action> = actions.into();
+        let mut claim: Option<BusyClaim> = None;
         while let Some(action) = queue.pop_front() {
-            if matches!(
-                action,
-                Action::StartCheck
-                    | Action::StartDownload(_)
-                    | Action::StartVerify(_)
-                    | Action::StartInstall(_)
-            ) {
-                self.busy.store(true, AtomicOrdering::SeqCst);
+            if claim.is_none()
+                && matches!(
+                    action,
+                    Action::StartCheck
+                        | Action::StartDownload(_)
+                        | Action::StartVerify(_)
+                        | Action::StartInstall(_)
+                )
+                && !self.busy.swap(true, AtomicOrdering::SeqCst)
+            {
+                claim = Some(BusyClaim(self.busy.clone()));
             }
             let ev = match action {
                 Action::StartCheck => {
@@ -1343,7 +1410,7 @@ impl Driver {
             };
             queue.extend(self.updater.handle(ev));
         }
-        self.busy.store(false, AtomicOrdering::SeqCst);
+        drop(claim);
         if matches!(self.updater.phase(), Phase::Idle)
             && matches!(
                 self.status.lock().map(|s| *s).unwrap_or_default(),
@@ -1847,6 +1914,7 @@ fn report_start(token: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teams_ha_link::core::updaterequest::Refusal;
 
     #[test]
     fn download_names() {
@@ -1990,16 +2058,114 @@ mod tests {
         let requests = on.requester().unwrap();
         assert_eq!(requests("r1".into()), Handover::Passed);
         assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r1".into())));
+        assert!(busy.load(AtomicOrdering::SeqCst), "r1 claimed the flag");
         // Busy: answered at once, nothing queued (#103 review B1).
-        busy.store(true, AtomicOrdering::SeqCst);
         assert_eq!(requests("r2".into()), Handover::Busy);
         assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        // The updater answered r1 and gave the claim back.
         busy.store(false, AtomicOrdering::SeqCst);
         drop(rx);
         assert_eq!(
             requests("r3".into()),
             Handover::Gone,
             "the updater thread is gone"
+        );
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "a request that was not passed gives the claim back"
+        );
+    }
+
+    /// #104: two requests handed over back to back, before the updater thread runs: the
+    /// first is passed, the second is `busy` at once and not queued behind it.
+    #[test]
+    fn a_second_request_before_the_driver_runs_is_busy() {
+        let busy = AtomicBool::new(false);
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Busy);
+        assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r1".into())));
+        assert_eq!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Empty),
+            "r2 was not queued"
+        );
+        assert!(busy.load(AtomicOrdering::SeqCst), "r1 is not answered yet");
+    }
+
+    /// #104: every way the updater thread answers a passed request gives the claim back,
+    /// so the next request is passed again: the `failed` answer within GitHub's rate-limit
+    /// wait (which skips the state machine), `disabled`, `waiting`, and `busy` from a
+    /// state machine that is not idle. (The paths with a check need the network; the
+    /// blocking steps are covered by `a_request_while_the_driver_works_is_busy_at_once`.)
+    #[test]
+    fn every_answer_to_a_request_clears_the_busy_flag() {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let answer = {
+            let seen = seen.clone();
+            Box::new(move |a: RemoteAnswer| seen.lock().unwrap().push(a))
+        };
+        let busy = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        let mut d = test_driver(UpdateMode::Ask, answer, busy.clone(), tx.clone());
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        let now = Instant::now();
+        // Passes a request as the engine does, and lets the driver take it as `run` does.
+        let mut ask = |d: &mut Driver, id: &str| {
+            assert_eq!(hand_over(&tx, &busy, id.into()), Handover::Passed);
+            assert_eq!(
+                hand_over(&tx, &busy, "extra".into()),
+                Handover::Busy,
+                "busy until {id} is answered"
+            );
+            let Ok(UpdateCmd::Remote(got)) = rx.try_recv() else {
+                panic!("{id} was not passed");
+            };
+            assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+            assert_eq!(d.request(got, now, &mut throttle), None, "no check ran");
+            assert!(
+                !busy.load(AtomicOrdering::SeqCst),
+                "the flag is clear after {id}"
+            );
+        };
+        // Within the rate-limit wait: `failed` at once, without the state machine.
+        d.rate_limited_until = Some(now + Duration::from_secs(60));
+        ask(&mut d, "r1");
+        d.rate_limited_until = None;
+        // `off`: `disabled`.
+        d.updater.set_mode(UpdateMode::Off);
+        ask(&mut d, "r2");
+        // A verified update waits for a quiet moment: `waiting`.
+        d.updater.set_mode(UpdateMode::Auto);
+        let r = Release {
+            version: Version(99, 0, 0),
+            summary: "s".into(),
+            exe_size: 1,
+        };
+        d.updater.handle(Event::Check { manual: false });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        d.updater.handle(Event::Verified);
+        assert_eq!(d.updater.phase(), &Phase::Waiting(r.clone()));
+        ask(&mut d, "r3");
+        // A state machine that is not idle (here verifying): `busy` from there.
+        d.updater = Updater::new(
+            Version::parse(teams_ha_link::core::APP_VERSION).unwrap(),
+            UpdateMode::Auto,
+        );
+        d.updater.handle(Event::Check { manual: false });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        assert_eq!(d.updater.phase(), &Phase::Verifying(r.clone()));
+        ask(&mut d, "r4");
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![
+                RemoteAnswer::new("r1", RemoteResult::Failed),
+                RemoteAnswer::new("r2", RemoteResult::Disabled),
+                RemoteAnswer::new("r3", RemoteResult::Waiting(r.version)),
+                RemoteAnswer::new("r4", RemoteResult::Refused(Refusal::Busy)),
+            ]
         );
     }
 
@@ -2081,6 +2247,96 @@ mod tests {
         assert!(!busy.load(AtomicOrdering::SeqCst));
         assert_eq!(hand_over(&tx, &busy, "r3".into()), Handover::Passed);
         assert_eq!(rx.try_recv(), Ok(UpdateCmd::Remote("r3".into())));
+    }
+
+    /// #105 review N3: a blocking step while a passed request already holds the claim
+    /// leaves the flag set afterwards: only `Driver::request` gives that claim back, after
+    /// the request's answer.
+    #[test]
+    fn a_blocking_step_keeps_a_claim_it_did_not_take() {
+        let (tx, _rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(UpdateMode::Auto, Box::new(|_| {}), busy.clone(), tx.clone());
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        let r = Release {
+            version: Version(99, 0, 0),
+            summary: "s".into(),
+            exe_size: 1,
+        };
+        d.updater.handle(Event::Check { manual: false });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        d.run_actions(vec![Action::StartVerify(r)], &mut None, &mut throttle);
+        assert!(
+            busy.load(AtomicOrdering::SeqCst),
+            "r1's claim stays until r1 is answered"
+        );
+        assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Busy);
+    }
+
+    /// #105 review K1: a panic in the updater thread, inside a request or inside a blocking
+    /// step it started itself, does not leave the flag set; with the thread gone, the next
+    /// request is answered `Gone` instead of `busy` for good.
+    #[test]
+    fn a_panic_in_the_driver_gives_the_claim_back() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let r = Release {
+            version: Version(99, 0, 0),
+            summary: "s".into(),
+            exe_size: 1,
+        };
+        // Inside a request: the answer panics.
+        let (tx, rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(
+            UpdateMode::Off,
+            Box::new(|_| panic!("test: answer panics")),
+            busy.clone(),
+            tx.clone(),
+        );
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        let _ = rx.try_recv();
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        let now = Instant::now();
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| d.request(
+                "r1".into(),
+                now,
+                &mut throttle
+            )))
+            .is_err()
+        );
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "cleared after the panic"
+        );
+        drop((d, rx));
+        assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Gone);
+
+        // Inside a blocking step the driver claimed itself: the verification's answer panics.
+        let (tx, _rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(
+            UpdateMode::Auto,
+            Box::new(|_| panic!("test: answer panics")),
+            busy.clone(),
+            tx,
+        );
+        d.updater.handle(Event::Remote { id: "r3".into() });
+        d.updater.handle(Event::Checked(Some(r.clone())));
+        d.updater.handle(Event::Downloaded);
+        let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| {
+                d.run_actions(vec![Action::StartVerify(r)], &mut None, &mut throttle);
+            }))
+            .is_err()
+        );
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "cleared after the panic"
+        );
     }
 
     /// #103 review K2: while GitHub's rate limit asks to wait, a request that would start a

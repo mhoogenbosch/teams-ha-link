@@ -124,9 +124,14 @@ pausing music during meetings, or knowing whether someone is at their desk.
   question is shown (`asked`), also for a version put off with Later and again while it
   asks. Unlike a manual check, a version refused in this session stays refused
   (`refused`/`version_refused`). While a check, download, verification or install runs the
-  request is `refused`/`busy` at once: the driver sets a flag around those blocking steps
-  and the engine answers without queuing the request (`win::update::hand_over`); a request
-  that still reaches a non-idle state machine is answered `busy` there. While GitHub's rate
+  request is `refused`/`busy` at once, and so is a request while an earlier one has not had
+  its answer yet: the driver sets a flag around those blocking steps, a passed request
+  claims that flag itself (compare-and-swap) before it is handed over, and the engine answers
+  without queuing the request (`win::update::hand_over`); the driver gives the claim back
+  once it has answered (`Driver::request`, every answer path, #104). A guard clears the flag
+  also when the updater thread panics, so later requests are not answered `busy` for good
+  but find the thread gone (`BusyClaim`). A request that still
+  reaches a non-idle state machine is answered `busy` there. While GitHub's rate
   limit asks to wait (the last check got a rate-limit answer), a request that would start a
   check is answered `failed` at once, without asking GitHub (`Driver::remote`). In `ask`,
   **Later** discards the download, so a later request downloads it again (~13 MB) and asks
