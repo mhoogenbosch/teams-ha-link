@@ -853,16 +853,22 @@ fn hand_over(tx: &mpsc::Sender<UpdateCmd>, busy: &AtomicBool, id: String) -> Han
     }
 }
 
-/// Clears the busy flag when dropped: on every normal way out, and also when the updater
-/// thread panics in between (the release build unwinds, there is no `catch_unwind`). A
-/// flag left set after a panic would answer every later request `busy` for good; cleared,
+/// Clears the busy flag when dropped on a normal way out. When the updater thread panics
+/// in between (the release build unwinds, there is no `catch_unwind`), it leaves the flag
+/// to the end of the thread: the [`Driver`] is dropped while unwinding, and its `Drop`
+/// closes the channel first and clears the flag after (#112 point 1). Cleared here, the
+/// flag would be free while the channel still takes requests: [`hand_over`] could pass one
+/// to a thread that stops, never answered, and the flag set for good. A flag left set
+/// after a panic would answer every later request `busy` for good; cleared by the driver,
 /// the next request finds the thread gone and [`hand_over`] answers it as such (#105
 /// review K1).
 struct BusyClaim(Arc<AtomicBool>);
 
 impl Drop for BusyClaim {
     fn drop(&mut self) {
-        self.0.store(false, AtomicOrdering::SeqCst);
+        if !std::thread::panicking() {
+            self.0.store(false, AtomicOrdering::SeqCst);
+        }
     }
 }
 
@@ -934,13 +940,14 @@ pub fn spawn(init: UpdaterInit) -> UpdateHandle {
         ready_since: 0,
         status: status.clone(),
         tx: tx.clone(),
+        rx: Some(rx),
         busy: busy.clone(),
         rate_limited_until: None,
         init,
     };
     let spawned = std::thread::Builder::new()
         .name("update".into())
-        .spawn(move || driver.run(&rx));
+        .spawn(move || driver.run());
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "could not start the updater");
     }
@@ -963,6 +970,9 @@ struct Driver {
     ready_since: u64,
     status: Arc<Mutex<UpdateStatus>>,
     tx: mpsc::Sender<UpdateCmd>,
+    /// The thread's end of the channel; taken and dropped first in `Drop` (#112 point 1).
+    /// `None` only after that, or in a test that keeps the receiver itself.
+    rx: Option<mpsc::Receiver<UpdateCmd>>,
     /// Set while a request from Home Assistant waits for its answer, and while a check,
     /// download, verification or install runs ([`hand_over`]).
     busy: Arc<AtomicBool>,
@@ -976,8 +986,15 @@ struct Driver {
 /// the driver works on a step that is not a request (a scheduled check, "Check for
 /// updates"). Should exactly that step panic, the flag would stay set, and every later
 /// request would be answered `busy` instead of finding the thread gone.
+///
+/// The channel is closed first, the flag cleared after (#112 point 1): once the flag is
+/// free, [`hand_over`] can no longer send, so a request finds the thread gone instead of
+/// being passed to a thread that stops (never answered, the flag set for good). A
+/// [`BusyClaim`] leaves a panic to this for the same reason. The driver ends only here: it
+/// holds a sender itself, so its channel never disconnects while it runs.
 impl Drop for Driver {
     fn drop(&mut self) {
+        drop(self.rx.take());
         self.busy.store(false, AtomicOrdering::SeqCst);
     }
 }
@@ -1177,8 +1194,8 @@ impl Driver {
     /// Handles a request that [`hand_over`] passed, until it has its answer (`checking` is
     /// not one: the final answer follows), then gives back the claim `hand_over` took. Every
     /// way through here answers the request exactly once, so the flag is never left set
-    /// (#104); a [`BusyClaim`] gives it back, also when this panics. Returns what a check
-    /// that ran means for the schedule.
+    /// (#104); a [`BusyClaim`] gives it back (after a panic, the driver's end does). Returns
+    /// what a check that ran means for the schedule.
     fn request(
         &mut self,
         id: String,
@@ -1202,7 +1219,7 @@ impl Driver {
         (self.init.changed)();
     }
 
-    fn run(mut self, rx: &mpsc::Receiver<UpdateCmd>) {
+    fn run(mut self) {
         let mut schedule = Schedule::default();
         let mut throttle = LogThrottle::new(upd::CHECK_INTERVAL);
         let mut next_check = Instant::now() + upd::first_check_delay(random_u64());
@@ -1213,7 +1230,11 @@ impl Driver {
             } else {
                 next_check.saturating_duration_since(Instant::now())
             };
-            let event = match rx.recv_timeout(timeout) {
+            let received = match &self.rx {
+                Some(rx) => rx.recv_timeout(timeout),
+                None => return,
+            };
+            let event = match received {
                 Ok(UpdateCmd::CheckNow) => Some(Event::Check { manual: true }),
                 Ok(UpdateCmd::Remote(id)) => {
                     let checked = self.request(id, Instant::now(), &mut throttle);
@@ -1268,7 +1289,7 @@ impl Driver {
     /// verification or install until this returns, the updater is busy: Home Assistant's
     /// requests are answered `busy` at once ([`hand_over`]). The flag is cleared here only
     /// when this set it: when a request's claim set it, [`Self::request`] clears it after
-    /// the answer (#104). A [`BusyClaim`] clears it, also when a step panics.
+    /// the answer (#104). A [`BusyClaim`] clears it; when a step panics, the driver's end does.
     fn run_actions(
         &mut self,
         actions: Vec<Action>,
@@ -2197,6 +2218,7 @@ mod tests {
             ready_since: 0,
             status: Arc::new(Mutex::new(UpdateStatus::Idle)),
             tx,
+            rx: None,
             busy,
             rate_limited_until: None,
             init: UpdaterInit {
@@ -2319,10 +2341,14 @@ mod tests {
             .is_err()
         );
         assert!(
-            !busy.load(AtomicOrdering::SeqCst),
-            "cleared after the panic"
+            busy.load(AtomicOrdering::SeqCst),
+            "left to the end of the thread (#112)"
         );
         drop((d, rx));
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "cleared when the driver ends"
+        );
         assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Gone);
 
         // Inside a blocking step the driver claimed itself: the verification's answer panics.
@@ -2345,8 +2371,57 @@ mod tests {
             .is_err()
         );
         assert!(
+            busy.load(AtomicOrdering::SeqCst),
+            "left to the end of the thread (#112)"
+        );
+        drop(d);
+        assert!(
             !busy.load(AtomicOrdering::SeqCst),
-            "cleared after the panic"
+            "cleared when the driver ends"
+        );
+    }
+
+    /// #112 point 1: the thread's end closes the channel before it frees the flag, also
+    /// when a [`BusyClaim`] is unwound on the way. A request in between would be passed to
+    /// a thread that stops: never answered, and the flag set for good. Another thread
+    /// keeps asking during the whole end: once the flag is free, its request finds the
+    /// thread gone, never `Passed`, and the flag does not stay set.
+    #[test]
+    fn at_the_thread_end_a_request_finds_the_thread_gone() {
+        let (tx, rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(
+            UpdateMode::Off,
+            Box::new(|_| panic!("test: answer panics")),
+            busy.clone(),
+            tx.clone(),
+        );
+        d.rx = Some(rx);
+        // The request that ends the thread: its answer (`disabled`) panics in `request`,
+        // with its claim held.
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        let probe = {
+            let (tx, busy) = (tx.clone(), busy.clone());
+            // Bounded, so a regression (the flag never freed) fails instead of hanging.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            std::thread::spawn(move || {
+                loop {
+                    match hand_over(&tx, &busy, "r2".into()) {
+                        Handover::Busy if Instant::now() >= deadline => {
+                            panic!("the flag was still set 5 s after the thread's end began")
+                        }
+                        Handover::Busy => std::hint::spin_loop(),
+                        other => return other,
+                    }
+                }
+            })
+        };
+        let updater = std::thread::spawn(move || d.run());
+        assert!(updater.join().is_err(), "the thread ended by the panic");
+        assert_eq!(probe.join().unwrap(), Handover::Gone);
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "the flag does not stay set"
         );
     }
 
