@@ -3122,8 +3122,7 @@ impl<P: Platform> Engine<P> {
     /// flight, so Windows' quiet state is asked (and logged) once (#107 point 10).
     fn popup_tick(&mut self, now: Instant) {
         let mut read: Option<popup::Conditions> = None;
-        let mut conditions =
-            |e: &mut Self| *read.get_or_insert_with(|| e.popup_conditions(now));
+        let mut conditions = |e: &mut Self| *read.get_or_insert_with(|| e.popup_conditions(now));
         if let Some(PopupStage::Shown { deadline }) = self.popup_prev.as_ref().map(|p| &p.stage) {
             let reason = if now >= *deadline {
                 tracing::info!("camera popup closed: its time is up");
@@ -4525,7 +4524,10 @@ mod tests {
         e.settings.audio_device_name = false;
         e.publish_audio_attributes(false);
         assert_eq!(e.audio_attributes_sent.as_deref(), Some(named), "not sent");
-        assert!(e.audio_attributes_failing, "the first failure is the warning");
+        assert!(
+            e.audio_attributes_failing,
+            "the first failure is the warning"
+        );
         e.sample(false, t0 + DEBOUNCE * 2);
         assert_eq!(e.audio_attributes_sent.as_deref(), Some(named), "still not");
         assert!(e.audio_attributes_failing, "later failures: debug only");
@@ -4754,7 +4756,7 @@ mod tests {
         assert!(e.held.is_empty());
         assert_eq!(e.platform.rich.len(), 1);
 
-        // The call ends (Teams stops): released at once.
+        // The call ends (Teams stops): released once that held for 5 s (#107 point 7).
         let mut e = sharing_engine();
         window_says(&mut e, Some(true), t0);
         plain(&mut e, "hello");
@@ -4762,8 +4764,41 @@ mod tests {
         e.platform.raw.teams_running = Tri::Off;
         window_says(&mut e, None, t0 + s(4));
         e.release_held(t0 + s(4));
+        assert_eq!(e.held.len(), 1, "the end of the call is not confirmed yet");
+        window_says(&mut e, None, t0 + s(9));
+        e.release_held(t0 + s(9));
         assert!(e.held.is_empty());
         assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    /// #107 point 7: one short "no call" blip of the raw `in_meeting` while sharing was
+    /// seen keeps toasts held; the share goes on.
+    #[test]
+    fn a_short_blip_of_the_call_keeps_toasts_held() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        window_says(&mut e, Some(true), t0);
+        window_says(&mut e, Some(true), t0 + s(2));
+        plain(&mut e, "hello");
+        // No audio session for one sample: the raw meeting state says no call.
+        e.platform.raw.teams_capture_active = Tri::Off;
+        e.platform.raw.teams_render_active = Tri::Off;
+        window_says(&mut e, None, t0 + s(4));
+        assert_eq!(e.platform.meeting_hint, Some(false), "the blip is seen");
+        e.release_held(t0 + s(4));
+        assert_eq!(e.held.len(), 1);
+        assert_eq!(e.sharing_now, Tri::On);
+        // The call is back; the window is not read yet.
+        e.platform.raw.teams_capture_active = Tri::On;
+        e.platform.raw.teams_render_active = Tri::On;
+        for t in [6, 8, 12] {
+            window_says(&mut e, None, t0 + s(t));
+            e.release_held(t0 + s(t));
+        }
+        assert_eq!(e.held.len(), 1);
+        assert_eq!(e.sharing_now, Tri::On);
+        assert_eq!(e.platform.toasts.len(), 0);
     }
 
     /// #3 review K1: a call known only from the Teams log (joined without audio) also
