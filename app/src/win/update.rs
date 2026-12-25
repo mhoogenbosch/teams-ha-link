@@ -2402,9 +2402,14 @@ mod tests {
         assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
         let probe = {
             let (tx, busy) = (tx.clone(), busy.clone());
+            // Bounded, so a regression (the flag never freed) fails instead of hanging.
+            let deadline = Instant::now() + Duration::from_secs(5);
             std::thread::spawn(move || {
                 loop {
                     match hand_over(&tx, &busy, "r2".into()) {
+                        Handover::Busy if Instant::now() >= deadline => {
+                            panic!("the flag was still set 5 s after the thread's end began")
+                        }
                         Handover::Busy => std::hint::spin_loop(),
                         other => return other,
                     }
