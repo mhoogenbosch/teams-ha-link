@@ -63,6 +63,7 @@ strings! {
     SystemMic => "System microphone", "Systeemmicrofoon";
     Locked => "Screen", "Scherm";
     AudioOutput => "Audio output", "Audio-uitvoer";
+    Idle => "Idle", "Inactief";
     Mqtt => "MQTT", "MQTT";
     HomeNetwork => "Home network", "Thuisnetwerk";
 
@@ -175,6 +176,8 @@ strings! {
     HaDiscoveryHelp => "Turn off when the Teams HA Link integration in Home Assistant creates the entities itself.", "Zet uit als de integratie Teams HA Link in Home Assistant de entiteiten zelf aanmaakt.";
     RemoteSettings => "Home Assistant may turn MQTT discovery on or off (asks you first)", "Home Assistant mag MQTT-discovery aan- of uitzetten (vraagt het je eerst)";
     AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
+    IdleMinutesSetting => "Send the idle minutes to Home Assistant", "Inactieve minuten naar Home Assistant sturen";
+    IdleMinutesHelp => "Minutes since your last keyboard, mouse, touch or pen input, from Windows. Only that number, only to your own broker: no key presses, no hooks. Its history in Home Assistant shows when you are active; turn it off if you do not want that.", "Minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen, uit Windows. Alleen dat getal, alleen naar je eigen broker: geen toetsaanslagen, geen hooks. De geschiedenis in Home Assistant laat zien wanneer je actief bent; zet het uit als je dat niet wilt.";
     AudioDeviceNameHelp => "With the sensor Audio output (headset, speakers or other), for example \"Headset (Jabra Evolve2 65)\". Off by default: then only the kind.", "Bij de sensor Audio-uitvoer (headset, speakers of anders), bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Standaard uit: dan alleen het soort.";
     RemoteSettingsHelp => "Through the Teams HA Link integration. Each change needs your Allow on this PC. Home networks, broker, password and TLS settings never.", "Via de integratie Teams HA Link. Elke wijziging vraagt eerst om Toestaan op deze pc. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen nooit.";
     ConfirmTitle => "Home Assistant wants to change a setting", "Home Assistant wil een instelling wijzigen";

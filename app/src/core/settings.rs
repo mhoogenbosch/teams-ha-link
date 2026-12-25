@@ -145,6 +145,13 @@ pub struct Settings {
     /// `device_name` of `audio_output` (#4). Off by default (hardware information leaves the
     /// PC only when the user turns it on); off: only its kind (headset, speakers, other).
     pub audio_device_name: bool,
+    /// Publish the `idle_minutes` sensor (#5): whole minutes since the last keyboard, mouse,
+    /// touch or pen input (`GetLastInputInfo`, no hooks, never which key). On by default: it
+    /// is one number, sent only to the user's own broker; a series of those minutes in Home
+    /// Assistant's recorder does show an activity profile, so the user can turn it off. Off:
+    /// nothing is read, the key leaves `features`, the discovery config is emptied and the
+    /// retained state cleared.
+    pub idle_minutes: bool,
 }
 
 impl Default for Settings {
@@ -174,6 +181,7 @@ impl Default for Settings {
             settings_revision: 0,
             update_mode: UpdateMode::Auto,
             audio_device_name: false,
+            idle_minutes: true,
         }
     }
 }

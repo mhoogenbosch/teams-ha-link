@@ -9,6 +9,7 @@ use crate::core::engine::{
     Feature, HomeState, LimitReason, MqttStatus, UiState, Warning, is_plaintext,
 };
 use crate::core::i18n::{Lang, T, audio_output_text, presence_text};
+use crate::core::idle::IdleState;
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
 use crate::core::tls;
@@ -253,6 +254,13 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
                 HomeState::Unknown => (T::Unknown.get(lang), theme::TRAY_GRAY),
             };
             theme::pill(ui, T::HomeNetwork.get(lang), sep, home_text, home_color);
+            // Minutes since the last keyboard or mouse input (#5).
+            let idle_text = match u.idle {
+                IdleState::Off => T::Off.get(lang).to_owned(),
+                IdleState::Unknown => T::Unknown.get(lang).to_owned(),
+                IdleState::Minutes(m) => format!("{m} {}", T::MinutesShort.get(lang)),
+            };
+            theme::pill(ui, T::Idle.get(lang), sep, &idle_text, theme::TRAY_GRAY);
         });
     });
 

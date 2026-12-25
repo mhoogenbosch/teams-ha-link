@@ -1,0 +1,10 @@
+type = "new"
+pr = 108
+
+[en]
+summary = "New sensor Idle minutes: the whole minutes since your last keyboard, mouse, touch or pen input, so Home Assistant knows whether you are at the PC, for example to turn the desk lamp off after ten quiet minutes outside a meeting."
+detail = "The app only asks Windows when the last input happened (GetLastInputInfo), without hooks and without ever seeing which key or button it was. It is on by default; turn off Send the idle minutes to Home Assistant in Settings and the entity goes away (removed with MQTT discovery, unavailable with the companion integration)."
+
+[nl]
+summary = "Nieuwe sensor Idle minutes: de hele minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen, zodat Home Assistant weet of je achter de pc zit, bijvoorbeeld om de bureaulamp uit te zetten na tien stille minuten buiten een vergadering."
+detail = "De app vraagt Windows alleen wanneer de laatste invoer was (GetLastInputInfo), zonder hooks en zonder ooit te zien welke toets of knop het was. Hij staat standaard aan; zet Inactieve minuten naar Home Assistant sturen bij Instellingen uit en de entiteit verdwijnt (weg met MQTT-discovery, onbeschikbaar met de companion-integratie)."

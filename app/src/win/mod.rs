@@ -10,6 +10,7 @@ pub mod consent;
 pub mod dpapi;
 pub mod gui;
 pub mod icons;
+pub mod idle;
 pub mod install;
 pub mod msgwin;
 pub mod network;
