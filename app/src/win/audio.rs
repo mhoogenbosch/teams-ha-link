@@ -1,25 +1,32 @@
 //! Core Audio: the Windows mute of the default communications microphone (with change
-//! notifications) and per-process audio session activity. Must be used from a thread that
-//! initialised COM (the engine thread, MTA).
+//! notifications), per-process audio session activity, and the kind and name of the
+//! default communications playback device (#4, with change notifications). Must be used
+//! from a thread that initialised COM (the engine thread, MTA).
 
 // `#[implement]` generates `#[inline(always)]` helpers we cannot annotate.
 #![allow(clippy::inline_always)]
 
 use std::collections::HashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use teams_ha_link::core::audiooutput::{self, AudioOutput};
 use teams_ha_link::core::engine::{PlatformError, PlatformEvent};
 use tokio::sync::mpsc::UnboundedSender;
-use windows::Win32::Foundation::ERROR_NOT_FOUND;
+use windows::Win32::Devices::Properties::DEVPKEY_Device_FriendlyName;
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionStateActive, DEVICE_STATE_ACTIVE, EDataFlow,
-    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, eCapture, eCommunications, eRender,
+    AUDIO_VOLUME_NOTIFICATION_DATA, AudioSessionStateActive, DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    EDataFlow, ERole, IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator,
+    PKEY_AudioEndpoint_FormFactor, eCapture, eCommunications, eRender,
 };
-use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance};
-use windows::core::{Interface, PWSTR, implement};
+use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, STGM_READ};
+use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
+use windows::core::{BSTR, Interface, PCWSTR, PWSTR, implement};
 
 use super::util::{map_err, map_win32};
 
@@ -36,16 +43,93 @@ impl IAudioEndpointVolumeCallback_Impl for MuteCallback_Impl {
     }
 }
 
+/// `PKEY_Device_FriendlyName`: the same key as `DEVPKEY_Device_FriendlyName`, so the
+/// Function Discovery bindings are not needed for it.
+const FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+    fmtid: DEVPKEY_Device_FriendlyName.fmtid,
+    pid: DEVPKEY_Device_FriendlyName.pid,
+};
+
+/// Endpoint notifications (#4): another default communications playback device, a device
+/// that comes or goes, or a new form factor or name. Runs on an audio-service thread: it
+/// only signals the engine, which reads the device again, and sends nothing while an
+/// earlier signal has not been read yet, so a burst of notifications is one event.
+#[implement(IMMNotificationClient)]
+struct OutputCallback {
+    tx: UnboundedSender<PlatformEvent>,
+    dirty: Arc<AtomicBool>,
+}
+
+impl OutputCallback {
+    fn changed(&self) {
+        if !self.dirty.swap(true, Ordering::SeqCst) {
+            let _ = self.tx.send(PlatformEvent::AudioOutputChanged);
+        }
+    }
+}
+
+impl IMMNotificationClient_Impl for OutputCallback_Impl {
+    fn OnDeviceStateChanged(
+        &self,
+        _id: &PCWSTR,
+        _state: DEVICE_STATE,
+    ) -> windows::core::Result<()> {
+        self.changed();
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _id: &PCWSTR) -> windows::core::Result<()> {
+        self.changed();
+        Ok(())
+    }
+
+    fn OnDefaultDeviceChanged(
+        &self,
+        flow: EDataFlow,
+        role: ERole,
+        _id: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        if flow == eRender && role == eCommunications {
+            self.changed();
+        }
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _id: &PCWSTR, key: &PROPERTYKEY) -> windows::core::Result<()> {
+        // Volume and other properties change often; only these two matter.
+        if *key == PKEY_AudioEndpoint_FormFactor || *key == FRIENDLY_NAME {
+            self.changed();
+        }
+        Ok(())
+    }
+}
+
 /// Audio access held by the engine thread.
 pub struct Audio {
     enumerator: IMMDeviceEnumerator,
     tx: UnboundedSender<PlatformEvent>,
     endpoint: Option<(String, IAudioEndpointVolume, IAudioEndpointVolumeCallback)>,
+    /// The endpoint notifications for the playback device (#4), while registered.
+    output_client: Option<IMMNotificationClient>,
+    /// Set by [`OutputCallback`]; cleared when the playback device is read again.
+    output_dirty: Arc<AtomicBool>,
 }
 
 impl Drop for Audio {
     fn drop(&mut self) {
         self.unregister();
+        if let Some(client) = self.output_client.take() {
+            // SAFETY: unregisters the client registered on this same enumerator.
+            unsafe {
+                let _ = self
+                    .enumerator
+                    .UnregisterEndpointNotificationCallback(&client);
+            }
+        }
     }
 }
 
@@ -65,11 +149,73 @@ impl Audio {
         let enumerator: IMMDeviceEnumerator =
             unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL) }
                 .map_err(|e| map_err(&e))?;
+        let output_dirty = Arc::new(AtomicBool::new(true));
+        let client: IMMNotificationClient = OutputCallback {
+            tx: tx.clone(),
+            dirty: output_dirty.clone(),
+        }
+        .into();
+        // SAFETY: the client stays alive in `output_client` until it is unregistered in
+        // `drop`. Without notifications the playback device is still read on every full
+        // evaluation (15 s).
+        let output_client = match unsafe {
+            enumerator.RegisterEndpointNotificationCallback(&client)
+        } {
+            Ok(()) => Some(client),
+            Err(e) => {
+                tracing::warn!(error = %e, "no audio device notifications; the sound device is read every 15 s");
+                None
+            }
+        };
         Ok(Self {
             enumerator,
             tx,
             endpoint: None,
+            output_client,
+            output_dirty,
         })
+    }
+
+    /// True (once) when the playback device should be read again: a notification came in
+    /// since the last read, or it was never read.
+    pub fn output_changed(&self) -> bool {
+        self.output_dirty.swap(false, Ordering::SeqCst)
+    }
+
+    /// The kind and cleaned name of the default communications playback device (#4).
+    /// No such device is `unknown` without a name; an unreadable form factor is `unknown`
+    /// too, and an unreadable name `None`. Reads only the endpoint's properties, never
+    /// audio.
+    pub fn output(&self) -> Result<(AudioOutput, Option<String>), PlatformError> {
+        // SAFETY: COM call on a COM-initialised thread.
+        let dev = match unsafe {
+            self.enumerator
+                .GetDefaultAudioEndpoint(eRender, eCommunications)
+        } {
+            Ok(d) => d,
+            // No playback device at all: nothing to tell, and not an error.
+            Err(e) if e.code() == ERROR_NOT_FOUND.to_hresult() => {
+                return Ok((AudioOutput::Unknown, None));
+            }
+            Err(e) => return Err(map_err(&e)),
+        };
+        // SAFETY: COM calls on a valid device; the returned PROPVARIANTs own their values
+        // and free them when dropped.
+        unsafe {
+            let store = dev.OpenPropertyStore(STGM_READ).map_err(|e| map_err(&e))?;
+            let form_factor = store
+                .GetValue(&PKEY_AudioEndpoint_FormFactor)
+                .ok()
+                .filter(|v| v.vt() == VT_UI4)
+                .and_then(|v| u32::try_from(&v).ok());
+            let name = store
+                .GetValue(&FRIENDLY_NAME)
+                .ok()
+                .filter(|v| v.vt() == VT_LPWSTR)
+                .and_then(|v| BSTR::try_from(&v).ok())
+                .and_then(|b| audiooutput::sanitize_name(&String::from_utf16_lossy(&b)));
+            Ok((AudioOutput::from_form_factor(form_factor), name))
+        }
     }
 
     fn unregister(&mut self) {

@@ -1,0 +1,10 @@
+type = "new"
+pr = 106
+
+[en]
+summary = "New sensor Audio output: headset, speakers or other, from your default communications playback device, so Home Assistant can, for example, turn the office speakers down only when a call plays through the PC's speakers."
+detail = "A monitor or TV over HDMI or DisplayPort counts as speakers, and the device's name goes along as an attribute only when you turn on Send the name of the sound device to Home Assistant in Settings (off by default). The app reads only the kind and name of the device, never any sound."
+
+[nl]
+summary = "Nieuwe sensor Audio output: headset, speakers of anders, van je standaard communicatie-afspeelapparaat, zodat Home Assistant bijvoorbeeld de kantoorspeakers alleen zachter zet als een gesprek uit de speakers van de pc komt."
+detail = "Een beeldscherm of tv via HDMI of DisplayPort telt als speakers, en de naam van het apparaat gaat alleen mee als attribuut als je Naam van het geluidsapparaat naar Home Assistant sturen bij Instellingen aanzet (standaard uit). De app leest alleen het soort en de naam van het apparaat, nooit geluid."

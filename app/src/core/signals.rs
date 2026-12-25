@@ -2,6 +2,7 @@
 
 use std::time::{Duration, Instant};
 
+use super::audiooutput::AudioOutput;
 use super::logparse::LogState;
 use super::presence::Presence;
 
@@ -58,6 +59,8 @@ pub struct RawInputs {
     pub teams_camera_in_use: Tri,
     pub system_mic_muted: Tri,
     pub session_locked: Tri,
+    /// The kind of the default communications playback device (#4).
+    pub audio_output: AudioOutput,
 }
 
 /// Values published to Home Assistant (before debouncing).
@@ -72,6 +75,7 @@ pub struct Derived {
     pub camera_in_use: Tri,
     pub system_mic_muted: Tri,
     pub session_locked: Tri,
+    pub audio_output: AudioOutput,
 }
 
 impl Default for Derived {
@@ -86,6 +90,7 @@ impl Default for Derived {
             camera_in_use: Tri::Unknown,
             system_mic_muted: Tri::Unknown,
             session_locked: Tri::Unknown,
+            audio_output: AudioOutput::Unknown,
         }
     }
 }
@@ -171,6 +176,7 @@ impl Deriver {
             camera_in_use: raw.camera_in_use,
             system_mic_muted: raw.system_mic_muted,
             session_locked: raw.session_locked,
+            audio_output: raw.audio_output,
         }
     }
 }

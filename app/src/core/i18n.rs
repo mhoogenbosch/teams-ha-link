@@ -1,5 +1,6 @@
 //! UI strings in English and Dutch.
 
+use super::audiooutput::AudioOutput;
 use super::presence::Presence;
 use super::settings::{LanguagePref, Problem};
 
@@ -61,6 +62,7 @@ strings! {
     Camera => "Camera", "Camera";
     SystemMic => "System microphone", "Systeemmicrofoon";
     Locked => "Screen", "Scherm";
+    AudioOutput => "Audio output", "Audio-uitvoer";
     Mqtt => "MQTT", "MQTT";
     HomeNetwork => "Home network", "Thuisnetwerk";
 
@@ -76,6 +78,9 @@ strings! {
     Off => "off", "uit";
     LockedState => "locked", "vergrendeld";
     UnlockedState => "unlocked", "ontgrendeld";
+    HeadsetState => "headset", "headset";
+    SpeakersState => "speakers", "speakers";
+    OtherOutputState => "other device", "ander apparaat";
     Unknown => "unknown", "onbekend";
     AtHome => "at home", "thuis";
     Away => "away", "niet thuis";
@@ -169,6 +174,8 @@ strings! {
     HaDiscovery => "Create the entities with MQTT discovery", "Entiteiten aanmaken met MQTT-discovery";
     HaDiscoveryHelp => "Turn off when the Teams HA Link integration in Home Assistant creates the entities itself.", "Zet uit als de integratie Teams HA Link in Home Assistant de entiteiten zelf aanmaakt.";
     RemoteSettings => "Home Assistant may turn MQTT discovery on or off (asks you first)", "Home Assistant mag MQTT-discovery aan- of uitzetten (vraagt het je eerst)";
+    AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
+    AudioDeviceNameHelp => "With the sensor Audio output (headset, speakers or other), for example \"Headset (Jabra Evolve2 65)\". Off by default: then only the kind.", "Bij de sensor Audio-uitvoer (headset, speakers of anders), bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Standaard uit: dan alleen het soort.";
     RemoteSettingsHelp => "Through the Teams HA Link integration. Each change needs your Allow on this PC. Home networks, broker, password and TLS settings never.", "Via de integratie Teams HA Link. Elke wijziging vraagt eerst om Toestaan op deze pc. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen nooit.";
     ConfirmTitle => "Home Assistant wants to change a setting", "Home Assistant wil een instelling wijzigen";
     ConfirmDiscoveryOff => "Turn off MQTT discovery? The Teams HA Link integration then creates the entities.", "MQTT-discovery uitzetten? De integratie Teams HA Link maakt dan de entiteiten.";
@@ -313,6 +320,17 @@ pub fn presence_text(p: Presence, lang: Lang) -> &'static str {
         Presence::Unknown => T::Unknown,
     };
     k.get(lang)
+}
+
+/// The kind of the communications playback device (#4), for the Status tab.
+pub fn audio_output_text(o: AudioOutput, lang: Lang) -> &'static str {
+    match o {
+        AudioOutput::Headset => T::HeadsetState,
+        AudioOutput::Speakers => T::SpeakersState,
+        AudioOutput::Other => T::OtherOutputState,
+        AudioOutput::Unknown => T::Unknown,
+    }
+    .get(lang)
 }
 
 #[cfg(test)]

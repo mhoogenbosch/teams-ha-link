@@ -1,5 +1,6 @@
 //! Platform-independent logic.
 
+pub mod audiooutput;
 pub mod backfill;
 pub mod backoff;
 pub mod brand;

@@ -31,6 +31,10 @@ not to be.
 - Everything that arrives over MQTT is treated as untrusted: strict size limits, exact
   command matching, and nothing received over MQTT is ever executed or opened.
 - It never stores or sends Teams log lines, message content or meeting titles.
+- It never records or sends sound. For the `audio_output` sensor it reads only the kind of
+  the default communications playback device and its name; the name (cleaned, at most 64
+  characters) is not sent unless the user turns on the setting **Send the name of the sound
+  device to Home Assistant** (off by default).
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

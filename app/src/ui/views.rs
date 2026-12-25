@@ -8,7 +8,7 @@ use super::theme::{self, Callout, UNIT};
 use crate::core::engine::{
     Feature, HomeState, LimitReason, MqttStatus, UiState, Warning, is_plaintext,
 };
-use crate::core::i18n::{Lang, T, presence_text};
+use crate::core::i18n::{Lang, T, audio_output_text, presence_text};
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
 use crate::core::tls;
@@ -191,7 +191,7 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(UNIT, UNIT);
             let sep = ": ";
-            let pills: [(T, &str, Color32); 9] = [
+            let pills: [(T, &str, Color32); 10] = [
                 (
                     T::Teams,
                     word(d.teams_running, T::Running, T::NotRunning),
@@ -236,6 +236,11 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
                     T::Locked,
                     word(d.session_locked, T::LockedState, T::UnlockedState),
                     tri(d.session_locked, theme::TRAY_GRAY, theme::TRAY_CONNECTED),
+                ),
+                (
+                    T::AudioOutput,
+                    audio_output_text(d.audio_output, lang),
+                    theme::TRAY_GRAY,
                 ),
             ];
             for (label, value, color) in pills {
