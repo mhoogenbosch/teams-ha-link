@@ -971,6 +971,17 @@ struct Driver {
     init: UpdaterInit,
 }
 
+/// Clears the busy flag when the updater thread ends, also by a panic (#107 point 1). One
+/// claim has no [`BusyClaim`]: a request from Home Assistant that [`hand_over`] passed while
+/// the driver works on a step that is not a request (a scheduled check, "Check for
+/// updates"). Should exactly that step panic, the flag would stay set, and every later
+/// request would be answered `busy` instead of finding the thread gone.
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.busy.store(false, AtomicOrdering::SeqCst);
+    }
+}
+
 /// Seconds since the Unix epoch (0 if the clock is before it).
 fn unix_now() -> u64 {
     SystemTime::now()
@@ -2337,6 +2348,32 @@ mod tests {
             !busy.load(AtomicOrdering::SeqCst),
             "cleared after the panic"
         );
+    }
+
+    /// #107 point 1: a request from Home Assistant claims the flag while the driver works
+    /// on a step that is not a request (here the end of an undone install), and exactly
+    /// that step panics. No `BusyClaim` holds that claim; the end of the thread (the
+    /// driver dropped while unwinding) gives it back, and the next request finds the
+    /// thread gone instead of `busy` for good.
+    #[test]
+    fn a_panic_in_a_step_that_is_not_a_request_gives_the_claim_back() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        let (tx, rx) = mpsc::channel();
+        let busy = Arc::new(AtomicBool::new(false));
+        let mut d = test_driver(UpdateMode::Auto, Box::new(|_| {}), busy.clone(), tx.clone());
+        d.init.changed = Box::new(|| panic!("test: the step panics"));
+        // The request comes in while the driver is at work: the flag is claimed, the
+        // request waits in the channel.
+        assert_eq!(hand_over(&tx, &busy, "r1".into()), Handover::Passed);
+        assert!(busy.load(AtomicOrdering::SeqCst));
+        // The thread's end: the driver is moved into the step and dropped by the panic.
+        assert!(catch_unwind(AssertUnwindSafe(move || d.after_undone(None))).is_err());
+        assert!(
+            !busy.load(AtomicOrdering::SeqCst),
+            "cleared when the driver ends"
+        );
+        drop(rx);
+        assert_eq!(hand_over(&tx, &busy, "r2".into()), Handover::Gone);
     }
 
     /// #103 review K2: while GitHub's rate limit asks to wait, a request that would start a

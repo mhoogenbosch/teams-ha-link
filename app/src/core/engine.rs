@@ -891,6 +891,10 @@ pub struct Engine<P: Platform> {
     audio_name: Debounced<Option<String>>,
     /// The last `audio_output/attributes` payload sent, so it is only sent on a change.
     audio_attributes_sent: Option<String>,
+    /// A publish of `audio_output/attributes` failed and none went out since: further
+    /// failures are logged at debug only (#107 point 2). The publish is tried again on
+    /// every evaluation and tick, so a warning each time could fill the log files.
+    audio_attributes_failing: bool,
     /// The last `idle_minutes` state payload that went out (#5): a number, `None`, or empty
     /// (cleared, while the sensor is off). Only a change is sent.
     idle_sent: Option<String>,
@@ -1087,6 +1091,7 @@ impl<P: Platform> Engine<P> {
             audio_name_raw: None,
             audio_name: Debounced::new(None, DEBOUNCE),
             audio_attributes_sent: None,
+            audio_attributes_failing: false,
             idle_sent: None,
             idle_state: IdleState::Off,
             held: Held::default(),
@@ -3112,12 +3117,17 @@ impl<P: Platform> Engine<P> {
     /// waited for its look at the Teams window is shown or refused, and a popup on the
     /// screen closes at its timeout, or as soon as it may no longer be there (sharing,
     /// locked, Do not disturb, a call with popups during calls off).
+    ///
+    /// The conditions are read at most once per tick, also with an old and a new popup in
+    /// flight, so Windows' quiet state is asked (and logged) once (#107 point 10).
     fn popup_tick(&mut self, now: Instant) {
+        let mut read: Option<popup::Conditions> = None;
+        let mut conditions = |e: &mut Self| *read.get_or_insert_with(|| e.popup_conditions(now));
         if let Some(PopupStage::Shown { deadline }) = self.popup_prev.as_ref().map(|p| &p.stage) {
             let reason = if now >= *deadline {
                 tracing::info!("camera popup closed: its time is up");
                 Some(popup::Reason::Timeout)
-            } else if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+            } else if let Some(block) = popup::blocked(conditions(self)) {
                 tracing::info!(reason = block.as_str(), "camera popup taken away");
                 Some(popup::Reason::Suppressed)
             } else {
@@ -3154,7 +3164,7 @@ impl<P: Platform> Engine<P> {
                 else {
                     return;
                 };
-                if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+                if let Some(block) = popup::blocked(conditions(self)) {
                     tracing::info!(reason = block.as_str(), "camera popup not shown");
                     self.finish_popup(popup::Reason::Suppressed);
                 } else {
@@ -3165,7 +3175,7 @@ impl<P: Platform> Engine<P> {
                 if now >= *deadline {
                     tracing::info!("camera popup closed: its time is up");
                     self.finish_popup(popup::Reason::Timeout);
-                } else if let Some(block) = popup::blocked(self.popup_conditions(now)) {
+                } else if let Some(block) = popup::blocked(conditions(self)) {
                     tracing::info!(reason = block.as_str(), "camera popup taken away");
                     self.finish_popup(popup::Reason::Suppressed);
                 }
@@ -4032,7 +4042,8 @@ impl<P: Platform> Engine<P> {
     /// Publishes `audio_output/attributes` (#4) when it differs from what went out last, or
     /// always with `force` (after a connect). The device name only while the user turned
     /// `audio_device_name` on (off by default), otherwise `null`. A failed publish is not
-    /// marked as sent, so the next tick or evaluation tries again (#106 review K1).
+    /// marked as sent, so the next tick or evaluation tries again (#106 review K1); only
+    /// the first failure in a row is a warning, until a publish goes out (#107 point 2).
     fn publish_audio_attributes(&mut self, force: bool) {
         let name = self
             .settings
@@ -4060,7 +4071,13 @@ impl<P: Platform> Engine<P> {
             payload.as_bytes(),
             true,
         ) {
-            Ok(()) => self.audio_attributes_sent = Some(payload),
+            Ok(()) => {
+                self.audio_attributes_sent = Some(payload);
+                self.audio_attributes_failing = false;
+            }
+            Err(e) if std::mem::replace(&mut self.audio_attributes_failing, true) => {
+                tracing::debug!(error = %e, "audio output attributes publish failed again");
+            }
             Err(e) => tracing::warn!(error = %e, "audio output attributes publish failed"),
         }
     }
@@ -4304,6 +4321,8 @@ mod tests {
         popups_hidden: Vec<u64>,
         popup_fails: bool,
         quiet: Option<bool>,
+        /// How often `popup_quiet` was asked (#107 point 10).
+        quiet_reads: usize,
     }
 
     impl Platform for Fake {
@@ -4381,6 +4400,7 @@ mod tests {
             self.popups_hidden.push(serial);
         }
         fn popup_quiet(&mut self) -> Option<bool> {
+            self.quiet_reads += 1;
             self.quiet
         }
     }
@@ -4504,8 +4524,13 @@ mod tests {
         e.settings.audio_device_name = false;
         e.publish_audio_attributes(false);
         assert_eq!(e.audio_attributes_sent.as_deref(), Some(named), "not sent");
+        assert!(
+            e.audio_attributes_failing,
+            "the first failure is the warning"
+        );
         e.sample(false, t0 + DEBOUNCE * 2);
         assert_eq!(e.audio_attributes_sent.as_deref(), Some(named), "still not");
+        assert!(e.audio_attributes_failing, "later failures: debug only");
         // The broker takes publishes again: the next evaluation sends the `null`.
         let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
         let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
@@ -4514,6 +4539,10 @@ mod tests {
         e.conn = Some(conn);
         e.sample(false, t0 + DEBOUNCE * 3);
         assert_eq!(e.audio_attributes_sent.as_deref(), Some(null));
+        assert!(
+            !e.audio_attributes_failing,
+            "a publish went out: the next failure warns again"
+        );
         let attributes = e.topics().attributes("audio_output");
         let count = |e: &Engine<Fake>| {
             e.sent
@@ -4727,7 +4756,7 @@ mod tests {
         assert!(e.held.is_empty());
         assert_eq!(e.platform.rich.len(), 1);
 
-        // The call ends (Teams stops): released at once.
+        // The call ends (Teams stops): released once that held for 5 s (#107 point 7).
         let mut e = sharing_engine();
         window_says(&mut e, Some(true), t0);
         plain(&mut e, "hello");
@@ -4735,8 +4764,41 @@ mod tests {
         e.platform.raw.teams_running = Tri::Off;
         window_says(&mut e, None, t0 + s(4));
         e.release_held(t0 + s(4));
+        assert_eq!(e.held.len(), 1, "the end of the call is not confirmed yet");
+        window_says(&mut e, None, t0 + s(9));
+        e.release_held(t0 + s(9));
         assert!(e.held.is_empty());
         assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    /// #107 point 7: one short "no call" blip of the raw `in_meeting` while sharing was
+    /// seen keeps toasts held; the share goes on.
+    #[test]
+    fn a_short_blip_of_the_call_keeps_toasts_held() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        window_says(&mut e, Some(true), t0);
+        window_says(&mut e, Some(true), t0 + s(2));
+        plain(&mut e, "hello");
+        // No audio session for one sample: the raw meeting state says no call.
+        e.platform.raw.teams_capture_active = Tri::Off;
+        e.platform.raw.teams_render_active = Tri::Off;
+        window_says(&mut e, None, t0 + s(4));
+        assert_eq!(e.platform.meeting_hint, Some(false), "the blip is seen");
+        e.release_held(t0 + s(4));
+        assert_eq!(e.held.len(), 1);
+        assert_eq!(e.sharing_now, Tri::On);
+        // The call is back; the window is not read yet.
+        e.platform.raw.teams_capture_active = Tri::On;
+        e.platform.raw.teams_render_active = Tri::On;
+        for t in [6, 8, 12] {
+            window_says(&mut e, None, t0 + s(t));
+            e.release_held(t0 + s(t));
+        }
+        assert_eq!(e.held.len(), 1);
+        assert_eq!(e.sharing_now, Tri::On);
+        assert_eq!(e.platform.toasts.len(), 0);
     }
 
     /// #3 review K1: a call known only from the Teams log (joined without audio) also
@@ -7012,6 +7074,37 @@ mod tests {
         send_popup(&mut e, "y", "");
         e.end_rich_toasts();
         assert_eq!(answers_for(&e, "y"), ["suppressed"]);
+    }
+
+    /// #107 point 10: with an old popup on the screen and a new one waiting for its look,
+    /// one tick asks Windows' quiet state (which logs when it says quiet) only once.
+    #[test]
+    fn one_tick_reads_the_popup_conditions_once() {
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.popup_answer_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.platform.share_check_ok = true;
+        e.platform.looks_frozen = true;
+        window_says(&mut e, Some(false), t0);
+        send_popup(&mut e, "a", r#","timeout":60"#);
+        pump_popups(&mut e, t0);
+        assert!(e.popup_checking());
+        e.platform.looks_frozen = false;
+        window_says(&mut e, Some(false), t0 + s(1));
+        e.popup_tick(t0 + s(1));
+        assert_eq!(e.platform.popups.len(), 1, "a is on the screen");
+        // b waits for its own look, which does not come in time.
+        e.platform.looks_frozen = true;
+        send_popup(&mut e, "b", "");
+        pump_popups(&mut e, t0 + s(2));
+        assert!(e.popup_checking());
+        assert!(e.popup_prev.is_some(), "a is still on the screen behind b");
+        let before = e.platform.quiet_reads;
+        e.popup_tick(t0 + s(2) + screenshare::CHECK_WAIT);
+        assert_eq!(e.platform.quiet_reads - before, 1);
+        assert_eq!(e.platform.popups.len(), 2, "b is shown after its wait");
     }
 
     #[tokio::test(flavor = "current_thread")]

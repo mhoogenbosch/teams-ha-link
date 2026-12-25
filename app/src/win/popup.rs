@@ -31,8 +31,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
-    SHQueryUserNotificationState,
+    QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
+    QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
@@ -521,18 +521,10 @@ fn paint(hwnd: HWND) {
 /// `QUNS_APP` ("a Windows Store app is running") does not count: on Windows 10 and 11 a
 /// packaged app such as Settings or the new Teams runs in a window, and a full-screen one
 /// already gives `QUNS_BUSY` (review K2). When it says quiet, the raw sources are logged
-/// (no title or picture), so a popup that never shows can be traced to its source.
+/// (no title or picture), so a popup that never shows can be traced to its source; for a
+/// popup that is shown, [`log_shown`] logs them.
 pub fn quiet() -> Option<bool> {
-    // SAFETY: a plain query without arguments.
-    let state = match unsafe { SHQueryUserNotificationState() } {
-        Ok(state) => Some(state),
-        Err(e) => {
-            log_once(&QUNS_FAILED, || {
-                tracing::warn!(error = %e, "Windows' notification state is not available");
-            });
-            None
-        }
-    };
+    let (state, focus) = sources();
     let busy = state.map(|s| {
         [
             QUNS_NOT_PRESENT,
@@ -542,7 +534,6 @@ pub fn quiet() -> Option<bool> {
         ]
         .contains(&s)
     });
-    let focus = focus_active();
     let quiet = match (busy, focus) {
         (Some(true), _) | (_, Some(true)) => Some(true),
         (None, None) => None,
@@ -556,6 +547,35 @@ pub fn quiet() -> Option<bool> {
         );
     }
     quiet
+}
+
+/// Logs the raw sources once for every popup that is shown (#107 point 8), at info, so the
+/// log file (info and up) has them: when Windows answers `QUNS_APP` while a Store app runs
+/// in full screen, the popup appears and this line says why. Popups are rate limited, so
+/// this is too. No title or picture.
+pub fn log_shown() {
+    let (state, focus) = sources();
+    tracing::info!(
+        notification_state = state.map(|s| s.0),
+        focus_session = ?focus,
+        "camera popup shown; Windows' notification state"
+    );
+}
+
+/// Windows' notification state (`SHQueryUserNotificationState`) and whether a Focus
+/// session is on; `None` for a source that does not answer (logged once).
+fn sources() -> (Option<QUERY_USER_NOTIFICATION_STATE>, Option<bool>) {
+    // SAFETY: a plain query without arguments.
+    let state = match unsafe { SHQueryUserNotificationState() } {
+        Ok(state) => Some(state),
+        Err(e) => {
+            log_once(&QUNS_FAILED, || {
+                tracing::warn!(error = %e, "Windows' notification state is not available");
+            });
+            None
+        }
+    };
+    (state, focus_active())
 }
 
 static QUNS_FAILED: AtomicBool = AtomicBool::new(false);
