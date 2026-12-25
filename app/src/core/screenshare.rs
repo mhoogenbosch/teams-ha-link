@@ -158,6 +158,15 @@ pub fn gate(enabled: bool, sharing: Tri, mode: SharingToasts) -> Gate {
 /// `in_meeting` of every sample, not the debounced one, so one short "no call" blip would
 /// otherwise end the share and release the held toasts while the share goes on. No look
 /// is required for it: outside a call the window is not looked at.
+///
+/// A new call within [`OFF_CONFIRM`] after a call in which the screen was shared takes the
+/// latch over (#112 point 2): the latch only sees "call" or "no call", so the start of a new
+/// call looks the same as the end of such a blip. The state then stays on, and toasts stay
+/// held, until the Teams window of the new call has said "not sharing" for [`OFF_CONFIRM`]
+/// in two looks in a row (about 6 s with the 2 s look while an end waits), or, while the
+/// window cannot be read, until the new call has been over for [`OFF_CONFIRM`]. Rare, and
+/// on the safe side on purpose: a toast waits a few seconds longer, none shows during a
+/// share.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Latch {
     latched: bool,
@@ -195,6 +204,8 @@ impl Latch {
                 }
             }
             Tri::Off => {
+                // Also the start of a new call right after a shared one: it inherits the
+                // latch and ends it here (see the type's doc, #112 point 2).
                 let (since, first) = *self.off_since.get_or_insert((now, look));
                 if look != first && now.saturating_duration_since(since) >= OFF_CONFIRM {
                     self.reset();
