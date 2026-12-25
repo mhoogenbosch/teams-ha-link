@@ -43,6 +43,17 @@ not to be.
   profile). The setting **Send the idle minutes to Home Assistant** turns it off: then
   nothing is read, the app removes its MQTT discovery entity and clears the retained state;
   with the companion integration the entity becomes unavailable.
+- It never captures or reads the screen. For the `screen_sharing` sensor (#3) it reads,
+  during a Teams call and with UI Automation, only the labels of the buttons in the Teams
+  windows (the same read-only look as for the mute button), and checks for Teams' **Stop
+  sharing** button; it publishes only on, off or unknown, and nothing is clicked or stored.
+  While the screen is shared, toasts from Home Assistant are queued or dropped, so a camera
+  picture does not appear on a shared screen. This is a best effort, not a guarantee:
+  sharing from other apps, Teams in a browser and projecting a display are not seen, and a
+  share that just began can take a few seconds to be noticed; an unknown state shows the
+  toast (fail-open). The setting **Detect screen sharing in Teams** (on by default) turns it
+  off: then nothing is looked for, no toast is held back, the MQTT discovery entity is
+  removed and the retained state cleared.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

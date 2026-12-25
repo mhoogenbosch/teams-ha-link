@@ -373,6 +373,17 @@ when you are active at the PC (an activity profile); turn it off if you do not w
 Turn it off and the app reads nothing any more and the entity goes away (with MQTT
 discovery the app removes it; with the Teams HA Link integration it becomes unavailable
 and you can then delete it).
+**Detect screen sharing in Teams** is on by default: the sensor **Screen sharing** shows
+when you share your screen in a Teams call, and notifications from Home Assistant are held
+back meanwhile, so a doorbell picture never appears on a shared screen. The app only reads
+whether Teams shows its **Stop sharing** button, never what is on the screen.
+**Toasts while sharing** chooses what happens to those notifications:
+**Show afterwards (if still current)** (the default) shows them once sharing ends, but only
+within their own time (the `timeout` of a notification with buttons, 60 seconds for an
+ordinary one), at most 10 at a time; **Drop** throws them away. A notification with buttons
+that is not shown answers `suppressed`, so the automation that sent it goes on. Notifications
+of the app that are on screen when you start sharing are taken away. Turn the detection
+off and nothing is held back, and the sensor goes away like Idle minutes.
 
 ## 6. Only at home: the home network
 
@@ -413,6 +424,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Session locked | binary sensor | Your Windows screen is locked |
 | Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers` (also a monitor or TV over HDMI or DisplayPort; a headphone jack on such a monitor cannot be told apart and counts as `speakers` too), `other` (for example a line out or S/PDIF) or `unknown`. Taken from the kind of your **default communications device** for playback in Windows (Sound settings). If you pick another speaker in Teams under Settings → Devices, the sensor can differ from what Teams plays on. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", only when you turn that on (see above); otherwise it is empty |
 | Idle minutes | sensor (min) | Whole minutes since your last keyboard, mouse, touch or pen input (rounded down), from Windows (`GetLastInputInfo`). Goes up at most once a minute and back to 0 as soon as you do something. Counted per Windows session: it keeps counting while the screen is locked or over Remote Desktop, and also while the PC sleeps or hibernates (after waking it shows, for example, 480 until your first input), and input from a tool (a mouse jiggler, remote-control software) counts as yours. After about 49.7 days without input it starts again (the Windows counter wraps). `unknown` when Windows does not say. Can be turned off (see above) |
+| Screen sharing | binary sensor | You share your screen (or a window or PowerPoint) in a Teams call: Teams shows its **Stop sharing** button. `off` outside a call. `unknown` during a call when the app cannot read the Teams window (for example Teams in another language than English or Dutch). Sharing from other apps (Zoom, a browser, OBS), Teams in a browser and projecting with Win+P are not seen. It may take up to about 15 seconds before a share that just started shows here. Can be turned off (see above) |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
@@ -729,6 +741,43 @@ off as soon as the meeting ends. There is no `not_from` on purpose: the change f
 `unknown` to a number above 9 (right after the app starts) must still turn the lamp off.
 An unknown or unavailable value does not match `above: 9`, so then nothing happens.
 
+### A sign while you share your screen
+
+The lamp at the office door turns orange while you share your screen, and back to white
+afterwards.
+
+```yaml
+alias: Door lamp orange while sharing the screen
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_screen_sharing
+    to:
+      - "on"
+      - "off"
+actions:
+  - if:
+      - condition: state
+        entity_id: binary_sensor.teamshalink_laptop_1234_screen_sharing
+        state: "on"
+    then:
+      - action: light.turn_on
+        target:
+          entity_id: light.office_door
+        data:
+          color_name: orange
+    else:
+      - action: light.turn_on
+        target:
+          entity_id: light.office_door
+        data:
+          color_name: white
+```
+
+There is no `not_from` on purpose: the change from `unknown` to `on` (the app starts while
+you share) must still turn the lamp orange. You do not need such an automation to protect
+notifications: the app holds them back by itself.
+
 ### Mute your microphone with a button
 
 ```yaml
@@ -789,7 +838,8 @@ The answer on `teamshalink/laptop_1234/toast/result` is, for example,
 or the notification itself with `button` null), `dismissed` (closed), `timeout` (no answer
 in time; the notification then disappears), `suppressed` (not shown: notifications are off
 for the app, too many at once, the picture check took longer than 30 seconds, or Windows
-refused it), `duplicate` (a notification with this
+refused it, or you shared your screen: dropped, too many waiting, or no longer current when
+sharing ended; see [screen sharing](#5-first-connection)), `duplicate` (a notification with this
 `id` is still waiting and will answer itself; ignore this answer) or `invalid` (the request was
 refused, for example a picture that is not a PNG or JPEG).
 
@@ -822,8 +872,10 @@ the notification goes straight to the notification centre without a banner. Once
 the notification centre, a click there may not reach the app, so the answer is then more
 often `timeout`.
 
-**Mind your privacy.** A picture appears on the screen as it is: also while you share your
-screen in a meeting, and depending on your Windows settings on the lock screen. Send camera
+**Mind your privacy.** A picture appears on the screen as it is, depending on your Windows
+settings also on the lock screen. While you share your screen in Teams the app holds
+notifications back (**Detect screen sharing in Teams**), but sharing from other apps is not
+seen. Send camera
 pictures only when nobody else can see them, for example with conditions in the automation
 that `in_meeting` and `session_locked` of this PC are `off`.
 
@@ -964,6 +1016,10 @@ Start-menu shortcut "Teams HA Link".
   or button it was and stores nothing; only the number of minutes goes to your own broker.
   Its history in Home Assistant does show when you are active. On by default; **Send the
   idle minutes to Home Assistant** turns it off.
+- For **Screen sharing** the app reads, during a Teams call, the labels of the buttons in
+  the Teams windows (the same look that reads the mute button) and checks whether **Stop
+  sharing** is among them. It never captures or sees the screen; only on, off or unknown
+  goes to your broker. **Detect screen sharing in Teams** turns it off.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

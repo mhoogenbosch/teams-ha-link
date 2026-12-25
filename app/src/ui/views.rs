@@ -10,6 +10,7 @@ use crate::core::engine::{
 };
 use crate::core::i18n::{Lang, T, audio_output_text, presence_text};
 use crate::core::idle::IdleState;
+use crate::core::screenshare::SharingState;
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
 use crate::core::tls;
@@ -261,6 +262,21 @@ pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
                 IdleState::Minutes(m) => format!("{m} {}", T::MinutesShort.get(lang)),
             };
             theme::pill(ui, T::Idle.get(lang), sep, &idle_text, theme::TRAY_GRAY);
+            // You share your screen in Teams (#3).
+            let (sharing_text, sharing_color) = match u.sharing {
+                SharingState::Off => (T::Off.get(lang), theme::TRAY_GRAY),
+                SharingState::Detected(t) => (
+                    word(t, T::Sharing, T::NotSharing),
+                    tri(t, theme::TRAY_AMBER, theme::TRAY_GRAY),
+                ),
+            };
+            theme::pill(
+                ui,
+                T::ScreenSharing.get(lang),
+                sep,
+                sharing_text,
+                sharing_color,
+            );
         });
     });
 

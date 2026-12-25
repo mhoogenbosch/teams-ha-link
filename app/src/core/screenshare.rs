@@ -1,0 +1,349 @@
+//! Screen sharing (#3): the `screen_sharing` binary sensor, and holding back the app's
+//! toasts while the screen is shared, so a doorbell snapshot never shows up in a meeting.
+//!
+//! **Where the signal comes from.** Windows has no public API that says "some app is
+//! capturing the screen" (Windows Graphics Capture and Desktop Duplication tell only the
+//! capturing app; the privacy `ConsentStore` has `graphicsCapture*` entries, but they hold
+//! consent, and since build 26300 no usage times at all, #75). So the app reads what Teams
+//! itself shows while you share: the **Stop sharing** button of the presenter toolbar
+//! (Microsoft's support article "Present content in Microsoft Teams meetings"). The UI
+//! Automation probe that already reads the mute button (`win/uia.rs`) also looks
+//! for that button in the windows of the Teams process tree. Read-only: the app never
+//! sees the screen image, only the label of a button. Besides that, the presence
+//! `presenting`, should Teams write it in its log, counts as sharing.
+//!
+//! What it does not see: sharing from another app (Zoom, a browser, OBS, a screen
+//! recorder), Teams in a browser, a projected or duplicated display (Win+P), and a Teams
+//! window in a language other than English or Dutch (then the state is unknown).
+//!
+//! **Toasts.** While the screen is shared, toasts that Home Assistant sends (plain and
+//! rich) are queued (setting `queue`, the default) or dropped (`drop`). A queued toast is
+//! shown once sharing ends, but only while it is still current: a rich toast within its own
+//! `timeout`, a plain toast within [`PLAIN_TTL`]. The queue holds at most [`QUEUE_MAX`]
+//! toasts; a new one pushes the oldest out. A rich toast that is dropped, pushed out or
+//! expires is answered `suppressed`, so Home Assistant never waits in vain. An unknown
+//! sharing state does not hold toasts back (fail-open): see [`gate`].
+
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use super::presence::Presence;
+use super::signals::Tri;
+
+/// The entity key, also the setting that turns the detection on.
+pub const SCREEN_SHARING: &str = "screen_sharing";
+
+/// Toasts that can wait for the end of sharing at the same time.
+pub const QUEUE_MAX: usize = 10;
+/// How long a queued plain toast (it has no `timeout` of its own) stays current.
+pub const PLAIN_TTL: Duration = Duration::from_secs(60);
+/// How long a toast that arrives during a meeting waits for a fresh look at the Teams
+/// window before it is shown: the UI Automation probe answers within 2 s, or counts as
+/// slow ([`super::probe::UIA_TIMEOUT`]).
+pub const CHECK_WAIT: Duration = Duration::from_secs(3);
+/// A queued rich toast with less time left than this is not shown any more, but answered
+/// `suppressed` (the shortest `timeout` a rich toast may have).
+pub const MIN_SHOWN: Duration = Duration::from_secs(super::richtoast::MIN_TIMEOUT_SECS);
+/// How long after a rich toast appeared it can still be on the screen (Windows shows a
+/// `duration="long"` toast for about 25 s, then it moves to the notification centre).
+pub const RICH_ON_SCREEN: Duration = Duration::from_secs(25);
+/// The same for a plain toast (`duration` short: about 7 s).
+pub const PLAIN_ON_SCREEN: Duration = Duration::from_secs(7);
+
+/// What happens to toasts from Home Assistant while the screen is shared.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SharingToasts {
+    /// Shown after sharing ends, while still current.
+    #[default]
+    Queue,
+    /// Not shown at all; a rich toast is answered `suppressed` at once.
+    Drop,
+}
+
+/// Labels of the button that ends your own screen share, lowercase, English and Dutch.
+const STOP_LABELS: [&str; 6] = [
+    "stop sharing",
+    "stop presenting",
+    "delen stoppen",
+    "stoppen met delen",
+    "presenteren stoppen",
+    "stoppen met presenteren",
+];
+
+/// Whether a button label is Teams' "stop sharing" button: exactly one of the labels,
+/// optionally followed by a shortcut hint in parentheses (as with the mute button), so
+/// "Stop sharing system audio" or a chat message is not taken for it.
+pub fn is_stop_sharing_label(name: &str) -> bool {
+    let n = name.trim().to_lowercase();
+    STOP_LABELS.iter().any(|label| {
+        n.strip_prefix(label)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (") || rest.starts_with('('))
+    })
+}
+
+/// What one look at the Teams windows says: `Some(true)` the stop-sharing button is there;
+/// `Some(false)` it is not, while the meeting controls were found and understood (the
+/// mute button's label was read, so the window is in a language we know); `None` when
+/// that cannot be said.
+pub fn ui_sharing(stop_button_seen: bool, controls_understood: bool) -> Option<bool> {
+    if stop_button_seen {
+        Some(true)
+    } else if controls_understood {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Derives `screen_sharing` from Teams running, the meeting state, the presence and the
+/// look at the Teams window (`ui`, see [`ui_sharing`]). Sharing needs a call: outside one
+/// it is off, unknown while the meeting state is unknown.
+pub fn derive(teams_running: Tri, in_meeting: Tri, presence: Presence, ui: Option<bool>) -> Tri {
+    if teams_running == Tri::Off {
+        return Tri::Off;
+    }
+    if ui == Some(true) || presence == Presence::Presenting {
+        return Tri::On;
+    }
+    match in_meeting {
+        Tri::Off => Tri::Off,
+        Tri::On => ui.map_or(Tri::Unknown, Tri::from_bool),
+        Tri::Unknown => Tri::Unknown,
+    }
+}
+
+/// What to do with a toast now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gate {
+    Show,
+    Hold,
+    Drop,
+}
+
+/// The decision for a toast: shown unless the screen is known to be shared. **Fail-open**:
+/// an unknown state shows it. Holding back on unknown would hold every toast whenever
+/// Teams' window cannot be read (another language, a Teams update, a slow probe), also
+/// when nobody shares; and outside a meeting the state is known to be off anyway.
+pub fn gate(enabled: bool, sharing: Tri, mode: SharingToasts) -> Gate {
+    match (enabled, sharing, mode) {
+        (true, Tri::On, SharingToasts::Queue) => Gate::Hold,
+        (true, Tri::On, SharingToasts::Drop) => Gate::Drop,
+        _ => Gate::Show,
+    }
+}
+
+/// The state that decides about toasts: on as soon as the latest reading says so (before
+/// the debounce: for privacy every second counts), off only when both the latest and the
+/// published value say off, otherwise unknown.
+pub fn gate_state(latest: Tri, published: Tri) -> Tri {
+    if latest == Tri::On || published == Tri::On {
+        Tri::On
+    } else if latest == Tri::Off {
+        Tri::Off
+    } else {
+        Tri::Unknown
+    }
+}
+
+/// Toasts held back while the screen is shared, oldest first, each with the moment it is
+/// no longer current.
+#[derive(Debug)]
+pub struct Held<T> {
+    items: VecDeque<(T, Instant)>,
+}
+
+impl<T> Default for Held<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+        }
+    }
+}
+
+impl<T> Held<T> {
+    /// Queues `item` until `expires`. When the queue is full the oldest is pushed out and
+    /// returned, so its sender can be told.
+    pub fn push(&mut self, item: T, expires: Instant) -> Option<T> {
+        let out = if self.items.len() >= QUEUE_MAX {
+            self.items.pop_front().map(|(t, _)| t)
+        } else {
+            None
+        };
+        self.items.push_back((item, expires));
+        out
+    }
+
+    /// Takes out the toasts that are no longer current.
+    pub fn take_expired(&mut self, now: Instant) -> Vec<T> {
+        let mut out = Vec::new();
+        let mut keep = VecDeque::with_capacity(self.items.len());
+        for (t, exp) in self.items.drain(..) {
+            if now >= exp {
+                out.push(t);
+            } else {
+                keep.push_back((t, exp));
+            }
+        }
+        self.items = keep;
+        out
+    }
+
+    /// Takes out every toast, oldest first, with its expiry.
+    pub fn drain(&mut self) -> Vec<(T, Instant)> {
+        self.items.drain(..).collect()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.items.iter().map(|(t, _)| t)
+    }
+}
+
+/// What the Status tab shows for screen sharing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SharingState {
+    /// The user turned the detection off.
+    #[default]
+    Off,
+    /// The published value.
+    Detected(Tri),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stop_sharing_labels() {
+        for yes in [
+            "Stop sharing",
+            "Stop sharing (Ctrl+Shift+E)",
+            "  stop presenting ",
+            "Delen stoppen",
+            "Stoppen met delen",
+            "Presenteren stoppen",
+        ] {
+            assert!(is_stop_sharing_label(yes), "{yes}");
+        }
+        for no in [
+            "Share",
+            "Share (Ctrl+Shift+E)",
+            "Delen",
+            "Stop sharing system audio",
+            "Stop sharing location with everyone",
+            "Stop",
+            "Mute",
+            "",
+            "Please stop sharing",
+        ] {
+            assert!(!is_stop_sharing_label(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn what_one_look_says() {
+        assert_eq!(ui_sharing(true, true), Some(true));
+        assert_eq!(ui_sharing(true, false), Some(true));
+        assert_eq!(ui_sharing(false, true), Some(false));
+        assert_eq!(ui_sharing(false, false), None);
+    }
+
+    #[test]
+    fn derivation() {
+        use Tri::{Off, On, Unknown};
+        let p = Presence::Busy;
+        // Teams not running: off whatever else.
+        assert_eq!(derive(Off, On, Presence::Presenting, Some(true)), Off);
+        // Outside a call: off; unknown meeting: unknown.
+        assert_eq!(derive(On, Off, p, None), Off);
+        assert_eq!(derive(On, Unknown, p, None), Unknown);
+        assert_eq!(derive(Unknown, Unknown, p, None), Unknown);
+        // In a call: what the window says, unknown when it says nothing.
+        assert_eq!(derive(On, On, p, Some(true)), On);
+        assert_eq!(derive(On, On, p, Some(false)), Off);
+        assert_eq!(derive(On, On, p, None), Unknown);
+        // The stop button or the presence `presenting` is enough.
+        assert_eq!(derive(On, Unknown, p, Some(true)), On);
+        assert_eq!(derive(On, On, Presence::Presenting, Some(false)), On);
+        assert_eq!(derive(Unknown, Off, Presence::Presenting, None), On);
+    }
+
+    #[test]
+    fn gate_is_fail_open() {
+        use SharingToasts::{Drop, Queue};
+        assert_eq!(gate(true, Tri::On, Queue), Gate::Hold);
+        assert_eq!(gate(true, Tri::On, Drop), Gate::Drop);
+        for mode in [Queue, Drop] {
+            assert_eq!(gate(true, Tri::Off, mode), Gate::Show);
+            assert_eq!(gate(true, Tri::Unknown, mode), Gate::Show, "fail-open");
+            for s in [Tri::On, Tri::Off, Tri::Unknown] {
+                assert_eq!(gate(false, s, mode), Gate::Show, "turned off");
+            }
+        }
+    }
+
+    #[test]
+    fn gate_state_is_on_at_once_and_off_only_when_both_say_so() {
+        use Tri::{Off, On, Unknown};
+        assert_eq!(gate_state(On, Off), On, "before the debounce");
+        assert_eq!(gate_state(Off, On), On, "until the debounce lets go");
+        assert_eq!(gate_state(Unknown, On), On);
+        assert_eq!(gate_state(Off, Off), Off);
+        assert_eq!(gate_state(Off, Unknown), Off);
+        assert_eq!(gate_state(Unknown, Off), Unknown);
+        assert_eq!(gate_state(Unknown, Unknown), Unknown);
+    }
+
+    #[test]
+    fn the_queue_is_bounded_and_expires() {
+        let t0 = Instant::now();
+        let mut h = Held::default();
+        for i in 0..QUEUE_MAX {
+            assert_eq!(h.push(i, t0 + Duration::from_secs(10 + i as u64)), None);
+        }
+        assert_eq!(h.len(), QUEUE_MAX);
+        // Full: the oldest goes out.
+        assert_eq!(h.push(99, t0 + Duration::from_secs(100)), Some(0));
+        assert_eq!(h.len(), QUEUE_MAX);
+        assert_eq!(h.iter().next(), Some(&1));
+        // Expiry: everything due at t0+12 s (items 1 and 2).
+        assert_eq!(h.take_expired(t0 + Duration::from_secs(12)), vec![1, 2]);
+        assert_eq!(h.len(), QUEUE_MAX - 2);
+        assert_eq!(
+            h.take_expired(t0 + Duration::from_secs(12)),
+            Vec::<usize>::new()
+        );
+        let rest: Vec<usize> = h.drain().into_iter().map(|(t, _)| t).collect();
+        assert_eq!(rest, vec![3, 4, 5, 6, 7, 8, 9, 99]);
+        assert!(h.is_empty());
+    }
+
+    #[test]
+    fn settings_values() {
+        #[derive(Serialize, Deserialize)]
+        struct W {
+            m: SharingToasts,
+        }
+        assert_eq!(SharingToasts::default(), SharingToasts::Queue);
+        assert_eq!(
+            toml::to_string(&W {
+                m: SharingToasts::Drop
+            })
+            .unwrap()
+            .trim(),
+            r#"m = "drop""#
+        );
+        let w: W = toml::from_str(r#"m = "queue""#).unwrap();
+        assert_eq!(w.m, SharingToasts::Queue);
+    }
+}

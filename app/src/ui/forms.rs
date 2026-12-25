@@ -11,6 +11,7 @@ use super::views;
 use crate::core::engine::{UiState, Warning, connection_warnings_for};
 use crate::core::i18n::{Lang, T, problem_text};
 use crate::core::netgate::{MAX_MAC_TEXT, normalize_mac};
+use crate::core::screenshare::SharingToasts;
 use crate::core::settings::{
     Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
     Protocol, Settings, Theme, Transport, UpdateMode, sanitize_device_id, valid_host,
@@ -429,6 +430,36 @@ pub fn settings_form(
                 .checkbox(&mut st.draft.idle_minutes, T::IdleMinutesSetting.get(lang))
                 .changed();
             theme::help(ui, T::IdleMinutesHelp.get(lang));
+        });
+        form.row(ui, "", |ui, _| {
+            out.commit |= ui
+                .checkbox(
+                    &mut st.draft.screen_sharing,
+                    T::ScreenSharingSetting.get(lang),
+                )
+                .changed();
+            theme::help(ui, T::ScreenSharingHelp.get(lang));
+        });
+        let sharing_label = |m: SharingToasts| match m {
+            SharingToasts::Queue => T::SharingToastsQueue.get(lang),
+            SharingToasts::Drop => T::SharingToastsDrop.get(lang),
+        };
+        form.row(ui, T::SharingToasts.get(lang), |ui, label| {
+            ui.add_enabled_ui(st.draft.screen_sharing, |ui| {
+                egui::ComboBox::from_id_salt("sharing_toasts")
+                    .width(w)
+                    .selected_text(sharing_label(st.draft.sharing_toasts))
+                    .show_ui(ui, |ui| {
+                        for m in [SharingToasts::Queue, SharingToasts::Drop] {
+                            out.commit |= ui
+                                .selectable_value(&mut st.draft.sharing_toasts, m, sharing_label(m))
+                                .changed();
+                        }
+                    })
+                    .response
+                    .labelled_by(label);
+            });
+            theme::help(ui, T::SharingToastsHelp.get(lang));
         });
     });
 

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use super::audiooutput::AudioOutput;
 use super::logparse::LogState;
 use super::presence::Presence;
+use super::screenshare;
 
 /// A boolean signal that can also be unknown. Unknown is never turned into "off".
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -61,6 +62,10 @@ pub struct RawInputs {
     pub session_locked: Tri,
     /// The kind of the default communications playback device (#4).
     pub audio_output: AudioOutput,
+    /// What the Teams window says about screen sharing (#3, [`screenshare::ui_sharing`]):
+    /// `Some(true)` its stop-sharing button is there, `Some(false)` it is not, `None` not
+    /// known (no call, detection off, or the window could not be read).
+    pub teams_ui_sharing: Option<bool>,
 }
 
 /// Values published to Home Assistant (before debouncing).
@@ -76,6 +81,8 @@ pub struct Derived {
     pub system_mic_muted: Tri,
     pub session_locked: Tri,
     pub audio_output: AudioOutput,
+    /// You share your screen in Teams (#3).
+    pub screen_sharing: Tri,
 }
 
 impl Default for Derived {
@@ -91,6 +98,7 @@ impl Default for Derived {
             system_mic_muted: Tri::Unknown,
             session_locked: Tri::Unknown,
             audio_output: AudioOutput::Unknown,
+            screen_sharing: Tri::Unknown,
         }
     }
 }
@@ -166,9 +174,10 @@ impl Deriver {
             _ => log.availability.unwrap_or(Presence::Unknown),
         };
 
+        let presence = Presence::effective(base, in_meeting.is_on());
         Derived {
             teams_running: raw.teams_running,
-            presence: Presence::effective(base, in_meeting.is_on()),
+            presence,
             in_meeting,
             teams_mic_muted,
             video_on,
@@ -177,6 +186,12 @@ impl Deriver {
             system_mic_muted: raw.system_mic_muted,
             session_locked: raw.session_locked,
             audio_output: raw.audio_output,
+            screen_sharing: screenshare::derive(
+                raw.teams_running,
+                in_meeting,
+                presence,
+                raw.teams_ui_sharing,
+            ),
         }
     }
 }
@@ -290,6 +305,39 @@ mod tests {
         assert_eq!(out.in_meeting, Tri::On);
         assert_eq!(out.video_on, Tri::Unknown);
         assert_eq!(out.camera_in_use, Tri::Unknown);
+    }
+
+    /// #3: sharing needs a call; in one, the Teams window decides.
+    #[test]
+    fn screen_sharing_follows_the_window_in_a_call() {
+        let mut d = Deriver::default();
+        let mut log = LogState::default();
+        let mut raw = running();
+        // Not in a call: off (the probe only runs in one, so there is no reading).
+        assert_eq!(
+            d.derive(&raw, &mut log, Instant::now()).screen_sharing,
+            Tri::Off
+        );
+        raw.teams_capture_active = Tri::On;
+        assert_eq!(
+            d.derive(&raw, &mut log, Instant::now()).screen_sharing,
+            Tri::Unknown
+        );
+        raw.teams_ui_sharing = Some(true);
+        assert_eq!(
+            d.derive(&raw, &mut log, Instant::now()).screen_sharing,
+            Tri::On
+        );
+        raw.teams_ui_sharing = Some(false);
+        assert_eq!(
+            d.derive(&raw, &mut log, Instant::now()).screen_sharing,
+            Tri::Off
+        );
+        assert_eq!(
+            d.derive(&RawInputs::default(), &mut log, Instant::now())
+                .screen_sharing,
+            Tri::Unknown
+        );
     }
 
     #[test]

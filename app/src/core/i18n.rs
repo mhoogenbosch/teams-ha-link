@@ -64,6 +64,7 @@ strings! {
     Locked => "Screen", "Scherm";
     AudioOutput => "Audio output", "Audio-uitvoer";
     Idle => "Idle", "Inactief";
+    ScreenSharing => "Screen sharing", "Scherm delen";
     Mqtt => "MQTT", "MQTT";
     HomeNetwork => "Home network", "Thuisnetwerk";
 
@@ -74,6 +75,8 @@ strings! {
     Muted => "muted", "gedempt";
     Unmuted => "unmuted", "niet gedempt";
     InUse => "in use", "in gebruik";
+    Sharing => "sharing", "gedeeld";
+    NotSharing => "not sharing", "niet gedeeld";
     NotInUse => "not in use", "niet in gebruik";
     On => "on", "aan";
     Off => "off", "uit";
@@ -177,6 +180,12 @@ strings! {
     RemoteSettings => "Home Assistant may turn MQTT discovery on or off (asks you first)", "Home Assistant mag MQTT-discovery aan- of uitzetten (vraagt het je eerst)";
     AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
     IdleMinutesSetting => "Send the idle minutes to Home Assistant", "Inactieve minuten naar Home Assistant sturen";
+    ScreenSharingSetting => "Detect screen sharing in Teams", "Scherm delen in Teams herkennen";
+    ScreenSharingHelp => "Sends Screen sharing to Home Assistant and holds toasts from Home Assistant back while you share your screen in Teams, so a doorbell picture never shows up in a meeting. The app only reads whether Teams shows its Stop sharing button, never the screen. Sharing from other apps is not seen.", "Stuurt Scherm delen naar Home Assistant en houdt meldingen van Home Assistant tegen terwijl je je scherm deelt in Teams, zodat een deurbelfoto nooit in een vergadering verschijnt. De app leest alleen of Teams de knop Delen stoppen toont, nooit het scherm. Delen vanuit andere apps ziet hij niet.";
+    SharingToasts => "Toasts while sharing", "Meldingen tijdens delen";
+    SharingToastsQueue => "Show afterwards (if still current)", "Daarna tonen (als nog actueel)";
+    SharingToastsDrop => "Drop", "Weggooien";
+    SharingToastsHelp => "Afterwards: shown when sharing ends, but only within the toast's own time (60 seconds for a plain one); at most 10 wait. A toast with buttons that is not shown tells Home Assistant suppressed.", "Daarna: getoond als het delen stopt, maar alleen binnen de eigen tijd van de melding (60 seconden voor een gewone); er wachten er hoogstens 10. Een melding met knoppen die niet getoond wordt, meldt suppressed aan Home Assistant.";
     IdleMinutesHelp => "Minutes since your last keyboard, mouse, touch or pen input, from Windows. Only that number, only to your own broker: no key presses, no hooks. Its history in Home Assistant shows when you are active; turn it off if you do not want that.", "Minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen, uit Windows. Alleen dat getal, alleen naar je eigen broker: geen toetsaanslagen, geen hooks. De geschiedenis in Home Assistant laat zien wanneer je actief bent; zet het uit als je dat niet wilt.";
     AudioDeviceNameHelp => "With the sensor Audio output (headset, speakers or other), for example \"Headset (Jabra Evolve2 65)\". Off by default: then only the kind.", "Bij de sensor Audio-uitvoer (headset, speakers of anders), bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Standaard uit: dan alleen het soort.";
     RemoteSettingsHelp => "Through the Teams HA Link integration. Each change needs your Allow on this PC. Home networks, broker, password and TLS settings never.", "Via de integratie Teams HA Link. Elke wijziging vraagt eerst om Toestaan op deze pc. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen nooit.";

@@ -29,6 +29,13 @@ pub struct WinPlatform {
     uia: Option<UiaProbe>,
     teams_pids: HashSet<u32>,
     ui_muted: Option<bool>,
+    /// What the Teams window last said about screen sharing (#3).
+    ui_sharing: Option<bool>,
+    /// The screen-sharing detection is on (#3).
+    share_on: bool,
+    /// Teams had an open microphone at the last sample: a call, so the window can be
+    /// looked at (#3).
+    in_call: bool,
     /// The default communications playback device as last read (#4): read again on a
     /// device notification and on every full evaluation.
     output: (AudioOutput, Option<String>),
@@ -59,6 +66,9 @@ impl WinPlatform {
             uia: None,
             teams_pids: HashSet::new(),
             ui_muted: None,
+            ui_sharing: None,
+            share_on: false,
+            in_call: false,
             output: (AudioOutput::Unknown, None),
             limits: BTreeMap::new(),
             tx: tx.clone(),
@@ -204,25 +214,28 @@ impl Platform for WinPlatform {
         if raw.teams_capture_active == Tri::On {
             if let Some(u) = self.uia.as_ref() {
                 if full {
-                    u.request(&self.teams_pids);
+                    u.request(&self.teams_pids, self.share_on);
                 }
                 // Never waits: picks up an answer from the worker thread if there is one.
                 match u.status() {
-                    ProbeStatus::Done(Ok(m)) => {
-                        self.ui_muted = m;
+                    ProbeStatus::Done(Ok(r)) => {
+                        self.ui_muted = r.muted;
+                        self.ui_sharing = r.sharing.filter(|_| self.share_on);
                         self.ok(Feature::UiAutomation);
                     }
                     ProbeStatus::Done(Err(e)) => {
                         self.ui_muted = None;
+                        self.ui_sharing = None;
                         self.limit(Feature::UiAutomation, &e);
                     }
                     ProbeStatus::Stuck => {
-                        if self.ui_muted.is_some() {
+                        if self.ui_muted.is_some() || self.ui_sharing.is_some() {
                             tracing::info!(
-                                "UI Automation probe is stuck; Teams mute state unknown"
+                                "UI Automation probe is stuck; Teams mute and sharing state unknown"
                             );
                         }
                         self.ui_muted = None;
+                        self.ui_sharing = None;
                     }
                     // A slow answer keeps the previous value, so the state does not flap.
                     ProbeStatus::TimedOut | ProbeStatus::Pending | ProbeStatus::Idle => {}
@@ -232,11 +245,14 @@ impl Platform for WinPlatform {
             // No call: forget the value and any answer still on its way, so it cannot show
             // up at the start of the next call (#18).
             self.ui_muted = None;
+            self.ui_sharing = None;
             if let Some(u) = self.uia.as_ref() {
                 u.discard();
             }
         }
         raw.teams_ui_muted = self.ui_muted;
+        self.in_call = raw.teams_capture_active == Tri::On;
+        raw.teams_ui_sharing = if self.share_on { self.ui_sharing } else { None };
         raw
     }
 
@@ -326,5 +342,24 @@ impl Platform for WinPlatform {
 
     fn idle_minutes(&mut self) -> Option<u32> {
         super::idle::idle_minutes()
+    }
+
+    fn set_share_detection(&mut self, on: bool) {
+        self.share_on = on;
+        if !on {
+            self.ui_sharing = None;
+        }
+    }
+
+    fn request_share_check(&mut self) -> bool {
+        if !self.share_on || !self.in_call {
+            return false;
+        }
+        let Some(u) = self.uia.as_ref() else {
+            return false;
+        };
+        // A look that is still on its way counts: it started moments ago.
+        u.request(&self.teams_pids, true);
+        true
     }
 }

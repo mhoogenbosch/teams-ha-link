@@ -5,6 +5,10 @@
 //! and Dutch. The button *label* tells the current state: "Unmute"/"Dempen opheffen" means
 //! the microphone is muted, "Mute"/"Dempen" means it is live. Nothing is clicked or changed.
 //!
+//! With the screen-sharing detection on (#3), the same look also searches the buttons for
+//! Teams' "Stop sharing" button (presenter toolbar), see
+//! [`teams_ha_link::core::screenshare`]. Only button labels are read, never the screen.
+//!
 //! UI Automation calls go into another process and can hang when Teams is busy, so the probe
 //! runs on its own worker thread ([`UiaProbe`]). The engine never waits for it; an answer
 //! that takes longer than [`UIA_TIMEOUT`] counts as unknown.
@@ -29,6 +33,7 @@ use windows::core::{BOOL, BSTR};
 
 use teams_ha_link::core::engine::PlatformError;
 use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_KEEP_ON_TIMEOUT, UIA_TIMEOUT};
+use teams_ha_link::core::screenshare;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
 use super::util::map_err;
@@ -106,7 +111,8 @@ impl Uia {
         }
     }
 
-    fn find_in(&self, root: &IUIAutomationElement) -> windows::core::Result<Option<bool>> {
+    /// The mute state from the microphone button found by its automation id.
+    fn muted_by_id(&self, root: &IUIAutomationElement) -> windows::core::Result<Option<bool>> {
         // SAFETY: COM calls on valid interfaces; returned BSTRs are owned.
         unsafe {
             for id in MIC_IDS {
@@ -121,6 +127,21 @@ impl Uia {
                     }
                 }
             }
+            Ok(None)
+        }
+    }
+
+    /// Goes over the buttons of one window (at most 400): the mute state when `muted` is
+    /// still unknown, and whether the stop-sharing button is there when `share` (#3).
+    fn scan_buttons(
+        &self,
+        root: &IUIAutomationElement,
+        muted: &mut Option<bool>,
+        share: bool,
+    ) -> windows::core::Result<bool> {
+        let mut stop_seen = false;
+        // SAFETY: COM calls on valid interfaces; returned BSTRs are owned.
+        unsafe {
             let buttons = root.FindAll(TreeScope_Descendants, &self.button_condition()?)?;
             let n = buttons.Length()?.min(400);
             for i in 0..n {
@@ -131,43 +152,82 @@ impl Uia {
                 if name.len() > 80 {
                     continue;
                 }
-                if let Some(m) = muted_from_label(&name) {
-                    return Ok(Some(m));
+                if muted.is_none() {
+                    *muted = muted_from_label(&name);
+                }
+                if share && screenshare::is_stop_sharing_label(&name) {
+                    stop_seen = true;
+                }
+                if muted.is_some() && (stop_seen || !share) {
+                    break;
                 }
             }
-            Ok(None)
         }
+        Ok(stop_seen)
     }
 
-    /// Mute state shown in a Teams meeting window, if one is found.
-    pub fn teams_muted(&self, pids: &HashSet<u32>) -> Result<Option<bool>, PlatformError> {
+    /// What the Teams windows show: the mute state, and with `share` whether you share
+    /// your screen (#3, [`screenshare::ui_sharing`]).
+    pub fn look(&self, pids: &HashSet<u32>, share: bool) -> Result<UiaReading, PlatformError> {
+        let mut muted = None;
+        let mut stop_seen = false;
         for hwnd in teams_windows(pids) {
             // SAFETY: the handle comes from EnumWindows; UIA validates it.
             let Ok(root) = (unsafe { self.automation.ElementFromHandle(hwnd) }) else {
                 continue;
             };
-            match self.find_in(&root) {
-                Ok(Some(m)) => return Ok(Some(m)),
-                Ok(None) => {}
-                Err(e) => return Err(map_err(&e)),
+            if muted.is_none() {
+                muted = self.muted_by_id(&root).map_err(|e| map_err(&e))?;
+            }
+            // Without the sharing look, the buttons are only gone over to find the mute
+            // label, as before.
+            if share || muted.is_none() {
+                stop_seen |= self
+                    .scan_buttons(&root, &mut muted, share && !stop_seen)
+                    .map_err(|e| map_err(&e))?;
+            }
+            if muted.is_some() && (!share || stop_seen) {
+                break;
             }
         }
-        Ok(None)
+        Ok(UiaReading {
+            muted,
+            sharing: if share {
+                screenshare::ui_sharing(stop_seen, muted.is_some())
+            } else {
+                None
+            },
+        })
     }
 }
 
-type ProbeResult = Result<Option<bool>, PlatformError>;
+/// One look at the Teams windows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UiaReading {
+    /// `Some(true)` = muted; `None` = no microphone button understood.
+    pub muted: Option<bool>,
+    /// Screen sharing as [`screenshare::ui_sharing`] says; `None` without the sharing look.
+    pub sharing: Option<bool>,
+}
 
-/// Runs [`Uia::teams_muted`] on a dedicated worker thread.
+type ProbeResult = Result<UiaReading, PlatformError>;
+
+/// What the worker is asked to look at.
+struct Request {
+    pids: HashSet<u32>,
+    share: bool,
+}
+
+/// Runs [`Uia::look`] on a dedicated worker thread.
 pub struct UiaProbe {
-    tx: SyncSender<HashSet<u32>>,
+    tx: SyncSender<Request>,
     slot: Arc<Mutex<ProbeSlot<ProbeResult>>>,
 }
 
 impl UiaProbe {
     /// Starts the worker thread. Fails only when the thread cannot be created.
     pub fn start() -> Result<Self, PlatformError> {
-        let (tx, rx) = sync_channel::<HashSet<u32>>(1);
+        let (tx, rx) = sync_channel::<Request>(1);
         let slot = Arc::new(Mutex::new(ProbeSlot::new(UIA_TIMEOUT, UIA_KEEP_ON_TIMEOUT)));
         let worker_slot = Arc::clone(&slot);
         std::thread::Builder::new()
@@ -176,9 +236,9 @@ impl UiaProbe {
                 // SAFETY: initialises COM (multithreaded) for this worker thread only.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let uia = Uia::new();
-                while let Ok(pids) = rx.recv() {
+                while let Ok(req) = rx.recv() {
                     let result = match &uia {
-                        Ok(u) => u.teams_muted(&pids),
+                        Ok(u) => u.look(&req.pids, req.share),
                         Err(e) => Err(e.clone()),
                     };
                     worker_slot
@@ -196,12 +256,17 @@ impl UiaProbe {
     }
 
     /// Asks the worker for a new answer, unless it is still busy with the previous one.
-    pub fn request(&self, pids: &HashSet<u32>) {
+    /// `share`: also look for the stop-sharing button (#3).
+    pub fn request(&self, pids: &HashSet<u32>, share: bool) {
         let mut slot = self.slot();
         if !slot.begin(Instant::now()) {
             return;
         }
-        match self.tx.try_send(pids.clone()) {
+        let req = Request {
+            pids: pids.clone(),
+            share,
+        };
+        match self.tx.try_send(req) {
             Ok(()) => {}
             Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => slot.cancel(),
         }

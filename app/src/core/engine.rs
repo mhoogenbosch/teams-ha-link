@@ -30,6 +30,7 @@ use super::netgate;
 use super::presence::Presence;
 use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
 use super::richtoast::{self, Outcome, Pending, RichToast, Tracker};
+use super::screenshare::{self, Gate, Held, SharingState};
 use super::settings::{ManagedEdits, Settings, from_hex};
 use super::signals::{Derived, Deriver, RawInputs, Tri};
 use super::stats::{CHECKPOINT_EVERY, Stats, Summary, Timing, hour_of};
@@ -220,6 +221,17 @@ pub trait Platform {
     /// the sensor is on, so it must be cheap and never block.
     fn idle_minutes(&mut self) -> Option<u32> {
         None
+    }
+    /// Turns the screen-sharing detection (#3) on or off. Off: the Teams window is not
+    /// searched for the stop-sharing button and [`RawInputs::teams_ui_sharing`] stays
+    /// `None`.
+    fn set_share_detection(&mut self, _on: bool) {}
+    /// Asks for a fresh look at the Teams window now (#3), for a toast that arrives during
+    /// a call or while one is on screen. Never waits: the answer comes with a later
+    /// [`Self::sample`]. Returns whether a look is on its way; `false` when there is no
+    /// call, the detection is off or UI Automation does not work.
+    fn request_share_check(&mut self) -> bool {
+        false
     }
 }
 
@@ -446,6 +458,8 @@ pub struct UiState {
     pub private_broker: Option<String>,
     /// Minutes since the last keyboard or mouse input, or off (#5).
     pub idle: IdleState,
+    /// Screen sharing as published, or off (#3).
+    pub sharing: SharingState,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -497,6 +511,31 @@ pub struct EngineConfig {
     pub windows_dutch: bool,
 }
 
+/// A toast held back while the screen is shared (#3).
+#[derive(Debug)]
+enum HeldToast {
+    /// A plain toast (no answer).
+    Plain(ToastContent),
+    /// A rich toast that has not been prepared yet (its image still unchecked).
+    Rich(RichToast),
+    /// A rich toast whose image was checked and written while sharing began.
+    Prepared {
+        serial: u64,
+        toast: RichToast,
+        image: Option<PathBuf>,
+    },
+}
+
+impl HeldToast {
+    /// The request id of a rich toast.
+    fn rich_id(&self) -> Option<&str> {
+        match self {
+            HeldToast::Plain(_) => None,
+            HeldToast::Rich(t) | HeldToast::Prepared { toast: t, .. } => Some(&t.id),
+        }
+    }
+}
+
 /// Debounced published values.
 struct Published {
     teams_running: Debounced<Tri>,
@@ -509,6 +548,7 @@ struct Published {
     system_mic_muted: Debounced<Tri>,
     session_locked: Debounced<Tri>,
     audio_output: Debounced<AudioOutput>,
+    screen_sharing: Debounced<Tri>,
 }
 
 impl Published {
@@ -527,6 +567,9 @@ impl Published {
             // Lock state comes from OS events, which do not flap.
             session_locked: Debounced::new(Tri::Unknown, Duration::ZERO),
             audio_output: Debounced::new(AudioOutput::Unknown, DEBOUNCE),
+            // Debounced like the other signals for Home Assistant; toasts do not wait for
+            // it ([`screenshare::gate_state`]).
+            screen_sharing: d(),
         }
     }
 
@@ -554,6 +597,7 @@ impl Published {
             "system_mic_muted",
         );
         upd(&mut self.session_locked, d.session_locked, "session_locked");
+        upd(&mut self.screen_sharing, d.screen_sharing, "screen_sharing");
         if self.presence.update(d.presence, now) {
             changed.push("presence");
         }
@@ -575,6 +619,7 @@ impl Published {
             system_mic_muted: *self.system_mic_muted.get(),
             session_locked: *self.session_locked.get(),
             audio_output: *self.audio_output.get(),
+            screen_sharing: *self.screen_sharing.get(),
         }
     }
 }
@@ -592,11 +637,12 @@ fn signal_payload(d: &Derived, key: &str) -> Option<&'static str> {
         "session_locked" => d.session_locked.payload(),
         "presence" => d.presence.as_str(),
         "audio_output" => d.audio_output.as_str(),
+        "screen_sharing" => d.screen_sharing.payload(),
         _ => return None,
     })
 }
 
-const SIGNAL_KEYS: [&str; 10] = [
+const SIGNAL_KEYS: [&str; 11] = [
     "teams_running",
     "presence",
     "in_meeting",
@@ -607,6 +653,7 @@ const SIGNAL_KEYS: [&str; 10] = [
     "system_mic_muted",
     "session_locked",
     "audio_output",
+    "screen_sharing",
 ];
 
 /// Statistics as (key, payload).
@@ -762,6 +809,18 @@ pub struct Engine<P: Platform> {
     idle_sent: Option<String>,
     /// The idle state as last read, for the Status tab (#5).
     idle_state: IdleState,
+    /// Toasts held back while the screen is shared (#3).
+    held: Held<HeldToast>,
+    /// A toast waits for a fresh look at the Teams window until then (#3).
+    share_check_until: Option<Instant>,
+    /// Screen sharing as derived from the latest sample, before the debounce (#3).
+    sharing_now: Tri,
+    /// The state toasts were last judged by, to hide toasts when sharing starts (#3).
+    sharing_gate: Tri,
+    /// A toast of this app may be on the screen until then (#3).
+    toast_on_screen_until: Option<Instant>,
+    /// What the Status tab shows for screen sharing (#3).
+    sharing_ui: SharingState,
     last_summary: Option<Summary>,
     conn: Option<Connection>,
     generation: u64,
@@ -915,6 +974,12 @@ impl<P: Platform> Engine<P> {
             audio_attributes_sent: None,
             idle_sent: None,
             idle_state: IdleState::Off,
+            held: Held::default(),
+            share_check_until: None,
+            sharing_now: Tri::Unknown,
+            sharing_gate: Tri::Unknown,
+            toast_on_screen_until: None,
+            sharing_ui: SharingState::Off,
             last_summary: None,
             conn: None,
             generation: 0,
@@ -975,6 +1040,8 @@ impl<P: Platform> Engine<P> {
             last_log_valid: None,
             log_valid_published: false,
         };
+        let mut e = e;
+        e.platform.set_share_detection(e.settings.screen_sharing);
         (e, mqtt_rx)
     }
 
@@ -1154,13 +1221,21 @@ impl<P: Platform> Engine<P> {
         self.poll_logs(now);
 
         let full = now.saturating_duration_since(self.last_full) >= FULL_EVERY;
-        if full || now.saturating_duration_since(self.last_sample) >= SAMPLE_EVERY {
+        // While a toast waits for a fresh look at the Teams window, every tick (#3).
+        if full
+            || now.saturating_duration_since(self.last_sample) >= SAMPLE_EVERY
+            || self.share_check_until.is_some()
+        {
             self.last_sample = now;
             if full {
                 self.last_full = now;
             }
+            if self.watch_toasts_on_screen(now) {
+                self.platform.request_share_check();
+            }
             self.sample(full, now);
         }
+        self.release_held(now);
 
         if now.saturating_duration_since(self.last_network) >= NETWORK_EVERY {
             self.check_network();
@@ -1319,8 +1394,14 @@ impl<P: Platform> Engine<P> {
     }
 
     fn evaluate(&mut self, now: Instant) {
-        let derived = self.deriver.derive(&self.raw, &mut self.log_state, now);
+        let mut derived = self.deriver.derive(&self.raw, &mut self.log_state, now);
+        if !self.settings.screen_sharing {
+            // Turned off: nothing is looked for, so nothing is known (#3).
+            derived.screen_sharing = Tri::Unknown;
+        }
+        self.sharing_now = derived.screen_sharing;
         let changed = self.published.update(&derived, now);
+        self.sharing_changed();
         self.audio_name.update(self.audio_name_raw.clone(), now);
         // Every time, not only when the name changed: a publish that failed (for example the
         // `null` after the user turned the name off) is tried again here and on every tick
@@ -1364,7 +1445,7 @@ impl<P: Platform> Engine<P> {
             }
         }
         for key in &changed {
-            if let Some(p) = signal_payload(&snap, key) {
+            if let Some(p) = self.state_payload(&snap, key) {
                 self.publish_state(key, p);
             }
         }
@@ -1931,12 +2012,13 @@ impl<P: Platform> Engine<P> {
                 // Its own text could pose as part of the question (pre-release review N1).
                 self.log_ignored(now, "toast: a confirmation question is open");
             }
-            Ok(Inbound::Toast(content)) => {
-                tracing::info!(chars = content.message.chars().count(), "toast requested");
-                if let Err(e) = self.platform.show_toast(&content) {
-                    tracing::warn!(error = %e, "toast could not be shown");
+            Ok(Inbound::Toast(content)) => match self.gate_incoming(now) {
+                Gate::Show => self.display_plain_toast(&content, now),
+                Gate::Hold => {
+                    self.hold_toast(HeldToast::Plain(content), now + screenshare::PLAIN_TTL);
                 }
-            }
+                Gate::Drop => tracing::info!("toast dropped: the screen is shared"),
+            },
             Ok(Inbound::HaStatus { online: true }) => {
                 if self.republish.request(now) {
                     tracing::info!("Home Assistant came online: republishing");
@@ -1993,7 +2075,7 @@ impl<P: Platform> Engine<P> {
 
     /// Shows a rich toast (#59), or answers at once why it is not shown. An image is checked
     /// and re-encoded on a blocking thread first ([`Self::on_image_ready`]).
-    fn show_rich_toast(&mut self, mut t: RichToast, now: Instant) {
+    fn show_rich_toast(&mut self, t: RichToast, now: Instant) {
         // Before the rate limit: a repeated id is a duplicate, also when the bucket is empty.
         if self.rich_id_waiting(&t.id) {
             // That toast answers later; this one is not shown (#71 review).
@@ -2011,6 +2093,22 @@ impl<P: Platform> Engine<P> {
             self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
             return;
         }
+        match self.gate_incoming(now) {
+            Gate::Show => self.admit_rich_toast(t, now),
+            Gate::Hold => {
+                let expires = now + t.timeout;
+                self.hold_toast(HeldToast::Rich(t), expires);
+            }
+            Gate::Drop => {
+                tracing::info!("rich toast dropped: the screen is shared");
+                self.suppress_held(HeldToast::Rich(t));
+            }
+        }
+    }
+
+    /// The part of [`Self::show_rich_toast`] after the rate limit and the screen-sharing
+    /// gate: also for a toast that was held back while the screen was shared (#3).
+    fn admit_rich_toast(&mut self, mut t: RichToast, now: Instant) {
         if self.rich.len() + self.preparing.len() >= richtoast::MAX_PENDING {
             self.log_ignored(now, "rich toast: too many waiting");
             self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
@@ -2114,7 +2212,9 @@ impl<P: Platform> Engine<P> {
 
     /// Whether a rich toast with this request id is waiting, shown or still being prepared.
     fn rich_id_waiting(&self, id: &str) -> bool {
-        self.rich.has_id(id) || self.preparing.values().any(|p| p.toast.id == id)
+        self.rich.has_id(id)
+            || self.preparing.values().any(|p| p.toast.id == id)
+            || self.held.iter().any(|h| h.rich_id() == Some(id))
     }
 
     /// The image of rich toast `serial` was checked: show the toast, or refuse it.
@@ -2166,6 +2266,32 @@ impl<P: Platform> Engine<P> {
             self.answer_without_toast(&t.id, richtoast::Reason::Suppressed, now);
             return;
         }
+        // Sharing may have begun while its image was checked (#3). No new look here: the
+        // toast already had one when it came in.
+        match self.toast_gate_now() {
+            Gate::Show => {}
+            Gate::Hold => {
+                let expires = now + t.timeout;
+                self.hold_toast(
+                    HeldToast::Prepared {
+                        serial,
+                        toast: t,
+                        image,
+                    },
+                    expires,
+                );
+                return;
+            }
+            Gate::Drop => {
+                tracing::info!("rich toast dropped: the screen is shared");
+                self.suppress_held(HeldToast::Prepared {
+                    serial,
+                    toast: t,
+                    image,
+                });
+                return;
+            }
+        }
         let uri = image.as_deref().map(toast::file_uri);
         let xml = toast::build_rich_toast_xml(&t.content, uri.as_deref(), &t.buttons);
         tracing::info!(
@@ -2175,15 +2301,18 @@ impl<P: Platform> Engine<P> {
             "rich toast requested"
         );
         match self.platform.show_rich_toast(serial, &xml, t.timeout) {
-            Ok(()) => self.rich.insert(
-                serial,
-                Pending {
-                    id: t.id,
-                    buttons: t.buttons.into_iter().map(|b| b.id).collect(),
-                    deadline: now + t.timeout,
-                    image,
-                },
-            ),
+            Ok(()) => {
+                self.on_screen_until(now + screenshare::RICH_ON_SCREEN);
+                self.rich.insert(
+                    serial,
+                    Pending {
+                        id: t.id,
+                        buttons: t.buttons.into_iter().map(|b| b.id).collect(),
+                        deadline: now + t.timeout,
+                        image,
+                    },
+                );
+            }
             Err(e) => {
                 tracing::warn!(error = %e, "rich toast could not be shown");
                 remove_file_quietly(image.as_deref());
@@ -2322,6 +2451,221 @@ impl<P: Platform> Engine<P> {
                 richtoast::Reason::Suppressed,
             ));
         }
+        self.share_check_until = None;
+        for (t, _) in self.held.drain() {
+            self.suppress_held(t);
+        }
+    }
+
+    /// The toast decision right now (#3), from the latest reading and the published value.
+    fn toast_gate_now(&self) -> Gate {
+        let state = screenshare::gate_state(self.sharing_now, *self.published.screen_sharing.get());
+        screenshare::gate(
+            self.settings.screen_sharing,
+            state,
+            self.settings.sharing_toasts,
+        )
+    }
+
+    /// The decision for a toast that just came in (#3). One that would be shown waits
+    /// behind toasts already held (so they keep their order), and during a call first
+    /// waits up to [`screenshare::CHECK_WAIT`] for a fresh look at the Teams window: the
+    /// regular look is only every 15 s.
+    fn gate_incoming(&mut self, now: Instant) -> Gate {
+        let gate = self.toast_gate_now();
+        if gate != Gate::Show || !self.settings.screen_sharing {
+            return gate;
+        }
+        if !self.held.is_empty() || self.share_check_until.is_some_and(|u| now < u) {
+            return Gate::Hold;
+        }
+        if self.platform.request_share_check() {
+            self.share_check_until = Some(now + screenshare::CHECK_WAIT);
+            return Gate::Hold;
+        }
+        Gate::Show
+    }
+
+    /// Queues a toast until `expires` (#3); a full queue pushes the oldest out, which is
+    /// answered `suppressed` like any toast that is not shown.
+    fn hold_toast(&mut self, t: HeldToast, expires: Instant) {
+        tracing::info!(held = self.held.len() + 1, "toast held back");
+        if let Some(old) = self.held.push(t, expires) {
+            tracing::info!("toast queue full: the oldest toast is dropped");
+            self.suppress_held(old);
+        }
+    }
+
+    /// A held toast is not shown (#3): a rich one is answered `suppressed`, so the service
+    /// call in Home Assistant ends. Not through the answer rate limit: the requests were
+    /// rate limited when they came in and the queue is bounded, and a lost answer would
+    /// leave Home Assistant waiting for its own deadline.
+    fn suppress_held(&mut self, t: HeldToast) {
+        match t {
+            HeldToast::Plain(_) => {}
+            HeldToast::Rich(r) => self.publish_toast_result(&richtoast::result_payload(
+                &r.id,
+                None,
+                richtoast::Reason::Suppressed,
+            )),
+            HeldToast::Prepared { toast, image, .. } => {
+                remove_file_quietly(image.as_deref());
+                self.publish_toast_result(&richtoast::result_payload(
+                    &toast.id,
+                    None,
+                    richtoast::Reason::Suppressed,
+                ));
+            }
+        }
+    }
+
+    /// On the tick (#3): held toasts that are no longer current go; once a fresh look has
+    /// had its time and the screen is not (known to be) shared, the rest is shown in
+    /// order. In drop mode, toasts held for a look that found sharing are dropped.
+    fn release_held(&mut self, now: Instant) {
+        for t in self.held.take_expired(now) {
+            tracing::info!("held toast expired");
+            self.suppress_held(t);
+        }
+        if self.held.is_empty() {
+            self.share_check_until = None;
+            return;
+        }
+        if let Some(until) = self.share_check_until {
+            if now < until {
+                return;
+            }
+            self.share_check_until = None;
+        }
+        let gate = self.toast_gate_now();
+        if gate == Gate::Hold {
+            return;
+        }
+        for (t, expires) in self.held.drain() {
+            if gate == Gate::Drop {
+                tracing::info!("held toast dropped: the screen is shared");
+                self.suppress_held(t);
+            } else {
+                self.show_held(t, expires, now);
+            }
+        }
+    }
+
+    /// Shows a held toast (#3). A rich toast gets the time it has left of its own
+    /// `timeout`, so Home Assistant still gets its answer in time; with less than
+    /// [`screenshare::MIN_SHOWN`] left it is answered `suppressed` instead.
+    fn show_held(&mut self, t: HeldToast, expires: Instant, now: Instant) {
+        let left = expires.saturating_duration_since(now);
+        match t {
+            HeldToast::Plain(c) => {
+                if self.confirm_quiet(now) {
+                    self.log_ignored(now, "toast: a confirmation question is open");
+                } else {
+                    self.display_plain_toast(&c, now);
+                }
+            }
+            t @ (HeldToast::Rich(_) | HeldToast::Prepared { .. })
+                if left < screenshare::MIN_SHOWN =>
+            {
+                tracing::info!("held toast has too little time left");
+                self.suppress_held(t);
+            }
+            HeldToast::Rich(mut r) => {
+                r.timeout = left;
+                self.admit_rich_toast(r, now);
+            }
+            HeldToast::Prepared {
+                serial,
+                toast: mut r,
+                image,
+            } => {
+                r.timeout = left;
+                self.display_rich_toast(serial, r, image, now);
+            }
+        }
+    }
+
+    /// Shows a plain toast.
+    fn display_plain_toast(&mut self, content: &ToastContent, now: Instant) {
+        tracing::info!(chars = content.message.chars().count(), "toast requested");
+        match self.platform.show_toast(content) {
+            Ok(()) => self.on_screen_until(now + screenshare::PLAIN_ON_SCREEN),
+            Err(e) => tracing::warn!(error = %e, "toast could not be shown"),
+        }
+    }
+
+    /// A toast of this app may be on the screen until `until` (#3).
+    fn on_screen_until(&mut self, until: Instant) {
+        if self.toast_on_screen_until.is_none_or(|u| u < until) {
+            self.toast_on_screen_until = Some(until);
+        }
+    }
+
+    /// Whether to look at the Teams window at every sample instead of every 15 s (#3): a
+    /// toast of this app may be on the screen, so sharing that starts now is caught within
+    /// seconds; or toasts are held, so they follow soon after sharing ends. The platform
+    /// only looks during a call.
+    fn watch_toasts_on_screen(&self, now: Instant) -> bool {
+        self.settings.screen_sharing
+            && (!self.held.is_empty()
+                || (self.sharing_gate != Tri::On
+                    && self.toast_on_screen_until.is_some_and(|u| now < u)))
+    }
+
+    /// After every evaluation (#3): when sharing begins, the toasts of this app that are on
+    /// the screen are taken away (a rich one is answered `suppressed`); the Status tab
+    /// follows the published value.
+    fn sharing_changed(&mut self) {
+        let state = screenshare::gate_state(self.sharing_now, *self.published.screen_sharing.get());
+        let was = std::mem::replace(&mut self.sharing_gate, state);
+        if self.settings.screen_sharing && state == Tri::On && was != Tri::On {
+            self.hide_toasts_for_sharing();
+        }
+        let ui = if self.settings.screen_sharing {
+            SharingState::Detected(*self.published.screen_sharing.get())
+        } else {
+            SharingState::Off
+        };
+        if self.sharing_ui != ui {
+            self.sharing_ui = ui;
+            self.shared.update(|u| u.sharing = ui);
+        }
+    }
+
+    /// Sharing began (#3): takes this app's toasts off the screen and out of the
+    /// notification centre. Rich ones are answered `suppressed`.
+    fn hide_toasts_for_sharing(&mut self) {
+        tracing::info!("screen sharing began: hiding this app's toasts");
+        self.platform.hide_plain_toasts();
+        for (serial, p) in self.rich.drain() {
+            self.platform.hide_rich_toast(serial);
+            remove_file_quietly(p.image.as_deref());
+            self.publish_toast_result(&richtoast::result_payload(
+                &p.id,
+                None,
+                richtoast::Reason::Suppressed,
+            ));
+        }
+        self.toast_on_screen_until = None;
+    }
+
+    /// The user turned the screen-sharing detection on or off (#3): the platform, the
+    /// discovery config, `info` and the retained state follow at once; held toasts are
+    /// shown on the next tick when it went off.
+    fn sharing_setting_changed(&mut self) {
+        let on = self.settings.screen_sharing;
+        tracing::info!(on, "screen sharing detection");
+        self.platform.set_share_detection(on);
+        if !on {
+            self.share_check_until = None;
+        }
+        self.publish_discovery();
+        self.publish_info();
+        let snap = self.published.snapshot();
+        if let Some(p) = self.state_payload(&snap, discovery::SCREEN_SHARING) {
+            self.publish_state(discovery::SCREEN_SHARING, p);
+        }
+        self.evaluate(Instant::now());
     }
 
     /// Removes leftover toast images (from a crash) at start-up.
@@ -2561,7 +2905,7 @@ impl<P: Platform> Engine<P> {
             &conn.topics,
             &self.cfg.machine_name,
             self.settings.ha_discovery,
-            self.settings.idle_minutes,
+            self.optional(),
         ) {
             if let Err(e) = conn.client.publish(&topic, payload.as_bytes(), true) {
                 tracing::warn!(error = %e, "discovery publish failed");
@@ -2787,6 +3131,9 @@ impl<P: Platform> Engine<P> {
                 if old.idle_minutes != self.settings.idle_minutes {
                     self.idle_setting_changed();
                 }
+                if old.screen_sharing != self.settings.screen_sharing {
+                    self.sharing_setting_changed();
+                }
                 self.manage_connection(mqtt_rx).await;
             }
             EngineCmd::SetMqttEnabled(on) => {
@@ -2937,9 +3284,27 @@ impl<P: Platform> Engine<P> {
     fn republish_signals(&self) {
         let snap = self.published.snapshot();
         for key in SIGNAL_KEYS {
-            if let Some(p) = signal_payload(&snap, key) {
+            if let Some(p) = self.state_payload(&snap, key) {
                 self.publish_state(key, p);
             }
+        }
+    }
+
+    /// The retained state of a signal: its payload, or empty (cleared) for
+    /// `screen_sharing` while the user has it off (#3). Republished with the others on
+    /// every full evaluation, so a clear that did not go out is sent again.
+    fn state_payload(&self, snap: &Derived, key: &str) -> Option<&'static str> {
+        if key == discovery::SCREEN_SHARING && !self.settings.screen_sharing {
+            return Some("");
+        }
+        signal_payload(snap, key)
+    }
+
+    /// The optional entities as the settings have them (#5, #3).
+    fn optional(&self) -> discovery::Optional {
+        discovery::Optional {
+            idle_minutes: self.settings.idle_minutes,
+            screen_sharing: self.settings.screen_sharing,
         }
     }
 
@@ -2973,7 +3338,7 @@ impl<P: Platform> Engine<P> {
             &self.cfg.machine_name,
             self.settings.installation(),
             self.update_requests.is_some(),
-            self.settings.idle_minutes,
+            self.optional(),
         );
         #[cfg(test)]
         if let Ok(mut sent) = self.sent.lock() {
@@ -3304,6 +3669,11 @@ mod tests {
         audio_name: Option<String>,
         idle: Option<u32>,
         idle_reads: usize,
+        /// The last `set_share_detection` (#3).
+        share_detection: Option<bool>,
+        /// `request_share_check` says a look is on its way (#3).
+        share_check_ok: bool,
+        share_checks: usize,
     }
 
     impl Platform for Fake {
@@ -3353,6 +3723,13 @@ mod tests {
         fn idle_minutes(&mut self) -> Option<u32> {
             self.idle_reads += 1;
             self.idle
+        }
+        fn set_share_detection(&mut self, on: bool) {
+            self.share_detection = Some(on);
+        }
+        fn request_share_check(&mut self) -> bool {
+            self.share_checks += 1;
+            self.share_check_ok
         }
     }
 
@@ -3497,6 +3874,358 @@ mod tests {
         let tries = count(&e);
         e.sample(false, t0 + DEBOUNCE * 4);
         assert_eq!(count(&e), tries, "once it went out, nothing more");
+    }
+
+    /// #3: an engine in a call, with room for every toast; the rate limits themselves are
+    /// tested elsewhere.
+    fn sharing_engine() -> Engine<Fake> {
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.answer_limit = TokenBucket::new(100, Duration::from_millis(1));
+        e.platform.raw = RawInputs {
+            teams_running: Tri::On,
+            teams_capture_active: Tri::On,
+            teams_render_active: Tri::On,
+            teams_camera_in_use: Tri::Off,
+            ..RawInputs::default()
+        };
+        e
+    }
+
+    /// #3: what the Teams window says, read in one sample at `now`.
+    fn window_says(e: &mut Engine<Fake>, sharing: Option<bool>, now: Instant) {
+        e.platform.raw.teams_ui_sharing = sharing;
+        e.sample(false, now);
+    }
+
+    fn rich(e: &mut Engine<Fake>, id: &str, timeout: u64) {
+        let t = e.topics();
+        let p = format!(r#"{{"id":"{id}","message":"Door","timeout":{timeout}}}"#);
+        e.on_message(&t.toast_rich(), p.as_bytes(), false);
+    }
+
+    fn plain(e: &mut Engine<Fake>, text: &str) {
+        let t = e.topics();
+        e.on_message(&t.toast_command(), text.as_bytes(), false);
+    }
+
+    /// #3: `screen_sharing` is debounced like the other signals and published as a binary
+    /// sensor; turned off, the platform stops looking, the state is cleared, `info` drops
+    /// the key and the Status tab says off.
+    #[test]
+    fn screen_sharing_is_published_and_can_be_turned_off() {
+        assert!(Settings::default().screen_sharing, "on by default");
+        assert_eq!(
+            Settings::default().sharing_toasts,
+            screenshare::SharingToasts::Queue
+        );
+        let mut e = sharing_engine();
+        assert_eq!(e.platform.share_detection, Some(true));
+        let t0 = Instant::now();
+        window_says(&mut e, Some(true), t0);
+        assert_eq!(e.published.snapshot().screen_sharing, Tri::Unknown);
+        window_says(&mut e, Some(true), t0 + DEBOUNCE);
+        let snap = e.published.snapshot();
+        assert_eq!(snap.screen_sharing, Tri::On);
+        assert_eq!(e.state_payload(&snap, "screen_sharing"), Some("ON"));
+        assert_eq!(e.shared.snapshot().sharing, SharingState::Detected(Tri::On));
+        window_says(&mut e, Some(false), t0 + DEBOUNCE * 2);
+        window_says(&mut e, Some(false), t0 + DEBOUNCE * 3);
+        assert_eq!(e.published.snapshot().screen_sharing, Tri::Off);
+        // In a call without an answer from the window: unknown, never off.
+        window_says(&mut e, None, t0 + DEBOUNCE * 4);
+        window_says(&mut e, None, t0 + DEBOUNCE * 5);
+        assert_eq!(e.published.snapshot().screen_sharing, Tri::Unknown);
+
+        e.settings.screen_sharing = false;
+        e.sharing_setting_changed();
+        assert_eq!(e.platform.share_detection, Some(false));
+        let snap = e.published.snapshot();
+        assert_eq!(
+            e.state_payload(&snap, "screen_sharing"),
+            Some(""),
+            "cleared"
+        );
+        assert_eq!(e.shared.snapshot().sharing, SharingState::Off);
+        let info = e.topics().info();
+        let last_info = e
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(t, _)| *t == info)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        assert!(!last_info.contains("\"screen_sharing\""));
+        // Off: even a reading that says sharing changes nothing.
+        window_says(&mut e, Some(true), t0 + DEBOUNCE * 6);
+        window_says(&mut e, Some(true), t0 + DEBOUNCE * 7);
+        assert_eq!(e.published.snapshot().screen_sharing, Tri::Unknown);
+
+        e.settings.screen_sharing = true;
+        e.sharing_setting_changed();
+        assert_eq!(e.platform.share_detection, Some(true));
+        let last_info = e
+            .sent
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(t, _)| *t == info)
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        assert!(last_info.contains("\"screen_sharing\""));
+    }
+
+    /// #3, queue: while sharing, plain and rich toasts wait; once sharing ends they are
+    /// shown in order, a rich one with the time it has left.
+    #[test]
+    fn toasts_wait_while_sharing_and_follow_afterwards() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        window_says(&mut e, Some(true), t0);
+        plain(&mut e, "hello");
+        rich(&mut e, "door", 30);
+        assert_eq!(e.platform.toasts.len(), 0);
+        assert_eq!(e.platform.rich.len(), 0);
+        assert_eq!(e.held.len(), 2);
+        assert_eq!(e.toast_answers().len(), 0, "no answer yet");
+        assert!(e.watch_toasts_on_screen(t0), "held: look often for the end");
+        // Still sharing on the tick: still waiting.
+        e.release_held(t0 + Duration::from_secs(1));
+        assert_eq!(e.held.len(), 2);
+        // Sharing ends.
+        let t1 = t0 + Duration::from_secs(10);
+        window_says(&mut e, Some(false), t1);
+        e.release_held(t1);
+        assert!(e.held.is_empty());
+        assert_eq!(e.platform.toasts.len(), 1);
+        assert_eq!(e.platform.rich.len(), 1);
+        let timeout = e.platform.rich[0].2;
+        assert!(timeout <= Duration::from_secs(21), "{timeout:?}");
+        assert!(timeout >= Duration::from_secs(15), "{timeout:?}");
+        // It answers like any shown toast.
+        let serial = e.platform.rich[0].0;
+        e.on_rich_toast(serial, Outcome::Dismissed);
+        assert_eq!(e.toast_answers(), ["door:dismissed"]);
+    }
+
+    /// #3: once the published value says sharing, toasts wait until the debounce lets go,
+    /// even when the latest reading already says it ended.
+    #[test]
+    fn toasts_wait_until_the_published_value_lets_go() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        window_says(&mut e, Some(true), t0);
+        window_says(&mut e, Some(true), t0 + DEBOUNCE);
+        plain(&mut e, "hello");
+        window_says(&mut e, Some(false), t0 + DEBOUNCE * 2);
+        e.release_held(t0 + DEBOUNCE * 2);
+        assert!(
+            e.platform.toasts.is_empty(),
+            "the debounce still says sharing"
+        );
+        window_says(&mut e, Some(false), t0 + DEBOUNCE * 3);
+        e.release_held(t0 + DEBOUNCE * 3);
+        assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    /// #3, drop: nothing is shown; a rich toast is answered `suppressed` at once.
+    #[test]
+    fn drop_mode_drops_and_answers() {
+        let mut e = sharing_engine();
+        e.settings.sharing_toasts = screenshare::SharingToasts::Drop;
+        let t0 = Instant::now();
+        window_says(&mut e, Some(true), t0);
+        plain(&mut e, "hello");
+        rich(&mut e, "door", 30);
+        assert!(e.held.is_empty());
+        assert_eq!(e.platform.toasts.len(), 0);
+        assert_eq!(e.platform.rich.len(), 0);
+        assert_eq!(e.toast_answers(), ["door:suppressed"]);
+        // After sharing, a new toast shows again.
+        window_says(&mut e, Some(false), t0 + Duration::from_secs(5));
+        plain(&mut e, "later");
+        assert_eq!(e.platform.toasts.len(), 1);
+    }
+
+    /// #3: a held toast that is no longer current is not shown: a rich one is answered
+    /// `suppressed` after its own timeout, a plain one goes after 60 s; a rich toast with
+    /// less than 5 s left is not shown either.
+    #[test]
+    fn held_toasts_expire() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        window_says(&mut e, Some(true), t0);
+        rich(&mut e, "short", 10);
+        rich(&mut e, "long", 30);
+        plain(&mut e, "hello");
+        e.release_held(t0 + Duration::from_secs(11));
+        assert_eq!(e.toast_answers(), ["short:suppressed"]);
+        assert_eq!(e.held.len(), 2);
+        // Sharing ends with 3 s left for "long": too little, `suppressed`.
+        let late = t0 + Duration::from_secs(27);
+        window_says(&mut e, Some(false), late);
+        e.release_held(late);
+        assert_eq!(e.toast_answers(), ["short:suppressed", "long:suppressed"]);
+        assert_eq!(e.platform.rich.len(), 0);
+        // The plain toast is still current (60 s).
+        assert_eq!(e.platform.toasts.len(), 1);
+
+        let mut e = sharing_engine();
+        window_says(&mut e, Some(true), t0);
+        plain(&mut e, "old");
+        e.release_held(t0 + screenshare::PLAIN_TTL + Duration::from_secs(1));
+        assert!(e.held.is_empty());
+        assert_eq!(e.platform.toasts.len(), 0);
+    }
+
+    /// #3: at most 10 toasts wait; the oldest is pushed out and answered `suppressed`.
+    #[test]
+    fn the_queue_is_bounded() {
+        let mut e = sharing_engine();
+        window_says(&mut e, Some(true), Instant::now());
+        for i in 0..=screenshare::QUEUE_MAX {
+            rich(&mut e, &format!("r{i}"), 300);
+        }
+        assert_eq!(e.held.len(), screenshare::QUEUE_MAX);
+        assert_eq!(e.toast_answers(), ["r0:suppressed"]);
+        // A held id is still waiting: the same id again is a duplicate.
+        rich(&mut e, "r5", 300);
+        assert_eq!(e.toast_answers().last().unwrap(), "r5:duplicate");
+        // Stopping answers every held toast.
+        e.end_rich_toasts();
+        assert_eq!(e.toast_answers().len(), 2 + screenshare::QUEUE_MAX);
+        assert!(
+            e.toast_answers()
+                .iter()
+                .skip(2)
+                .all(|a| a.ends_with(":suppressed"))
+        );
+        assert!(e.held.is_empty());
+    }
+
+    /// #3: fail-open. In a call with an unknown state (the window says nothing) and no
+    /// fresh look possible, a toast is shown at once; with the detection off too.
+    #[test]
+    fn unknown_or_off_shows_toasts() {
+        let mut e = sharing_engine();
+        window_says(&mut e, None, Instant::now());
+        assert_eq!(e.sharing_now, Tri::Unknown);
+        plain(&mut e, "hello");
+        rich(&mut e, "door", 30);
+        assert_eq!(e.platform.toasts.len(), 1);
+        assert_eq!(e.platform.rich.len(), 1);
+
+        let mut e = sharing_engine();
+        e.settings.screen_sharing = false;
+        e.sharing_setting_changed();
+        e.platform.share_check_ok = true;
+        window_says(&mut e, Some(true), Instant::now());
+        plain(&mut e, "hello");
+        rich(&mut e, "door", 30);
+        assert_eq!(e.platform.toasts.len(), 1);
+        assert_eq!(e.platform.rich.len(), 1);
+        assert_eq!(e.platform.share_checks, 0, "off: no look");
+    }
+
+    /// #3: during a call a toast first waits for a fresh look at the Teams window (at most
+    /// 3 s); it is shown when that finds no sharing, and held or dropped when it does.
+    #[test]
+    fn a_toast_in_a_call_waits_for_a_fresh_look() {
+        for (found, mode) in [
+            (false, screenshare::SharingToasts::Queue),
+            (true, screenshare::SharingToasts::Queue),
+            (true, screenshare::SharingToasts::Drop),
+        ] {
+            let mut e = sharing_engine();
+            e.settings.sharing_toasts = mode;
+            e.platform.share_check_ok = true;
+            let t0 = Instant::now();
+            window_says(&mut e, Some(false), t0);
+            rich(&mut e, "door", 30);
+            plain(&mut e, "hello");
+            assert_eq!(e.platform.share_checks, 1, "one look for both");
+            assert_eq!(e.held.len(), 2);
+            e.release_held(t0 + Duration::from_secs(1));
+            assert_eq!(e.held.len(), 2, "waits for the look");
+            window_says(&mut e, Some(found), t0 + Duration::from_secs(1));
+            let after = t0 + screenshare::CHECK_WAIT + Duration::from_secs(1);
+            e.release_held(after);
+            match (found, mode) {
+                (false, _) => {
+                    assert_eq!(e.platform.rich.len(), 1);
+                    assert_eq!(e.platform.toasts.len(), 1);
+                    assert_eq!(e.toast_answers().len(), 0);
+                }
+                (true, screenshare::SharingToasts::Queue) => {
+                    assert_eq!(e.held.len(), 2);
+                    assert_eq!(e.platform.rich.len(), 0);
+                }
+                (true, screenshare::SharingToasts::Drop) => {
+                    assert!(e.held.is_empty());
+                    assert_eq!(e.platform.toasts.len(), 0);
+                    assert_eq!(e.toast_answers(), ["door:suppressed"]);
+                }
+            }
+        }
+    }
+
+    /// #3: when sharing begins, this app's toasts leave the screen; a rich one is answered
+    /// `suppressed`. While a toast may be on screen the window is looked at more often.
+    #[test]
+    fn sharing_hides_toasts_on_screen() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        window_says(&mut e, Some(false), t0);
+        rich(&mut e, "door", 30);
+        plain(&mut e, "hello");
+        let serial = e.platform.rich[0].0;
+        assert!(e.watch_toasts_on_screen(t0));
+        assert!(!e.watch_toasts_on_screen(t0 + screenshare::RICH_ON_SCREEN + DEBOUNCE));
+        window_says(&mut e, Some(true), t0 + Duration::from_secs(2));
+        assert_eq!(e.platform.hidden, vec![serial]);
+        assert_eq!(e.platform.plain_hidden, 1);
+        assert_eq!(e.toast_answers(), ["door:suppressed"]);
+        assert!(e.rich.is_empty());
+        assert!(!e.watch_toasts_on_screen(t0 + Duration::from_secs(2)));
+        // Still sharing: nothing more to hide.
+        window_says(&mut e, Some(true), t0 + Duration::from_secs(4));
+        assert_eq!(e.platform.plain_hidden, 1);
+    }
+
+    /// #3: a toast whose image was being checked when sharing began waits too, with its
+    /// picture, and is shown with it afterwards.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_prepared_toast_waits_with_its_picture() {
+        use crate::core::toastimage::tests::{b64, png_of};
+        let mut e = sharing_engine();
+        e.cfg.data_dir =
+            std::env::temp_dir().join(format!("thl-engine-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&e.cfg.data_dir);
+        let t0 = Instant::now();
+        window_says(&mut e, Some(false), t0);
+        let t = e.topics();
+        let img = b64(&png_of(4, 4, png::ColorType::Rgb));
+        let payload = format!(r#"{{"id":"pic","message":"Door","image":"{img}","timeout":30}}"#);
+        e.on_message(&t.toast_rich(), payload.as_bytes(), false);
+        // Sharing begins while the image is checked.
+        window_says(&mut e, Some(true), Instant::now());
+        e.settle_images().await;
+        assert_eq!(e.platform.rich.len(), 0);
+        assert_eq!(e.held.len(), 1);
+        let png = std::fs::read_dir(e.toast_image_dir()).unwrap().count();
+        assert_eq!(png, 1, "the checked picture is kept");
+        let now = Instant::now();
+        window_says(&mut e, Some(false), now);
+        e.release_held(now);
+        assert_eq!(e.platform.rich.len(), 1);
+        assert!(e.platform.rich[0].1.contains("<image src=\"file:///"));
+        // Dropped instead: the picture goes too.
+        let serial = e.platform.rich[0].0;
+        e.on_rich_toast(serial, Outcome::Dismissed);
+        let _ = std::fs::remove_dir_all(&e.cfg.data_dir);
     }
 
     /// #5: the idle minutes go out only when the number changes (so at most once a minute,
