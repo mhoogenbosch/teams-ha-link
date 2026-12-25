@@ -33,9 +33,13 @@ pub struct WinPlatform {
     ui_sharing: Option<bool>,
     /// The screen-sharing detection is on (#3).
     share_on: bool,
-    /// Teams had an open microphone at the last sample: a call, so the window can be
-    /// looked at (#3).
+    /// A call at the last sample: Teams had an open microphone, or the engine sees one
+    /// (`meeting_hint`, also from the Teams log), so the window can be looked at (#3).
     in_call: bool,
+    /// The engine's `in_meeting` (#3 review K1): a call joined without audio.
+    meeting_hint: bool,
+    /// Finished looks at the window for screen sharing (#3 review N1, K5a).
+    share_looks: u64,
     /// The default communications playback device as last read (#4): read again on a
     /// device notification and on every full evaluation.
     output: (AudioOutput, Option<String>),
@@ -69,6 +73,8 @@ impl WinPlatform {
             ui_sharing: None,
             share_on: false,
             in_call: false,
+            meeting_hint: false,
+            share_looks: 0,
             output: (AudioOutput::Unknown, None),
             limits: BTreeMap::new(),
             tx: tx.clone(),
@@ -211,7 +217,12 @@ impl Platform for WinPlatform {
             None => {}
         }
 
-        if raw.teams_capture_active == Tri::On {
+        // The window is looked at during a call: an open microphone, or (#3 review K1) a
+        // call the engine knows from the Teams log, joined without audio. The mute button
+        // is only trusted with an open microphone, as before.
+        let mic = raw.teams_capture_active == Tri::On;
+        let in_call = mic || (self.share_on && self.meeting_hint);
+        if in_call {
             if let Some(u) = self.uia.as_ref() {
                 if full {
                     u.request(&self.teams_pids, self.share_on);
@@ -219,13 +230,15 @@ impl Platform for WinPlatform {
                 // Never waits: picks up an answer from the worker thread if there is one.
                 match u.status() {
                     ProbeStatus::Done(Ok(r)) => {
-                        self.ui_muted = r.muted;
+                        self.ui_muted = r.muted.filter(|_| mic);
                         self.ui_sharing = r.sharing.filter(|_| self.share_on);
+                        self.share_looks += 1;
                         self.ok(Feature::UiAutomation);
                     }
                     ProbeStatus::Done(Err(e)) => {
                         self.ui_muted = None;
                         self.ui_sharing = None;
+                        self.share_looks += 1;
                         self.limit(Feature::UiAutomation, &e);
                     }
                     ProbeStatus::Stuck => {
@@ -251,7 +264,7 @@ impl Platform for WinPlatform {
             }
         }
         raw.teams_ui_muted = self.ui_muted;
-        self.in_call = raw.teams_capture_active == Tri::On;
+        self.in_call = in_call;
         raw.teams_ui_sharing = if self.share_on { self.ui_sharing } else { None };
         raw
     }
@@ -358,8 +371,18 @@ impl Platform for WinPlatform {
         let Some(u) = self.uia.as_ref() else {
             return false;
         };
-        // A look that is still on its way counts: it started moments ago.
+        // Starts a look, unless one is still on its way: the worker does one at a time, so
+        // that one counts, and it may have begun some seconds before this toast. One that
+        // hangs brings no answer; the toast then waits the full `CHECK_WAIT`.
         u.request(&self.teams_pids, true);
         true
+    }
+
+    fn share_looks(&self) -> u64 {
+        self.share_looks
+    }
+
+    fn set_meeting_hint(&mut self, in_meeting: bool) {
+        self.meeting_hint = in_meeting;
     }
 }

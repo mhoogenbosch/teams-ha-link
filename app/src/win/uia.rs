@@ -12,19 +12,24 @@
 //! UI Automation calls go into another process and can hang when Teams is busy, so the probe
 //! runs on its own worker thread ([`UiaProbe`]). The engine never waits for it; an answer
 //! that takes longer than [`UIA_TIMEOUT`] counts as unknown.
+//!
+//! The labels come with the search itself (a cache request for the name), so a window costs
+//! one call into Teams instead of one per button (#3 review K4). Every look is timed: at
+//! debug level always, as a warning (at most once a minute) when it takes over a second.
 
 use std::collections::HashSet;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
-    CUIAutomation, IUIAutomation, IUIAutomationCondition, IUIAutomationElement,
-    TreeScope_Descendants, UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId,
-    UIA_ControlTypePropertyId,
+    AutomationElementMode_None, CUIAutomation, IUIAutomation, IUIAutomationCacheRequest,
+    IUIAutomationCondition, IUIAutomationElement, TreeScope_Descendants,
+    UIA_AutomationIdPropertyId, UIA_ButtonControlTypeId, UIA_ControlTypePropertyId,
+    UIA_NamePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowThreadProcessId, IsWindowVisible,
@@ -33,6 +38,7 @@ use windows::core::{BOOL, BSTR};
 
 use teams_ha_link::core::engine::PlatformError;
 use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_KEEP_ON_TIMEOUT, UIA_TIMEOUT};
+use teams_ha_link::core::ratelimit::LogThrottle;
 use teams_ha_link::core::screenshare;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
 
@@ -41,8 +47,14 @@ use super::util::map_err;
 /// Automation ids the Teams web UI uses for the meeting microphone button.
 const MIC_IDS: [&str; 2] = ["microphone-button", "mic-button"];
 
+/// A look that takes longer than this is logged as a warning (#3 review K4).
+const SLOW_LOOK: Duration = Duration::from_secs(1);
+
 pub struct Uia {
     automation: IUIAutomation,
+    /// Fetches the name together with each element found, and no live element
+    /// references: the labels are all the probe reads (#3 review K4).
+    names: IUIAutomationCacheRequest,
 }
 
 /// Interprets a button label. `Some(true)` = muted.
@@ -98,7 +110,16 @@ impl Uia {
         let automation: IUIAutomation =
             unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                 .map_err(|e| map_err(&e))?;
-        Ok(Self { automation })
+        // SAFETY: COM calls on a valid interface.
+        let names = unsafe {
+            automation.CreateCacheRequest().and_then(|c| {
+                c.AddProperty(UIA_NamePropertyId)?;
+                c.SetAutomationElementMode(AutomationElementMode_None)?;
+                Ok(c)
+            })
+        }
+        .map_err(|e| map_err(&e))?;
+        Ok(Self { automation, names })
     }
 
     fn button_condition(&self) -> windows::core::Result<IUIAutomationCondition> {
@@ -120,8 +141,9 @@ impl Uia {
                     UIA_AutomationIdPropertyId,
                     &VARIANT::from(BSTR::from(id)),
                 )?;
-                if let Ok(el) = root.FindFirst(TreeScope_Descendants, &cond) {
-                    let name = String::from_utf16_lossy(&el.CurrentName().unwrap_or_default());
+                if let Ok(el) = root.FindFirstBuildCache(TreeScope_Descendants, &cond, &self.names)
+                {
+                    let name = String::from_utf16_lossy(&el.CachedName().unwrap_or_default());
                     if let Some(m) = muted_from_label(&name) {
                         return Ok(Some(m));
                     }
@@ -142,13 +164,18 @@ impl Uia {
         let mut stop_seen = false;
         // SAFETY: COM calls on valid interfaces; returned BSTRs are owned.
         unsafe {
-            let buttons = root.FindAll(TreeScope_Descendants, &self.button_condition()?)?;
+            // One call into Teams for all buttons with their names.
+            let buttons = root.FindAllBuildCache(
+                TreeScope_Descendants,
+                &self.button_condition()?,
+                &self.names,
+            )?;
             let n = buttons.Length()?.min(400);
             for i in 0..n {
                 let Ok(el) = buttons.GetElement(i) else {
                     continue;
                 };
-                let name = String::from_utf16_lossy(&el.CurrentName().unwrap_or_default());
+                let name = String::from_utf16_lossy(&el.CachedName().unwrap_or_default());
                 if name.len() > 80 {
                     continue;
                 }
@@ -236,11 +263,20 @@ impl UiaProbe {
                 // SAFETY: initialises COM (multithreaded) for this worker thread only.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let uia = Uia::new();
+                let mut slow = LogThrottle::new(Duration::from_secs(60));
                 while let Ok(req) = rx.recv() {
+                    let started = Instant::now();
                     let result = match &uia {
                         Ok(u) => u.look(&req.pids, req.share),
                         Err(e) => Err(e.clone()),
                     };
+                    // #3 review K4: how long a look takes, for the hand test.
+                    let took = started.elapsed();
+                    let ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+                    tracing::debug!(ms, share = req.share, "UI Automation look");
+                    if took > SLOW_LOOK && slow.note(Instant::now()) {
+                        tracing::warn!(ms, share = req.share, "UI Automation look was slow");
+                    }
                     worker_slot
                         .lock()
                         .unwrap_or_else(PoisonError::into_inner)

@@ -387,9 +387,16 @@ je het uit, dan leest de app niets meer en verdwijnt de entiteit (met MQTT-disco
 integratie Teams HA Link wordt hij onbeschikbaar en kun je hem daarna verwijderen).
 **Scherm delen in Teams herkennen** staat standaard aan: de sensor **Screen sharing** (in de
 integratie: Scherm delen) laat zien wanneer je in een Teams-gesprek je scherm deelt, en
-meldingen van Home Assistant worden zolang tegengehouden, zodat een deurbelfoto nooit op een
+meldingen van Home Assistant worden zolang tegengehouden, zodat een deurbelfoto niet op een
 gedeeld scherm verschijnt. De app leest alleen of Teams de knop **Delen stoppen** toont, nooit
-wat er op het scherm staat. **Meldingen tijdens delen** bepaalt wat er met die meldingen
+wat er op het scherm staat. Dit is een zo goed mogelijke poging, geen garantie: een net
+begonnen deelsessie kan een paar seconden (tot ongeveer 15) onopgemerkt blijven, delen vanuit
+andere apps ziet de app niet, en als de app het niet weet, wordt de melding getoond. Heeft de
+app in een gesprek eenmaal gezien dat je deelt, dan houdt hij meldingen tegen tot Teams
+duidelijk laat zien dat het delen gestopt is (minstens 5 seconden) of het gesprek eindigt; een
+moment waarop het Teams-venster niet te lezen is, telt niet als gestopt. Tijdens een gesprek
+kan een nieuwe melding tot 3 seconden later komen: de app kijkt eerst opnieuw naar het
+Teams-venster. **Meldingen tijdens delen** bepaalt wat er met die meldingen
 gebeurt: **Daarna tonen (als nog actueel)** (standaard) toont ze als het delen stopt, maar
 alleen binnen hun eigen tijd (de `timeout` van een melding met knoppen, 60 seconden voor een
 gewone), hoogstens 10 tegelijk; **Weggooien** gooit ze weg. Een melding met knoppen die niet
@@ -438,7 +445,7 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
 | Audio output | sensor | Waar het geluid van gesprekken uit komt: `headset` (ook een koptelefoon), `speakers` (ook een beeldscherm of tv via HDMI of DisplayPort; een koptelefoonaansluiting op zo'n beeldscherm is daarvan niet te onderscheiden en telt ook als `speakers`), `other` (bijvoorbeeld een lijnuitgang of S/PDIF) of `unknown` (onbekend). Volgt uit het soort van je **standaardapparaat voor communicatie** bij afspelen in Windows (Geluidsinstellingen). Kies je in Teams bij Instellingen → Apparaten een andere luidspreker, dan kan de sensor afwijken van waar Teams op speelt. Het attribuut `device_name` bevat de naam, bijvoorbeeld "Headset (Jabra Evolve2 65)", alleen als je dat aanzet (zie hierboven); anders is het leeg |
 | Idle minutes | sensor (min) | Hele minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen (naar beneden afgerond), uit Windows (`GetLastInputInfo`). Gaat hooguit één keer per minuut omhoog en meteen terug naar 0 zodra je iets doet. Telt per Windows-sessie: ook bij een vergrendeld scherm of via Extern bureaublad loopt hij gewoon door, en ook tijdens slaapstand of sluimerstand (na het wekken staat er bijvoorbeeld 480 tot je eerste invoer), en invoer van een hulpmiddel (een muis-jiggler, software voor overname op afstand) telt mee als jouw invoer. Na ongeveer 49,7 dagen zonder invoer begint hij opnieuw (de teller van Windows loopt dan over). `unknown` als Windows het niet zegt. Uit te zetten (zie hierboven) |
-| Screen sharing | binaire sensor | Je deelt je scherm (of een venster of PowerPoint) in een Teams-gesprek: Teams toont de knop **Delen stoppen**. `off` buiten een gesprek. `unknown` tijdens een gesprek als de app het Teams-venster niet kan lezen (bijvoorbeeld Teams in een andere taal dan Engels of Nederlands). Delen vanuit andere apps (Zoom, een browser, OBS), Teams in een browser en projecteren met Win+P ziet hij niet. Het kan tot ongeveer 15 seconden duren voor een net begonnen deelsessie hier staat. Uit te zetten (zie hierboven) |
+| Screen sharing | binaire sensor | Je deelt je scherm (of een venster of PowerPoint) in een Teams-gesprek: Teams toont de knop **Delen stoppen**. `off` buiten een gesprek. Eenmaal `on`, blijft hij `on` tot Teams minstens 5 seconden laat zien dat het delen gestopt is, of het gesprek eindigt. `unknown` tijdens een gesprek als de app het Teams-venster niet kan lezen (bijvoorbeeld Teams in een andere taal dan Engels of Nederlands). Delen vanuit andere apps (Zoom, een browser, OBS), Teams in een browser en projecteren met Win+P ziet hij niet. Het kan tot ongeveer 15 seconden duren voor een net begonnen deelsessie hier staat. Uit te zetten (zie hierboven) |
 | System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |

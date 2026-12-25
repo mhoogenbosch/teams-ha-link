@@ -50,8 +50,9 @@ not to be.
   While the screen is shared, toasts from Home Assistant are queued or dropped, so a camera
   picture does not appear on a shared screen. This is a best effort, not a guarantee:
   sharing from other apps, Teams in a browser and projecting a display are not seen, and a
-  share that just began can take a few seconds to be noticed; an unknown state shows the
-  toast (fail-open). The setting **Detect screen sharing in Teams** (on by default) turns it
+  share that just began can take a few seconds (up to about 15) to be noticed; an unknown
+  state shows the toast (fail-open), except right after sharing was seen in the same call,
+  when toasts stay held until Teams clearly shows that sharing stopped or the call ends. The setting **Detect screen sharing in Teams** (on by default) turns it
   off: then nothing is looked for, no toast is held back, the MQTT discovery entity is
   removed and the retained state cleared.
 - It only installs an update that passes every check of the update path below, and never

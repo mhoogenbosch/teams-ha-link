@@ -1,5 +1,8 @@
 //! Screen sharing (#3): the `screen_sharing` binary sensor, and holding back the app's
-//! toasts while the screen is shared, so a doorbell snapshot never shows up in a meeting.
+//! toasts while you share your screen in Teams, so a doorbell snapshot does not show up in
+//! a meeting. A best effort, not a guarantee: a share that just began can take up to about
+//! 15 s to be seen, sharing from other apps is not seen, and an unknown state shows the
+//! toast.
 //!
 //! **Where the signal comes from.** Windows has no public API that says "some app is
 //! capturing the screen" (Windows Graphics Capture and Desktop Duplication tell only the
@@ -8,9 +11,9 @@
 //! itself shows while you share: the **Stop sharing** button of the presenter toolbar
 //! (Microsoft's support article "Present content in Microsoft Teams meetings"). The UI
 //! Automation probe that already reads the mute button (`win/uia.rs`) also looks
-//! for that button in the windows of the Teams process tree. Read-only: the app never
-//! sees the screen image, only the label of a button. Besides that, the presence
-//! `presenting`, should Teams write it in its log, counts as sharing.
+//! for that button in the windows of the Teams process tree, during a call (Teams has an
+//! open microphone, or the log says a call is on). Read-only: the app never sees the screen
+//! image, only the label of a button.
 //!
 //! What it does not see: sharing from another app (Zoom, a browser, OBS, a screen
 //! recorder), Teams in a browser, a projected or duplicated display (Win+P), and a Teams
@@ -22,7 +25,8 @@
 //! `timeout`, a plain toast within [`PLAIN_TTL`]. The queue holds at most [`QUEUE_MAX`]
 //! toasts; a new one pushes the oldest out. A rich toast that is dropped, pushed out or
 //! expires is answered `suppressed`, so Home Assistant never waits in vain. An unknown
-//! sharing state does not hold toasts back (fail-open): see [`gate`].
+//! sharing state does not hold toasts back (fail-open, see [`gate`]), except right after
+//! sharing was seen in the same call: see [`Latch`].
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
@@ -43,6 +47,11 @@ pub const PLAIN_TTL: Duration = Duration::from_secs(60);
 /// window before it is shown: the UI Automation probe answers within 2 s, or counts as
 /// slow ([`super::probe::UIA_TIMEOUT`]).
 pub const CHECK_WAIT: Duration = Duration::from_secs(3);
+/// Sharing that was seen counts as ended only after the Teams window said "not sharing"
+/// for this long without a break, and in at least two looks in a row (see [`Latch`]).
+/// One look that misses the button (a toolbar being redrawn, a label read wrong once)
+/// thus never ends it, and neither does one look whose answer is reused between looks.
+pub const OFF_CONFIRM: Duration = Duration::from_secs(5);
 /// A queued rich toast with less time left than this is not shown any more, but answered
 /// `suppressed` (the shortest `timeout` a rich toast may have).
 pub const MIN_SHOWN: Duration = Duration::from_secs(super::richtoast::MIN_TIMEOUT_SECS);
@@ -105,6 +114,8 @@ pub fn derive(teams_running: Tri, in_meeting: Tri, presence: Presence, ui: Optio
     if teams_running == Tri::Off {
         return Tri::Off;
     }
+    // Not a documented source: should a Teams log ever carry the presence `presenting`,
+    // it is taken as sharing too.
     if ui == Some(true) || presence == Presence::Presenting {
         return Tri::On;
     }
@@ -135,16 +146,61 @@ pub fn gate(enabled: bool, sharing: Tri, mode: SharingToasts) -> Gate {
     }
 }
 
-/// The state that decides about toasts: on as soon as the latest reading says so (before
-/// the debounce: for privacy every second counts), off only when both the latest and the
-/// published value say off, otherwise unknown.
-pub fn gate_state(latest: Tri, published: Tri) -> Tri {
-    if latest == Tri::On || published == Tri::On {
-        Tri::On
-    } else if latest == Tri::Off {
-        Tri::Off
-    } else {
-        Tri::Unknown
+/// Holds on to "sharing" within a call (#3 review K5). Once sharing was seen, the state
+/// stays on until the Teams window has said "not sharing" for [`OFF_CONFIRM`] without a
+/// break and in two looks in a row, or the call ends. An unknown reading in between (the window could not be read,
+/// the probe was slow) keeps it on: in the middle of a share, unknown is most likely still
+/// sharing. Before sharing was seen in a call, unknown stays unknown (fail-open). The
+/// result goes to the sensor and to the toast decision alike; on is taken at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Latch {
+    latched: bool,
+    /// Since when, and from which look, the window says "not sharing".
+    off_since: Option<(Instant, u64)>,
+}
+
+impl Latch {
+    /// The state for `reading` (from [`derive`]) with `in_meeting` at `now`; `look` counts
+    /// the finished looks at the Teams window, so a reading from a new look can be told
+    /// from the same answer read again.
+    pub fn update(&mut self, reading: Tri, in_meeting: Tri, look: u64, now: Instant) -> Tri {
+        match reading {
+            Tri::On => {
+                self.latched = true;
+                self.off_since = None;
+                Tri::On
+            }
+            Tri::Off if !self.latched => Tri::Off,
+            Tri::Off if in_meeting == Tri::Off => {
+                // The call ended (or Teams stopped): no share can go on.
+                self.reset();
+                Tri::Off
+            }
+            Tri::Off => {
+                let (since, first) = *self.off_since.get_or_insert((now, look));
+                if look != first && now.saturating_duration_since(since) >= OFF_CONFIRM {
+                    self.reset();
+                    Tri::Off
+                } else {
+                    Tri::On
+                }
+            }
+            Tri::Unknown => {
+                self.off_since = None;
+                if self.latched { Tri::On } else { Tri::Unknown }
+            }
+        }
+    }
+
+    /// Sharing was seen and the window now says "not sharing", not yet confirmed: a fresh
+    /// look is wanted.
+    pub fn confirming(&self) -> bool {
+        self.latched && self.off_since.is_some()
+    }
+
+    /// Forgets the share (detection turned off).
+    pub fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 
@@ -194,6 +250,16 @@ impl<T> Held<T> {
     /// Takes out every toast, oldest first, with its expiry.
     pub fn drain(&mut self) -> Vec<(T, Instant)> {
         self.items.drain(..).collect()
+    }
+
+    /// The oldest toast.
+    pub fn front(&self) -> Option<&T> {
+        self.items.front().map(|(t, _)| t)
+    }
+
+    /// Takes out the oldest toast with its expiry.
+    pub fn pop_front(&mut self) -> Option<(T, Instant)> {
+        self.items.pop_front()
     }
 
     pub fn len(&self) -> usize {
@@ -292,16 +358,70 @@ mod tests {
         }
     }
 
+    /// #3 review K5a: once seen, sharing ends only after 5 s of "not sharing" without a
+    /// break; one look that misses the button does not end it.
     #[test]
-    fn gate_state_is_on_at_once_and_off_only_when_both_say_so() {
+    fn the_latch_needs_a_confirmed_off() {
         use Tri::{Off, On, Unknown};
-        assert_eq!(gate_state(On, Off), On, "before the debounce");
-        assert_eq!(gate_state(Off, On), On, "until the debounce lets go");
-        assert_eq!(gate_state(Unknown, On), On);
-        assert_eq!(gate_state(Off, Off), Off);
-        assert_eq!(gate_state(Off, Unknown), Off);
-        assert_eq!(gate_state(Unknown, Off), Unknown);
-        assert_eq!(gate_state(Unknown, Unknown), Unknown);
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut l = Latch::default();
+        assert_eq!(l.update(Off, On, 1, t0), Off, "nothing seen yet");
+        assert_eq!(l.update(On, On, 2, t0), On);
+        assert_eq!(l.update(Off, On, 3, t0 + s(2)), On, "one off is not enough");
+        assert_eq!(l.update(On, On, 4, t0 + s(4)), On);
+        assert_eq!(l.update(Off, On, 5, t0 + s(6)), On);
+        assert_eq!(l.update(Off, On, 6, t0 + s(10)), On, "4 s off");
+        assert_eq!(l.update(Off, On, 7, t0 + s(11)), Off, "5 s off");
+        assert_eq!(l.update(Off, On, 8, t0 + s(12)), Off);
+        // One look, read again for a long time, is not two looks.
+        assert_eq!(l.update(On, On, 30, t0 + s(13)), On);
+        assert!(!l.confirming());
+        assert_eq!(l.update(Off, On, 31, t0 + s(14)), On);
+        assert!(l.confirming(), "a fresh look is wanted");
+        assert_eq!(l.update(Off, On, 31, t0 + s(29)), On, "the same look");
+        assert_eq!(l.update(Off, On, 32, t0 + s(30)), Off);
+        assert!(!l.confirming());
+        // The call ends: off at once.
+        assert_eq!(l.update(On, On, 9, t0 + s(20)), On);
+        assert_eq!(l.update(Off, Off, 10, t0 + s(21)), Off);
+        assert_eq!(l.update(Unknown, Unknown, 11, t0 + s(22)), Unknown);
+    }
+
+    /// #3 review K5b: unknown after sharing was seen in this call stays sharing, until a
+    /// confirmed off or the end of the call; before that, unknown stays unknown.
+    #[test]
+    fn unknown_after_sharing_stays_sharing() {
+        use Tri::{Off, On, Unknown};
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        let mut l = Latch::default();
+        assert_eq!(
+            l.update(Unknown, On, 12, t0),
+            Unknown,
+            "fail-open before sharing"
+        );
+        assert_eq!(l.update(On, On, 13, t0 + s(1)), On);
+        assert_eq!(l.update(Unknown, On, 14, t0 + s(2)), On);
+        assert_eq!(
+            l.update(Unknown, On, 15, t0 + s(600)),
+            On,
+            "for as long as it lasts"
+        );
+        // Off, unknown, off: the unknown breaks the off time.
+        assert_eq!(l.update(Off, On, 16, t0 + s(601)), On);
+        assert_eq!(l.update(Unknown, On, 17, t0 + s(604)), On);
+        assert_eq!(l.update(Off, On, 18, t0 + s(605)), On);
+        assert_eq!(l.update(Off, On, 19, t0 + s(609)), On);
+        assert_eq!(l.update(Off, On, 20, t0 + s(610)), Off);
+        assert_eq!(
+            l.update(Unknown, On, 21, t0 + s(611)),
+            Unknown,
+            "released: fail-open"
+        );
+        l.update(On, On, 22, t0 + s(612));
+        l.reset();
+        assert_eq!(l.update(Unknown, On, 23, t0 + s(613)), Unknown);
     }
 
     #[test]
@@ -316,6 +436,7 @@ mod tests {
         assert_eq!(h.push(99, t0 + Duration::from_secs(100)), Some(0));
         assert_eq!(h.len(), QUEUE_MAX);
         assert_eq!(h.iter().next(), Some(&1));
+        assert_eq!(h.front(), Some(&1));
         // Expiry: everything due at t0+12 s (items 1 and 2).
         assert_eq!(h.take_expired(t0 + Duration::from_secs(12)), vec![1, 2]);
         assert_eq!(h.len(), QUEUE_MAX - 2);

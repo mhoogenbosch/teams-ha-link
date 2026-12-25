@@ -375,8 +375,15 @@ discovery the app removes it; with the Teams HA Link integration it becomes unav
 and you can then delete it).
 **Detect screen sharing in Teams** is on by default: the sensor **Screen sharing** shows
 when you share your screen in a Teams call, and notifications from Home Assistant are held
-back meanwhile, so a doorbell picture never appears on a shared screen. The app only reads
-whether Teams shows its **Stop sharing** button, never what is on the screen.
+back meanwhile, so a doorbell picture does not appear on a shared screen. The app only reads
+whether Teams shows its **Stop sharing** button, never what is on the screen. This is a best
+effort, not a guarantee: a share that just began can take a few seconds (up to about 15) to
+be noticed, sharing from other apps is not seen, and when the app cannot tell, the
+notification is shown. Once sharing was seen in a call, the app keeps holding notifications
+back until Teams clearly shows that sharing stopped (for at least 5 seconds) or the call
+ends; a moment in which the Teams window cannot be read does not count as stopped. During a
+call a new notification can be up to 3 seconds late: the app first takes a fresh look at the
+Teams window.
 **Toasts while sharing** chooses what happens to those notifications:
 **Show afterwards (if still current)** (the default) shows them once sharing ends, but only
 within their own time (the `timeout` of a notification with buttons, 60 seconds for an
@@ -424,7 +431,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Session locked | binary sensor | Your Windows screen is locked |
 | Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers` (also a monitor or TV over HDMI or DisplayPort; a headphone jack on such a monitor cannot be told apart and counts as `speakers` too), `other` (for example a line out or S/PDIF) or `unknown`. Taken from the kind of your **default communications device** for playback in Windows (Sound settings). If you pick another speaker in Teams under Settings → Devices, the sensor can differ from what Teams plays on. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", only when you turn that on (see above); otherwise it is empty |
 | Idle minutes | sensor (min) | Whole minutes since your last keyboard, mouse, touch or pen input (rounded down), from Windows (`GetLastInputInfo`). Goes up at most once a minute and back to 0 as soon as you do something. Counted per Windows session: it keeps counting while the screen is locked or over Remote Desktop, and also while the PC sleeps or hibernates (after waking it shows, for example, 480 until your first input), and input from a tool (a mouse jiggler, remote-control software) counts as yours. After about 49.7 days without input it starts again (the Windows counter wraps). `unknown` when Windows does not say. Can be turned off (see above) |
-| Screen sharing | binary sensor | You share your screen (or a window or PowerPoint) in a Teams call: Teams shows its **Stop sharing** button. `off` outside a call. `unknown` during a call when the app cannot read the Teams window (for example Teams in another language than English or Dutch). Sharing from other apps (Zoom, a browser, OBS), Teams in a browser and projecting with Win+P are not seen. It may take up to about 15 seconds before a share that just started shows here. Can be turned off (see above) |
+| Screen sharing | binary sensor | You share your screen (or a window or PowerPoint) in a Teams call: Teams shows its **Stop sharing** button. `off` outside a call. Once `on`, it stays `on` until Teams shows for at least 5 seconds that sharing stopped, or the call ends. `unknown` during a call when the app cannot read the Teams window (for example Teams in another language than English or Dutch). Sharing from other apps (Zoom, a browser, OBS), Teams in a browser and projecting with Win+P are not seen. It may take up to about 15 seconds before a share that just started shows here. Can be turned off (see above) |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
