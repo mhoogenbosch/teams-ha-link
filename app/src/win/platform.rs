@@ -323,4 +323,8 @@ impl Platform for WinPlatform {
     fn audio_output_name(&self) -> Option<String> {
         self.output.1.clone()
     }
+
+    fn idle_minutes(&mut self) -> Option<u32> {
+        super::idle::idle_minutes()
+    }
 }

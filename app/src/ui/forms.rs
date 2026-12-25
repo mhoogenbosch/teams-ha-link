@@ -424,6 +424,12 @@ pub fn settings_form(
                 .changed();
             theme::help(ui, T::AudioDeviceNameHelp.get(lang));
         });
+        form.row(ui, "", |ui, _| {
+            out.commit |= ui
+                .checkbox(&mut st.draft.idle_minutes, T::IdleMinutesSetting.get(lang))
+                .changed();
+            theme::help(ui, T::IdleMinutesHelp.get(lang));
+        });
     });
 
     theme::card(ui, T::HomeSection.get(lang), |ui| {

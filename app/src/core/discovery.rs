@@ -17,6 +17,9 @@
 //!   `timestamp` of the last log line with a recognised header (never the line itself).
 //! * `audio_output` (#4): `enum` (`headset`, `speakers`, `other`, `unknown`), with the
 //!   attribute `device_name` on `audio_output/attributes` (see [`super::audiooutput`]).
+//! * `idle_minutes` (#5): `measurement`, minutes since the last keyboard or mouse input (see
+//!   [`super::idle`]). The only entity the user can turn off (setting `idle_minutes`, on by
+//!   default): then it leaves `features` and its config is cleared like with discovery off.
 
 use serde_json::{Map, Value, json};
 
@@ -310,6 +313,10 @@ pub const ENTITIES: &[EntityDef] = &[
         diagnostic: false,
     },
     EntityDef {
+        icon: "mdi:keyboard-off-outline",
+        ..minutes("idle_minutes", "Idle minutes", MEASUREMENT)
+    },
+    EntityDef {
         key: "teams_log_health",
         component: Component::Sensor,
         name: "Teams log health",
@@ -395,16 +402,19 @@ pub const CAP_UPDATE_INSTALL: &str = "update_install";
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
 /// lists the entity keys this version publishes, then its protocol 2 [`CAPABILITIES`],
-/// then [`CAP_UPDATE_INSTALL`] when `update_install` (the updater runs).
+/// then [`CAP_UPDATE_INSTALL`] when `update_install` (the updater runs). `idle_minutes`
+/// is listed only while the user has that sensor on (#5).
 pub fn info_payload(
     t: &Topics,
     pc_name: &str,
     installation: Option<&str>,
     update_install: bool,
+    idle_minutes: bool,
 ) -> String {
     let features: Vec<&str> = ENTITIES
         .iter()
         .map(|e| e.key)
+        .filter(|k| entity_on(k, idle_minutes))
         .chain(CAPABILITIES.iter().copied())
         .chain(update_install.then_some(CAP_UPDATE_INSTALL))
         .collect();
@@ -420,6 +430,15 @@ pub fn info_payload(
         v["installation"] = json!(id);
     }
     v.to_string()
+}
+
+/// The entity key of the idle-minutes sensor (#5), the one entity the user can turn off.
+pub const IDLE_MINUTES: &str = "idle_minutes";
+
+/// Whether the entity `key` is published, with the setting `idle_minutes` as given: every
+/// entity except [`IDLE_MINUTES`] always is.
+pub fn entity_on(key: &str, idle_minutes: bool) -> bool {
+    key != IDLE_MINUTES || idle_minutes
 }
 
 /// The `options` of an `enum` sensor.
@@ -497,17 +516,25 @@ pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
 
 /// What the app publishes on its discovery topics (#70): with `ha_discovery` on the full
 /// configs, off an empty retained payload on exactly the same topics, which removes them.
+/// The config of `idle_minutes` is also emptied while the user has that sensor off (#5).
 /// Only this device's own config topics, never anything else under the prefix.
-pub fn discovery_publishes(t: &Topics, pc_name: &str, on: bool) -> Vec<(String, String)> {
-    let configs = all_configs(t, pc_name);
-    if on {
-        configs
-    } else {
-        configs
-            .into_iter()
-            .map(|(topic, _)| (topic, String::new()))
-            .collect()
-    }
+pub fn discovery_publishes(
+    t: &Topics,
+    pc_name: &str,
+    on: bool,
+    idle_minutes: bool,
+) -> Vec<(String, String)> {
+    ENTITIES
+        .iter()
+        .zip(all_configs(t, pc_name))
+        .map(|(e, (topic, payload))| {
+            if on && entity_on(e.key, idle_minutes) {
+                (topic, payload)
+            } else {
+                (topic, String::new())
+            }
+        })
+        .collect()
 }
 
 /// All discovery messages as (topic, payload).
@@ -535,7 +562,8 @@ mod tests {
     fn info_payload_layout() {
         assert_eq!(t().info(), "teamshalink/my_pc/info");
         let v: Value =
-            serde_json::from_str(&info_payload(&t(), "MY-PC", Some("a1b2c3"), false)).unwrap();
+            serde_json::from_str(&info_payload(&t(), "MY-PC", Some("a1b2c3"), false, true))
+                .unwrap();
         let obj = v.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -578,11 +606,11 @@ mod tests {
     /// capabilities.
     #[test]
     fn update_install_capability_follows_the_updater() {
-        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, true)).unwrap();
+        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, true, true)).unwrap();
         let features = v["features"].as_array().unwrap();
         assert_eq!(features.len(), ENTITIES.len() + CAPABILITIES.len() + 1);
         assert_eq!(features.last().unwrap(), CAP_UPDATE_INSTALL);
-        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, false)).unwrap();
+        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, false, true)).unwrap();
         assert!(
             !v["features"]
                 .as_array()
@@ -602,6 +630,7 @@ mod tests {
             &Topics::new(&long, "homeassistant"),
             &long,
             Some("0123456789abcdef"),
+            true,
             true,
         );
         assert!(p.len() <= 4096, "{} bytes", p.len());
@@ -699,7 +728,7 @@ mod tests {
         );
         assert_eq!(v["state_topic"], "teamshalink/my_pc/audio_output/state");
         assert!(v.get("entity_category").is_none());
-        assert!(info_payload(&t(), "PC", None, false).contains("\"audio_output\""));
+        assert!(info_payload(&t(), "PC", None, false, true).contains("\"audio_output\""));
     }
 
     #[test]
@@ -726,7 +755,7 @@ mod tests {
             assert_eq!(v["state_class"], "measurement", "{key}");
             assert!(v.get("entity_category").is_none(), "{key}");
         }
-        let features = info_payload(&t(), "PC", None, false);
+        let features = info_payload(&t(), "PC", None, false, true);
         assert!(features.contains("\"current_meeting_minutes\""));
         assert!(features.contains("\"minutes_since_last_meeting\""));
     }
@@ -750,7 +779,7 @@ mod tests {
         assert_eq!(l["device_class"], "timestamp");
         assert_eq!(l["entity_category"], "diagnostic");
         assert!(l.get("options").is_none());
-        let features = info_payload(&t(), "PC", None, false);
+        let features = info_payload(&t(), "PC", None, false, true);
         assert!(features.contains("\"teams_log_health\""));
         assert!(features.contains("\"teams_log_last_valid\""));
     }
@@ -794,8 +823,8 @@ mod tests {
     fn discovery_publishes_on_and_off() {
         for (prefix, id) in [("homeassistant", "my_pc"), ("ha_test", "other_pc")] {
             let t = Topics::new(id, prefix);
-            let on = discovery_publishes(&t, "PC", true);
-            let off = discovery_publishes(&t, "PC", false);
+            let on = discovery_publishes(&t, "PC", true, true);
+            let off = discovery_publishes(&t, "PC", false, true);
             assert_eq!(on, all_configs(&t, "PC"));
             assert_eq!(on.len(), off.len());
             assert_ne!(on.len(), 0);
@@ -808,7 +837,61 @@ mod tests {
                 assert_eq!(p_off, "");
             }
             // On, off, on: the same configs again.
-            assert_eq!(discovery_publishes(&t, "PC", true), on);
+            assert_eq!(discovery_publishes(&t, "PC", true, true), on);
         }
+    }
+
+    /// #5: `idle_minutes` is a `duration` sensor in minutes with `state_class: measurement`
+    /// (it goes up and back to 0 all day); off, it leaves `features` and its config is
+    /// emptied, and nothing else changes.
+    #[test]
+    fn idle_minutes_sensor() {
+        let e = ENTITIES.iter().find(|e| e.key == IDLE_MINUTES).unwrap();
+        let v = config_payload(&t(), "PC", e);
+        assert_eq!(v["unit_of_measurement"], "min");
+        assert_eq!(v["device_class"], "duration");
+        assert_eq!(v["state_class"], "measurement");
+        assert_eq!(v["icon"], "mdi:keyboard-off-outline");
+        assert_eq!(v["state_topic"], "teamshalink/my_pc/idle_minutes/state");
+        assert!(v.get("entity_category").is_none());
+        assert!(v.get("json_attributes_topic").is_none());
+
+        let features = |on: bool| -> Vec<String> {
+            let v: Value =
+                serde_json::from_str(&info_payload(&t(), "PC", None, false, on)).unwrap();
+            v["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap().to_owned())
+                .collect()
+        };
+        let with = features(true);
+        let without = features(false);
+        assert!(with.iter().any(|f| f == IDLE_MINUTES));
+        assert!(!without.iter().any(|f| f == IDLE_MINUTES));
+        assert_eq!(with.len(), without.len() + 1);
+
+        let on = discovery_publishes(&t(), "PC", true, true);
+        let off = discovery_publishes(&t(), "PC", true, false);
+        assert_eq!(on.len(), off.len());
+        let idle_topic = t().config("sensor", IDLE_MINUTES);
+        for ((t_on, p_on), (t_off, p_off)) in on.iter().zip(&off) {
+            assert_eq!(t_on, t_off);
+            if *t_on == idle_topic {
+                assert!(p_on.starts_with('{'));
+                assert_eq!(p_off, "", "the idle config is removed");
+            } else {
+                assert_eq!(p_on, p_off, "{t_on}");
+            }
+        }
+        // Discovery off clears it whatever the setting.
+        assert!(
+            discovery_publishes(&t(), "PC", false, true)
+                .iter()
+                .all(|(_, p)| p.is_empty())
+        );
+        assert!(entity_on("presence", false));
+        assert!(!entity_on(IDLE_MINUTES, false));
     }
 }

@@ -19,6 +19,7 @@ use super::debounce::{DEBOUNCE, Debounced};
 use super::discovery::{self, Topics};
 use super::files;
 use super::i18n::{Lang, T};
+use super::idle::{self, IdleState};
 use super::loghealth::{self, LogHealth};
 use super::logparse::LogState;
 use super::logtail::LogTailer;
@@ -212,6 +213,12 @@ pub trait Platform {
     /// [`Self::sample`], already cleaned ([`audiooutput::sanitize_name`]); `None` when
     /// there is none or it cannot be read (#4).
     fn audio_output_name(&self) -> Option<String> {
+        None
+    }
+    /// Whole minutes since the last keyboard or mouse input in this Windows session
+    /// (`GetLastInputInfo`, #5); `None` when it cannot be read. Read on every tick while
+    /// the sensor is on, so it must be cheap and never block.
+    fn idle_minutes(&mut self) -> Option<u32> {
         None
     }
 }
@@ -437,6 +444,8 @@ pub struct UiState {
     pub managed_change: Option<ManagedChange>,
     /// The plaintext broker host whose addresses are all private (#32).
     pub private_broker: Option<String>,
+    /// Minutes since the last keyboard or mouse input, or off (#5).
+    pub idle: IdleState,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -748,6 +757,11 @@ pub struct Engine<P: Platform> {
     audio_name: Debounced<Option<String>>,
     /// The last `audio_output/attributes` payload sent, so it is only sent on a change.
     audio_attributes_sent: Option<String>,
+    /// The last `idle_minutes` state payload that went out (#5): a number, `None`, or empty
+    /// (cleared, while the sensor is off). Only a change is sent.
+    idle_sent: Option<String>,
+    /// The idle state as last read, for the Status tab (#5).
+    idle_state: IdleState,
     last_summary: Option<Summary>,
     conn: Option<Connection>,
     generation: u64,
@@ -899,6 +913,8 @@ impl<P: Platform> Engine<P> {
             audio_name_raw: None,
             audio_name: Debounced::new(None, DEBOUNCE),
             audio_attributes_sent: None,
+            idle_sent: None,
+            idle_state: IdleState::Off,
             last_summary: None,
             conn: None,
             generation: 0,
@@ -1156,6 +1172,7 @@ impl<P: Platform> Engine<P> {
         self.publish_hourly_when_due(now);
         self.retry_meeting();
         self.publish_audio_attributes(false);
+        self.update_idle(false);
         if self.stats_dirty
             && (!self.stats.in_meeting()
                 || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
@@ -2544,6 +2561,7 @@ impl<P: Platform> Engine<P> {
             &conn.topics,
             &self.cfg.machine_name,
             self.settings.ha_discovery,
+            self.settings.idle_minutes,
         ) {
             if let Err(e) = conn.client.publish(&topic, payload.as_bytes(), true) {
                 tracing::warn!(error = %e, "discovery publish failed");
@@ -2766,6 +2784,9 @@ impl<P: Platform> Engine<P> {
                 if old.audio_device_name != self.settings.audio_device_name {
                     self.publish_audio_attributes(false);
                 }
+                if old.idle_minutes != self.settings.idle_minutes {
+                    self.idle_setting_changed();
+                }
                 self.manage_connection(mqtt_rx).await;
             }
             EngineCmd::SetMqttEnabled(on) => {
@@ -2930,18 +2951,7 @@ impl<P: Platform> Engine<P> {
         // With `ha_discovery` off this clears our configs at every connect: idempotent, and
         // it also catches a change made while the app was offline (#70).
         self.publish_discovery();
-        let info = discovery::info_payload(
-            &conn.topics,
-            &self.cfg.machine_name,
-            self.settings.installation(),
-            self.update_requests.is_some(),
-        );
-        if let Err(e) = conn
-            .client
-            .publish(&conn.topics.info(), info.as_bytes(), true)
-        {
-            tracing::warn!(error = %e, "info publish failed");
-        }
+        self.publish_info();
         let _ = conn
             .client
             .publish(&conn.topics.availability(), b"online", true);
@@ -2953,6 +2963,85 @@ impl<P: Platform> Engine<P> {
         self.publish_settings_state();
         self.publish_meeting(true);
         self.publish_audio_attributes(true);
+        self.update_idle(true);
+    }
+
+    /// The retained `info`: what this app is and which entities and capabilities it has.
+    fn publish_info(&self) {
+        let info = discovery::info_payload(
+            &self.topics(),
+            &self.cfg.machine_name,
+            self.settings.installation(),
+            self.update_requests.is_some(),
+            self.settings.idle_minutes,
+        );
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((self.topics().info(), info.clone()));
+        }
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            return;
+        };
+        if let Err(e) = conn
+            .client
+            .publish(&conn.topics.info(), info.as_bytes(), true)
+        {
+            tracing::warn!(error = %e, "info publish failed");
+        }
+    }
+
+    /// The user turned the idle-minutes sensor on or off (#5): the discovery config and
+    /// `info` follow at once, then the state (the current number, or cleared).
+    fn idle_setting_changed(&mut self) {
+        tracing::info!(on = self.settings.idle_minutes, "idle minutes sensor");
+        self.publish_discovery();
+        self.publish_info();
+        self.update_idle(false);
+    }
+
+    /// The `idle_minutes` sensor (#5), on every tick. On: reads the minutes since the last
+    /// input and publishes them when the number changed (so at most once a minute, plus at
+    /// once when new input makes it 0), unreadable as `None`. Off: reads nothing and clears
+    /// the retained state. `force` (after a connect) sends it even when unchanged. A failed
+    /// publish is not marked as sent, so the next tick tries again.
+    fn update_idle(&mut self, force: bool) {
+        let reading = self
+            .settings
+            .idle_minutes
+            .then(|| self.platform.idle_minutes());
+        let state = IdleState::of(reading);
+        if state != self.idle_state {
+            self.idle_state = state;
+            self.shared.update(|u| u.idle = state);
+        }
+        let payload = reading.map_or_else(String::new, idle::payload);
+        if !force && self.idle_sent.as_deref() == Some(payload.as_str()) {
+            return;
+        }
+        #[cfg(test)]
+        if let Ok(mut sent) = self.sent.lock() {
+            sent.push((
+                self.topics().state(discovery::IDLE_MINUTES),
+                payload.clone(),
+            ));
+        }
+        let Some(conn) = self.conn.as_ref().filter(|c| c.connected) else {
+            // As in `publish_audio_attributes`: the recorder stands in for a publish in tests.
+            #[cfg(test)]
+            {
+                self.idle_sent = Some(payload);
+            }
+            return;
+        };
+        match conn.client.publish(
+            &conn.topics.state(discovery::IDLE_MINUTES),
+            payload.as_bytes(),
+            true,
+        ) {
+            Ok(()) => self.idle_sent = Some(payload),
+            // Tried again on the next tick: debug, or it would log every second.
+            Err(e) => tracing::debug!(error = %e, "idle minutes publish failed"),
+        }
     }
 
     /// Publishes `audio_output/attributes` (#4) when it differs from what went out last, or
@@ -3213,6 +3302,8 @@ mod tests {
         plain_hidden: usize,
         rich_fails: bool,
         audio_name: Option<String>,
+        idle: Option<u32>,
+        idle_reads: usize,
     }
 
     impl Platform for Fake {
@@ -3258,6 +3349,10 @@ mod tests {
         }
         fn audio_output_name(&self) -> Option<String> {
             self.audio_name.clone()
+        }
+        fn idle_minutes(&mut self) -> Option<u32> {
+            self.idle_reads += 1;
+            self.idle
         }
     }
 
@@ -3402,6 +3497,91 @@ mod tests {
         let tries = count(&e);
         e.sample(false, t0 + DEBOUNCE * 4);
         assert_eq!(count(&e), tries, "once it went out, nothing more");
+    }
+
+    /// #5: the idle minutes go out only when the number changes (so at most once a minute,
+    /// and at once when new input makes it 0), unreadable as `None` and never the old
+    /// value. Off: nothing is read, the retained state is cleared and `info` drops the key.
+    #[test]
+    fn idle_minutes_are_published_on_change_only() {
+        assert!(Settings::default().idle_minutes, "on by default");
+        let mut e = engine();
+        let topic = e.topics().state(discovery::IDLE_MINUTES);
+        let info = e.topics().info();
+        let sent = |e: &Engine<Fake>, on: &str| -> Vec<String> {
+            e.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| t == on)
+                .map(|(_, p)| p.clone())
+                .collect()
+        };
+        e.platform.idle = Some(0);
+        e.update_idle(false);
+        assert_eq!(sent(&e, &topic), ["0"]);
+        assert_eq!(e.shared.snapshot().idle, IdleState::Minutes(0));
+        for _ in 0..5 {
+            e.update_idle(false);
+        }
+        assert_eq!(sent(&e, &topic), ["0"], "the same minute: nothing new");
+        e.platform.idle = Some(1);
+        e.update_idle(false);
+        e.update_idle(false);
+        // New input: back to 0 at once.
+        e.platform.idle = Some(0);
+        e.update_idle(false);
+        assert_eq!(sent(&e, &topic), ["0", "1", "0"]);
+        // Unreadable: `None` (unknown), once, never the last number.
+        e.platform.idle = None;
+        e.update_idle(false);
+        e.update_idle(false);
+        assert_eq!(sent(&e, &topic), ["0", "1", "0", "None"]);
+        assert_eq!(e.shared.snapshot().idle, IdleState::Unknown);
+        // After a connect it goes out again even unchanged.
+        e.update_idle(true);
+        assert_eq!(sent(&e, &topic).len(), 5);
+
+        // The user turns the sensor off: cleared, `info` without the key, nothing read.
+        e.platform.idle = Some(3);
+        e.settings.idle_minutes = false;
+        let reads = e.platform.idle_reads;
+        e.idle_setting_changed();
+        assert_eq!(sent(&e, &topic).last().unwrap(), "");
+        assert!(!sent(&e, &info).last().unwrap().contains("\"idle_minutes\""));
+        for _ in 0..3 {
+            e.update_idle(false);
+        }
+        assert_eq!(e.platform.idle_reads, reads, "off: nothing is read");
+        assert_eq!(sent(&e, &topic).len(), 6, "cleared once");
+        assert_eq!(e.shared.snapshot().idle, IdleState::Off);
+
+        // On again: the key is back and the current number goes out.
+        e.settings.idle_minutes = true;
+        e.idle_setting_changed();
+        assert!(sent(&e, &info).last().unwrap().contains("\"idle_minutes\""));
+        assert_eq!(sent(&e, &topic).last().unwrap(), "3");
+        assert_eq!(e.shared.snapshot().idle, IdleState::Minutes(3));
+    }
+
+    /// #5: a publish of the idle minutes that failed is not marked as sent; the next tick
+    /// sends it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_idle_publish_is_retried() {
+        let mut e = engine();
+        e.platform.idle = Some(2);
+        // Its event loop is gone: publishes fail to queue.
+        e.conn = Some(idle_connection(&e, 1));
+        e.update_idle(false);
+        e.update_idle(false);
+        assert_eq!(e.idle_sent, None);
+        let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
+        let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
+        let mut conn = idle_connection(&e, 2);
+        conn.client = MqttClient::v4(client);
+        e.conn = Some(conn);
+        e.update_idle(false);
+        assert_eq!(e.idle_sent.as_deref(), Some("2"));
     }
 
     #[test]

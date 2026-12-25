@@ -366,6 +366,12 @@ area, name and labels.
 **Send the name of the sound device to Home Assistant** is off by default: the sensor
 **Audio output** then sends only the kind (headset, speakers or other). Turn it on to also
 show the name of your communications playback device, as Windows shows it under Sound.
+**Send the idle minutes to Home Assistant** is on by default: the sensor **Idle minutes**
+counts the minutes since your last keyboard or mouse input. It is only that one number, a
+signal about activity at the PC much like Session locked, so the app turns it on. Turn it
+off and the app reads nothing any more and the entity goes away (with MQTT discovery the
+app removes it; with the Teams HA Link integration it becomes unavailable and you can then
+delete it).
 
 ## 6. Only at home: the home network
 
@@ -405,6 +411,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
 | Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers` (also a monitor or TV over HDMI or DisplayPort; a headphone jack on such a monitor cannot be told apart and counts as `speakers` too), `other` (for example a line out or S/PDIF) or `unknown`. Taken from the kind of your **default communications device** for playback in Windows (Sound settings). If you pick another speaker in Teams under Settings → Devices, the sensor can differ from what Teams plays on. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", only when you turn that on (see above); otherwise it is empty |
+| Idle minutes | sensor (min) | Whole minutes since your last keyboard or mouse input (rounded down), from Windows (`GetLastInputInfo`). Goes up at most once a minute and back to 0 as soon as you do something. Counted per Windows session: it keeps counting while the screen is locked or over Remote Desktop, and input from a tool (a mouse jiggler, remote-control software) counts as yours. After about 49.7 days without input it starts again (the Windows counter wraps). `unknown` when Windows does not say. Can be turned off (see above) |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
@@ -688,6 +695,39 @@ The state `unknown` changes nothing: the speakers stay where they are. There is 
 `not_from` on purpose: the change from `unknown` to `speakers` (for example right after the
 app starts) must still lower them.
 
+### Desk lamp off when you are away from the PC
+
+After ten minutes without keyboard or mouse input, and not in a meeting (listening to a
+meeting without typing does not count as away), the desk lamp goes off.
+
+```yaml
+alias: Desk lamp off after 10 minutes without input
+mode: single
+triggers:
+  - trigger: numeric_state
+    entity_id: sensor.teamshalink_laptop_1234_idle_minutes
+    above: 9
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+    to: "off"
+conditions:
+  - condition: numeric_state
+    entity_id: sensor.teamshalink_laptop_1234_idle_minutes
+    above: 9
+  - condition: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_in_meeting
+    state: "off"
+actions:
+  - action: light.turn_off
+    target:
+      entity_id: light.desk_lamp
+```
+
+The second trigger covers sitting still for ten minutes during a meeting: the lamp goes
+off as soon as the meeting ends. There is no `not_from` on purpose: the change from
+`unknown` to a number above 9 (right after the app starts) must still turn the lamp off.
+An unknown or unavailable value does not match `above: 9`, so then nothing happens.
+
 ### Mute your microphone with a button
 
 ```yaml
@@ -918,6 +958,10 @@ Start-menu shortcut "Teams HA Link".
   playback device from Windows, never any sound. The name (as Windows shows it, at most 64
   characters) goes to your broker only when you turn on **Send the name of the sound
   device to Home Assistant** (off by default).
+- For **Idle minutes** the app only asks Windows *when* your last keyboard or mouse input
+  happened (`GetLastInputInfo`). There are no hooks: the app never sees which key or button
+  it was and stores nothing; only the number of minutes goes to your broker. On by default;
+  **Send the idle minutes to Home Assistant** turns it off.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

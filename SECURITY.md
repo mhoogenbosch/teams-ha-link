@@ -35,6 +35,12 @@ not to be.
   the default communications playback device and its name; the name (cleaned, at most 64
   characters) is not sent unless the user turns on the setting **Send the name of the sound
   device to Home Assistant** (off by default).
+- It never logs keystrokes or installs input hooks. For the `idle_minutes` sensor it asks
+  Windows only for the time of the last keyboard or mouse input (`GetLastInputInfo`) and
+  sends the whole minutes since then, nothing else. That is on by default, because one
+  number about activity at the PC tells no more than `session_locked` does; the setting
+  **Send the idle minutes to Home Assistant** turns it off, and then nothing is read and the
+  entity is removed.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

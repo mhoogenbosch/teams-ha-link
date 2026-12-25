@@ -145,6 +145,11 @@ pub struct Settings {
     /// `device_name` of `audio_output` (#4). Off by default (hardware information leaves the
     /// PC only when the user turns it on); off: only its kind (headset, speakers, other).
     pub audio_device_name: bool,
+    /// Publish the `idle_minutes` sensor (#5): whole minutes since the last keyboard or
+    /// mouse input (`GetLastInputInfo`, no hooks, never which key). On by default: it is one
+    /// number about activity at this PC, much like `session_locked`. Off: nothing is read,
+    /// the entity is removed and its retained state cleared.
+    pub idle_minutes: bool,
 }
 
 impl Default for Settings {
@@ -174,6 +179,7 @@ impl Default for Settings {
             settings_revision: 0,
             update_mode: UpdateMode::Auto,
             audio_device_name: false,
+            idle_minutes: true,
         }
     }
 }
