@@ -6,6 +6,7 @@
 use serde::{Deserialize, Serialize};
 
 use super::netgate::normalize_mac;
+use super::screenshare::SharingToasts;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -152,6 +153,16 @@ pub struct Settings {
     /// nothing is read, the key leaves `features`, the discovery config is emptied and the
     /// retained state cleared.
     pub idle_minutes: bool,
+    /// Detect screen sharing in Teams (#3): publish the `screen_sharing` sensor and hold
+    /// toasts from Home Assistant back while you share. On by default: the app reads only
+    /// whether Teams shows its stop-sharing button, never the screen. Off: nothing is
+    /// looked for, toasts are always shown, the key leaves `features`, the discovery config
+    /// is emptied and the retained state cleared.
+    pub screen_sharing: bool,
+    /// What happens to toasts from Home Assistant while you share (#3): queued until the
+    /// end (while still current) or dropped. Rich toasts that are not shown are answered
+    /// `suppressed`.
+    pub sharing_toasts: SharingToasts,
 }
 
 impl Default for Settings {
@@ -182,6 +193,8 @@ impl Default for Settings {
             update_mode: UpdateMode::Auto,
             audio_device_name: false,
             idle_minutes: true,
+            screen_sharing: true,
+            sharing_toasts: SharingToasts::Queue,
         }
     }
 }

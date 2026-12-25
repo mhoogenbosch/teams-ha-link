@@ -241,6 +241,7 @@ Teams message content, and never needs Teams credentials.
 | `session_locked` | Windows session locked | `WTSRegisterSessionNotification` (WM_WTSSESSION_CHANGE) |
 | `audio_output` | Where the sound of calls goes (#4): `headset`, `speakers`, `other`, `unknown` | Core Audio: the default **communications** render endpoint (`GetDefaultAudioEndpoint(eRender, eCommunications)`), its `PKEY_AudioEndpoint_FormFactor`: `Headset`, `Headphones` and `Handset` → `headset`; `Speakers` and `DigitalAudioDisplayDevice` (a monitor or TV over HDMI/DisplayPort, which plays in the room; its headphone jack cannot be told apart, so that counts as `speakers` too) → `speakers`; every other form factor (line level, S/PDIF, remote network device, unknown form factor, a value a newer Windows adds) → `other`. No such endpoint, or the form factor cannot be read: `unknown`. This is the Windows default communications device; a speaker chosen in Teams under Settings → Devices is not seen, so the sensor can differ from what Teams plays on. Re-read on `IMMNotificationClient` notifications (default communications render device changed, a device removed or its state changed, the form factor or friendly name changed; a burst is one event) and on every full evaluation (15 s). Debounced like the other signals. The endpoint's `PKEY_Device_FriendlyName` goes out as the attribute `device_name` on `audio_output/attributes` (`{"device_name": "<name>"|null}`), cleaned (control and Unicode format characters removed, white space collapsed, at most 64 characters, `core/audiooutput.rs`) and only while the setting `audio_device_name` (default **off**) is on, otherwise `null`. The attributes are re-published on every evaluation and tick until the broker took them, so a `null` after turning the setting off is not lost to a failed publish. Only endpoint properties are read, never audio |
 | `idle_minutes` | Whole minutes since the last keyboard, mouse, touch or pen input in this Windows session (#5) | `GetLastInputInfo` (its `dwTime`, a `GetTickCount` value) and then `GetTickCount`: `now.wrapping_sub(last)` milliseconds ÷ 60 000, rounded down (`core/idle.rs`). The 32-bit tick count wraps after about 49.7 days; the wrapping subtraction stays right across the wrap, and a longer idle time cannot be told apart (it starts again from 0). A distance within one minute of the wrap (the last input read a little *after* now) counts as 0, so the maximum is 71 581. The tick count also runs while the PC sleeps or hibernates: after waking the value is the time since the last input before the sleep, until the first new input. Read on every tick (1 s) and published only when the number changes, so at most once a minute plus at once when new input makes it 0; retained, republished on every connect and HA birth. Not readable: `None` (unknown), never an old value. No hooks, no raw input: only the time of the last input, never which key or button. Keyboard, mouse, touch and pen input all count. Per session: it keeps counting while the session is locked or used over RDP, and input injected into the session (a jiggler, remote-control tools) counts. Setting `idle_minutes` (default **on**): off reads nothing, leaves the key out of `features`, empties its discovery config and clears its retained state. Only the state is retried on every tick until the broker took it; the empty discovery config and the new `info` go out once, and after a failed publish again only at the next connect (which republishes both) |
+| `screen_sharing` | You share your screen in Teams (#3) | **No public Windows API reports "some app captures the screen"**: Windows Graphics Capture and DXGI Desktop Duplication tell only the capturing app; the ConsentStore keys `graphicsCaptureProgrammatic`/`graphicsCaptureWithoutBorder` hold consent (new Teams is listed there) but no usage times (none at all since build 26300, #75); the presence `presenting` is a Teams *activity*, the log writes the availability (`DoNotDisturb`), which a manual Do not disturb also gives, so it is no source. The source is what Teams shows while you share: the **Stop sharing** button of the presenter toolbar (Microsoft support, "Present content in Microsoft Teams meetings"). The existing UI Automation probe (`win/uia.rs`, worker thread, 2 s timeout) also goes over the buttons (at most 400 per window, fetched with their names in one call per window through a UIA cache request; every look is timed: debug line per look, warning above 1 s and an info summary with count, average and slowest, each at most once a minute) of the visible windows of the Teams process tree and matches the exact labels `Stop sharing`, `Stop presenting`, `Delen stoppen`, `Stoppen met delen`, `Presenteren stoppen`, `Stoppen met presenteren` (optionally with a shortcut hint in parentheses; `core/screenshare.rs`). Found: `on`. Not found while the mute button's label was understood (meeting controls visible, a known language): `off`. Otherwise `unknown`. The look runs during a call: Teams has an open microphone, or `in_meeting` is on (also a call known only from the log, joined without audio). Outside a call (`in_meeting` off, or Teams not running) `off`; meeting state unknown: `unknown`. **Latch** (`screenshare::Latch`): once `on` in a call, the state stays `on` until the window said `off` for at least 5 s without a break and in at least two looks in a row (one look that misses the button, or the same answer read again, ends nothing), or the call ends; an `unknown` reading in between keeps it `on` and restarts the 5 s. Before `on` was seen in a call, `unknown` stays `unknown` (fail-open). While an end waits for its confirmation the window is looked at every sample (2 s). The look runs with the full evaluation (15 s) during a call, and at every sample (2 s) while a toast of this app may be on screen (25 s after a rich, 7 s after a plain toast) or toasts are held; a toast that arrives during a call first asks for a fresh look (see §4 `toast_rich`). Debounced like the other signals, retained, republished on connect and HA birth. **Not detected**: sharing from other apps (Zoom, Webex, a browser, OBS, Snipping Tool recording), Teams in a browser, a projected or duplicated display (Win+P, Miracast), and a Teams UI in another language than English or Dutch (then `unknown`). Read-only: only button labels, never the screen image. Setting `screen_sharing` (default **on**): off looks for nothing, never holds toasts, leaves the key out of `features`, empties its discovery config and clears its retained state (republished empty on every full evaluation, so a clear that failed goes out again) |
 | meeting totals | Minutes in meetings and number of meetings, today and this ISO week (Mon–Sun, local time) | Counted by the app from `in_meeting` transitions, persisted in `stats.json` so totals survive restarts and time away from home. A meeting shorter than 60 s does not count as a meeting (but its minutes do). Midnight / week rollover handled even if the PC slept through it. See §3a. |
 
 ### 3a. Offline-proof meeting statistics
@@ -286,7 +287,9 @@ Rules for all signals:
   model "Windows tray app", `sw_version` = app version, `hw_version` = architecture.
 - Entities:
   - binary_sensor: `teams_running`, `in_meeting`, `teams_mic_muted`, `video_on`,
-    `mic_in_use`, `camera_in_use`, `session_locked` (with sensible `device_class`/icons)
+    `mic_in_use`, `camera_in_use`, `session_locked` (with sensible `device_class`/icons),
+    `screen_sharing` (#3: no `device_class`, icon `mdi:monitor-share`; the user can turn it
+    off like `idle_minutes`)
   - sensor: `presence` (`device_class: enum` with the option list above),
     `audio_output` (#4: `device_class: enum`, options `headset`, `speakers`, `other`,
     `unknown`; `json_attributes_topic` `audio_output/attributes` with `device_name`). It is
@@ -294,9 +297,8 @@ Rules for all signals:
     it skips it (and logs that once), and a companion that knows it creates it only for an
     app that lists it,
     `idle_minutes` (#5: unit `min`, `device_class: duration`, `state_class: measurement`;
-    the only entity the user can turn off: then it is left out of `features` and its config
-    is empty, so a companion does not create it; one that already has it shows it
-    unavailable),
+    the user can turn it off: then it is left out of `features` and its config is empty, so
+    a companion does not create it; one that already has it shows it unavailable),
     `meeting_minutes_today`, `meeting_minutes_week` (unit `min`, `state_class: total`,
     resets reflected via `last_reset` or as `measurement` — pick what HA's statistics
     handle correctly and document it), `meetings_today`, `meetings_week`;
@@ -362,6 +364,27 @@ Rules for all signals:
     toast uses `duration="long"`, never `scenario="reminder"` (that breaks through Do not
     disturb while presenting or sharing); without a COM activator a click from the
     notification centre may not reach the app, so the answer is then more often `timeout`.
+  - Toasts during screen sharing (#3, `core/screenshare.rs`): while `screen_sharing` is
+    on, plain (`toast/send`) and rich toasts are held back after the rate limit, per the
+    setting `sharing_toasts`: `queue` (default) shows them in order once sharing ends, a
+    rich toast with the time it has left of its own `timeout` (less than 5 s left:
+    `suppressed`), a plain one only within 60 s; at most 10 wait, a new one pushes the
+    oldest out. `drop` shows nothing. A rich toast that is dropped, pushed out, expires in
+    the queue or is held at shutdown is answered `suppressed` (no new reason, so `protocol`
+    stays 1 and older companions understand it; these answers skip the answer rate limit,
+    the queue being bounded). When sharing begins, the toasts of this app on screen are
+    hidden (rich ones answered `suppressed`). Toasts follow the latest reading after the
+    latch (before the debounce): held as soon as it says sharing, released once it no
+    longer does (so after the latch's confirmed end). Released in order; a rich toast is
+    only released while fewer than 5 rich toasts wait for an answer (`MAX_PENDING`), the
+    ones behind it stay queued (still expiring on their own time) and follow as answers
+    come in; a released toast that is refused after all is answered directly, outside the
+    answer rate limit. During a call a toast that would be shown first waits for a fresh
+    look at the Teams window: as soon as that look is in, at most 3 s. A held rich toast
+    keeps its picture (in memory, or as the checked file), bounded by the queue of 10.
+    **Fail-open**: an unknown state shows the toast (otherwise every toast would wait
+    whenever the Teams window cannot be read, also when nobody shares), except under the
+    latch. The app's own confirmation question is not held.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
@@ -545,9 +568,8 @@ exists.
    - the toast expires (default 30 s), and nothing runs locally on a click.
 2. **Done (#2): auto-updater** with signed releases, see §2a. Installing from Home
    Assistant (an `update` entity with `install`): done (#94), §2a and §4 `update_install`.
-3. **Suppress toasts during screen sharing** + binary_sensor `screen_sharing`. Privacy: a
-   doorbell snapshot must never appear on a screen shared with a customer. Queue or drop
-   toasts while sharing (setting).
+3. **Done (#3): suppress toasts during screen sharing** + binary_sensor `screen_sharing`,
+   see §3 and §4.
 4. **Audio output device sensor**: `audio_output` (headset / speakers / other, plus
    device name) from the default communications render device. Lets HA lower the speakers
    only when the meeting audio comes from the speakers.

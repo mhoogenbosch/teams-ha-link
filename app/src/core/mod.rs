@@ -29,6 +29,7 @@ pub mod proctree;
 pub mod ratelimit;
 pub mod richtoast;
 pub mod runtime;
+pub mod screenshare;
 pub mod settings;
 pub mod signals;
 pub mod stats;

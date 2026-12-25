@@ -1,0 +1,10 @@
+type = "new"
+pr = 109
+
+[en]
+summary = "New sensor Screen sharing, and while you share your screen in Teams the app holds notifications from Home Assistant back, so a doorbell picture does not appear in a meeting (a best effort, not a guarantee)."
+detail = "The app only reads whether Teams shows its Stop sharing button, never the screen; sharing from other apps is not seen, a share that just began can take up to about 15 seconds to be noticed, and when the app cannot tell, the notification is shown. Under Toasts while sharing you choose to show them afterwards (if still current) or drop them; a notification with buttons that is not shown answers suppressed."
+
+[nl]
+summary = "Nieuwe sensor Screen sharing, en terwijl je in Teams je scherm deelt houdt de app meldingen van Home Assistant tegen, zodat een deurbelfoto niet in een vergadering verschijnt (een zo goed mogelijke poging, geen garantie)."
+detail = "De app leest alleen of Teams de knop Delen stoppen toont, nooit het scherm; delen vanuit andere apps ziet hij niet, een net begonnen deelsessie kan tot ongeveer 15 seconden onopgemerkt blijven, en als de app het niet weet, wordt de melding getoond. Bij Meldingen tijdens delen kies je daarna tonen (als nog actueel) of weggooien; een melding met knoppen die niet getoond wordt, antwoordt suppressed."

@@ -18,8 +18,11 @@
 //! * `audio_output` (#4): `enum` (`headset`, `speakers`, `other`, `unknown`), with the
 //!   attribute `device_name` on `audio_output/attributes` (see [`super::audiooutput`]).
 //! * `idle_minutes` (#5): `measurement`, minutes since the last keyboard, mouse, touch or pen input (see
-//!   [`super::idle`]). The only entity the user can turn off (setting `idle_minutes`, on by
-//!   default): then it leaves `features` and its config is cleared like with discovery off.
+//!   [`super::idle`]). The user can turn it off (setting `idle_minutes`, on by default): then
+//!   it leaves `features` and its config is cleared like with discovery off.
+//! * `screen_sharing` (#3): binary sensor, you share your screen in Teams (see
+//!   [`super::screenshare`]). The user can turn it off like `idle_minutes` (setting
+//!   `screen_sharing`, on by default).
 
 use serde_json::{Map, Value, json};
 
@@ -262,6 +265,7 @@ pub const ENTITIES: &[EntityDef] = &[
     bs("mic_in_use", "Microphone in use", "mdi:microphone"),
     bs("camera_in_use", "Camera in use", "mdi:webcam"),
     bs("session_locked", "Session locked", "mdi:monitor-lock"),
+    bs("screen_sharing", "Screen sharing", "mdi:monitor-share"),
     EntityDef {
         key: "presence",
         component: Component::Sensor,
@@ -402,19 +406,19 @@ pub const CAP_UPDATE_INSTALL: &str = "update_install";
 /// Retained `teamshalink/<device_id>/info` payload. Holds only static facts about this app
 /// install: no broker details, no credentials and no Teams or meeting data. `features`
 /// lists the entity keys this version publishes, then its protocol 2 [`CAPABILITIES`],
-/// then [`CAP_UPDATE_INSTALL`] when `update_install` (the updater runs). `idle_minutes`
-/// is listed only while the user has that sensor on (#5).
+/// then [`CAP_UPDATE_INSTALL`] when `update_install` (the updater runs). The entities the
+/// user can turn off ([`Optional`]) are listed only while they are on.
 pub fn info_payload(
     t: &Topics,
     pc_name: &str,
     installation: Option<&str>,
     update_install: bool,
-    idle_minutes: bool,
+    optional: Optional,
 ) -> String {
     let features: Vec<&str> = ENTITIES
         .iter()
         .map(|e| e.key)
-        .filter(|k| entity_on(k, idle_minutes))
+        .filter(|k| entity_on(k, optional))
         .chain(CAPABILITIES.iter().copied())
         .chain(update_install.then_some(CAP_UPDATE_INSTALL))
         .collect();
@@ -432,13 +436,36 @@ pub fn info_payload(
     v.to_string()
 }
 
-/// The entity key of the idle-minutes sensor (#5), the one entity the user can turn off.
+/// The entity key of the idle-minutes sensor (#5), which the user can turn off.
 pub const IDLE_MINUTES: &str = "idle_minutes";
+/// The entity key of the screen-sharing sensor (#3), which the user can turn off.
+pub const SCREEN_SHARING: &str = super::screenshare::SCREEN_SHARING;
 
-/// Whether the entity `key` is published, with the setting `idle_minutes` as given: every
-/// entity except [`IDLE_MINUTES`] always is.
-pub fn entity_on(key: &str, idle_minutes: bool) -> bool {
-    key != IDLE_MINUTES || idle_minutes
+/// The entities the user can turn off, as the settings have them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Optional {
+    /// Setting `idle_minutes` (#5).
+    pub idle_minutes: bool,
+    /// Setting `screen_sharing` (#3).
+    pub screen_sharing: bool,
+}
+
+impl Optional {
+    /// Every optional entity on (the defaults).
+    pub const ALL: Self = Self {
+        idle_minutes: true,
+        screen_sharing: true,
+    };
+}
+
+/// Whether the entity `key` is published with the optional entities as given: every
+/// entity except [`IDLE_MINUTES`] and [`SCREEN_SHARING`] always is.
+pub fn entity_on(key: &str, optional: Optional) -> bool {
+    match key {
+        IDLE_MINUTES => optional.idle_minutes,
+        SCREEN_SHARING => optional.screen_sharing,
+        _ => true,
+    }
 }
 
 /// The `options` of an `enum` sensor.
@@ -516,19 +543,20 @@ pub fn config_payload(t: &Topics, pc_name: &str, e: &EntityDef) -> Value {
 
 /// What the app publishes on its discovery topics (#70): with `ha_discovery` on the full
 /// configs, off an empty retained payload on exactly the same topics, which removes them.
-/// The config of `idle_minutes` is also emptied while the user has that sensor off (#5).
+/// The config of an optional entity ([`Optional`]) is also emptied while the user has it
+/// off (#5, #3).
 /// Only this device's own config topics, never anything else under the prefix.
 pub fn discovery_publishes(
     t: &Topics,
     pc_name: &str,
     on: bool,
-    idle_minutes: bool,
+    optional: Optional,
 ) -> Vec<(String, String)> {
     ENTITIES
         .iter()
         .zip(all_configs(t, pc_name))
         .map(|(e, (topic, payload))| {
-            if on && entity_on(e.key, idle_minutes) {
+            if on && entity_on(e.key, optional) {
                 (topic, payload)
             } else {
                 (topic, String::new())
@@ -561,9 +589,14 @@ mod tests {
     #[test]
     fn info_payload_layout() {
         assert_eq!(t().info(), "teamshalink/my_pc/info");
-        let v: Value =
-            serde_json::from_str(&info_payload(&t(), "MY-PC", Some("a1b2c3"), false, true))
-                .unwrap();
+        let v: Value = serde_json::from_str(&info_payload(
+            &t(),
+            "MY-PC",
+            Some("a1b2c3"),
+            false,
+            Optional::ALL,
+        ))
+        .unwrap();
         let obj = v.as_object().unwrap();
         let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
         keys.sort_unstable();
@@ -606,11 +639,13 @@ mod tests {
     /// capabilities.
     #[test]
     fn update_install_capability_follows_the_updater() {
-        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, true, true)).unwrap();
+        let v: Value =
+            serde_json::from_str(&info_payload(&t(), "PC", None, true, Optional::ALL)).unwrap();
         let features = v["features"].as_array().unwrap();
         assert_eq!(features.len(), ENTITIES.len() + CAPABILITIES.len() + 1);
         assert_eq!(features.last().unwrap(), CAP_UPDATE_INSTALL);
-        let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, false, true)).unwrap();
+        let v: Value =
+            serde_json::from_str(&info_payload(&t(), "PC", None, false, Optional::ALL)).unwrap();
         assert!(
             !v["features"]
                 .as_array()
@@ -631,7 +666,7 @@ mod tests {
             &long,
             Some("0123456789abcdef"),
             true,
-            true,
+            Optional::ALL,
         );
         assert!(p.len() <= 4096, "{} bytes", p.len());
         let v: Value = serde_json::from_str(&p).unwrap();
@@ -728,7 +763,7 @@ mod tests {
         );
         assert_eq!(v["state_topic"], "teamshalink/my_pc/audio_output/state");
         assert!(v.get("entity_category").is_none());
-        assert!(info_payload(&t(), "PC", None, false, true).contains("\"audio_output\""));
+        assert!(info_payload(&t(), "PC", None, false, Optional::ALL).contains("\"audio_output\""));
     }
 
     #[test]
@@ -755,7 +790,7 @@ mod tests {
             assert_eq!(v["state_class"], "measurement", "{key}");
             assert!(v.get("entity_category").is_none(), "{key}");
         }
-        let features = info_payload(&t(), "PC", None, false, true);
+        let features = info_payload(&t(), "PC", None, false, Optional::ALL);
         assert!(features.contains("\"current_meeting_minutes\""));
         assert!(features.contains("\"minutes_since_last_meeting\""));
     }
@@ -779,7 +814,7 @@ mod tests {
         assert_eq!(l["device_class"], "timestamp");
         assert_eq!(l["entity_category"], "diagnostic");
         assert!(l.get("options").is_none());
-        let features = info_payload(&t(), "PC", None, false, true);
+        let features = info_payload(&t(), "PC", None, false, Optional::ALL);
         assert!(features.contains("\"teams_log_health\""));
         assert!(features.contains("\"teams_log_last_valid\""));
     }
@@ -823,8 +858,8 @@ mod tests {
     fn discovery_publishes_on_and_off() {
         for (prefix, id) in [("homeassistant", "my_pc"), ("ha_test", "other_pc")] {
             let t = Topics::new(id, prefix);
-            let on = discovery_publishes(&t, "PC", true, true);
-            let off = discovery_publishes(&t, "PC", false, true);
+            let on = discovery_publishes(&t, "PC", true, Optional::ALL);
+            let off = discovery_publishes(&t, "PC", false, Optional::ALL);
             assert_eq!(on, all_configs(&t, "PC"));
             assert_eq!(on.len(), off.len());
             assert_ne!(on.len(), 0);
@@ -837,7 +872,7 @@ mod tests {
                 assert_eq!(p_off, "");
             }
             // On, off, on: the same configs again.
-            assert_eq!(discovery_publishes(&t, "PC", true, true), on);
+            assert_eq!(discovery_publishes(&t, "PC", true, Optional::ALL), on);
         }
     }
 
@@ -857,8 +892,12 @@ mod tests {
         assert!(v.get("json_attributes_topic").is_none());
 
         let features = |on: bool| -> Vec<String> {
+            let opt = Optional {
+                idle_minutes: on,
+                ..Optional::ALL
+            };
             let v: Value =
-                serde_json::from_str(&info_payload(&t(), "PC", None, false, on)).unwrap();
+                serde_json::from_str(&info_payload(&t(), "PC", None, false, opt)).unwrap();
             v["features"]
                 .as_array()
                 .unwrap()
@@ -872,8 +911,16 @@ mod tests {
         assert!(!without.iter().any(|f| f == IDLE_MINUTES));
         assert_eq!(with.len(), without.len() + 1);
 
-        let on = discovery_publishes(&t(), "PC", true, true);
-        let off = discovery_publishes(&t(), "PC", true, false);
+        let on = discovery_publishes(&t(), "PC", true, Optional::ALL);
+        let off = discovery_publishes(
+            &t(),
+            "PC",
+            true,
+            Optional {
+                idle_minutes: false,
+                ..Optional::ALL
+            },
+        );
         assert_eq!(on.len(), off.len());
         let idle_topic = t().config("sensor", IDLE_MINUTES);
         for ((t_on, p_on), (t_off, p_off)) in on.iter().zip(&off) {
@@ -887,11 +934,58 @@ mod tests {
         }
         // Discovery off clears it whatever the setting.
         assert!(
-            discovery_publishes(&t(), "PC", false, true)
+            discovery_publishes(&t(), "PC", false, Optional::ALL)
                 .iter()
                 .all(|(_, p)| p.is_empty())
         );
-        assert!(entity_on("presence", false));
-        assert!(!entity_on(IDLE_MINUTES, false));
+        let none = Optional {
+            idle_minutes: false,
+            screen_sharing: false,
+        };
+        assert!(entity_on("presence", none));
+        assert!(!entity_on(IDLE_MINUTES, none));
+        assert!(!entity_on(SCREEN_SHARING, none));
+        assert!(entity_on(SCREEN_SHARING, Optional::ALL));
+    }
+
+    /// #3: `screen_sharing` is a plain binary sensor (no device class fits); off, it leaves
+    /// `features` and its config is emptied, and nothing else changes.
+    #[test]
+    fn screen_sharing_sensor() {
+        let e = ENTITIES.iter().find(|e| e.key == SCREEN_SHARING).unwrap();
+        let v = config_payload(&t(), "PC", e);
+        assert_eq!(v["icon"], "mdi:monitor-share");
+        assert_eq!(v["state_topic"], "teamshalink/my_pc/screen_sharing/state");
+        assert_eq!(v["payload_on"], "ON");
+        assert_eq!(v["payload_off"], "OFF");
+        assert!(v.get("device_class").is_none());
+        assert!(v.get("entity_category").is_none());
+        let off = Optional {
+            screen_sharing: false,
+            ..Optional::ALL
+        };
+        let features = |o: Optional| -> Vec<String> {
+            let v: Value = serde_json::from_str(&info_payload(&t(), "PC", None, false, o)).unwrap();
+            v["features"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|f| f.as_str().unwrap().to_owned())
+                .collect()
+        };
+        assert!(features(Optional::ALL).iter().any(|f| f == SCREEN_SHARING));
+        assert!(!features(off).iter().any(|f| f == SCREEN_SHARING));
+        assert_eq!(features(Optional::ALL).len(), features(off).len() + 1);
+        let with = discovery_publishes(&t(), "PC", true, Optional::ALL);
+        let without = discovery_publishes(&t(), "PC", true, off);
+        let topic = t().config("binary_sensor", SCREEN_SHARING);
+        for ((t_on, p_on), (_, p_off)) in with.iter().zip(&without) {
+            if *t_on == topic {
+                assert!(p_on.starts_with('{'));
+                assert_eq!(p_off, "", "the config is removed");
+            } else {
+                assert_eq!(p_on, p_off, "{t_on}");
+            }
+        }
     }
 }

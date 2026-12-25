@@ -385,6 +385,25 @@ eigen broker, maar de geschiedenis in de recorder van Home Assistant laat wel zi
 je actief bent aan de pc (een activiteitsprofiel); zet het uit als je dat niet wilt. Zet
 je het uit, dan leest de app niets meer en verdwijnt de entiteit (met MQTT-discovery haalt de app hem weg; bij de
 integratie Teams HA Link wordt hij onbeschikbaar en kun je hem daarna verwijderen).
+**Scherm delen in Teams herkennen** staat standaard aan: de sensor **Screen sharing** (in de
+integratie: Scherm delen) laat zien wanneer je in een Teams-gesprek je scherm deelt, en
+meldingen van Home Assistant worden zolang tegengehouden, zodat een deurbelfoto niet op een
+gedeeld scherm verschijnt. De app leest alleen of Teams de knop **Delen stoppen** toont, nooit
+wat er op het scherm staat. Dit is een zo goed mogelijke poging, geen garantie: een net
+begonnen deelsessie kan een paar seconden (tot ongeveer 15) onopgemerkt blijven, delen vanuit
+andere apps ziet de app niet, en als de app het niet weet, wordt de melding getoond. Heeft de
+app in een gesprek eenmaal gezien dat je deelt, dan houdt hij meldingen tegen tot Teams
+duidelijk laat zien dat het delen gestopt is (minstens 5 seconden) of het gesprek eindigt; een
+moment waarop het Teams-venster niet te lezen is, telt niet als gestopt. Tijdens een gesprek
+kan een nieuwe melding tot 3 seconden later komen: de app kijkt eerst opnieuw naar het
+Teams-venster. **Meldingen tijdens delen** bepaalt wat er met die meldingen
+gebeurt: **Daarna tonen (als nog actueel)** (standaard) toont ze als het delen stopt, maar
+alleen binnen hun eigen tijd (de `timeout` van een melding met knoppen, 60 seconden voor een
+gewone), hoogstens 10 tegelijk; **Weggooien** gooit ze weg. Een melding met knoppen die niet
+getoond wordt, antwoordt `suppressed`, zodat de automatisering die hem stuurde verdergaat.
+Meldingen van de app die op het scherm staan als je begint te delen, worden weggehaald. Zet
+je het herkennen uit, dan wordt niets tegengehouden en verdwijnt de sensor, net als bij Idle
+minutes.
 
 ## 6. Alleen thuis: het thuisnetwerk
 
@@ -426,6 +445,7 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
 | Audio output | sensor | Waar het geluid van gesprekken uit komt: `headset` (ook een koptelefoon), `speakers` (ook een beeldscherm of tv via HDMI of DisplayPort; een koptelefoonaansluiting op zo'n beeldscherm is daarvan niet te onderscheiden en telt ook als `speakers`), `other` (bijvoorbeeld een lijnuitgang of S/PDIF) of `unknown` (onbekend). Volgt uit het soort van je **standaardapparaat voor communicatie** bij afspelen in Windows (Geluidsinstellingen). Kies je in Teams bij Instellingen → Apparaten een andere luidspreker, dan kan de sensor afwijken van waar Teams op speelt. Het attribuut `device_name` bevat de naam, bijvoorbeeld "Headset (Jabra Evolve2 65)", alleen als je dat aanzet (zie hierboven); anders is het leeg |
 | Idle minutes | sensor (min) | Hele minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen (naar beneden afgerond), uit Windows (`GetLastInputInfo`). Gaat hooguit één keer per minuut omhoog en meteen terug naar 0 zodra je iets doet. Telt per Windows-sessie: ook bij een vergrendeld scherm of via Extern bureaublad loopt hij gewoon door, en ook tijdens slaapstand of sluimerstand (na het wekken staat er bijvoorbeeld 480 tot je eerste invoer), en invoer van een hulpmiddel (een muis-jiggler, software voor overname op afstand) telt mee als jouw invoer. Na ongeveer 49,7 dagen zonder invoer begint hij opnieuw (de teller van Windows loopt dan over). `unknown` als Windows het niet zegt. Uit te zetten (zie hierboven) |
+| Screen sharing | binaire sensor | Je deelt je scherm (of een venster of PowerPoint) in een Teams-gesprek: Teams toont de knop **Delen stoppen**. `off` buiten een gesprek. Eenmaal `on`, blijft hij `on` tot Teams minstens 5 seconden laat zien dat het delen gestopt is, of het gesprek eindigt. `unknown` tijdens een gesprek als de app het Teams-venster niet kan lezen (bijvoorbeeld Teams in een andere taal dan Engels of Nederlands). Delen vanuit andere apps (Zoom, een browser, OBS), Teams in een browser en projecteren met Win+P ziet hij niet. Het kan tot ongeveer 15 seconden duren voor een net begonnen deelsessie hier staat. Uit te zetten (zie hierboven) |
 | System microphone muted | schakelaar | De Windows-demping van je communicatiemicrofoon; kun je vanuit Home Assistant omzetten |
 | Toast | melding (notify) | Laat een Windows-melding op de pc zien |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Vergadertijd vandaag, gisteren, deze week, vorige week en in totaal |
@@ -754,6 +774,42 @@ de overgang van `unknown` naar een getal boven de 9 (vlak na het starten van de 
 de lamp uitzetten. Een onbekende of onbeschikbare waarde voldoet niet aan `above: 9`, dus
 dan gebeurt er niets.
 
+### Een teken als je je scherm deelt
+
+De lamp bij de kantoordeur wordt oranje zolang je je scherm deelt, en daarna weer wit.
+
+```yaml
+alias: Deurlamp oranje tijdens scherm delen
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.teamshalink_laptop_1234_screen_sharing
+    to:
+      - "on"
+      - "off"
+actions:
+  - if:
+      - condition: state
+        entity_id: binary_sensor.teamshalink_laptop_1234_screen_sharing
+        state: "on"
+    then:
+      - action: light.turn_on
+        target:
+          entity_id: light.kantoordeur
+        data:
+          color_name: orange
+    else:
+      - action: light.turn_on
+        target:
+          entity_id: light.kantoordeur
+        data:
+          color_name: white
+```
+
+Er staat bewust geen `not_from` in: ook de overgang van `unknown` naar `on` (de app start
+terwijl je deelt) moet de lamp oranje maken. Om meldingen te beschermen heb je zo'n
+automatisering niet nodig: dat doet de app zelf.
+
 ### Microfoon dempen met een knop
 
 ```yaml
@@ -814,7 +870,8 @@ Het antwoord op `teamshalink/laptop_1234/toast/result` is bijvoorbeeld
 de melding zelf met `button` null), `dismissed` (weggeklikt), `timeout` (niet op tijd
 beantwoord; de melding verdwijnt dan), `suppressed` (niet getoond: meldingen staan uit voor de
 app, te veel tegelijk, de controle van de afbeelding duurde langer dan 30 seconden, of
-Windows weigerde), `duplicate` (een melding met deze `id` wacht nog en
+Windows weigerde, of je deelde je scherm: weggegooid, te veel wachtend, of niet meer actueel
+toen het delen stopte; zie [scherm delen](#5-de-eerste-verbinding)), `duplicate` (een melding met deze `id` wacht nog en
 antwoordt zelf; negeer dit antwoord) of `invalid` (het verzoek is geweigerd, bijvoorbeeld een
 afbeelding die geen PNG of JPEG is).
 
@@ -847,9 +904,10 @@ aan, dan gaat de melding zonder banner direct naar het meldingencentrum. Staat h
 het meldingencentrum, dan komt een klik daar mogelijk niet bij de app aan; het antwoord is
 dan vaker `timeout`.
 
-**Let op je privacy.** Een afbeelding verschijnt zoals hij is op het scherm: ook als je in een
-vergadering je scherm deelt, en afhankelijk van je Windows-instellingen op het
-vergrendelscherm. Stuur camerabeelden alleen als niemand anders meekijkt, bijvoorbeeld met
+**Let op je privacy.** Een afbeelding verschijnt zoals hij is op het scherm, afhankelijk van
+je Windows-instellingen ook op het vergrendelscherm. Terwijl je in Teams je scherm deelt,
+houdt de app meldingen tegen (**Scherm delen in Teams herkennen**), maar delen vanuit andere
+apps ziet hij niet. Stuur camerabeelden alleen als niemand anders meekijkt, bijvoorbeeld met
 voorwaarden in de automatisering dat `in_meeting` en `session_locked` van deze pc `off` zijn.
 
 ## 10. Het venster en het pictogram
@@ -993,6 +1051,10 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   ziet nooit welke toets of knop het was en slaat niets op; alleen het aantal minuten gaat
   naar je eigen broker. De geschiedenis in Home Assistant laat wel zien wanneer je actief
   bent. Staat standaard aan; **Inactieve minuten naar Home Assistant sturen** zet het uit.
+- Voor **Screen sharing** leest de app tijdens een Teams-gesprek de opschriften van de knoppen
+  in de Teams-vensters (dezelfde blik die de dempknop leest) en kijkt of **Delen stoppen**
+  erbij staat. Hij maakt of ziet nooit een schermbeeld; alleen aan, uit of onbekend gaat naar
+  je broker. **Scherm delen in Teams herkennen** zet het uit.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.
