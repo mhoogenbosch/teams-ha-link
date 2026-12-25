@@ -175,7 +175,7 @@ strings! {
     HaDiscoveryHelp => "Turn off when the Teams HA Link integration in Home Assistant creates the entities itself.", "Zet uit als de integratie Teams HA Link in Home Assistant de entiteiten zelf aanmaakt.";
     RemoteSettings => "Home Assistant may turn MQTT discovery on or off (asks you first)", "Home Assistant mag MQTT-discovery aan- of uitzetten (vraagt het je eerst)";
     AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
-    AudioDeviceNameHelp => "With the sensor Audio output (headset, speakers or other), for example \"Headset (Jabra Evolve2 65)\". Off: only the kind.", "Bij de sensor Audio-uitvoer (headset, speakers of anders), bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Uit: alleen het soort.";
+    AudioDeviceNameHelp => "With the sensor Audio output (headset, speakers or other), for example \"Headset (Jabra Evolve2 65)\". Off by default: then only the kind.", "Bij de sensor Audio-uitvoer (headset, speakers of anders), bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Standaard uit: dan alleen het soort.";
     RemoteSettingsHelp => "Through the Teams HA Link integration. Each change needs your Allow on this PC. Home networks, broker, password and TLS settings never.", "Via de integratie Teams HA Link. Elke wijziging vraagt eerst om Toestaan op deze pc. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen nooit.";
     ConfirmTitle => "Home Assistant wants to change a setting", "Home Assistant wil een instelling wijzigen";
     ConfirmDiscoveryOff => "Turn off MQTT discovery? The Teams HA Link integration then creates the entities.", "MQTT-discovery uitzetten? De integratie Teams HA Link maakt dan de entiteiten.";

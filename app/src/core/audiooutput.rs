@@ -9,7 +9,7 @@
 //!
 //! The device name (`PKEY_Device_FriendlyName`, for example "Headset (Jabra Evolve2 65)")
 //! is hardware information the user can see in Windows. It goes out only as the attribute
-//! `device_name`, only while the setting `audio_device_name` is on, cleaned by
+//! `device_name`, only while the setting `audio_device_name` is on (off by default), cleaned by
 //! [`sanitize_name`] (no control or formatting characters, at most [`NAME_MAX_CHARS`]).
 
 use serde_json::json;
@@ -20,10 +20,12 @@ use serde_json::json;
 pub enum AudioOutput {
     /// Headset, headphones or a handset: the sound stays at the user's ears.
     Headset,
-    /// Speakers: the sound is in the room.
+    /// Speakers, also a monitor's or TV's over HDMI or DP: the sound is in the
+    /// room. (A headphone jack on such a monitor cannot be told apart; it counts as
+    /// speakers too.)
     Speakers,
-    /// Another kind of device (line out, S/PDIF, HDMI display, a remote or network device,
-    /// a form factor Windows does not know).
+    /// Another kind of device (line out, S/PDIF, a remote or network device, a form factor
+    /// Windows does not know).
     Other,
     /// No communications playback device, or its kind cannot be read.
     #[default]
@@ -54,11 +56,13 @@ impl AudioOutput {
     /// Values from `mmdeviceapi.h`: `RemoteNetworkDevice` 0, `Speakers` 1, `LineLevel` 2,
     /// `Headphones` 3, `Microphone` 4, `Headset` 5, `Handset` 6,
     /// `UnknownDigitalPassthrough` 7, `SPDIF` 8, `DigitalAudioDisplayDevice` 9,
-    /// `UnknownFormFactor` 10. Anything else (a newer Windows) is `other`.
+    /// `UnknownFormFactor` 10. `DigitalAudioDisplayDevice` (a monitor or TV over HDMI or
+    /// DP) plays in the room, so it is `speakers`; Windows cannot tell its
+    /// headphone jack apart. Anything else (a newer Windows) is `other`.
     pub fn from_form_factor(form_factor: Option<u32>) -> Self {
         match form_factor {
             None => AudioOutput::Unknown,
-            Some(1) => AudioOutput::Speakers,
+            Some(1 | 9) => AudioOutput::Speakers,
             Some(3 | 5 | 6) => AudioOutput::Headset,
             Some(_) => AudioOutput::Other,
         }
@@ -128,10 +132,14 @@ mod tests {
     #[test]
     fn form_factors_map_to_kinds() {
         assert_eq!(AudioOutput::from_form_factor(None), AudioOutput::Unknown);
-        assert_eq!(
-            AudioOutput::from_form_factor(Some(1)),
-            AudioOutput::Speakers
-        );
+        // 9: a monitor or TV over HDMI/DisplayPort plays in the room.
+        for speakers in [1, 9] {
+            assert_eq!(
+                AudioOutput::from_form_factor(Some(speakers)),
+                AudioOutput::Speakers,
+                "{speakers}"
+            );
+        }
         for headset in [3, 5, 6] {
             assert_eq!(
                 AudioOutput::from_form_factor(Some(headset)),
@@ -139,7 +147,7 @@ mod tests {
                 "{headset}"
             );
         }
-        for other in [0, 2, 4, 7, 8, 9, 10, 11, u32::MAX] {
+        for other in [0, 2, 4, 7, 8, 10, 11, u32::MAX] {
             assert_eq!(
                 AudioOutput::from_form_factor(Some(other)),
                 AudioOutput::Other,

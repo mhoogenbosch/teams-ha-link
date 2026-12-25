@@ -363,10 +363,9 @@ repair asks the app, and you allow it on the PC (see
 [Settings from Home Assistant](#settings-from-home-assistant)). Turning it off yourself
 while Home Assistant runs makes MQTT drop the device before the integration can read its
 area, name and labels.
-**Send the name of the sound device to Home Assistant** is on by default: the sensor
-**Audio output** then also shows the name of your communications playback device, as
-Windows shows it under Sound. Turn it off to send only the kind (headset, speakers or
-other).
+**Send the name of the sound device to Home Assistant** is off by default: the sensor
+**Audio output** then sends only the kind (headset, speakers or other). Turn it on to also
+show the name of your communications playback device, as Windows shows it under Sound.
 
 ## 6. Only at home: the home network
 
@@ -405,7 +404,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Microphone in use | binary sensor | Any app records from a microphone |
 | Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
-| Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers`, `other` (for example a monitor over HDMI or a line out) or `unknown`. Taken from the kind of your default **communications** playback device in Windows. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", unless you turn that off (see below) |
+| Audio output | sensor | Where the sound of calls goes: `headset` (also headphones), `speakers` (also a monitor or TV over HDMI or DisplayPort; a headphone jack on such a monitor cannot be told apart and counts as `speakers` too), `other` (for example a line out or S/PDIF) or `unknown`. Taken from the kind of your **default communications device** for playback in Windows (Sound settings). If you pick another speaker in Teams under Settings → Devices, the sensor can differ from what Teams plays on. The attribute `device_name` holds its name, for example "Headset (Jabra Evolve2 65)", only when you turn that on (see above); otherwise it is empty |
 | System microphone muted | switch | The Windows mute of your communications microphone. You can switch it from Home Assistant |
 | Toast | notify | Shows a Windows notification on the PC |
 | Meeting minutes today / yesterday / this week / last week / total | sensor (min) | Time in meetings |
@@ -652,7 +651,6 @@ triggers:
     entity_id:
       - binary_sensor.teamshalink_laptop_1234_in_meeting
       - sensor.teamshalink_laptop_1234_audio_output
-    not_from: [unavailable, unknown]
     not_to: [unavailable, unknown]
 actions:
   - choose:
@@ -686,7 +684,9 @@ actions:
               volume_level: 0.3
 ```
 
-The state `unknown` changes nothing: the speakers stay where they are.
+The state `unknown` changes nothing: the speakers stay where they are. There is no
+`not_from` on purpose: the change from `unknown` to `speakers` (for example right after the
+app starts) must still lower them.
 
 ### Mute your microphone with a button
 
@@ -916,8 +916,8 @@ Start-menu shortcut "Teams HA Link".
   the app version. **Updates → Do not check** turns this off.
 - For **Audio output** the app reads only the kind and the name of your communications
   playback device from Windows, never any sound. The name (as Windows shows it, at most 64
-  characters) goes to your broker unless you turn off **Send the name of the sound device
-  to Home Assistant**.
+  characters) goes to your broker only when you turn on **Send the name of the sound
+  device to Home Assistant** (off by default).
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

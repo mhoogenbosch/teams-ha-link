@@ -33,8 +33,8 @@ not to be.
 - It never stores or sends Teams log lines, message content or meeting titles.
 - It never records or sends sound. For the `audio_output` sensor it reads only the kind of
   the default communications playback device and its name; the name (cleaned, at most 64
-  characters) is sent only while the setting **Send the name of the sound device to Home
-  Assistant** is on.
+  characters) is not sent unless the user turns on the setting **Send the name of the sound
+  device to Home Assistant** (off by default).
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

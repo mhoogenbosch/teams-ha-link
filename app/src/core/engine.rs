@@ -1155,6 +1155,7 @@ impl<P: Platform> Engine<P> {
         self.update_log_health(now, false);
         self.publish_hourly_when_due(now);
         self.retry_meeting();
+        self.publish_audio_attributes(false);
         if self.stats_dirty
             && (!self.stats.in_meeting()
                 || now.saturating_duration_since(self.last_save) >= CHECKPOINT_EVERY)
@@ -1303,9 +1304,12 @@ impl<P: Platform> Engine<P> {
     fn evaluate(&mut self, now: Instant) {
         let derived = self.deriver.derive(&self.raw, &mut self.log_state, now);
         let changed = self.published.update(&derived, now);
-        if self.audio_name.update(self.audio_name_raw.clone(), now) {
-            self.publish_audio_attributes(false);
-        }
+        self.audio_name.update(self.audio_name_raw.clone(), now);
+        // Every time, not only when the name changed: a publish that failed (for example the
+        // `null` after the user turned the name off) is tried again here and on every tick
+        // until it went out. It sends nothing when the payload went out already (#106
+        // review K1).
+        self.publish_audio_attributes(false);
         if changed.is_empty() {
             return;
         }
@@ -2951,9 +2955,10 @@ impl<P: Platform> Engine<P> {
         self.publish_audio_attributes(true);
     }
 
-    /// Publishes `audio_output/attributes` (#4) when it changed, or always with `force`
-    /// (after a connect). The device name only while the user allows it
-    /// (`audio_device_name`), otherwise `null`.
+    /// Publishes `audio_output/attributes` (#4) when it differs from what went out last, or
+    /// always with `force` (after a connect). The device name only while the user turned
+    /// `audio_device_name` on (off by default), otherwise `null`. A failed publish is not
+    /// marked as sent, so the next tick or evaluation tries again (#106 review K1).
     fn publish_audio_attributes(&mut self, force: bool) {
         let name = self
             .settings
@@ -3275,10 +3280,14 @@ mod tests {
     }
 
     /// #4: the kind of the playback device is debounced and published as `audio_output`;
-    /// its name goes out as the attribute `device_name`, only on a change, and `null` while
-    /// the user turned `audio_device_name` off.
+    /// its name goes out as the attribute `device_name`, only on a change, and only after
+    /// the user turned `audio_device_name` on: by default it is `null`.
     #[test]
     fn audio_output_and_its_name() {
+        assert!(
+            !Settings::default().audio_device_name,
+            "the name is off by default"
+        );
         let mut e = engine();
         let attributes = e.topics().attributes("audio_output");
         let sent_attributes = |e: &Engine<Fake>| -> Vec<String> {
@@ -3295,7 +3304,6 @@ mod tests {
         let t0 = Instant::now();
         e.sample(false, t0);
         assert_eq!(e.published.snapshot().audio_output, AudioOutput::Unknown);
-        assert!(sent_attributes(&e).is_empty(), "debounced like the kind");
         e.sample(false, t0 + DEBOUNCE);
         assert_eq!(e.published.snapshot().audio_output, AudioOutput::Headset);
         assert_eq!(
@@ -3306,24 +3314,31 @@ mod tests {
             signal_payload(&e.published.snapshot(), "audio_output"),
             Some("headset")
         );
+        // By default only the kind: the attribute is `null`, once.
+        assert_eq!(sent_attributes(&e), [r#"{"device_name":null}"#]);
+        // The user turns the name on.
+        e.settings.audio_device_name = true;
+        e.publish_audio_attributes(false);
         assert_eq!(
-            sent_attributes(&e),
-            [r#"{"device_name":"Headset (Jabra)"}"#]
+            sent_attributes(&e).last().unwrap(),
+            r#"{"device_name":"Headset (Jabra)"}"#
         );
         // The same name again: nothing new goes out.
         e.sample(false, t0 + DEBOUNCE * 2);
-        assert_eq!(sent_attributes(&e).len(), 1);
-        // Switched to the speakers: the kind and the name follow.
+        assert_eq!(sent_attributes(&e).len(), 2);
+        // Switched to the speakers: the kind and the name follow, the name debounced like
+        // the kind.
         e.platform.raw.audio_output = AudioOutput::Speakers;
         e.platform.audio_name = Some("Speakers (Realtek)".into());
         e.sample(false, t0 + DEBOUNCE * 3);
+        assert_eq!(sent_attributes(&e).len(), 2, "debounced like the kind");
         e.sample(false, t0 + DEBOUNCE * 4);
         assert_eq!(e.published.snapshot().audio_output, AudioOutput::Speakers);
         assert_eq!(
             sent_attributes(&e).last().unwrap(),
             r#"{"device_name":"Speakers (Realtek)"}"#
         );
-        // The user turns the name off: `null`, and the kind stays.
+        // The user turns the name off again: `null`, and the kind stays.
         e.settings.audio_device_name = false;
         e.publish_audio_attributes(false);
         assert_eq!(
@@ -3333,7 +3348,7 @@ mod tests {
         e.platform.audio_name = Some("Other name".into());
         e.sample(false, t0 + DEBOUNCE * 5);
         e.sample(false, t0 + DEBOUNCE * 6);
-        assert_eq!(sent_attributes(&e).len(), 3, "still null: nothing new");
+        assert_eq!(sent_attributes(&e).len(), 4, "still null: nothing new");
         assert_eq!(e.published.snapshot().audio_output, AudioOutput::Speakers);
         // A device that cannot be read is `unknown`, not the last kind (after the debounce).
         e.platform.raw.audio_output = AudioOutput::Unknown;
@@ -3343,6 +3358,50 @@ mod tests {
             signal_payload(&e.published.snapshot(), "audio_output"),
             Some("unknown")
         );
+    }
+
+    /// #106 review K1: the `null` after the user turned the name off must reach the broker
+    /// even when its first publish fails; the next evaluation (each tick, each sample)
+    /// sends it again, once.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_failed_audio_attributes_publish_is_retried() {
+        let mut e = engine();
+        e.settings.audio_device_name = true;
+        e.platform.raw.audio_output = AudioOutput::Headset;
+        e.platform.audio_name = Some("Headset (Jabra)".into());
+        let t0 = Instant::now();
+        e.sample(false, t0);
+        e.sample(false, t0 + DEBOUNCE);
+        let named = r#"{"device_name":"Headset (Jabra)"}"#;
+        let null = r#"{"device_name":null}"#;
+        assert_eq!(e.audio_attributes_sent.as_deref(), Some(named));
+        // Its event loop is gone: publishes fail to queue. The user turns the name off.
+        e.conn = Some(idle_connection(&e, 1));
+        e.settings.audio_device_name = false;
+        e.publish_audio_attributes(false);
+        assert_eq!(e.audio_attributes_sent.as_deref(), Some(named), "not sent");
+        e.sample(false, t0 + DEBOUNCE * 2);
+        assert_eq!(e.audio_attributes_sent.as_deref(), Some(named), "still not");
+        // The broker takes publishes again: the next evaluation sends the `null`.
+        let opts = rumqttc::MqttOptions::new("test", "broker.invalid", 1883);
+        let (client, _eventloop) = rumqttc::AsyncClient::new(opts, 8);
+        let mut conn = idle_connection(&e, 2);
+        conn.client = MqttClient::v4(client);
+        e.conn = Some(conn);
+        e.sample(false, t0 + DEBOUNCE * 3);
+        assert_eq!(e.audio_attributes_sent.as_deref(), Some(null));
+        let attributes = e.topics().attributes("audio_output");
+        let count = |e: &Engine<Fake>| {
+            e.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, p)| *t == attributes && p == null)
+                .count()
+        };
+        let tries = count(&e);
+        e.sample(false, t0 + DEBOUNCE * 4);
+        assert_eq!(count(&e), tries, "once it went out, nothing more");
     }
 
     #[test]
