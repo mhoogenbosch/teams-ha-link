@@ -166,7 +166,7 @@ Bij elke keuze kijkt **Zoeken naar updates** op het tabblad Over meteen. Bij **A
 installeren** wacht een gevonden update dan nog steeds op een rustig moment; bij de andere
 twee keuzes krijg je de vraag. Home Assistant kan deze instelling niet wijzigen.
 
-**Vanuit Home Assistant.** Met de [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha)
+**Vanuit Home Assistant.** Met de [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) (v0.4.0 of later)
 krijgt de update-entiteit van de app in Home Assistant een knop **Installeren**. Die doet
 hetzelfde als **Zoeken naar updates**, met twee verschillen. Hij installeert nooit uit
 zichzelf: bij **Automatisch installeren** wacht een gevonden update nog steeds op een rustig
@@ -479,7 +479,10 @@ De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebr
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, en alleen bij de
-geïnstalleerde kopie `update_install`).
+geïnstalleerde kopie `update_install`). De camerapopup, de sensoren Audio output, Idle
+minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.0; de
+companion-integratie ondersteunt ze vanaf v0.4.0. Met gewone MQTT-discovery hebben de drie
+sensoren helemaal geen companion nodig.
 
 | Topic | Richting | Inhoud |
 |---|---|---|
@@ -859,9 +862,10 @@ opdracht telt alleen als hij op dat moment wordt verstuurd.
 
 ### Een melding met een afbeelding en knoppen
 
-Een latere versie van de [companion-integratie](#voor-de-companion-integratie) (na v0.1.2)
-moet dit voor je gaan doen, met een camerabeeld en de gekozen knop als antwoord van de actie.
-Tot die tijd stuur je JSON naar `toast/rich` en luister je op `toast/result`:
+De [companion-integratie](#voor-de-companion-integratie) (v0.3.0 of later) doet dit voor je
+met de actie `teams_ha_link.send_toast`, met een camerabeeld en de gekozen knop als antwoord
+van de actie. Zonder die integratie stuur je JSON naar `toast/rich` en luister je op
+`toast/result`:
 
 ```yaml
 action: mqtt.publish
@@ -928,7 +932,7 @@ hem niet: de popup krijgt het toetsenbord nooit (daarvoor zou een toetsenbordhoo
 en die gebruikt de app niet). Er zijn geen knoppen, en er wordt niets op de pc gestart of
 geopend. Eén popup tegelijk: een nieuwe vervangt de popup die op het scherm staat.
 
-Met de [companion-integratie](#voor-de-companion-integratie) (v0.3.0 of later) is dit de
+Met de [companion-integratie](#voor-de-companion-integratie) (v0.4.0 of later) is dit de
 actie `teams_ha_link.show_popup`: die maakt zelf de camerafoto.
 
 ```yaml

@@ -4,6 +4,22 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.3.0 — 2026-12-26
+
+**In short:** New for Home Assistant: sensors for where the sound of calls goes, your idle minutes and screen sharing in Teams, a camera popup with a large picture, and the integration's update entity can ask the app to look for an update now; with the Teams HA Link integration these need version 0.4.0 or newer.
+
+### ✨ New
+
+- With the companion integration (0.4.0 or newer), the app's update entity in Home Assistant can ask the installed app to look for an update now; it never installs by itself: a found update still waits for a quiet moment, or with Ask before installing the question appears on the PC. With Updates set to Do not check the request is refused, and while the app is already checking, downloading or installing it answers busy at once. Home Assistant sends no download address or file: the app checks GitHub and verifies the download exactly as before. (#103)
+- New sensor Audio output: headset, speakers or other, from your default communications playback device, so Home Assistant can, for example, turn the office speakers down only when a call plays through the PC's speakers. A monitor or TV over HDMI or DisplayPort counts as speakers, and the device's name goes along as an attribute only when you turn on Send the name of the sound device to Home Assistant in Settings (off by default). The app reads only the kind and name of the device, never any sound. (#106)
+- New sensor Idle minutes: the whole minutes since your last keyboard, mouse, touch or pen input, so Home Assistant knows whether you are at the PC, for example to turn the desk lamp off after ten quiet minutes outside a meeting. The app only asks Windows when the last input happened (GetLastInputInfo), without hooks and without ever seeing which key or button it was; after about 49.7 days without input (71581 minutes) it starts again at 0. It is on by default; turn off Send the idle minutes to Home Assistant in Settings and the entity goes away (removed with MQTT discovery, unavailable with the companion integration). (#108)
+- New sensor Screen sharing, and while you share your screen in Teams the app holds notifications from Home Assistant back, so a doorbell picture does not appear in a meeting (a best effort, not a guarantee). The app only reads whether Teams shows its Stop sharing button, never the screen; sharing from other apps is not seen, a share that just began can take up to about 15 seconds to be noticed, and when the app cannot tell, the notification is shown. Under Toasts while sharing you choose to show them afterwards (if still current) or drop them; once a share is seen, notifications stay held until Teams has shown for 5 seconds that it ended, and a notification with buttons that is not shown answers suppressed. (#109)
+- Home Assistant can show a camera popup on the PC: a window with a large picture (for example the doorbell) in the bottom-right corner that never takes the focus and closes after its time or with a click. It is not shown while you share your screen in Teams (as far as the app can see that), while the PC is locked, or during a Focus session or a full-screen app, and you can keep it away during calls too; the picture stays in memory only. With the companion integration this is the action teams_ha_link.show_popup (integration 0.4.0 or newer), with a width you choose from 240 to 1600 pixels. (#110)
+
+### 🐛 Fixed
+
+- When an update is undone because the running app did not quit in time (a menu or dialog of it stayed open), that app now simply keeps running, however long the menu or dialog stays open, and its window opens if you started the app in the meantime. Before, if the menu or dialog stayed open for more than 30 minutes, no copy was running once it closed. If the app does not quit 3 times for the same update, a notification says so and that version is no longer installed by itself. (#102)
+
 ## v0.2.2 — 2026-12-24
 
 **In short:** The installed app now keeps itself up to date with signed releases, at a moment you are not in a meeting or call; coming from 0.2.1 or older, install this version once by hand.

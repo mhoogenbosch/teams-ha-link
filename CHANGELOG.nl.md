@@ -4,6 +4,22 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.3.0 — 2026-12-26
+
+**In het kort:** Nieuw voor Home Assistant: sensoren voor waar het geluid van gesprekken heen gaat, je inactieve minuten en scherm delen in Teams, een camerapopup met een grote foto, en de update-entiteit van de integratie kan de app nu vragen naar een update te kijken; met de integratie Teams HA Link vraagt dit versie 0.4.0 of nieuwer.
+
+### ✨ Nieuw
+
+- Met de companion-integratie (0.4.0 of nieuwer) kan de update-entiteit van de app in Home Assistant de geïnstalleerde app vragen nu naar een update te kijken; installeren doet hij nooit uit zichzelf: een gevonden update wacht nog steeds op een rustig moment, of bij Eerst vragen verschijnt de vraag op de pc. Staat Updates op Niet zoeken, dan wordt het verzoek geweigerd, en is de app al aan het zoeken, downloaden of installeren, dan antwoordt hij meteen dat hij bezig is. Home Assistant stuurt geen downloadadres of bestand mee: de app kijkt zelf bij GitHub en controleert de download precies zoals voorheen. (#103)
+- Nieuwe sensor Audio output (audio-uitvoer): headset, speakers of anders, van je standaard communicatie-afspeelapparaat, zodat Home Assistant bijvoorbeeld de kantoorspeakers alleen zachter zet als een gesprek uit de speakers van de pc komt. Een beeldscherm of tv via HDMI of DisplayPort telt als speakers, en de naam van het apparaat gaat alleen mee als attribuut als je Naam van het geluidsapparaat naar Home Assistant sturen bij Instellingen aanzet (standaard uit). De app leest alleen het soort en de naam van het apparaat, nooit geluid. (#106)
+- Nieuwe sensor Idle minutes (inactieve minuten): de hele minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen, zodat Home Assistant weet of je achter de pc zit, bijvoorbeeld om de bureaulamp uit te zetten na tien stille minuten buiten een vergadering. De app vraagt Windows alleen wanneer de laatste invoer was (GetLastInputInfo), zonder hooks en zonder ooit te zien welke toets of knop het was; na ongeveer 49,7 dagen zonder invoer (71581 minuten) begint hij weer bij 0. Hij staat standaard aan; zet Inactieve minuten naar Home Assistant sturen bij Instellingen uit en de entiteit verdwijnt (weg met MQTT-discovery, onbeschikbaar met de companion-integratie). (#108)
+- Nieuwe sensor Screen sharing (scherm delen), en terwijl je in Teams je scherm deelt houdt de app meldingen van Home Assistant tegen, zodat een deurbelfoto niet in een vergadering verschijnt (een zo goed mogelijke poging, geen garantie). De app leest alleen of Teams de knop Delen stoppen toont, nooit het scherm; delen vanuit andere apps ziet hij niet, een net begonnen deelsessie kan tot ongeveer 15 seconden onopgemerkt blijven, en als de app het niet weet, wordt de melding getoond. Bij Meldingen tijdens delen kies je daarna tonen (als nog actueel) of weggooien; is een deelsessie eenmaal gezien, dan blijven meldingen tegengehouden tot Teams 5 seconden laat zien dat hij voorbij is, en een melding met knoppen die niet getoond wordt, antwoordt suppressed. (#109)
+- Home Assistant kan een camerapopup op de pc tonen: een venster met een grote foto (bijvoorbeeld de deurbel) rechtsonder dat nooit de focus pakt en sluit na zijn tijd of met een klik. Hij verschijnt niet terwijl je in Teams je scherm deelt (voor zover de app dat ziet), als de pc vergrendeld is, of tijdens een focussessie of een app op volledig scherm, en je kunt hem ook tijdens gesprekken weghouden; de foto blijft alleen in het geheugen. Met de companion-integratie is dit de actie teams_ha_link.show_popup (integratie 0.4.0 of nieuwer), met een breedte die je zelf kiest van 240 tot 1600 pixels. (#110)
+
+### 🐛 Opgelost
+
+- Als een update wordt teruggedraaid omdat de draaiende app niet op tijd stopte (er stond een menu of venster van open), blijft die app nu gewoon draaien, hoe lang het menu of venster ook open blijft, en gaat zijn venster open als je de app intussen startte. Voorheen draaide er geen kopie meer als het menu of venster langer dan 30 minuten openstond. Stopt de app 3 keer niet voor dezelfde update, dan zegt een melding dat en wordt die versie niet meer vanzelf geïnstalleerd. (#102)
+
 ## v0.2.2 — 2026-12-24
 
 **In het kort:** De geïnstalleerde app houdt zichzelf nu bij met ondertekende releases, op een moment dat je niet in een vergadering of gesprek zit; heb je 0.2.1 of ouder, installeer deze versie dan één keer met de hand.
