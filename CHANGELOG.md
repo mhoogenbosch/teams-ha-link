@@ -4,7 +4,7 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
-## v0.3.0 — 2026-12-28
+## v0.3.0 — 2026-12-26
 
 **In short:** New for Home Assistant: sensors for where the sound of calls goes, your idle minutes and screen sharing in Teams, a camera popup with a large picture, and the integration's update entity can ask the app to look for an update now; with the Teams HA Link integration these need version 0.4.0 or newer.
 
