@@ -19,7 +19,6 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 ### 🐛 Fixed
 
 - When an update is undone because the running app did not quit in time (a menu or dialog of it stayed open), that app now simply keeps running, however long the menu or dialog stays open, and its window opens if you started the app in the meantime. Before, if the menu or dialog stayed open for more than 30 minutes, no copy was running once it closed. If the app does not quit 3 times for the same update, a notification says so and that version is no longer installed by itself. (#102)
-- When Home Assistant asks the app to look for an update twice in quick succession, the second request is now answered busy at once instead of waiting for the first one. (#105)
 
 ## v0.2.2 — 2026-12-24
 
