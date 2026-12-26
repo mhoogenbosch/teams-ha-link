@@ -21,7 +21,9 @@ transport between the app and the broker.
   check, repairs, automation triggers, a person-level "in a meeting on any device" sensor,
   toasts with a camera picture and buttons, and camera popups (a window with a large
   picture that never takes the focus, and is not shown while you share your screen, while
-  the PC is locked or with Do not disturb). Moving an existing PC over keeps every
+  the PC is locked or with Do not disturb). The camera popup, the sensors Audio output,
+  Idle minutes and Screen sharing, and the **Install** button of the update entity need app
+  0.3.0 or newer and integration 0.4.0 or newer. Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
   [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
 - **Without the integration** the app still works on its own: with **Create the entities
@@ -95,7 +97,9 @@ via MQTT.
   updatecontrole, reparatiemeldingen, triggers voor automatiseringen, een sensor "in een
   vergadering op een van je apparaten" per persoon, meldingen met camerabeeld en knoppen, en
   camerapopups (een venster met een grote foto dat nooit de focus pakt, en niet verschijnt
-  terwijl je je scherm deelt, als de pc vergrendeld is of bij Niet storen).
+  terwijl je je scherm deelt, als de pc vergrendeld is of bij Niet storen). De camerapopup,
+  de sensoren Audio output, Idle minutes en Screen sharing, en de knop **Installeren** van de
+  update-entiteit vragen app 0.3.0 of nieuwer en integratie 0.4.0 of nieuwer.
   Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
   langetermijnstatistiek behouden.
 - **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**

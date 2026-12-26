@@ -161,7 +161,7 @@ With every choice, **Check for updates** on the About tab looks right away. With
 automatically** a found update then still waits for a quiet moment; with the other two
 choices you get the question. Home Assistant cannot change this setting.
 
-**From Home Assistant.** With the [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha),
+**From Home Assistant.** With the [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) (v0.4.0 or later),
 the app's update entity in Home Assistant gets an **Install** button. It does the same as
 **Check for updates**, with two differences. It never installs by itself: with **Install
 automatically** a found update still waits for a quiet moment (never during a meeting or
@@ -465,7 +465,10 @@ The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) us
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, and `update_install`
-from the installed copy only).
+from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
+Screen sharing, and update requests from Home Assistant came in app 0.3.0; the companion
+integration supports them from v0.4.0. With plain MQTT discovery the three sensors need no
+companion at all.
 
 | Topic | Direction | What it holds |
 |---|---|---|
@@ -835,9 +838,10 @@ when it is sent live.
 
 ### A notification with a picture and buttons
 
-A later version of the [companion integration](#for-the-companion-integration) (after
-v0.1.2) is meant to do this for you, with a camera snapshot and the chosen button as the
-answer of its action. Until then, publish JSON to `toast/rich` and listen on `toast/result`:
+The [companion integration](#for-the-companion-integration) (v0.3.0 or later) does this for
+you with the action `teams_ha_link.send_toast`, with a camera snapshot and the chosen button
+as the answer of the action. Without it, publish JSON to `toast/rich` and listen on
+`toast/result`:
 
 ```yaml
 action: mqtt.publish
@@ -905,7 +909,7 @@ Esc does not close it: the popup never gets the keyboard (it would need a keyboa
 the app does not use). There are no buttons, and nothing on the PC is started or opened. One
 popup at a time: a new one replaces the one on the screen.
 
-With the [companion integration](#for-the-companion-integration) (v0.3.0 or later) this is
+With the [companion integration](#for-the-companion-integration) (v0.4.0 or later) this is
 the action `teams_ha_link.show_popup`: it takes the camera snapshot itself.
 
 ```yaml
