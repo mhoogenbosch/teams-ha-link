@@ -4,9 +4,9 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
-## v0.3.0 — 2026-12-26
+## v0.3.1 — 2026-12-27
 
-**In short:** New for Home Assistant: sensors for where the sound of calls goes, your idle minutes and screen sharing in Teams, a camera popup with a large picture, and the integration's update entity can ask the app to look for an update now; with the Teams HA Link integration these need version 0.4.0 or newer.
+**In short:** v0.3.0 was never released (a hand test of its draft found that Screen sharing did not turn off again); everything from it is in 0.3.1, together with that fix. New for Home Assistant: sensors for where the sound of calls goes, your idle minutes and screen sharing in Teams, a camera popup with a large picture, and the integration's update entity can ask the app to look for an update now; with the Teams HA Link integration these need version 0.4.0 or newer.
 
 ### ✨ New
 
@@ -19,6 +19,7 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 ### 🐛 Fixed
 
 - When an update is undone because the running app did not quit in time (a menu or dialog of it stayed open), that app now simply keeps running, however long the menu or dialog stays open, and its window opens if you started the app in the meantime. Before, if the menu or dialog stayed open for more than 30 minutes, no copy was running once it closed. If the app does not quit 3 times for the same update, a notification says so and that version is no longer installed by itself. (#102)
+- The app now recognises the microphone button of the new Teams in Dutch (Microfoon dempen, Microfoon niet meer dempen) and the English Mute mic / Unmute mic, so Screen sharing turns off again when you stop sharing and is no longer unknown at the start of a meeting. With those labels the button was not understood, so Teams microphone muted could not be read from the Teams window either: it came from the Teams log only, or showed not muted while the microphone was open. When the button is not recognised during a call, the log now says so once per call, with only the number of windows and buttons looked at. (#115)
 
 ## v0.2.2 — 2026-12-24
 

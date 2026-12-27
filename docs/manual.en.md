@@ -466,7 +466,7 @@ extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not nee
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, and `update_install`
 from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
-Screen sharing, and update requests from Home Assistant came in app 0.3.0; the companion
+Screen sharing, and update requests from Home Assistant came in app 0.3.1; the companion
 integration supports them from v0.4.0. With plain MQTT discovery the three sensors need no
 companion at all.
 
