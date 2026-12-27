@@ -11,4 +11,12 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    "RUSTSEC-2026-0724",
 ]
+
+# Skips advisories that declare only other operating systems. It does not look at the
+# dependency graph: an advisory without an OS (most of them, RUSTSEC-2026-0724 too) still
+# matches every crate in Cargo.lock, Linux-only ones included, so Linux-only advisories
+# that do not declare an OS still need an ignore above.
+[target]
+os = ["windows"]

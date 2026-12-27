@@ -1,12 +1,15 @@
 # cargo-deny configuration. Run with `cargo deny check`.
-# The app ships only to Windows; checking these targets keeps Linux-only crates out of the
-# licence and ban reports while the code still builds and tests on Linux.
+# The app ships only to Windows; checking only these targets keeps Linux-only crates out of
+# the advisory, licence and ban reports while the code still builds and tests on Linux.
+# The Linux build is never shipped: it only runs the tests in CI. x86_64-unknown-linux-gnu
+# was on this list until v0.3.2; it pulled the AT-SPI stack (accesskit_unix > zbus) in,
+# which is never compiled into the Windows exe (RUSTSEC-2026-0724 stopped the v0.3.1
+# release on it).
 
 [graph]
 targets = [
     "x86_64-pc-windows-msvc",
     "aarch64-pc-windows-msvc",
-    "x86_64-unknown-linux-gnu",
 ]
 all-features = false
 
@@ -39,6 +42,11 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names@4.3.5 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
+    # A vulnerability (denial of service), fixed only in zbus >=6.9. cargo-deny no longer
+    # sees it (Windows targets only, see [graph]); cargo audit reads all of Cargo.lock and
+    # its [target] filter only skips advisories that declare an OS, which this one does not,
+    # so the ignore is needed there (#117).
+    { id = "RUSTSEC-2026-0724", reason = "zbus@5.19.0 via eframe > egui-winit > accesskit_winit > accesskit_unix (AT-SPI): Linux-only, not compiled for the Windows targets we ship; remove when accesskit_unix moves to zbus >=6.9" },
 ]
 
 [licenses]

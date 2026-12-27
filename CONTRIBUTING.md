@@ -31,7 +31,12 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 cargo xwin build --release --target aarch64-pc-windows-msvc --cross-compiler clang
 ```
 
-Supply-chain checks: `cargo deny check` and `cargo audit`.
+Supply-chain checks: `cargo deny check` and `cargo audit`. cargo-deny looks only at the two
+Windows targets we ship (`[graph] targets` in `deny.toml`). cargo audit reads all of
+`Cargo.lock`, Linux-only crates included: its `[target] os` filter only skips advisories that
+declare an OS. So an advisory for a crate the Windows exe never compiles still needs an ignore
+in `.cargo/audit.toml`, with its reason in `deny.toml` (`cargo xtask advisories --check` keeps
+both lists in step).
 
 ## Changelog fragment
 
