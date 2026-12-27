@@ -1,4 +1,5 @@
 type = "fixed"
+pr = 115
 
 [en]
 summary = "The app now recognises the microphone button of the new Teams in Dutch (Microfoon dempen, Microfoon niet meer dempen) and the documented English name Mute mic, so Screen sharing turns off again when you stop sharing and is no longer unknown at the start of a meeting."
