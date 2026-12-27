@@ -1088,8 +1088,12 @@ The app reads Teams' log files. Start Teams and change your status once; then it
 Only the new Teams is supported.
 
 **"Teams microphone muted" stays unknown during a meeting.**
-The app looks for the mute button in the Teams meeting window. If Teams changes its
-screen, this may stop working for a while. "In meeting" and the other signals keep
+The app looks for the mute button in the Teams meeting window and knows these labels:
+**Mute** / **Unmute**, **Mute mic**, **Dempen** / **Dempen opheffen** and **Microfoon
+dempen** / **Microfoon niet meer dempen**. If Teams uses another label (another language, or
+a Teams update), the state stays unknown, and so does **Screen sharing** during a call. The
+app's log then says once per call that the microphone button was not recognised (with only
+the number of windows and buttons it looked at). "In meeting" and the other signals keep
 working.
 
 **No notifications appear.**

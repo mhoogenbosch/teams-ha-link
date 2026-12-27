@@ -47,6 +47,8 @@ not to be.
   during a Teams call and with UI Automation, only the labels of the buttons in the Teams
   windows (the same read-only look as for the mute button), and checks for Teams' **Stop
   sharing** button; it publishes only on, off or unknown, and nothing is clicked or stored.
+  The labels never go to the log: when the microphone button is not recognised in a call,
+  the log says so once per call with only the number of windows and buttons looked at.
   While the screen is shared, toasts from Home Assistant are queued or dropped, so a camera
   picture does not appear on a shared screen. This is a best effort, not a guarantee:
   sharing from other apps, Teams in a browser and projecting a display are not seen, and a

@@ -2,8 +2,10 @@
 //!
 //! We look at the visible top-level windows of the Teams process tree and search for the
 //! meeting microphone button: first by its automation id, then by button names in English
-//! and Dutch. The button *label* tells the current state: "Unmute"/"Dempen opheffen" means
-//! the microphone is muted, "Mute"/"Dempen" means it is live. Nothing is clicked or changed.
+//! and Dutch. The button *label* tells the current state, see
+//! [`teams_ha_link::core::micbutton::muted_from_label`]: "Unmute"/"Microfoon niet meer
+//! dempen" means the microphone is muted, "Mute"/"Microfoon dempen" means it is live.
+//! Nothing is clicked or changed.
 //!
 //! With the screen-sharing detection on (#3), the same look also searches the buttons for
 //! Teams' "Stop sharing" button (presenter toolbar), see
@@ -39,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, BSTR};
 
 use teams_ha_link::core::engine::PlatformError;
+use teams_ha_link::core::micbutton::muted_from_label;
 use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_KEEP_ON_TIMEOUT, UIA_TIMEOUT};
 use teams_ha_link::core::ratelimit::LogThrottle;
 use teams_ha_link::core::screenshare;
@@ -57,24 +60,6 @@ pub struct Uia {
     /// Fetches the name together with each element found, and no live element
     /// references: the labels are all the probe reads (#3 review K4).
     names: IUIAutomationCacheRequest,
-}
-
-/// Interprets a button label. `Some(true)` = muted.
-pub fn muted_from_label(name: &str) -> Option<bool> {
-    let n = name.trim().to_lowercase();
-    // The label must be exactly the word(s), optionally followed by a shortcut hint in
-    // parentheses, so buttons like "Mute all" are not mistaken for the microphone button.
-    let is = |label: &str| {
-        n.strip_prefix(label)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (") || rest.starts_with('('))
-    };
-    if is("unmute") || is("dempen opheffen") {
-        Some(true)
-    } else if is("mute") || is("dempen") {
-        Some(false)
-    } else {
-        None
-    }
 }
 
 fn teams_windows(pids: &HashSet<u32>) -> Vec<HWND> {
@@ -157,13 +142,15 @@ impl Uia {
 
     /// Goes over the buttons of one window (at most 400): the mute state when `muted` is
     /// still unknown, and whether the stop-sharing button is there when `share` (#3).
+    /// Returns that, and how many buttons were looked at.
     fn scan_buttons(
         &self,
         root: &IUIAutomationElement,
         muted: &mut Option<bool>,
         share: bool,
-    ) -> windows::core::Result<bool> {
+    ) -> windows::core::Result<(bool, u32)> {
         let mut stop_seen = false;
+        let mut seen = 0u32;
         // SAFETY: COM calls on valid interfaces; returned BSTRs are owned.
         unsafe {
             // One call into Teams for all buttons with their names.
@@ -177,6 +164,7 @@ impl Uia {
                 let Ok(el) = buttons.GetElement(i) else {
                     continue;
                 };
+                seen += 1;
                 let name = String::from_utf16_lossy(&el.CachedName().unwrap_or_default());
                 if name.len() > 80 {
                     continue;
@@ -192,7 +180,7 @@ impl Uia {
                 }
             }
         }
-        Ok(stop_seen)
+        Ok((stop_seen, seen))
     }
 
     /// What the Teams windows show: the mute state, and with `share` whether you share
@@ -200,20 +188,25 @@ impl Uia {
     pub fn look(&self, pids: &HashSet<u32>, share: bool) -> Result<UiaReading, PlatformError> {
         let mut muted = None;
         let mut stop_seen = false;
+        let mut n_windows = 0u32;
+        let mut n_buttons = 0u32;
         for hwnd in teams_windows(pids) {
             // SAFETY: the handle comes from EnumWindows; UIA validates it.
             let Ok(root) = (unsafe { self.automation.ElementFromHandle(hwnd) }) else {
                 continue;
             };
+            n_windows += 1;
             if muted.is_none() {
                 muted = self.muted_by_id(&root).map_err(|e| map_err(&e))?;
             }
             // Without the sharing look, the buttons are only gone over to find the mute
             // label, as before.
             if share || muted.is_none() {
-                stop_seen |= self
+                let (stop, seen) = self
                     .scan_buttons(&root, &mut muted, share && !stop_seen)
                     .map_err(|e| map_err(&e))?;
+                stop_seen |= stop;
+                n_buttons = n_buttons.saturating_add(seen);
             }
             if muted.is_some() && (!share || stop_seen) {
                 break;
@@ -221,6 +214,8 @@ impl Uia {
         }
         Ok(UiaReading {
             muted,
+            windows: n_windows,
+            buttons: n_buttons,
             sharing: if share {
                 screenshare::ui_sharing(stop_seen, muted.is_some())
             } else {
@@ -235,6 +230,10 @@ impl Uia {
 pub struct UiaReading {
     /// `Some(true)` = muted; `None` = no microphone button understood.
     pub muted: Option<bool>,
+    /// Visible Teams windows looked at, and buttons gone over in them: counts only, for
+    /// the log line when the microphone button is not recognised (never labels or titles).
+    pub windows: u32,
+    pub buttons: u32,
     /// Screen sharing as [`screenshare::ui_sharing`] says; `None` without the sharing look.
     pub sharing: Option<bool>,
 }
@@ -362,8 +361,6 @@ impl UiaProbe {
 
 #[cfg(test)]
 mod tests {
-    use super::muted_from_label;
-
     #[test]
     fn look_timing_sums_up_once_a_minute() {
         use std::time::{Duration, Instant};
@@ -376,16 +373,5 @@ mod tests {
             Some((3, 200, 300))
         );
         assert_eq!(t.add(50, t0 + Duration::from_secs(61)), None);
-    }
-
-    #[test]
-    fn labels() {
-        assert_eq!(muted_from_label("Unmute (Ctrl+Shift+M)"), Some(true));
-        assert_eq!(muted_from_label("Mute (Ctrl+Shift+M)"), Some(false));
-        assert_eq!(muted_from_label("Dempen opheffen"), Some(true));
-        assert_eq!(muted_from_label("Dempen"), Some(false));
-        assert_eq!(muted_from_label("Camera"), None);
-        assert_eq!(muted_from_label("Mute all"), None);
-        assert_eq!(muted_from_label("Dempen voor iedereen"), None);
     }
 }
