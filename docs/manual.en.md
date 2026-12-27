@@ -1089,8 +1089,9 @@ Only the new Teams is supported.
 
 **"Teams microphone muted" stays unknown during a meeting.**
 The app looks for the mute button in the Teams meeting window and knows these labels:
-**Mute** / **Unmute**, **Mute mic**, **Dempen** / **Dempen opheffen** and **Microfoon
-dempen** / **Microfoon niet meer dempen**. If Teams uses another label (another language, or
+**Mute** / **Unmute**, **Mute mic** / **Unmute mic**, **Dempen** / **Dempen opheffen** and
+**Microfoon dempen** / **Microfoon niet meer dempen** (**Unmute mic** is assumed as the
+counterpart of the documented **Mute mic**, not measured). If Teams uses another label (another language, or
 a Teams update), the state stays unknown, and so does **Screen sharing** during a call. The
 app's log then says once per call that the microphone button was not recognised (with only
 the number of windows and buttons it looked at). "In meeting" and the other signals keep

@@ -10,13 +10,19 @@
 //! Known labels:
 //! - English: `Unmute` / `Mute` (classic), and `Mute mic`, the name Microsoft's screen reader
 //!   guide for the Teams desktop app gives the button ("Quick Start Guide: Using Microsoft
-//!   Teams with a screen reader", support.microsoft.com). Its muted counterpart is not
-//!   documented there, so it is not guessed.
+//!   Teams with a screen reader", support.microsoft.com). Its muted counterpart
+//!   `Unmute mic` is not documented there and not measured: it is assumed, as the
+//!   counterpart of the documented `Mute mic`.
 //! - Dutch: `Dempen opheffen` / `Dempen`, and `Microfoon niet meer dempen` /
 //!   `Microfoon dempen` (the new Teams, measured on a Dutch Teams in December 2026).
 
 /// Labels that offer to unmute: the microphone is muted. Lowercase.
-const MUTED_LABELS: [&str; 3] = ["unmute", "dempen opheffen", "microfoon niet meer dempen"];
+const MUTED_LABELS: [&str; 4] = [
+    "unmute",
+    "unmute mic",
+    "dempen opheffen",
+    "microfoon niet meer dempen",
+];
 
 /// Labels that offer to mute: the microphone is live. Lowercase.
 const LIVE_LABELS: [&str; 4] = ["mute", "mute mic", "dempen", "microfoon dempen"];
@@ -116,6 +122,10 @@ mod tests {
         assert_eq!(muted_from_label("Dempen"), Some(false));
         assert_eq!(muted_from_label("Mute mic"), Some(false));
         assert_eq!(muted_from_label("Mute mic (Ctrl+Shift+M)"), Some(false));
+        // Assumed counterpart of the documented "Mute mic", not measured.
+        assert_eq!(muted_from_label("Unmute mic"), Some(true));
+        assert_eq!(muted_from_label("Unmute mic (Ctrl+Shift+M)"), Some(true));
+        assert_eq!(muted_from_label(" UNMUTE MIC "), Some(true));
     }
 
     #[test]
@@ -130,6 +140,7 @@ mod tests {
             "Microfoon",
             "Microfoon dempen toestaan",
             "Mute mic for everyone",
+            "Unmute mic for everyone",
             "Audio-opties openen",
             "Delen",
             "Delen stoppen",

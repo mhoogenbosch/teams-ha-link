@@ -1118,7 +1118,8 @@ verschijnt hij. Alleen de nieuwe Teams wordt ondersteund.
 **"Teams microphone muted" blijft onbekend tijdens een vergadering.**
 De app zoekt de dempknop in het vergadervenster van Teams en kent deze opschriften:
 **Microfoon dempen** / **Microfoon niet meer dempen**, **Dempen** / **Dempen opheffen**,
-**Mute** / **Unmute** en **Mute mic**. Gebruikt Teams een ander opschrift (een andere taal,
+**Mute** / **Unmute** en **Mute mic** / **Unmute mic** (**Unmute mic** is aangenomen als
+tegenhanger van het gedocumenteerde **Mute mic**, niet gemeten). Gebruikt Teams een ander opschrift (een andere taal,
 of na een Teams-update), dan blijft de stand onbekend, en tijdens een gesprek ook **Screen
 sharing**. Het logboek van de app meldt dan één keer per gesprek dat de microfoonknop niet
 herkend is (met alleen het aantal vensters en knoppen dat hij bekeek). "In meeting" en de

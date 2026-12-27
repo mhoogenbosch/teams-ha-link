@@ -252,8 +252,9 @@ impl Platform for WinPlatform {
                             tracing::info!(
                                 windows = r.windows,
                                 buttons = r.buttons,
-                                "in a call, the Teams microphone button was not recognised; \
-                                 Teams mute and screen sharing stay unknown"
+                                "the Teams microphone button was not recognised in this call; Teams \
+                                 microphone muted from the window and screen sharing may stay \
+                                 unknown"
                             );
                         }
                         self.ui_muted = r.muted.filter(|_| mic);

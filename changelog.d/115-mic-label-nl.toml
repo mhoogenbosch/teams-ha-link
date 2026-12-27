@@ -2,9 +2,9 @@ type = "fixed"
 pr = 115
 
 [en]
-summary = "The app now recognises the microphone button of the new Teams in Dutch (Microfoon dempen, Microfoon niet meer dempen) and the documented English name Mute mic, so Screen sharing turns off again when you stop sharing and is no longer unknown at the start of a meeting."
+summary = "The app now recognises the microphone button of the new Teams in Dutch (Microfoon dempen, Microfoon niet meer dempen) and the English Mute mic / Unmute mic, so Screen sharing turns off again when you stop sharing and is no longer unknown at the start of a meeting."
 detail = "With those labels the button was not understood, so Teams microphone muted could not be read from the Teams window either: it came from the Teams log only, or showed not muted while the microphone was open. When the button is not recognised during a call, the log now says so once per call, with only the number of windows and buttons looked at."
 
 [nl]
-summary = "De app herkent nu de microfoonknop van de nieuwe Teams in het Nederlands (Microfoon dempen, Microfoon niet meer dempen) en de gedocumenteerde Engelse naam Mute mic, zodat Screen sharing weer uit gaat als je stopt met delen en aan het begin van een vergadering niet meer onbekend is."
+summary = "De app herkent nu de microfoonknop van de nieuwe Teams in het Nederlands (Microfoon dempen, Microfoon niet meer dempen) en het Engelse Mute mic / Unmute mic, zodat Screen sharing weer uit gaat als je stopt met delen en aan het begin van een vergadering niet meer onbekend is."
 detail = "Met die opschriften werd de knop niet begrepen, dus kon ook Teams microphone muted niet uit het Teams-venster gelezen worden: die kwam alleen uit het Teams-logboek, of stond op niet gedempt zolang de microfoon open was. Als de knop tijdens een gesprek niet herkend wordt, meldt het logboek dat nu één keer per gesprek, met alleen het aantal bekeken vensters en knoppen."
