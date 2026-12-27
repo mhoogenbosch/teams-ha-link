@@ -480,7 +480,7 @@ extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze 
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, en alleen bij de
 geïnstalleerde kopie `update_install`). De camerapopup, de sensoren Audio output, Idle
-minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.1; de
+minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.2; de
 companion-integratie ondersteunt ze vanaf v0.4.0. Met gewone MQTT-discovery hebben de drie
 sensoren helemaal geen companion nodig.
 
