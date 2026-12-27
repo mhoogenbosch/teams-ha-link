@@ -4,9 +4,9 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
-## v0.3.0 — 2026-12-26
+## v0.3.1 — 2026-12-27
 
-**In het kort:** Nieuw voor Home Assistant: sensoren voor waar het geluid van gesprekken heen gaat, je inactieve minuten en scherm delen in Teams, een camerapopup met een grote foto, en de update-entiteit van de integratie kan de app nu vragen naar een update te kijken; met de integratie Teams HA Link vraagt dit versie 0.4.0 of nieuwer.
+**In het kort:** v0.3.0 is nooit uitgebracht (een handtest van de concept-release vond dat Screen sharing niet meer uit ging); alles daaruit zit in 0.3.1, samen met die oplossing. Nieuw voor Home Assistant: sensoren voor waar het geluid van gesprekken heen gaat, je inactieve minuten en scherm delen in Teams, een camerapopup met een grote foto, en de update-entiteit van de integratie kan de app nu vragen naar een update te kijken; met de integratie Teams HA Link vraagt dit versie 0.4.0 of nieuwer.
 
 ### ✨ Nieuw
 
@@ -19,6 +19,7 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 ### 🐛 Opgelost
 
 - Als een update wordt teruggedraaid omdat de draaiende app niet op tijd stopte (er stond een menu of venster van open), blijft die app nu gewoon draaien, hoe lang het menu of venster ook open blijft, en gaat zijn venster open als je de app intussen startte. Voorheen draaide er geen kopie meer als het menu of venster langer dan 30 minuten openstond. Stopt de app 3 keer niet voor dezelfde update, dan zegt een melding dat en wordt die versie niet meer vanzelf geïnstalleerd. (#102)
+- De app herkent nu de microfoonknop van de nieuwe Teams in het Nederlands (Microfoon dempen, Microfoon niet meer dempen) en het Engelse Mute mic / Unmute mic, zodat Screen sharing weer uit gaat als je stopt met delen en aan het begin van een vergadering niet meer onbekend is. Met die opschriften werd de knop niet begrepen, dus kon ook Teams microphone muted niet uit het Teams-venster gelezen worden: die kwam alleen uit het Teams-logboek, of stond op niet gedempt zolang de microfoon open was. Als de knop tijdens een gesprek niet herkend wordt, meldt het logboek dat nu één keer per gesprek, met alleen het aantal bekeken vensters en knoppen. (#115)
 
 ## v0.2.2 — 2026-12-24
 
