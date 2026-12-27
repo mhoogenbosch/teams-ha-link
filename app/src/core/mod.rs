@@ -21,6 +21,7 @@ pub mod logparse;
 pub mod logtail;
 pub mod managed;
 pub mod meeting;
+pub mod micbutton;
 pub mod mqtt;
 pub mod netgate;
 pub mod popup;

@@ -22,6 +22,7 @@ use super::camera::CameraMonitor;
 use super::popup::PopupHost;
 use super::uia::UiaProbe;
 use super::{consent, dpapi, network, process, toast};
+use teams_ha_link::core::micbutton::MicMissNotice;
 use teams_ha_link::core::probe::ProbeStatus;
 
 pub struct WinPlatform {
@@ -42,6 +43,8 @@ pub struct WinPlatform {
     meeting_hint: bool,
     /// Finished looks at the window for screen sharing (#3 review N1, K5a).
     share_looks: u64,
+    /// Once per call, logs that the microphone button was not recognised (v0.3.1).
+    mic_miss: MicMissNotice,
     /// The default communications playback device as last read (#4): read again on a
     /// device notification and on every full evaluation.
     output: (AudioOutput, Option<String>),
@@ -79,6 +82,7 @@ impl WinPlatform {
             in_call: false,
             meeting_hint: false,
             share_looks: 0,
+            mic_miss: MicMissNotice::default(),
             output: (AudioOutput::Unknown, None),
             limits: BTreeMap::new(),
             tx: tx.clone(),
@@ -241,6 +245,18 @@ impl Platform for WinPlatform {
                 // Never waits: picks up an answer from the worker thread if there is one.
                 match u.status() {
                     ProbeStatus::Done(Ok(r)) => {
+                        // Without the microphone button the sharing look can only say
+                        // unknown (#3): say so once per call, with counts only (labels
+                        // and window titles can hold names).
+                        if self.mic_miss.look(r.windows > 0, r.muted.is_some()) {
+                            tracing::info!(
+                                windows = r.windows,
+                                buttons = r.buttons,
+                                "the Teams microphone button was not recognised in this call; Teams \
+                                 microphone muted from the window and screen sharing may stay \
+                                 unknown"
+                            );
+                        }
                         self.ui_muted = r.muted.filter(|_| mic);
                         self.ui_sharing = r.sharing.filter(|_| self.share_on);
                         self.share_looks += 1;
@@ -270,6 +286,7 @@ impl Platform for WinPlatform {
             // up at the start of the next call (#18).
             self.ui_muted = None;
             self.ui_sharing = None;
+            self.mic_miss.call_over();
             if let Some(u) = self.uia.as_ref() {
                 u.discard();
             }

@@ -338,6 +338,8 @@ mod tests {
             "Stop sharing location with everyone",
             "Stop",
             "Mute",
+            "Microfoon dempen",
+            "Microfoon niet meer dempen",
             "",
             "Please stop sharing",
         ] {
