@@ -4,9 +4,9 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
-## v0.3.1 — 2026-12-27
+## v0.3.2 — 2026-12-27
 
-**In het kort:** v0.3.0 is nooit uitgebracht (een handtest van de concept-release vond dat Screen sharing niet meer uit ging); alles daaruit zit in 0.3.1, samen met die oplossing. Nieuw voor Home Assistant: sensoren voor waar het geluid van gesprekken heen gaat, je inactieve minuten en scherm delen in Teams, een camerapopup met een grote foto, en de update-entiteit van de integratie kan de app nu vragen naar een update te kijken; met de integratie Teams HA Link vraagt dit versie 0.4.0 of nieuwer.
+**In het kort:** v0.3.0 en v0.3.1 zijn nooit uitgebracht (een handtest van de concept-release van v0.3.0 vond dat Screen sharing niet meer uit ging; de releasecontrole van v0.3.1 stopte op een nieuwe beveiligingsmelding voor een afhankelijkheid die alleen onder Linux bestaat en niet in de Windows-app zit); alles daaruit zit in 0.3.2, samen met die oplossing. Nieuw voor Home Assistant: sensoren voor waar het geluid van gesprekken heen gaat, je inactieve minuten en scherm delen in Teams, een camerapopup met een grote foto, en de update-entiteit van de integratie kan de app nu vragen naar een update te kijken; met de integratie Teams HA Link vraagt dit versie 0.4.0 of nieuwer.
 
 ### ✨ Nieuw
 

@@ -23,7 +23,7 @@ transport between the app and the broker.
   picture that never takes the focus, and is not shown while you share your screen, while
   the PC is locked, or during a Focus session or a full-screen app). The camera popup, the sensors Audio output,
   Idle minutes and Screen sharing, and the **Install** button of the update entity need app
-  0.3.1 or newer and integration 0.4.0 or newer. Moving an existing PC over keeps every
+  0.3.2 or newer and integration 0.4.0 or newer. Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
   [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
 - **Without the integration** the app still works on its own: with **Create the entities
@@ -99,7 +99,7 @@ via MQTT.
   camerapopups (een venster met een grote foto dat nooit de focus pakt, en niet verschijnt
   terwijl je je scherm deelt, als de pc vergrendeld is, of tijdens een focussessie of een app op volledig scherm). De camerapopup,
   de sensoren Audio output, Idle minutes en Screen sharing, en de knop **Installeren** van de
-  update-entiteit vragen app 0.3.1 of nieuwer en integratie 0.4.0 of nieuwer.
+  update-entiteit vragen app 0.3.2 of nieuwer en integratie 0.4.0 of nieuwer.
   Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
   langetermijnstatistiek behouden.
 - **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**

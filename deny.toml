@@ -4,7 +4,9 @@
 # The Linux build is never shipped: it only runs the tests in CI. x86_64-unknown-linux-gnu
 # was on this list until v0.3.2; it pulled the AT-SPI stack (accesskit_unix > zbus) in,
 # which is never compiled into the Windows exe (RUSTSEC-2026-0724 stopped the v0.3.1
-# release on it).
+# release on it). cargo-deny applies the targets as a union: eframe came in through the
+# Windows targets (it is a `cfg(windows)` dependency) and accesskit_unix through the Linux
+# one, a path that exists in no real build.
 
 [graph]
 targets = [
@@ -46,7 +48,7 @@ ignore = [
     # sees it (Windows targets only, see [graph]); cargo audit reads all of Cargo.lock and
     # its [target] filter only skips advisories that declare an OS, which this one does not,
     # so the ignore is needed there (#117).
-    { id = "RUSTSEC-2026-0724", reason = "zbus@5.19.0 via eframe > egui-winit > accesskit_winit > accesskit_unix (AT-SPI): Linux-only, not compiled for the Windows targets we ship; remove when accesskit_unix moves to zbus >=6.9" },
+    { id = "RUSTSEC-2026-0724", reason = "zbus@5.19.0 via eframe > egui-winit > accesskit_winit > accesskit_unix (AT-SPI): compiled in no build: eframe is a cfg(windows) dependency and accesskit_unix is Unix-only; remove when accesskit_unix moves to zbus >=6.9" },
 ]
 
 [licenses]
