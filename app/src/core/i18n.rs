@@ -82,6 +82,13 @@ strings! {
     PrPlaintext => "The connection is not encrypted", "De verbinding is niet versleuteld";
     PrSelfSigned => "Self-signed certificate", "Zelfondertekend certificaat";
     PrTls => "TLS could not be set up", "TLS kon niet worden ingesteld";
+    TlsNoRoots => "Windows has no trusted root certificates to check the broker with.", "Windows heeft geen vertrouwde basiscertificaten om de broker mee te controleren.";
+    TlsCaUnreadable => "The CA file could not be read: {}", "Het CA-bestand kon niet worden gelezen: {}";
+    TlsCaTooLarge => "The CA file is larger than 1 MiB.", "Het CA-bestand is groter dan 1 MiB.";
+    TlsCaNoCertificates => "The CA file holds no certificates.", "Het CA-bestand bevat geen certificaten.";
+    TlsCaInvalid => "The CA file cannot be used: {}", "Het CA-bestand is niet bruikbaar: {}";
+    TlsRefused => "The TLS settings were refused: {}", "De TLS-instellingen zijn geweigerd: {}";
+    PrRefused => "The broker refused the connection ({}).", "De broker weigerde de verbinding ({}).";
     PrRapid => "The broker keeps closing the connection", "De broker verbreekt steeds de verbinding";
     PrDuplicate => "Another PC uses the same device id", "Een andere pc gebruikt hetzelfde apparaat-id";
     PrViewCertificate => "View certificate", "Certificaat bekijken";
@@ -97,7 +104,7 @@ strings! {
 
     NotifSub => "What Home Assistant may show on this PC.", "Wat Home Assistant op deze pc mag laten zien.";
     GroupWhileSharing => "While you share your screen", "Tijdens het delen van je scherm";
-    WhileSharingHelp => "Notifications from Home Assistant are held back while you share your screen. When in doubt, a notification is shown anyway.", "Meldingen van Home Assistant worden tegengehouden terwijl je je scherm deelt. Bij twijfel wordt een melding toch getoond.";
+    WhileSharingHelp => "Notifications from Home Assistant are held back while you share your screen in Teams. When in doubt, a notification is shown anyway.", "Meldingen van Home Assistant worden tegengehouden terwijl je in Teams je scherm deelt. Bij twijfel wordt een melding toch getoond.";
     SharingOffHint => "Turn on Screen sharing under Sensors to use this.", "Zet Scherm delen bij Sensoren aan om dit te gebruiken.";
     CameraPopups => "Camera popups", "Camerapopups";
     NotShown => "not shown", "niet getoond";
@@ -249,7 +256,7 @@ strings! {
     SharingToastsQueue => "Show afterwards (if still current)", "Daarna tonen (als nog actueel)";
     SharingToastsDrop => "Drop", "Weggooien";
     SharingToastsHelp => "Afterwards: shown when you stop sharing, unless the notification has expired by then.", "Daarna: getoond als je stopt met delen, tenzij de melding dan al verlopen is.";
-    IdleMinutesHelp => "Minutes since you last used the keyboard or mouse. In Home Assistant this shows when you are active.", "Minuten sinds je het toetsenbord of de muis gebruikte. In Home Assistant zie je daaraan wanneer je actief bent.";
+    IdleMinutesHelp => "Minutes since you last used the keyboard, mouse, touch or pen. In Home Assistant this shows when you are active.", "Minuten sinds je toetsenbord, muis, aanraking of pen gebruikte. In Home Assistant zie je daaraan wanneer je actief bent.";
     AudioDeviceNameHelp => "For example \"Headset (Jabra Evolve2 65)\". Off: Home Assistant only gets the kind (headset, speakers).", "Bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Uit: Home Assistant krijgt alleen het soort (headset, speakers).";
     RemoteSettingsHelp => "Each change asks for your Allow on this PC first. Broker, password, TLS and home networks can never be changed this way.", "Elke wijziging vraagt eerst om Toestaan op deze pc. Broker, wachtwoord, TLS en thuisnetwerken kunnen zo nooit veranderen.";
     ConfirmTitle => "Home Assistant wants to change a setting", "Home Assistant wil een instelling wijzigen";
@@ -297,7 +304,7 @@ strings! {
     UpdateModeAuto => "Install automatically", "Automatisch installeren";
     UpdateModeAsk => "Ask before installing", "Eerst vragen";
     UpdateModeOff => "Do not check", "Niet zoeken";
-    UpdateModeHelp => "Checks once a day and only installs versions signed by the maker. Automatic installs wait until you are not in a meeting.", "Kijkt eens per dag en installeert alleen versies die de maker heeft ondertekend. Automatisch installeren wacht tot je niet in een vergadering zit.";
+    UpdateModeHelp => "Checks GitHub once a day and only installs versions signed by the maker. Automatic installs wait until you are not in a meeting or call and the camera and microphone are free.", "Kijkt eens per dag op GitHub en installeert alleen versies die de maker heeft ondertekend. Automatisch installeren wacht tot je niet in een vergadering of gesprek zit en camera en microfoon vrij zijn.";
     CheckForUpdates => "Check for updates", "Zoeken naar updates";
     UpdateChecking => "Looking for updates…", "Zoeken naar updates…";
     UpdateUpToDate => "Teams HA Link is up to date.", "Teams HA Link is bijgewerkt.";

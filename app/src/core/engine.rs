@@ -363,7 +363,7 @@ pub enum Warning {
     /// No TLS and no home-network list: the app also connects (in plain text) on foreign
     /// networks such as hotel or office wifi.
     PlaintextAnyNetwork,
-    TlsSetup(String),
+    TlsSetup(tls::TlsError),
     /// The broker keeps dropping us right after connecting.
     RapidDisconnects,
     /// The broker presented a different self-signed certificate than the trusted one; the
@@ -1747,12 +1747,10 @@ impl<P: Platform> Engine<P> {
             let extra = if s.ca_file.is_empty() {
                 Ok(Vec::new())
             } else {
-                read_limited(&s.ca_file)
-                    .and_then(|b| tls::parse_ca_pem(&b).map_err(|e| e.to_string()))
+                read_limited(&s.ca_file).and_then(|b| tls::parse_ca_pem(&b))
             };
             let built = extra.and_then(|extra| {
                 tls::build_client_config(tls::native_roots(), extra, pin.clone())
-                    .map_err(|e| e.to_string())
             });
             match built {
                 Ok(c) => Some(Arc::new(c)),
@@ -4297,12 +4295,13 @@ fn remove_file_quietly(path: Option<&std::path::Path>) {
     }
 }
 
-fn read_limited(path: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("CA file: {e}"))?;
+fn read_limited(path: &str) -> Result<Vec<u8>, tls::TlsError> {
+    let unreadable = |e: std::io::Error| tls::TlsError::CaFileUnreadable(e.to_string());
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
     if meta.len() > tls::MAX_CA_FILE as u64 {
-        return Err("CA file too large".into());
+        return Err(tls::TlsError::CaFileTooLarge);
     }
-    std::fs::read(path).map_err(|e| format!("CA file: {e}"))
+    std::fs::read(path).map_err(unreadable)
 }
 
 #[cfg(test)]

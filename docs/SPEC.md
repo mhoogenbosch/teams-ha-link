@@ -532,8 +532,10 @@ Rules for all signals:
     secrets in it).
   - Red only for problems and removing; colours in `core/brand.rs` with WCAG AA tests for
     the light and the dark theme. Segoe UI (and its semibold for titles) is loaded from the
-    Windows Fonts folder when present, at most 32 MiB and checked first (egui stops the app
-    on a font it cannot parse); never bundled, the bundled font otherwise.
+    Windows Fonts folder when present, at most 32 MiB and checked first (in epaint 0.38.1 a
+    file its parsers refuse panics while building the fonts, and a damaged `head` that they
+    accept gives a panic or a hang at full CPU while drawing; the app's own check keeps both
+    out); never bundled, the bundled font otherwise.
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable with a visible focus, names for screen readers on the
   menu items and switches, meaning never by colour alone, readable at 100–200% scaling.

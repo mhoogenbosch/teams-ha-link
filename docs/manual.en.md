@@ -1074,8 +1074,9 @@ connection state and the broker under it:
   last 14 days, plus today, yesterday, this week, last week and the total.
 - **Sensors**: per sensor the value Home Assistant gets now, with a switch where you can
   turn it off (off is "not sent"; "unknown" is not the same as "no"), and the limited
-  functions. The row shows what the app really sends: while a change cannot be saved yet
-  (a field under **Connection** needs fixing), it says "not applied yet" under the value.
+  functions. The row shows what the app really sends: when a change could not be saved (a
+  field under **Connection** needs fixing, or saving failed), it says "not applied yet" under
+  the value.
 - **Notifications**: what Home Assistant may show while you share your screen and during a
   call.
 - **Connection**: everything from chapters 5 and 6. The rare options (self-signed

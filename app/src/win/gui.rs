@@ -552,6 +552,7 @@ impl GuiApp {
             autostart_err: self.autostart_err.as_deref(),
             machine_name: &self.machine_name,
             installing: self.installing.is_some(),
+            save_blocked: matches!(self.save_state, SaveState::Invalid | SaveState::Error(_)),
         };
         let out = match section {
             Section::Sensors => forms::sensors_page(ui, &mut form, u, lang),

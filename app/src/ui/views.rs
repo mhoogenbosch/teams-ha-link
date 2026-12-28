@@ -7,10 +7,12 @@ use egui::{self, Color32, RichText};
 use super::theme::{self, Callout, Palette, UNIT};
 use crate::core::engine::{Feature, LimitReason, MqttStatus, UiState, Warning, is_plaintext};
 use crate::core::i18n::{Lang, T};
+use crate::core::mqtt::REFUSED;
 use crate::core::screenshare::SharingState;
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
 use crate::core::tls;
+use crate::core::tls::TlsError;
 
 /// The parts of the window, in menu order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -202,6 +204,29 @@ pub fn cert_changed_text(fp: &str, lang: Lang) -> String {
     )
 }
 
+/// Why TLS could not be set up, in the user's language; a text from Windows or the TLS
+/// library stays as it came.
+pub fn tls_text(e: &TlsError, lang: Lang) -> String {
+    let with = |t: T, detail: &str| t.get(lang).replace("{}", detail);
+    match e {
+        TlsError::NoRoots => T::TlsNoRoots.get(lang).to_owned(),
+        TlsError::CaFileUnreadable(d) => with(T::TlsCaUnreadable, d),
+        TlsError::CaFileTooLarge => T::TlsCaTooLarge.get(lang).to_owned(),
+        TlsError::CaFileNoCertificates => T::TlsCaNoCertificates.get(lang).to_owned(),
+        TlsError::CaFileInvalid(d) => with(T::TlsCaInvalid, d),
+        TlsError::Rustls(d) => with(T::TlsRefused, d),
+    }
+}
+
+/// Why the connection dropped: a refusal by the broker in the user's language with the
+/// broker's code; other reasons come from the network or MQTT library and stay as they are.
+fn disconnect_text(reason: &str, lang: Lang) -> String {
+    match reason.strip_prefix(REFUSED) {
+        Some(code) => T::PrRefused.get(lang).replace("{}", &truncate(code, 60)),
+        None => format!("MQTT: {}", truncate(reason, 120)),
+    }
+}
+
 fn issues_for(warnings: &[Warning], lang: Lang) -> Vec<Issue> {
     let to_conn = Some((T::OvToConnection.get(lang), Section::Connection));
     let mut out = Vec::new();
@@ -253,7 +278,7 @@ fn issues_for(warnings: &[Warning], lang: Lang) -> Vec<Issue> {
                 T::RapidDisconnectsWarning.get(lang).to_owned(),
                 None,
             ),
-            Warning::TlsSetup(e) => (Callout::Error, T::PrTls, format!("TLS: {e}"), to_conn),
+            Warning::TlsSetup(e) => (Callout::Error, T::PrTls, tls_text(e, lang), to_conn),
             Warning::DuplicateDeviceId => (
                 Callout::Warning,
                 T::PrDuplicate,
@@ -282,19 +307,21 @@ fn issues_for(warnings: &[Warning], lang: Lang) -> Vec<Issue> {
 }
 
 /// Every problem the Overview page shows (and the menu counts): the connection first, then
-/// the warnings. A changed certificate already says that there is no connection.
+/// the warnings.
 pub fn issues(u: &UiState, lang: Lang) -> Vec<Issue> {
     let to_conn = Some((T::OvToConnection.get(lang), Section::Connection));
-    let cert_changed = u
+    // A changed certificate or a failed TLS setup already says that there is no
+    // connection, and why.
+    let explained = u
         .warnings
         .iter()
-        .any(|w| matches!(w, Warning::CertChanged(_)));
+        .any(|w| matches!(w, Warning::CertChanged(_) | Warning::TlsSetup(_)));
     let mut out = Vec::new();
     match &u.mqtt {
-        MqttStatus::Disconnected(reason) if !cert_changed => out.push(Issue {
+        MqttStatus::Disconnected(reason) if !explained => out.push(Issue {
             kind: Callout::Error,
             title: T::PrNoConnection.get(lang),
-            text: format!("MQTT: {}", truncate(reason, 120)),
+            text: disconnect_text(reason, lang),
             button: to_conn,
         }),
         MqttStatus::InvalidSettings => out.push(Issue {
@@ -550,20 +577,18 @@ mod tests {
             warnings: vec![
                 Warning::SelfSigned,
                 Warning::RapidDisconnects,
-                Warning::TlsSetup("bad CA file".into()),
                 Warning::DuplicateDeviceId,
                 Warning::PlaintextCredentials,
             ],
             ..UiState::default()
         };
         let list = issues(&u, Lang::Nl);
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 5);
         assert_eq!(list[0].title, T::PrNoConnection.get(Lang::Nl));
         assert!(list[0].text.contains("connection refused"));
-        assert!(list.iter().any(|i| i.text == "TLS: bad CA file"));
         u.warnings.push(Warning::CertChanged("ab".repeat(32)));
         let list = issues(&u, Lang::Nl);
-        assert_eq!(list.len(), 6);
+        assert_eq!(list.len(), 5);
         let cert = list
             .iter()
             .find(|i| i.title == T::PrCertChanged.get(Lang::Nl))
@@ -575,6 +600,44 @@ mod tests {
         assert_eq!(
             issues(&u, Lang::En)[0].title,
             T::PrInvalidSettings.get(Lang::En)
+        );
+    }
+
+    /// The app's own words in a problem are translated; a text from Windows, the TLS library
+    /// or the broker stays as it came. A failed TLS setup does not also count as "no
+    /// connection" (#121 review point 2).
+    #[test]
+    fn problem_texts_are_translated() {
+        let os = "Het systeem kan het opgegeven bestand niet vinden. (os error 2)";
+        let u = UiState {
+            mqtt: MqttStatus::Disconnected("TLS".into()),
+            warnings: vec![Warning::TlsSetup(TlsError::CaFileUnreadable(os.into()))],
+            ..UiState::default()
+        };
+        let list = issues(&u, Lang::Nl);
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].text,
+            format!("Het CA-bestand kon niet worden gelezen: {os}")
+        );
+        for e in [
+            TlsError::NoRoots,
+            TlsError::CaFileUnreadable("x".into()),
+            TlsError::CaFileTooLarge,
+            TlsError::CaFileNoCertificates,
+            TlsError::CaFileInvalid("x".into()),
+            TlsError::Rustls("x".into()),
+        ] {
+            assert_ne!(tls_text(&e, Lang::Nl), tls_text(&e, Lang::En), "{e:?}");
+            assert!(!tls_text(&e, Lang::Nl).contains("{}"));
+        }
+        assert_eq!(
+            disconnect_text(&format!("{REFUSED}NotAuthorized"), Lang::Nl),
+            "De broker weigerde de verbinding (NotAuthorized)."
+        );
+        assert_eq!(
+            disconnect_text("I/O: Connection refused (os error 111)", Lang::Nl),
+            "MQTT: I/O: Connection refused (os error 111)"
         );
     }
 

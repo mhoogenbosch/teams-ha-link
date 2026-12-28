@@ -31,6 +31,7 @@ use crate::core::screenshare::SharingState;
 use crate::core::settings::{Settings, Transport};
 use crate::core::signals::Tri;
 use crate::core::stats::HistoryEntry;
+use crate::core::tls::TlsError;
 
 /// A window size in logical points with its scale factor.
 #[derive(Clone, Copy, Debug)]
@@ -202,7 +203,9 @@ fn state(case: Case) -> UiState {
             Warning::RapidDisconnects,
             Warning::CertChanged("cd".repeat(32)),
             Warning::DuplicateDeviceId,
-            Warning::TlsSetup("the CA file could not be read: The system cannot find the file specified. (os error 2)".into()),
+            Warning::TlsSetup(TlsError::CaFileUnreadable(
+                "The system cannot find the file specified. (os error 2)".into(),
+            )),
         ];
         u.limitations = vec![
             (
@@ -352,6 +355,7 @@ fn page(
         autostart_err: (case == Case::Trouble).then_some("Access is denied. (0x80070005)"),
         machine_name: "DESKTOP-EXAMPLE01",
         installing: case == Case::Installing,
+        save_blocked: case == Case::Blocked,
     };
     match section {
         Section::Overview => {
@@ -582,6 +586,71 @@ fn stored_password_is_never_drawn() {
             "{texts:?}"
         );
         assert!(texts.iter().all(|t| !t.contains(STORED_BLOB)), "{texts:?}");
+    }
+}
+
+/// The text of a button sits in the middle of its height, whatever layout the button is
+/// in: egui took the text position from the parent layout, so in a row aligned to the top
+/// (the problem blocks) the text sat at the top (#121).
+#[test]
+fn button_text_is_centred_vertically() {
+    use egui::{Align, Layout};
+    for dark in [false, true] {
+        for layout in [
+            Layout::left_to_right(Align::Min),
+            Layout::left_to_right(Align::Center),
+            Layout::right_to_left(Align::Center),
+            Layout::top_down(Align::Min),
+        ] {
+            let ctx = Context::default();
+            theme::install(&ctx);
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            let mut buttons = Vec::new();
+            let mut out = None;
+            for _ in 0..2 {
+                buttons.clear();
+                let mut o = ctx.run_ui(RawInput::default(), |ui| {
+                    ui.with_layout(layout, |ui| {
+                        for (text, primary) in
+                            [("Naar Verbinding", true), ("Certificaat bekijken", false)]
+                        {
+                            let r = if primary {
+                                theme::primary_button(ui, text)
+                            } else {
+                                theme::secondary_button(ui, text)
+                            };
+                            buttons.push((text, r.rect));
+                        }
+                        let r =
+                            theme::secondary_button_colored(ui, "Verwijderen", egui::Color32::RED);
+                        buttons.push(("Verwijderen", r.rect));
+                    });
+                });
+                o.textures_delta.clear();
+                out = Some(o);
+            }
+            let out = out.unwrap();
+            for (text, rect) in &buttons {
+                let t = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == *text => Some(t),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{text} not drawn"));
+                let mid = t.pos.y + t.galley.rect.center().y;
+                assert!(
+                    (mid - rect.center().y).abs() <= 1.0,
+                    "{text} in {layout:?}: text middle {mid:.1}, button middle {:.1}",
+                    rect.center().y
+                );
+            }
+        }
     }
 }
 

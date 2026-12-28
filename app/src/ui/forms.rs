@@ -62,6 +62,9 @@ pub struct SettingsForm<'a> {
     /// An install is running: Remove app data and the autostart switch are off, because
     /// the install still moves the shortcut and autostart (review L1, L5).
     pub installing: bool,
+    /// The last save was refused (an invalid field) or failed: a switch that differs from
+    /// what the app sends is then really not applied.
+    pub save_blocked: bool,
 }
 
 /// What happened on a settings page during one frame.
@@ -189,15 +192,17 @@ fn sensor(
 }
 
 /// What a sensor row with a switch shows: the value the app sends now (`None`: not sent),
-/// and whether the switch differs from that, because the change is not applied yet (for
-/// example while a field under Connection blocks saving). Never derived from the switch
-/// alone: the row tells what Home Assistant really gets.
+/// and whether to say "not applied yet": the switch differs from that while saving is
+/// refused or failed (`blocked`). Never derived from the switch alone: the row tells what
+/// Home Assistant really gets. Right after a successful save the engine needs a moment to
+/// follow; that moment is not called "not applied" (#121 review point 5).
 fn switched_value(
     sent: Option<(String, bool)>,
     switch_on: bool,
+    blocked: bool,
     lang: Lang,
 ) -> ((String, bool), bool) {
-    let pending = sent.is_some() != switch_on;
+    let pending = blocked && sent.is_some() != switch_on;
     let value = sent.unwrap_or_else(|| (T::NotSent.get(lang).to_owned(), false));
     (value, pending)
 }
@@ -246,7 +251,7 @@ pub fn sensors_page(
         SharingState::Detected(t) => Some(tri_value(t, T::Sharing, T::NotSharing, true, lang)),
         SharingState::Off => None,
     };
-    let (sharing, pending) = switched_value(sent, st.draft.screen_sharing, lang);
+    let (sharing, pending) = switched_value(sent, st.draft.screen_sharing, st.save_blocked, lang);
     out.commit |= sensor(
         &mut rows,
         ui,
@@ -303,7 +308,7 @@ pub fn sensors_page(
             false,
         )
     });
-    let (name, pending) = switched_value(sent, st.draft.audio_device_name, lang);
+    let (name, pending) = switched_value(sent, st.draft.audio_device_name, st.save_blocked, lang);
     out.commit |= sensor(
         &mut rows,
         ui,
@@ -322,7 +327,7 @@ pub fn sensors_page(
         IdleState::Unknown => Some((T::Unknown.get(lang).to_owned(), false)),
         IdleState::Off => None,
     };
-    let (idle, pending) = switched_value(sent, st.draft.idle_minutes, lang);
+    let (idle, pending) = switched_value(sent, st.draft.idle_minutes, st.save_blocked, lang);
     out.commit |= sensor(
         &mut rows,
         ui,
@@ -1226,25 +1231,31 @@ mod tests {
 
     /// The row tells what Home Assistant really gets, not what the switch says (#121
     /// review B1): a switch turned off while saving is blocked still shows the value that
-    /// goes out, marked as not applied yet; and the other way round.
+    /// goes out, marked as not applied yet; and the other way round. Only a refused or
+    /// failed save is "not applied yet".
     #[test]
     fn a_switch_row_follows_what_is_sent() {
         let sent = || Some(("3 min".to_owned(), false));
         assert_eq!(
-            switched_value(sent(), false, Lang::Nl),
+            switched_value(sent(), false, true, Lang::Nl),
             (("3 min".to_owned(), false), true)
         );
         assert_eq!(
-            switched_value(sent(), true, Lang::Nl),
+            switched_value(sent(), true, true, Lang::Nl),
             (("3 min".to_owned(), false), false)
         );
         assert_eq!(
-            switched_value(None, true, Lang::Nl),
+            switched_value(None, true, true, Lang::Nl),
             (("niet gestuurd".to_owned(), false), true)
         );
         assert_eq!(
-            switched_value(None, false, Lang::En),
+            switched_value(None, false, true, Lang::En),
             (("not sent".to_owned(), false), false)
+        );
+        // Saved, the engine not yet caught up: the value it sends, no "not applied" flash.
+        assert_eq!(
+            switched_value(sent(), false, false, Lang::Nl),
+            (("3 min".to_owned(), false), false)
         );
     }
 

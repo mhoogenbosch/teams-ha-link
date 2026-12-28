@@ -1,7 +1,11 @@
-//! Fonts from the PC itself (Segoe UI on Windows), read at start and never bundled. egui
-//! stops the app on a font file it cannot parse (epaint 0.38 panics while building the
-//! font family, and the panic hook ends the app), so a file is read with a size limit and
-//! checked first; on any problem the bundled font stays.
+//! Fonts from the PC itself (Segoe UI on Windows), read at start and never bundled. A bad
+//! font file can stop or freeze the app in epaint 0.38.1: a file its parsers refuse makes
+//! it panic while building the font family (`text/family.rs`), and the panic hook ends the
+//! app; a file they accept with a broken `head` table is worse, because the parsers then
+//! assume units per em 0 or a missing head, which gives an invalid glyph scale when text is
+//! drawn (a panic in `text/glyph_atlas.rs` in a debug build), and units per em 1 makes
+//! drawing hang at full CPU. So a file is read with a size limit and checked here first;
+//! on any problem the bundled font stays.
 
 use std::io::Read;
 use std::path::Path;
@@ -35,9 +39,10 @@ fn u32_at(d: &[u8], at: usize) -> Option<u32> {
 }
 
 /// Checks that `data` is a complete single OpenType/TrueType font: the header, every table
-/// inside the file, and the tables text layout needs. Stricter than egui's own parser
-/// (which reads the header and the table directory), so data that passes here does not
-/// stop the app there.
+/// inside the file, the tables text layout needs, and a sane `head` (magic number, units
+/// per em 16 to 16384). egui's parsers only read the header and the table directory and
+/// take defaults for the rest, so this check, not the parser, keeps a damaged `head` (and
+/// with it the panic or hang while drawing) out.
 pub fn check(data: &[u8]) -> Result<(), &'static str> {
     const TRUETYPE: u32 = 0x0001_0000;
     const OTTO: u32 = u32::from_be_bytes(*b"OTTO");
@@ -105,11 +110,126 @@ pub fn load(dir: &Path, names: &[&str]) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    /// A real font: the one egui bundles.
+    use crate::ui::theme;
+
+    /// A real font: the smallest one egui bundles that passes the check.
     fn bundled() -> Vec<u8> {
         let defs = egui::FontDefinitions::default();
-        let data = defs.font_data.values().next().expect("egui bundles fonts");
-        (*data.font).as_ref().to_vec()
+        defs.font_data
+            .values()
+            .map(|d| (*d.font).as_ref().to_vec())
+            .filter(|d| check(d).is_ok())
+            .min_by_key(Vec::len)
+            .expect("egui bundles fonts")
+    }
+
+    /// Tag, offset, length and record position of every table.
+    fn tables(d: &[u8]) -> Vec<([u8; 4], usize, usize, usize)> {
+        let count = usize::from(u16_at(d, 4).unwrap());
+        (0..count)
+            .map(|i| {
+                let rec = 12 + 16 * i;
+                let tag = d[rec..rec + 4].try_into().unwrap();
+                let off = u32_at(d, rec + 8).unwrap() as usize;
+                let len = u32_at(d, rec + 12).unwrap() as usize;
+                (tag, off, len, rec)
+            })
+            .collect()
+    }
+
+    fn with_units(d: &[u8], units: u16) -> Vec<u8> {
+        let mut d = d.to_vec();
+        let head = tables(&d).into_iter().find(|t| &t.0 == b"head").unwrap().1;
+        d[head + 18..head + 20].copy_from_slice(&units.to_be_bytes());
+        d
+    }
+
+    /// The smallest font the check takes: the needed tables, all zero but the head.
+    fn minimal() -> Vec<u8> {
+        let tags: [&[u8; 4]; 7] = [
+            b"cmap", b"glyf", b"head", b"hhea", b"hmtx", b"loca", b"maxp",
+        ];
+        let dir = 12 + 16 * tags.len();
+        let mut d = vec![0u8; dir + 64 * tags.len()];
+        d[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        d[4..6].copy_from_slice(&(tags.len() as u16).to_be_bytes());
+        for (i, tag) in tags.iter().enumerate() {
+            let (rec, off) = (12 + 16 * i, dir + 64 * i);
+            d[rec..rec + 4].copy_from_slice(*tag);
+            d[rec + 8..rec + 12].copy_from_slice(&(off as u32).to_be_bytes());
+            d[rec + 12..rec + 16].copy_from_slice(&64u32.to_be_bytes());
+            if *tag == b"head" {
+                d[off + 12..off + 16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes());
+                d[off + 18..off + 20].copy_from_slice(&1000u16.to_be_bytes());
+            }
+        }
+        d
+    }
+
+    /// Draws text in a real frame (laid out, rasterised, tessellated) with `data` as both
+    /// system fonts, like the window does.
+    fn draw_with(data: &[u8]) {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        theme::set_fonts(&ctx, Some(data.to_vec()), Some(data.to_vec()));
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.label("Teams HA Link: Overzicht 0123456789 fi AV To");
+                ui.label(
+                    egui::RichText::new("Ge\u{ef}nstalleerd \u{e9}\u{e9}n \u{20ac}")
+                        .size(22.0)
+                        .family(theme::strong_family()),
+                );
+                ui.label(egui::RichText::new("small text").small());
+                let _ = theme::primary_button(ui, "Opslaan");
+            });
+            let _ = ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
+            // No renderer here; egui checks that the font texture was handed over.
+            out.textures_delta.clear();
+        }
+    }
+
+    /// egui's parsers take a font with a damaged `head` and then panic or hang while
+    /// drawing (#121 review): the check must refuse those, and everything it does take
+    /// must draw.
+    #[test]
+    fn what_the_check_takes_draws() {
+        let good = bundled();
+        assert!(check(&with_units(&good, 0)).is_err());
+        assert!(check(&with_units(&good, 1)).is_err());
+        let mut no_head = good.clone();
+        let rec = tables(&good)
+            .into_iter()
+            .find(|t| &t.0 == b"head")
+            .unwrap()
+            .3;
+        no_head[rec..rec + 4].copy_from_slice(b"xxxx");
+        assert!(check(&no_head).is_err());
+
+        let mut cases = vec![minimal(), with_units(&good, 16), with_units(&good, 16384)];
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        for (tag, off, len, _) in tables(&good) {
+            // Keep the head's magic number and units per em; the check needs those.
+            let keep = if &tag == b"head" { 20.min(len) } else { 0 };
+            let mut zero = good.clone();
+            zero[off + keep..off + len].fill(0);
+            let mut random = good.clone();
+            for b in &mut random[off + keep..off + len] {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                *b = seed as u8;
+            }
+            cases.extend([zero, random]);
+        }
+        let mut drawn = 0;
+        for c in &cases {
+            if check(c).is_ok() {
+                draw_with(c);
+                drawn += 1;
+            }
+        }
+        assert!(drawn > 10, "only {drawn} cases passed the check");
     }
 
     #[test]

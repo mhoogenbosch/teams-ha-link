@@ -410,6 +410,10 @@ fn transport(p: &MqttParams) -> Result<RTransport, String> {
     })
 }
 
+/// Start of the disconnect reason when the broker refused the connection; the window
+/// translates it and shows the broker's code after it.
+pub const REFUSED: &str = "refused: ";
+
 /// Starts the connection task.
 pub fn spawn(
     p: &MqttParams,
@@ -491,7 +495,7 @@ async fn run_v4(
                     let _ = emit(
                         &tx,
                         generation,
-                        MqttEvent::Disconnected(format!("refused: {:?}", ack.code)),
+                        MqttEvent::Disconnected(format!("{REFUSED}{:?}", ack.code)),
                     )
                     .await;
                 }
@@ -556,7 +560,7 @@ async fn run_v5(
                     let _ = emit(
                         &tx,
                         generation,
-                        MqttEvent::Disconnected(format!("refused: {:?}", ack.code)),
+                        MqttEvent::Disconnected(format!("{REFUSED}{:?}", ack.code)),
                     )
                     .await;
                 }

@@ -131,8 +131,8 @@ pub fn strong_family() -> FontFamily {
 
 /// Sets the fonts: the bundled ones, with fonts from the PC itself (Segoe UI on Windows) in
 /// front when given. The bundled fonts stay behind them as fallback, for glyphs they lack.
-/// Nothing is bundled. Only pass data that passed `sysfont::check`: egui stops the app on a
-/// font it cannot read.
+/// Nothing is bundled. Only pass data that passed `sysfont::check`: a bad font makes egui
+/// panic or hang (see `sysfont`).
 pub fn set_fonts(ctx: &egui::Context, regular: Option<Vec<u8>>, semibold: Option<Vec<u8>>) {
     let mut defs = egui::FontDefinitions::default();
     let mut strong = defs
@@ -364,30 +364,51 @@ pub fn callout(ui: &mut egui::Ui, kind: Callout, text: &str) {
     ui.add_space(UNIT / 2.0);
 }
 
+/// A button of a fixed height with its text in the middle. egui places a button's text by
+/// the layout it is in, so in a row aligned to the top the text sat at the top of the
+/// button (#121). The button is laid out in a rect of its own, centred both ways.
+fn button(
+    ui: &mut egui::Ui,
+    text: RichText,
+    fill: Option<Color32>,
+    min_width: f32,
+) -> egui::Response {
+    let galley = egui::WidgetText::from(text.clone()).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        TextStyle::Button,
+    );
+    let width = (galley.size().x + 2.0 * ui.spacing().button_padding.x).max(min_width);
+    let (_, rect) = ui.allocate_space(egui::vec2(width, UNIT * 4.0));
+    let mut b = egui::Button::new(text);
+    if let Some(f) = fill {
+        b = b.fill(f);
+    }
+    ui.put(rect, b)
+}
+
 /// The primary button: accent fill, contrasting text.
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = palette(ui);
-    ui.add(
-        egui::Button::new(
-            RichText::new(text)
-                .family(strong_family())
-                .color(p.on_accent),
-        )
-        .fill(p.accent)
-        .min_size(egui::vec2(UNIT * 12.0, UNIT * 4.0)),
+    button(
+        ui,
+        RichText::new(text)
+            .family(strong_family())
+            .color(p.on_accent),
+        Some(p.accent),
+        UNIT * 12.0,
     )
 }
 
 /// A secondary button: normal frame, same height as the primary one.
 pub fn secondary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
-    ui.add(egui::Button::new(text).min_size(egui::vec2(0.0, UNIT * 4.0)))
+    button(ui, RichText::new(text), None, 0.0)
 }
 
 /// A secondary button with coloured text, for destructive actions.
 pub fn secondary_button_colored(ui: &mut egui::Ui, text: &str, color: Color32) -> egui::Response {
-    ui.add(
-        egui::Button::new(RichText::new(text).color(color)).min_size(egui::vec2(0.0, UNIT * 4.0)),
-    )
+    button(ui, RichText::new(text).color(color), None, 0.0)
 }
 
 /// Draws an icon one text line high, in `color`.
@@ -773,8 +794,9 @@ pub fn problem(
         .show(ui, |ui| {
             let inner = outer - 28.0;
             ui.set_width(inner);
-            let bw = button.map_or(0.0, |(b, _)| {
-                text_width(ui, b, &TextStyle::Button) + 2.0 * ui.spacing().button_padding.x
+            let bw = button.map_or(0.0, |(b, primary)| {
+                let w = text_width(ui, b, &TextStyle::Button) + 2.0 * ui.spacing().button_padding.x;
+                if primary { w.max(UNIT * 12.0) } else { w }
             });
             let button_ui = |ui: &mut egui::Ui| match button {
                 Some((b, true)) => primary_button(ui, b).clicked(),

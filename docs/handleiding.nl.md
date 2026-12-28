@@ -1099,9 +1099,9 @@ verbindingsstatus en de broker:
   laatste 14 dagen, plus vandaag, gisteren, deze week, vorige week en het totaal.
 - **Sensoren**: per sensor de waarde die Home Assistant nu krijgt, met een schakelaar waar
   je hem kunt uitzetten (uit is "niet gestuurd"; "onbekend" is niet hetzelfde als "nee"), en
-  de beperkte functies. De rij toont wat de app echt stuurt: zolang een wijziging nog niet
-  kan worden opgeslagen (een veld bij **Verbinding** moet verbeterd worden), staat er "nog
-  niet toegepast" onder de waarde.
+  de beperkte functies. De rij toont wat de app echt stuurt: kon een wijziging niet worden
+  opgeslagen (een veld bij **Verbinding** moet verbeterd worden, of het opslaan mislukte), dan
+  staat er "nog niet toegepast" onder de waarde.
 - **Meldingen**: wat Home Assistant mag laten zien terwijl je je scherm deelt en tijdens een
   gesprek.
 - **Verbinding**: alles uit hoofdstuk 5 en 6. De zeldzame opties (zelfondertekend
