@@ -129,24 +129,6 @@ fn load_stats(data: &Path) -> Stats {
     st
 }
 
-fn install_panic_hook() {
-    std::panic::set_hook(Box::new(|info| {
-        let loc = info
-            .location()
-            .map(|l| format!("{}:{}", l.file(), l.line()))
-            .unwrap_or_default();
-        // The payload is a programmer error message; no user data flows into panics.
-        let msg = info
-            .payload()
-            .downcast_ref::<&str>()
-            .map(|s| (*s).to_owned())
-            .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        tracing::error!(location = %loc, message = %msg, "crash: the app stops (Home Assistant marks it offline via the Last Will)");
-        std::process::exit(2);
-    }));
-}
-
 struct EngineStart {
     cfg: EngineConfig,
     shared: Arc<Shared>,
@@ -312,7 +294,9 @@ pub fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
     let _log = logging::init(&paths::logs_dir(&data_dir));
-    install_panic_hook();
+    // A crash ends the app with code 2; a panic while a received picture is checked
+    // costs only that picture (`core::panicguard`).
+    teams_ha_link::core::panicguard::install_hook();
     tracing::info!(
         version = APP_VERSION,
         arch = arch_name(),

@@ -27,6 +27,7 @@ use super::managed;
 use super::meeting;
 use super::mqtt::{self, MqttClient, MqttEvent, MqttParams, MqttRx, MqttTx};
 use super::netgate;
+use super::panicguard;
 use super::popup::{self, PopupImage, PopupRequest, PopupView};
 use super::presence::Presence;
 use super::ratelimit::{Coalescer, LogThrottle, TokenBucket};
@@ -817,10 +818,23 @@ struct Preparing {
 }
 
 /// Runs `decode` and turns a panic into [`toastimage::ImageError::Decode`], so a decoder bug
-/// costs one toast (`invalid`) and never the image thread (#71 re-review).
+/// costs one toast (`invalid`) and never the image thread or the app (#71 re-review). The
+/// app's panic hook would end the app before a plain `catch_unwind` sees the panic;
+/// [`panicguard::refuse_panics`] lets it through.
 fn decode_guarded(decode: ImageDecode, bytes: &[u8]) -> Result<Vec<u8>, toastimage::ImageError> {
-    std::panic::catch_unwind(|| decode(bytes)).unwrap_or_else(|_| {
+    panicguard::refuse_panics(|| decode(bytes)).unwrap_or_else(|| {
         tracing::warn!("the toast image check panicked; the image is refused");
+        Err(toastimage::ImageError::Decode)
+    })
+}
+
+/// [`decode_guarded`] for a camera popup picture (#101).
+fn decode_popup_guarded(
+    decode: PopupDecode,
+    bytes: &[u8],
+) -> Result<PopupImage, toastimage::ImageError> {
+    panicguard::refuse_panics(|| decode(bytes)).unwrap_or_else(|| {
+        tracing::warn!("the popup picture check panicked; the picture is refused");
         Err(toastimage::ImageError::Decode)
     })
 }
@@ -3003,10 +3017,7 @@ impl<P: Platform> Engine<P> {
                     if want.load(Ordering::Acquire) != serial {
                         continue;
                     }
-                    let result = std::panic::catch_unwind(|| decode(&bytes)).unwrap_or_else(|_| {
-                        tracing::warn!("the popup picture check panicked; the picture is refused");
-                        Err(toastimage::ImageError::Decode)
-                    });
+                    let result = decode_popup_guarded(decode, &bytes);
                     drop(bytes);
                     if tx.send((serial, result)).is_err() {
                         break;
@@ -5939,6 +5950,110 @@ mod tests {
     fn panics_on_short(bytes: &[u8]) -> Result<Vec<u8>, toastimage::ImageError> {
         assert!(bytes.len() > 8, "boom");
         toastimage::sanitize(bytes)
+    }
+
+    /// A stand-in for the popup picture check that panics (#101).
+    fn popup_panics(_: &[u8]) -> Result<PopupImage, toastimage::ImageError> {
+        panic!("test: popup decoder bug");
+    }
+
+    /// A stand-in decoder that panics while a value with a panicking `Drop` is alive: the
+    /// second panic comes while the first one unwinds.
+    fn panics_with_a_panicking_drop(_: &[u8]) -> Result<Vec<u8>, toastimage::ImageError> {
+        struct Bad;
+        impl Drop for Bad {
+            fn drop(&mut self) {
+                panic!("test: a Drop panics while unwinding");
+            }
+        }
+        let _bad = Bad;
+        panic!("test: decoder bug");
+    }
+
+    /// The child half of [`the_real_hook_refuses_only_a_picture`]: does nothing unless that
+    /// test starts this test binary again with `THL_PANIC_CHILD` set. It installs the app's
+    /// own panic hook and prints what happened; how it ends is the exit code.
+    #[test]
+    fn panic_hook_child() {
+        use crate::core::toastimage::tests::png_of;
+        let Ok(scenario) = std::env::var("THL_PANIC_CHILD") else {
+            return;
+        };
+        panicguard::install_hook();
+        let good = || png_of(4, 3, png::ColorType::Rgba);
+        match scenario.as_str() {
+            "pictures" => {
+                let bad = decode_guarded(panics_on_short, b"abc");
+                println!(
+                    "THL toast refused: {}",
+                    bad == Err(toastimage::ImageError::Decode)
+                );
+                let (bad, ok) = std::thread::spawn(move || {
+                    let bad = decode_popup_guarded(popup_panics, b"abc");
+                    let ok = decode_popup_guarded(popup::prepare, &good());
+                    (bad.is_err(), ok.is_ok())
+                })
+                .join()
+                .expect("popup thread");
+                println!("THL popup refused: {bad}, next popup picture: {ok}");
+                let ok = decode_guarded(toastimage::sanitize, &good()).is_ok();
+                println!("THL next toast picture: {ok}");
+                panic!("test: a bug outside the picture check");
+            }
+            "popup-thread" => {
+                let _ = std::thread::spawn(|| {
+                    let bad = decode_popup_guarded(popup_panics, b"abc");
+                    println!("THL popup refused: {}", bad.is_err());
+                    panic!("test: a bug after the picture check on the popup thread");
+                })
+                .join();
+                println!("THL not reached");
+            }
+            "drop" => {
+                let _ = decode_guarded(panics_with_a_panicking_drop, b"abc");
+                println!("THL not reached");
+            }
+            other => panic!("unknown scenario {other}"),
+        }
+    }
+
+    /// The app's real panic hook, in a process of its own: a panic in the toast or popup
+    /// picture check refuses only that picture and the next picture on the same thread is
+    /// checked again; a panic outside the check, also later on the same thread, ends the
+    /// process with exit code 2, and so does a second panic while the first one unwinds.
+    #[test]
+    fn the_real_hook_refuses_only_a_picture() {
+        let run = |scenario: &str| {
+            let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "core::engine::tests::panic_hook_child",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env("THL_PANIC_CHILD", scenario)
+                .output()
+                .expect("start the test binary");
+            let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert_eq!(
+                out.status.code(),
+                Some(panicguard::CRASH_EXIT_CODE),
+                "{scenario}: {stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!stdout.contains("THL not reached"), "{scenario}: {stdout}");
+            stdout
+        };
+        let out = run("pictures");
+        for line in [
+            "THL toast refused: true",
+            "THL popup refused: true, next popup picture: true",
+            "THL next toast picture: true",
+        ] {
+            assert!(out.contains(line), "{line}: {out}");
+        }
+        assert!(run("popup-thread").contains("THL popup refused: true"));
+        run("drop");
     }
 
     #[test]

@@ -61,7 +61,8 @@ not to be.
   JPEG, never a link the app fetches). The picture travels over the user's broker like that
   of a rich toast, so anyone who may read `teamshalink/<device_id>/popup/show` can see it:
   use TLS and a broker ACL. The app checks it like a rich toast's picture (signature, at most
-  1 MiB, 4096 px per side and 8.3 MP, decoded in Rust before any pixel is drawn) and keeps it
+  1 MiB, 4096 px per side and 8.3 MP, decoded in Rust before any pixel is drawn; a picture
+  that makes the decoder panic is refused, and the app goes on) and keeps it
   in memory only: it is never written to disk or to the log, and it is dropped when the
   popup closes. The window never takes the focus, has no buttons, starts and opens nothing,
   and asks Windows to leave it out of screen captures (or, on older Windows, to show it
