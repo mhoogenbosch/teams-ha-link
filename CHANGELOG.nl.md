@@ -4,6 +4,27 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.4.0 — 2026-12-28
+
+**In het kort:** Het venster heeft een nieuwe indeling met een menu; je instellingen blijven zoals ze zijn en in Home Assistant verandert er niets.
+
+### 👍 Verbeterd
+
+- Het venster heeft een nieuwe indeling: een menu met Overzicht, Sensoren, Meldingen, Verbinding, Algemeen en Over, met de verbindingsstatus altijd in beeld. Het Overzicht vertelt je toestand in één zin, toont elk probleem met een knop naar de plek waar je het oplost, en je vergadertijd van de laatste 14 dagen als staven; Sensoren toont de waarde die Home Assistant nu krijgt, met een schakelaar waar je hem kunt uitzetten. Bij Verbinding staan de zeldzame opties ingeklapt onder Geavanceerd, op Windows gebruikt de app het lettertype Segoe UI van je pc, en de hulpteksten zijn kort met de details in de handleiding. (#121)
+- De app gebruikt nu nieuwere versies van de bibliotheken tokio, zune-jpeg en tray-icon.
+
+### 🐛 Opgelost
+
+- De schuifbalk valt niet meer over de schakelaars, knoppen met een lange tekst blijven binnen het venster en foutmeldingen bij het installeren zijn in jouw taal. Een pagina houdt rechts ruimte vrij voor de schuifbalk, zodat er niets verspringt als hij verschijnt. Lukt het installeren of het verwijderen van de download niet, dan legt de app in het Nederlands of Engels uit waarom, met de melding van Windows erachter. (#122)
+- Een foto die de app niet kan lezen stopt de app niet meer: alleen die foto bij een melding of camerapopup wordt geweigerd. Eerst stopte de hele app als één ontvangen foto een fout in de beeldlezer raakte, en zag Home Assistant hem offline gaan. Nu weigert de app die foto, schrijft een waarschuwing in het logboek en draait door; elke andere fout stopt de app zoals voorheen. (#123)
+
+<details><summary>Onder de motorkap: 2 afhankelijkheden bijgewerkt</summary>
+
+- Bump tray-icon from 0.28.0 to 0.29.0 (#120)
+- Bump the cargo-minor-patch group with 2 updates (#119)
+
+</details>
+
 ## v0.3.2 — 2026-12-27
 
 **In het kort:** v0.3.0 en v0.3.1 zijn nooit uitgebracht (een handtest van de concept-release van v0.3.0 vond dat Screen sharing niet meer uit ging; de releasecontrole van v0.3.1 stopte op een nieuwe beveiligingsmelding voor een afhankelijkheid die alleen onder Linux bestaat en niet in de Windows-app zit); alles daaruit zit in 0.3.2, samen met die oplossing. Nieuw voor Home Assistant: sensoren voor waar het geluid van gesprekken heen gaat, je inactieve minuten en scherm delen in Teams, een camerapopup met een grote foto, en de update-entiteit van de integratie kan de app nu vragen naar een update te kijken; met de integratie Teams HA Link vraagt dit versie 0.4.0 of nieuwer.
