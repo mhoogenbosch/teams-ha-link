@@ -26,7 +26,7 @@ pausing music during meetings, or knowing whether someone is at their desk.
 - On first start the app creates a per-user Start-menu shortcut carrying its
   AppUserModelID (`TeamsHaLink.App`), needed for Windows toast notifications. Removing the
   app = quit, untick autostart, delete the exe and `%LOCALAPPDATA%\TeamsHaLink\` (the
-  manual explains this, and Settings has a "Remove app data" button that does all but
+  manual explains this, and General has a "Remove app data" button that does all but
   deleting the exe).
 - Single instance: a second launch brings the existing window to the front and exits.
   The mutex and the Show/ShowAck events live in a private namespace (alias `TeamsHaLink`,
@@ -115,7 +115,7 @@ pausing music during meetings, or knowing whether someone is at their desk.
   most 3 attempts per version, then likewise refused. A manual check ignores the refusal;
   while an update waits for a quiet moment it shows "Checked just now: … still waits".
 - Install now: while a verified update waits (`auto`) or asks (`ask`, or `off` after a manual
-  check), the About tab shows **Install now** and the tray menu **Install update X now**.
+  check), the About page shows **Install now** and the tray menu **Install update X now**.
   It installs at once, without the quiet-moment check (also during a meeting), through the
   same install, start watch and rollback as an automatic install. Not available over MQTT.
 - Request from Home Assistant (#94, capability `update_install`, §4): starts a check now,
@@ -268,7 +268,7 @@ when HA never saw the meeting (away from home, broker down, VPN, HA restart).
 - Clock changes (DST, manual time change, time-zone change) must not create or lose
   minutes: measure durations with a monotonic clock and assign them to local dates
   afterwards.
-- Settings has "Reset statistics" (with confirmation). It is the only way the totals ever
+- General has "Reset statistics" (with confirmation). It is the only way the totals ever
   go down; the total counters then start over, and HA sees that as a meter reset.
 
 Rules for all signals:
@@ -283,7 +283,7 @@ Rules for all signals:
 - Transports: TCP, TLS, WebSocket, WebSocket-TLS.
 - Discovery prefix configurable (default `homeassistant`).
 - **New, own topic namespace**: base topic `teamshalink/<device_id>/…`.
-  `device_id` = sanitised machine name (lowercase, `[a-z0-9_]`), overridable in Settings.
+  `device_id` = sanitised machine name (lowercase, `[a-z0-9_]`), overridable under Connection → Advanced.
 - unique_id per entity: `teamshalink_<device_id>_<key>`; object ids follow the same pattern.
 - Device block: name "Teams HA Link (<PC name>)", manufacturer "Teams HA Link",
   model "Windows tray app", `sw_version` = app version, `hw_version` = architecture.
@@ -487,7 +487,7 @@ Rules for all signals:
 
 ## 5. Home-network gating
 
-- Optional. Settings holds a list of "home" default-gateway MAC addresses.
+- Optional. Connection ("Only connect at home") holds a list of "home" default-gateway MAC addresses.
 - The app connects to MQTT only while **any** default-route gateway's MAC matches the list
   (so VPN/Tailscale exit nodes and docks don't break it). Empty list = always connect.
 - "Use current network" button adds the current gateway MAC(s).
@@ -501,21 +501,37 @@ Rules for all signals:
 - Tray menu: Open, Connect/Disconnect, Start with Windows (check), Quit.
 - Left click opens the window. Closing the window hides it to the tray; Quit exits.
 - Window (native Rust GUI, e.g. egui/eframe, small and fast):
-  - **Status**: pills for Teams, presence, meeting, mic, camera, system mic, locked, MQTT,
-    home network; today/week totals.
-  - **Settings** (validated, with clear inline errors; connection fields apply on Enter,
-    focus loss or Save, the rest auto-saves): broker host, port,
-    transport (TCP/TLS/WS/WSS), WS path, username, password (masked), "Allow self-signed
-    certificate" (explicit warning text: encrypted but not verified), optional CA file,
-    discovery prefix, device id, home gateway MACs, start with Windows, theme
-    (System/Light/Dark, following Windows live when System), language (System/English/
-    Nederlands), updates (Install automatically/Ask before installing/Do not check, §2a),
-    show camera popups during a call (#101).
+  - A menu on the left (on top below 640 points wide), with the MQTT state and broker
+    host always in view, and the number of problems on Overview.
+  - **Overview**: one sentence about the state (in a meeting or not, Teams not running,
+    nothing known yet, first start without a broker), microphone/camera/screen under it, a
+    block per problem (connection and every warning) with a button to the place where it
+    is solved, the install offers, and meeting time as 14 daily bars plus today, yesterday,
+    this week, last week and total (a sentence instead before the first meeting).
+  - **Sensors**: per sensor the value Home Assistant gets now (unknown is its own word,
+    never "no"), with a switch for `screen_sharing`, `audio_device_name` and
+    `idle_minutes` (off = "not sent"); the limited functions.
+  - **Notifications**: toasts while sharing (Show afterwards/Drop), camera popups while
+    sharing (never, as far as sharing is seen), show camera popups during a call (#101).
+  - **Connection** (validated, with clear inline errors; connection fields apply on Enter,
+    focus loss, Save or leaving the page; a save bar shows only while there is something to
+    tell): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
+    home gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
+    text: encrypted but not verified) with the trusted fingerprint, optional CA file, MQTT
+    version, device id, discovery prefix, MQTT discovery and remote settings. A changed
+    certificate shows at the top with "Trust the new certificate".
+  - **General** (auto-saves): start with Windows, updates (Install automatically/Ask before
+    installing/Do not check, §2a), theme (Like Windows/Light/Dark, following Windows live),
+    language (Like Windows/Nederlands/English), Reset statistics, Remove app data.
   - **About**: version, architecture, licence, link to the repository and manual, "Check
     for updates" with the updater's status, "Open log folder", "Copy diagnostics" (no
     secrets in it).
+  - Red only for problems and removing; colours in `core/brand.rs` with WCAG AA tests for
+    the light and the dark theme. Segoe UI is loaded from the PC when present (never
+    bundled), the bundled font otherwise.
 - UI language: English and Dutch, chosen from the Windows UI language by default.
-- Accessible: keyboard navigable, readable at 100–200% scaling.
+- Accessible: keyboard navigable with a visible focus, names for screen readers on the
+  menu items and switches, meaning never by colour alone, readable at 100–200% scaling.
 
 ## 7. Security requirements (hard)
 

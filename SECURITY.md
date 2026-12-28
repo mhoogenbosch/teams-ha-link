@@ -12,7 +12,7 @@ Only the latest release gets security fixes.
 Please **do not open a public issue** for a security problem. Use GitHub's private
 "Report a vulnerability" button on the Security tab of this repository. Include:
 
-- the version (About tab) and architecture;
+- the version (About page) and architecture;
 - what an attacker can do, and what they need for it (for example: control of the MQTT
   broker, a position on the network, a local account);
 - steps to reproduce, if you have them.
@@ -164,7 +164,7 @@ exe renames the previous exe back (only a start of some copy does this; the shor
 Autostart point at the missing exe). **Remove app data** deletes the previous exe, the
 failed exe and the marker. A download or install error is retried after 15 minutes,
 doubling, at most 3 times per version; a failed verification is not retried. **Install
-now** (About tab or tray) only skips the wait for a quiet moment; it installs the same
+now** (About page or tray) only skips the wait for a quiet moment; it installs the same
 verified download through the same path. In the
 automatic mode the install waits until the user is known not to be in a meeting or call
 and the camera and microphone are known not to be in use (unknown counts as busy); only when

@@ -1,4 +1,5 @@
-//! The window (egui/eframe): Status, Settings and About. Also drives the tray icon.
+//! The window (egui/eframe): a menu with Overview, Sensors, Notifications, Connection,
+//! General and About. Also drives the tray icon.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -20,7 +21,7 @@ use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
 use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
 use teams_ha_link::ui::theme::{self, Callout, UNIT};
-use teams_ha_link::ui::views::{self, Tab};
+use teams_ha_link::ui::views::{self, Section};
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::menu::MenuId;
 use zeroize::Zeroizing;
@@ -58,6 +59,9 @@ enum Confirm {
 /// on Enter, when the field loses focus, or with Save, never halfway through typing (#28).
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 
+/// How long the save bar keeps saying "Saved".
+const SAVED_SHOWN: Duration = Duration::from_secs(3);
+
 /// Room for the longest password up front (4 bytes per character at most), so typing or
 /// pasting never makes the `String` reallocate and leave unzeroed copies of earlier
 /// contents behind (the buffer itself is zeroised on drop).
@@ -82,7 +86,9 @@ pub struct GuiApp {
     /// A connection text field has edits that are not applied yet.
     conn_pending: bool,
     save_state: SaveState,
-    tab: Tab,
+    /// When the last save succeeded: the save bar says so for a moment.
+    saved_at: Option<Instant>,
+    section: Section,
     windows_dutch: bool,
     tray: Option<Tray>,
     autostart: bool,
@@ -181,6 +187,7 @@ impl GuiApp {
         let lang = Lang::resolve(init.settings.language, init.windows_dutch);
         let tray = Tray::new(lang, autostart, init.settings.mqtt_enabled);
         theme::install(&cc.egui_ctx);
+        load_system_font(&cc.egui_ctx);
         let logo = eframe::icon_data::from_png_bytes(APP_PNG_256)
             .ok()
             .map(|icon| {
@@ -206,7 +213,8 @@ impl GuiApp {
             edited_at: None,
             conn_pending: false,
             save_state: SaveState::Idle,
-            tab: Tab::Status,
+            saved_at: None,
+            section: Section::Overview,
             windows_dutch: init.windows_dutch,
             tray,
             autostart,
@@ -410,6 +418,8 @@ impl GuiApp {
         self.write_settings();
         if !matches!(self.save_state, SaveState::Error(_)) {
             self.save_state = SaveState::Saved;
+            self.saved_at = Some(Instant::now());
+            self.ctx.request_repaint_after(SAVED_SHOWN);
         }
         let _ = self.cmd.send(EngineCmd::ApplySettings {
             settings: Box::new(self.settings.clone()),
@@ -417,7 +427,7 @@ impl GuiApp {
         });
     }
 
-    /// Applies pending connection edits (window hidden, tab switched, Save clicked).
+    /// Applies pending connection edits (window hidden, Connection left, Save clicked).
     fn commit_pending(&mut self) {
         if self.conn_pending {
             self.try_save();
@@ -524,9 +534,11 @@ impl GuiApp {
 
     // ---------------------------------------------------------------- tabs
 
-    /// The Settings tab: the form itself lives in `ui::forms` (#31).
-    fn settings_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+    /// A settings page: the page itself lives in `ui::forms` (#31); this acts on what the
+    /// user did there.
+    fn settings_page(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let ctx = ui.ctx().clone();
+        let section = self.section;
         let mut form = forms::SettingsForm {
             draft: &mut self.draft,
             password_stored: !self.settings.password_protected.is_empty(),
@@ -540,7 +552,13 @@ impl GuiApp {
             machine_name: &self.machine_name,
             installing: self.installing.is_some(),
         };
-        let out = forms::settings_form(ui, &mut form, u, lang);
+        let out = match section {
+            Section::Sensors => forms::sensors_page(ui, &mut form, u, lang),
+            Section::Notifications => forms::notifications_page(ui, &mut form, lang),
+            Section::Connection => forms::connection_page(ui, &mut form, u, lang),
+            Section::General => forms::general_page(ui, &mut form, lang),
+            Section::Overview | Section::About => return,
+        };
         if out.pending {
             self.save_state = SaveState::Pending;
         }
@@ -567,14 +585,24 @@ impl GuiApp {
         }
     }
 
-    /// Bottom bar of the Settings tab.
+    /// The save bar shows only while there is something to tell: edits not applied yet,
+    /// a save that failed, or for a moment that it worked.
+    fn save_bar_shown(&self) -> bool {
+        match self.save_state {
+            SaveState::Idle => false,
+            SaveState::Pending | SaveState::Invalid | SaveState::Error(_) => true,
+            SaveState::Saved => self.saved_at.is_some_and(|t| t.elapsed() < SAVED_SHOWN),
+        }
+    }
+
+    /// The save bar.
     fn action_bar(&mut self, ui: &mut egui::Ui, lang: Lang) {
         if forms::action_bar(ui, &self.save_state, lang) {
             self.try_save();
         }
     }
 
-    fn about_tab(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+    fn about_page(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) {
         let progress = self.install_progress_text(lang);
         let update_status = self.updates.status();
         let update_text = update_status_text(update_status, lang);
@@ -599,7 +627,7 @@ impl GuiApp {
             update_status: update_text.as_deref(),
             update_ready: update_status.ready().is_some(),
         };
-        match forms::about_tab(ui, &view, lang) {
+        match forms::about_page(ui, &view, lang) {
             Some(AboutAction::Manual) => shell::open_link(match lang {
                 Lang::En => Link::ManualEn,
                 Lang::Nl => Link::ManualNl,
@@ -756,7 +784,7 @@ impl GuiApp {
         }
     }
 
-    /// The progress of a running install, for the Status and About tabs.
+    /// The progress of a running install, for the Overview and About pages.
     fn install_progress_text(&self, lang: Lang) -> Option<(f32, String)> {
         let job = self.installing.as_ref()?;
         let (n, total, fraction) = install_progress(&job.steps, job.current);
@@ -772,7 +800,7 @@ impl GuiApp {
         Some((fraction, text))
     }
 
-    /// Offers on the Status tab (#38): install for this user, delete the download that
+    /// Offers on the Overview page (#38): install for this user, delete the download that
     /// installed us, and repair a "Start with Windows" entry that points elsewhere.
     fn install_callouts(&mut self, ui: &mut egui::Ui, lang: Lang) {
         let mut shown = false;
@@ -1172,20 +1200,33 @@ impl eframe::App for GuiApp {
         let lang = self.lang();
         let ctx = ui.ctx().clone();
         let p = theme::palette(ui);
-        let before = self.tab;
-        egui::Panel::top("header")
-            .frame(
-                egui::Frame::new()
-                    .fill(p.card)
-                    .inner_margin(egui::Margin::symmetric(16, 12)),
-            )
-            .show(ui, |ui| {
-                views::header(ui, self.logo.as_ref(), &mut self.tab, &u.mqtt, lang);
-            });
-        if before == Tab::Settings && self.tab != Tab::Settings {
-            self.commit_pending();
+        let before = self.section;
+        let side = ui.available_width() >= theme::SIDE_MENU_FROM;
+        let info = views::MenuInfo {
+            mqtt: &u.mqtt,
+            host: &self.settings.broker_host,
+            problems: views::issues(&u, lang).len(),
+        };
+        let menu_frame = egui::Frame::new()
+            .fill(p.nav)
+            .inner_margin(egui::Margin::same(8));
+        if side {
+            egui::Panel::left("menu")
+                .resizable(false)
+                .exact_size(theme::MENU_WIDTH)
+                .frame(menu_frame)
+                .show(ui, |ui| {
+                    views::menu(ui, &mut self.section, &info, lang, true);
+                });
+        } else {
+            egui::Panel::top("menu")
+                .resizable(false)
+                .frame(menu_frame)
+                .show(ui, |ui| {
+                    views::menu(ui, &mut self.section, &info, lang, false);
+                });
         }
-        if self.tab == Tab::Settings {
+        if self.save_bar_shown() {
             egui::Panel::bottom("actions")
                 .frame(
                     egui::Frame::new()
@@ -1194,11 +1235,12 @@ impl eframe::App for GuiApp {
                 )
                 .show(ui, |ui| self.action_bar(ui, lang));
         }
+        let mut go = None;
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
-                    .inner_margin(egui::Margin::same(16)),
+                    .inner_margin(egui::Margin::symmetric(24, 20)),
             )
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -1206,21 +1248,43 @@ impl eframe::App for GuiApp {
                     .show(ui, |ui| {
                         // Never wider than the window (set_max_width can also widen).
                         ui.set_max_width(theme::content_width(ui));
-                        match self.tab {
-                            Tab::Status => {
+                        match self.section {
+                            Section::Overview => {
+                                go = views::overview_top(ui, &u, lang);
                                 self.install_callouts(ui, lang);
-                                views::status_view(ui, &u, lang);
+                                views::overview_stats(ui, &u, lang);
                             }
-                            Tab::Settings => self.settings_tab(ui, &u, lang),
-                            Tab::About => self.about_tab(ui, &u, lang),
+                            Section::About => self.about_page(ui, &u, lang),
+                            _ => self.settings_page(ui, &u, lang),
                         }
                     });
             });
+        if let Some(s) = go {
+            self.section = s;
+        }
+        // Edits on Connection are applied when leaving it, never silently dropped (#28).
+        if before == Section::Connection && self.section != Section::Connection {
+            self.commit_pending();
+        }
         self.confirm_dialog(&ctx, lang);
     }
 }
 
-/// The updater's status as one line on the About tab (#2).
+/// Puts Segoe UI, the Windows font, in front of the bundled fonts when the file is there.
+/// Read from the PC itself at start, never bundled (licence); without it the bundled font
+/// stays.
+fn load_system_font(ctx: &egui::Context) {
+    let Some(dir) = std::env::var_os("WINDIR") else {
+        return;
+    };
+    let path = PathBuf::from(dir).join("Fonts").join("segoeui.ttf");
+    match std::fs::read(&path) {
+        Ok(data) => theme::add_system_font(ctx, "Segoe UI", data),
+        Err(e) => tracing::info!(error = %e, "Segoe UI not found; using the bundled font"),
+    }
+}
+
+/// The updater's status as one line on the About page (#2).
 fn update_status_text(s: UpdateStatus, lang: Lang) -> Option<String> {
     match s {
         UpdateStatus::Idle | UpdateStatus::NotInstalled => None,

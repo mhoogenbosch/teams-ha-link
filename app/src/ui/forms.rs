@@ -1,28 +1,32 @@
-//! The Settings form, its bottom bar and the About tab (#31). They live in the library,
-//! behind small state structs, so the headless layout test draws the real code instead of a
-//! mock. The window (`win::gui`) owns the state and acts on the returned outcome: saving,
-//! autostart, dialogs, opening links.
+//! The pages with settings (Sensors, Notifications, Connection, General), the save bar and
+//! the About page (#31). They live in the library, behind small state structs, so the
+//! headless layout test draws the real code instead of a mock. The window (`win::gui`) owns
+//! the state and acts on the returned outcome: saving, autostart, dialogs, opening links.
 
-use egui::RichText;
+use egui::{Align, Layout, RichText};
 
 use super::fields::{self, PasswordEdit};
-use super::theme::{self, Callout, Form, Icon, UNIT};
+use super::theme::{self, CONTROL_WIDTH, Callout, Icon, Rows, SWITCH_WIDTH, UNIT};
 use super::views;
-use crate::core::engine::{UiState, Warning, connection_warnings_for};
-use crate::core::i18n::{Lang, T, problem_text};
+use crate::core::engine::{HomeState, UiState, Warning, connection_warnings_for};
+use crate::core::i18n::{Lang, T, audio_output_text, presence_text, problem_text};
+use crate::core::idle::IdleState;
 use crate::core::netgate::{MAX_MAC_TEXT, normalize_mac};
-use crate::core::screenshare::SharingToasts;
+use crate::core::screenshare::{SharingState, SharingToasts};
 use crate::core::settings::{
     Field, LanguagePref, MAX_CA_PATH, MAX_DEVICE_ID, MAX_HOST, MAX_PATH, MAX_PREFIX, MAX_USER,
     Protocol, Settings, Theme, Transport, UpdateMode, sanitize_device_id, valid_host,
 };
-use crate::core::tls;
+use crate::core::signals::Tri;
 use crate::core::{APP_VERSION, arch_name};
 
 /// Longest password the field accepts, in characters. Also caps pasted text (#30).
 pub const MAX_PASSWORD_CHARS: usize = 256;
 
-/// What the bottom bar of the Settings tab shows.
+/// Width of the value column on the Sensors page (value and switch).
+const VALUE_WIDTH: f32 = 230.0;
+
+/// What the save bar shows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SaveState {
     Idle,
@@ -36,10 +40,10 @@ pub enum SaveState {
 /// Inline validation message under a field.
 pub fn error_line(ui: &mut egui::Ui, text: &str) {
     let p = theme::palette(ui);
-    ui.label(RichText::new(text).small().color(p.error));
+    ui.add(egui::Label::new(RichText::new(text).small().color(p.error)).wrap());
 }
 
-/// The state the Settings form edits or shows. The window keeps it between frames.
+/// The state the settings pages edit or show. The window keeps it between frames.
 pub struct SettingsForm<'a> {
     pub draft: &'a mut Settings,
     /// A password is stored (encrypted) in the saved settings.
@@ -55,12 +59,12 @@ pub struct SettingsForm<'a> {
     pub autostart: bool,
     pub autostart_err: Option<&'a str>,
     pub machine_name: &'a str,
-    /// An install is running: Remove app data and the autostart checkbox are off, because
+    /// An install is running: Remove app data and the autostart switch are off, because
     /// the install still moves the shortcut and autostart (review L1, L5).
     pub installing: bool,
 }
 
-/// What happened in the Settings form during one frame.
+/// What happened on a settings page during one frame.
 #[derive(Debug, Default)]
 pub struct SettingsOutcome {
     /// Apply the draft now (Enter, focus loss, a discrete choice).
@@ -71,7 +75,7 @@ pub struct SettingsOutcome {
     pub pending: bool,
     /// "Remove" next to the stored password.
     pub clear_password: bool,
-    /// The "Start with Windows" checkbox was toggled to this value.
+    /// The "Start with Windows" switch was toggled to this value.
     pub autostart: Option<bool>,
     /// "Use current network" was clicked (the gateways in `UiState` were added).
     pub refresh_network: bool,
@@ -95,6 +99,10 @@ impl SettingsOutcome {
 }
 
 impl SettingsForm<'_> {
+    fn has_error(&self, field: Field) -> bool {
+        self.draft.validate().iter().any(|e| e.field == field)
+    }
+
     fn field_errors(&self, ui: &mut egui::Ui, field: Field, lang: Lang) {
         for e in self.draft.validate().iter().filter(|e| e.field == field) {
             error_line(ui, &problem_text(&e.problem, lang));
@@ -111,103 +119,363 @@ impl SettingsForm<'_> {
         fields::commits(r, *self.conn_pending)
     }
 
-    /// The trusted fingerprint under "Allow self-signed", and the button to trust a changed
-    /// certificate. Returns true when the draft must be applied.
-    fn cert_pin_rows(&mut self, ui: &mut egui::Ui, u: &UiState, lang: Lang) -> bool {
-        let shown = |hex: &str| {
-            tls::parse_fingerprint(hex)
-                .map(|f| tls::fingerprint_display(&f))
-                .unwrap_or_default()
-        };
-        if self.draft.cert_pin.is_empty() {
-            theme::help(ui, T::CertNotPinnedYet.get(lang));
-        } else {
-            theme::help(
-                ui,
-                &format!(
-                    "{} {}",
-                    T::CertPinned.get(lang),
-                    shown(&self.draft.cert_pin)
-                ),
-            );
+    /// The certificate a broker presented instead of the trusted one, when the user can
+    /// trust it here (self-signed on, TLS).
+    fn changed_cert(&self, u: &UiState) -> Option<String> {
+        if !(self.draft.transport.uses_tls() && self.draft.allow_self_signed) {
+            return None;
         }
-        theme::help(ui, T::CertPinHelp.get(lang));
-        let changed = u.warnings.iter().find_map(|w| match w {
+        u.warnings.iter().find_map(|w| match w {
             Warning::CertChanged(fp) => Some(fp.clone()),
             _ => None,
-        });
-        if let Some(fp) = changed {
-            theme::callout(
-                ui,
-                Callout::Error,
-                &format!(
-                    "{}\n{} {}",
-                    T::CertChangedWarning.get(lang),
-                    T::CertNewFingerprint.get(lang),
-                    shown(&fp)
-                ),
-            );
-            if ui.button(T::CertTrustNew.get(lang)).clicked() {
-                tracing::info!("the user trusted a changed broker certificate");
-                self.draft.cert_pin = fp;
-                return true;
-            }
-        }
-        false
+        })
+    }
+
+    /// The help under "Allow self-signed": the trusted fingerprint (or that none is trusted
+    /// yet) and how to compare it.
+    fn cert_pin_help(&self, lang: Lang) -> String {
+        let pinned = if self.draft.cert_pin.is_empty() {
+            T::CertNotPinnedYet.get(lang).to_owned()
+        } else {
+            format!(
+                "{} {}",
+                T::CertPinned.get(lang),
+                views::fingerprint_text(&self.draft.cert_pin)
+            )
+        };
+        format!("{pinned}\n{}", T::CertPinHelp.get(lang))
     }
 }
 
-/// The Settings tab, as cards. The Save button and the save state live in the bottom bar
-/// ([`action_bar`]), so they stay visible while the content scrolls.
-#[allow(clippy::too_many_lines)]
-pub fn settings_form(
+/// A value for a three-state signal: the word for on, off or unknown, and whether it is an
+/// active state (shown stronger). Unknown is its own word, never "no".
+fn tri_value(t: Tri, on: T, off: T, active: bool, lang: Lang) -> (String, bool) {
+    match t {
+        Tri::On => (on.get(lang).to_owned(), active),
+        Tri::Off => (off.get(lang).to_owned(), false),
+        Tri::Unknown => (T::Unknown.get(lang).to_owned(), false),
+    }
+}
+
+/// One row on the Sensors page: the value Home Assistant gets, and the switch when the user
+/// can turn the sensor off. Returns true when the switch was toggled.
+fn sensor(
+    rows: &mut Rows,
+    ui: &mut egui::Ui,
+    label: &str,
+    help: Option<&str>,
+    (value, strong): (String, bool),
+    switch: Option<(&mut bool, &str)>,
+) -> bool {
+    let mut changed = false;
+    rows.row(ui, label, help, VALUE_WIDTH, |ui, _| {
+        let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
+            if let Some((on, name)) = switch {
+                changed = theme::toggle(ui, on, name).changed();
+            } else {
+                // Keep the values in one column with those that have a switch.
+                ui.add_space(UNIT * 5.25);
+            }
+            theme::value(ui, &value, strong);
+        });
+    });
+    changed
+}
+
+/// The Sensors page: per sensor the value Home Assistant gets now, with the switch next to
+/// it where the user can turn it off. Off is "not sent". Then the limited functions.
+pub fn sensors_page(
     ui: &mut egui::Ui,
     st: &mut SettingsForm<'_>,
     u: &UiState,
     lang: Lang,
 ) -> SettingsOutcome {
     let mut out = SettingsOutcome::default();
-    // One label column for every card, sized to the longest label.
-    let labels = [
-        T::Host.get(lang),
-        T::Transport.get(lang),
-        T::Port.get(lang),
-        T::WsPath.get(lang),
-        T::Protocol.get(lang),
-        T::Username.get(lang),
-        T::Password.get(lang),
-        T::CaFile.get(lang),
-        T::DiscoveryPrefix.get(lang),
-        T::DeviceId.get(lang),
-        T::Theme.get(lang),
-        T::Language.get(lang),
-    ];
+    let d = &u.derived;
+    let not_sent = || (T::NotSent.get(lang).to_owned(), false);
+    theme::page_header(ui, T::SensorsTitle.get(lang), Some(T::SensorsSub.get(lang)));
 
-    theme::card(ui, T::BrokerSection.get(lang), |ui| {
-        theme::help(ui, T::ConnectionHelp.get(lang));
-        ui.add_space(UNIT / 2.0);
-        let form = Form::new(ui, &labels);
-        let w = form.input_width();
+    theme::group_title(ui, T::GroupTeams.get(lang));
+    let mut rows = Rows::new();
+    for (label, value) in [
+        (
+            T::Teams,
+            tri_value(d.teams_running, T::Running, T::NotRunning, false, lang),
+        ),
+        (
+            T::Presence,
+            (presence_text(d.presence, lang).to_owned(), false),
+        ),
+        (
+            T::Meeting,
+            tri_value(d.in_meeting, T::YesLower, T::NoLower, true, lang),
+        ),
+        (
+            T::TeamsMic,
+            tri_value(d.teams_mic_muted, T::Muted, T::Unmuted, true, lang),
+        ),
+        (T::Video, tri_value(d.video_on, T::On, T::Off, true, lang)),
+    ] {
+        sensor(&mut rows, ui, label.get(lang), None, value, None);
+    }
+    // You share your screen in Teams (#3): the switch turns the detection off.
+    let sharing = if st.draft.screen_sharing {
+        match u.sharing {
+            SharingState::Detected(t) => tri_value(t, T::Sharing, T::NotSharing, true, lang),
+            // Turned on but not applied yet.
+            SharingState::Off => (T::Unknown.get(lang).to_owned(), false),
+        }
+    } else {
+        not_sent()
+    };
+    out.commit |= sensor(
+        &mut rows,
+        ui,
+        T::ScreenSharing.get(lang),
+        Some(T::ScreenSharingSensorHelp.get(lang)),
+        sharing,
+        Some((
+            &mut st.draft.screen_sharing,
+            T::ScreenSharingSetting.get(lang),
+        )),
+    );
 
-        form.row(ui, T::Host.get(lang), |ui, label| {
-            let r = ui
-                .add(
-                    egui::TextEdit::singleline(&mut st.draft.broker_host)
-                        .hint_text("homeassistant.local")
-                        .char_limit(MAX_HOST)
-                        .desired_width(w),
-                )
-                .labelled_by(label);
-            let c = st.conn_field(&r, &mut out);
-            out.commit |= c;
-            if st.draft.broker_host.is_empty() {
-                theme::help(ui, T::HostHelp.get(lang));
-            } else {
-                st.field_errors(ui, Field::Host, lang);
+    theme::group_title(ui, T::GroupPc.get(lang));
+    let mut rows = Rows::new();
+    for (label, value) in [
+        (
+            T::Mic,
+            tri_value(d.mic_in_use, T::InUse, T::NotInUse, true, lang),
+        ),
+        (
+            T::Camera,
+            tri_value(d.camera_in_use, T::InUse, T::NotInUse, true, lang),
+        ),
+        (
+            T::SystemMic,
+            tri_value(d.system_mic_muted, T::Muted, T::Unmuted, true, lang),
+        ),
+        (
+            T::Locked,
+            tri_value(
+                d.session_locked,
+                T::LockedState,
+                T::UnlockedState,
+                false,
+                lang,
+            ),
+        ),
+        (
+            T::AudioOutput,
+            (audio_output_text(d.audio_output, lang).to_owned(), false),
+        ),
+    ] {
+        sensor(&mut rows, ui, label.get(lang), None, value, None);
+    }
+    // The name of the sound device (#4), only when the user turns it on.
+    let name = if st.draft.audio_device_name {
+        (
+            u.audio_name.as_deref().map_or_else(
+                || T::Unknown.get(lang).to_owned(),
+                |n| views::truncate(n, 60),
+            ),
+            false,
+        )
+    } else {
+        not_sent()
+    };
+    out.commit |= sensor(
+        &mut rows,
+        ui,
+        T::AudioDeviceNameRow.get(lang),
+        Some(T::AudioDeviceNameHelp.get(lang)),
+        name,
+        Some((
+            &mut st.draft.audio_device_name,
+            T::AudioDeviceName.get(lang),
+        )),
+    );
+    // Minutes since the last keyboard or mouse input (#5).
+    let idle = if st.draft.idle_minutes {
+        match u.idle {
+            IdleState::Minutes(m) => (format!("{m} {}", T::MinutesShort.get(lang)), false),
+            IdleState::Unknown | IdleState::Off => (T::Unknown.get(lang).to_owned(), false),
+        }
+    } else {
+        not_sent()
+    };
+    out.commit |= sensor(
+        &mut rows,
+        ui,
+        T::Idle.get(lang),
+        Some(T::IdleMinutesHelp.get(lang)),
+        idle,
+        Some((&mut st.draft.idle_minutes, T::IdleMinutesSetting.get(lang))),
+    );
+    let home = match u.home {
+        HomeState::AnyNetwork => T::AnyNetwork,
+        HomeState::Home => T::AtHome,
+        HomeState::Away => T::Away,
+        HomeState::Unknown => T::Unknown,
+    };
+    sensor(
+        &mut rows,
+        ui,
+        T::HomeNetwork.get(lang),
+        None,
+        (home.get(lang).to_owned(), false),
+        None,
+    );
+
+    if !u.limitations.is_empty() {
+        theme::group_title(ui, T::Limitations.get(lang));
+        for (f, r) in &u.limitations {
+            theme::callout(ui, Callout::Info, &views::limitation_text(*f, r, lang));
+        }
+    }
+    out
+}
+
+/// The Notifications page: what Home Assistant may show on this PC while you share your
+/// screen and during a call.
+pub fn notifications_page(
+    ui: &mut egui::Ui,
+    st: &mut SettingsForm<'_>,
+    lang: Lang,
+) -> SettingsOutcome {
+    let mut out = SettingsOutcome::default();
+    theme::page_header(
+        ui,
+        T::NavNotifications.get(lang),
+        Some(T::NotifSub.get(lang)),
+    );
+
+    theme::group_title(ui, T::GroupWhileSharing.get(lang));
+    theme::help(ui, T::WhileSharingHelp.get(lang));
+    let mut rows = Rows::new();
+    let sharing_label = |m: SharingToasts| match m {
+        SharingToasts::Queue => T::SharingToastsQueue.get(lang),
+        SharingToasts::Drop => T::SharingToastsDrop.get(lang),
+    };
+    let sharing_on = st.draft.screen_sharing;
+    rows.row(
+        ui,
+        T::SharingToasts.get(lang),
+        Some(T::SharingToastsHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
+            ui.add_enabled_ui(sharing_on, |ui| {
+                egui::ComboBox::from_id_salt("sharing_toasts")
+                    .width(w)
+                    .selected_text(sharing_label(st.draft.sharing_toasts))
+                    .show_ui(ui, |ui| {
+                        for m in [SharingToasts::Queue, SharingToasts::Drop] {
+                            out.commit |= ui
+                                .selectable_value(&mut st.draft.sharing_toasts, m, sharing_label(m))
+                                .changed();
+                        }
+                    })
+                    .response
+                    .labelled_by(label);
+            });
+            if !sharing_on {
+                theme::help(ui, T::SharingOffHint.get(lang));
             }
-        });
+        },
+    );
+    rows.row(
+        ui,
+        T::CameraPopups.get(lang),
+        Some(T::PopupsWhileSharingHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, _| {
+            let v = if sharing_on {
+                T::NotShown
+            } else {
+                T::SharingNotDetected
+            };
+            theme::value(ui, v.get(lang), false);
+        },
+    );
 
-        form.row(ui, T::Transport.get(lang), |ui, label| {
+    theme::group_title(ui, T::GroupDuringCall.get(lang));
+    let mut rows = Rows::new();
+    rows.row(
+        ui,
+        T::PopupInMeeting.get(lang),
+        Some(T::PopupInMeetingHelp.get(lang)),
+        SWITCH_WIDTH,
+        |ui, _| {
+            out.commit |= theme::toggle(
+                ui,
+                &mut st.draft.popup_in_meeting,
+                T::PopupInMeeting.get(lang),
+            )
+            .changed();
+        },
+    );
+    out
+}
+
+/// The Connection page: the broker, the home network and, folded under Advanced, the rare
+/// options. Connection fields apply on Enter, on leaving the field or with Save (#28).
+#[allow(clippy::too_many_lines)]
+pub fn connection_page(
+    ui: &mut egui::Ui,
+    st: &mut SettingsForm<'_>,
+    u: &UiState,
+    lang: Lang,
+) -> SettingsOutcome {
+    let mut out = SettingsOutcome::default();
+    theme::page_header(ui, T::NavConnection.get(lang), Some(T::ConnSub.get(lang)));
+
+    if let Some(fp) = st.changed_cert(u) {
+        let text = views::cert_changed_text(&fp, lang);
+        // Deliberately not the accent-filled button: trusting needs a check first.
+        if theme::problem(
+            ui,
+            Callout::Error,
+            T::PrCertChanged.get(lang),
+            &text,
+            Some((T::CertTrustNew.get(lang), false)),
+        ) {
+            tracing::info!("the user trusted a changed broker certificate");
+            st.draft.cert_pin = fp;
+            out.commit = true;
+        }
+    }
+
+    theme::help(ui, T::ConnectionHelp.get(lang));
+    ui.add_space(UNIT / 2.0);
+    let mut rows = Rows::new();
+    rows.row(ui, T::Host.get(lang), None, CONTROL_WIDTH, |ui, label| {
+        let w = ui.available_width();
+        let r = ui
+            .add(
+                egui::TextEdit::singleline(&mut st.draft.broker_host)
+                    .hint_text("homeassistant.local")
+                    .char_limit(MAX_HOST)
+                    .desired_width(w),
+            )
+            .labelled_by(label);
+        let c = st.conn_field(&r, &mut out);
+        out.commit |= c;
+        if st.draft.broker_host.is_empty() {
+            theme::help(ui, T::HostHelp.get(lang));
+        } else {
+            st.field_errors(ui, Field::Host, lang);
+        }
+    });
+
+    rows.row(
+        ui,
+        T::Transport.get(lang),
+        Some(T::TransportHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
             let before = st.draft.transport;
             egui::ComboBox::from_id_salt("transport")
                 .width(w)
@@ -224,10 +492,16 @@ pub fn settings_form(
             if before != st.draft.transport && st.draft.broker_port == before.default_port() {
                 st.draft.broker_port = st.draft.transport.default_port();
             }
-            theme::help(ui, T::TransportHelp.get(lang));
-        });
+        },
+    );
 
-        form.row(ui, T::Port.get(lang), |ui, label| {
+    rows.row(
+        ui,
+        T::Port.get(lang),
+        Some(T::PortHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
             // A plain text field (left-aligned like the others), digits only.
             let port_id = ui.make_persistent_id("mqtt-port");
             if !ui.memory(|m| m.has_focus(port_id)) {
@@ -252,45 +526,32 @@ pub fn settings_form(
             let c = st.conn_field(&r, &mut out);
             out.commit |= c;
             st.field_errors(ui, Field::Port, lang);
-            theme::help(ui, T::PortHelp.get(lang));
-        });
+        },
+    );
 
-        if st.draft.transport.is_websocket() {
-            form.row(ui, T::WsPath.get(lang), |ui, label| {
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut st.draft.ws_path)
-                            .char_limit(MAX_PATH)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label);
-                let c = st.conn_field(&r, &mut out);
-                out.commit |= c;
-                st.field_errors(ui, Field::WsPath, lang);
-            });
-        }
-
-        form.row(ui, T::Protocol.get(lang), |ui, label| {
-            egui::ComboBox::from_id_salt("protocol")
-                .width(w)
-                .selected_text(match st.draft.protocol {
-                    Protocol::V311 => "3.1.1",
-                    Protocol::V5 => "5",
-                })
-                .show_ui(ui, |ui| {
-                    out.commit |= ui
-                        .selectable_value(&mut st.draft.protocol, Protocol::V5, "5")
-                        .changed();
-                    out.commit |= ui
-                        .selectable_value(&mut st.draft.protocol, Protocol::V311, "3.1.1")
-                        .changed();
-                })
-                .response
+    if st.draft.transport.is_websocket() {
+        rows.row(ui, T::WsPath.get(lang), None, CONTROL_WIDTH, |ui, label| {
+            let w = ui.available_width();
+            let r = ui
+                .add(
+                    egui::TextEdit::singleline(&mut st.draft.ws_path)
+                        .char_limit(MAX_PATH)
+                        .desired_width(w),
+                )
                 .labelled_by(label);
-            theme::help(ui, T::ProtocolHelp.get(lang));
+            let c = st.conn_field(&r, &mut out);
+            out.commit |= c;
+            st.field_errors(ui, Field::WsPath, lang);
         });
+    }
 
-        form.row(ui, T::Username.get(lang), |ui, label| {
+    rows.row(
+        ui,
+        T::Username.get(lang),
+        None,
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
             let r = ui
                 .add(
                     egui::TextEdit::singleline(&mut st.draft.username)
@@ -301,9 +562,16 @@ pub fn settings_form(
             let c = st.conn_field(&r, &mut out);
             out.commit |= c;
             st.field_errors(ui, Field::Username, lang);
-        });
+        },
+    );
 
-        form.row(ui, T::Password.get(lang), |ui, label| {
+    rows.row(
+        ui,
+        T::Password.get(lang),
+        None,
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
             let stored = st.password_stored && st.password.is_empty();
             let pw_id = ui.make_persistent_id("mqtt-password");
             let mut edit = egui::TextEdit::singleline(st.password)
@@ -328,260 +596,266 @@ pub fn settings_form(
             }
             let c = st.conn_field(&pw_resp, &mut out);
             out.commit |= c;
+            let pal = theme::palette(ui);
             if stored
                 && !st.password_edit.clear_pending()
-                && ui.small_button(T::PasswordClear.get(lang)).clicked()
+                && ui
+                    .add(egui::Button::new(
+                        RichText::new(T::PasswordClear.get(lang))
+                            .small()
+                            .color(pal.error),
+                    ))
+                    .clicked()
             {
                 out.clear_password = true;
                 out.commit = true;
             }
-        });
+        },
+    );
 
+    // Only for a host that is complete and valid: no warnings about a half-typed value.
+    if valid_host(st.draft.broker_host.trim()) {
+        let resolved_private = u.private_broker.as_deref() == Some(st.draft.broker_host.trim());
+        // TLS problems, rapid drops and certificate changes are on the Overview page.
+        let warnings = connection_warnings_for(st.draft, resolved_private);
+        if !warnings.is_empty() {
+            ui.add_space(UNIT);
+        }
+        for (kind, text) in views::warning_callouts(&warnings, lang) {
+            theme::callout(ui, kind, &text);
+        }
+    }
+
+    theme::group_title(ui, T::HomeSection.get(lang));
+    theme::help(ui, T::HomeHelp.get(lang));
+    let mut remove = None;
+    let mut rows = Rows::new();
+    let pal = theme::palette(ui);
+    for (i, m) in st.draft.home_gateway_macs.iter().enumerate() {
+        rows.row(ui, m, None, CONTROL_WIDTH, |ui, _| {
+            if theme::secondary_button_colored(ui, T::Remove.get(lang), pal.error).clicked() {
+                remove = Some(i);
+            }
+        });
+    }
+    if let Some(i) = remove {
+        st.draft.home_gateway_macs.remove(i);
+        out.changed = true;
+    }
+    ui.add_space(UNIT / 2.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(st.mac_input)
+                .hint_text("aa:bb:cc:dd:ee:ff")
+                .char_limit(MAX_MAC_TEXT)
+                .desired_width((UNIT * 22.0).min(ui.available_width())),
+        );
+        if theme::secondary_button(ui, T::AddMac.get(lang)).clicked()
+            && let Some(m) = normalize_mac(st.mac_input)
+        {
+            if !st.draft.home_gateway_macs.contains(&m) {
+                st.draft.home_gateway_macs.push(m);
+                out.changed = true;
+            }
+            st.mac_input.clear();
+        }
+        if theme::secondary_button(ui, T::UseCurrentNetwork.get(lang)).clicked() {
+            out.refresh_network = true;
+            for g in &u.gateways {
+                if !st.draft.home_gateway_macs.contains(g) {
+                    st.draft.home_gateway_macs.push(g.clone());
+                    out.changed = true;
+                }
+            }
+        }
+    });
+    if !st.mac_input.is_empty() && normalize_mac(st.mac_input).is_none() {
+        error_line(ui, &format!("{} {}", T::ProbMac.get(lang), st.mac_input));
+    }
+    st.field_errors(ui, Field::GatewayMacs, lang);
+
+    ui.add_space(UNIT * 1.5);
+    // Open while a field in it needs fixing, so an error is never hidden.
+    let advanced_error = [Field::CaFile, Field::DeviceId, Field::DiscoveryPrefix]
+        .iter()
+        .any(|f| st.has_error(*f));
+    let mut header = egui::CollapsingHeader::new(
+        RichText::new(T::Advanced.get(lang))
+            .size(16.0)
+            .strong()
+            .color(pal.text),
+    )
+    .id_salt("advanced");
+    if advanced_error {
+        header = header.open(Some(true));
+    }
+    header.show_unindented(ui, |ui| {
+        ui.add_space(UNIT / 2.0);
+        let mut rows = Rows::new();
         if st.draft.transport.uses_tls() {
-            form.row(ui, "", |ui, _| {
-                out.commit |= ui
-                    .checkbox(
+            let help = st.draft.allow_self_signed.then(|| st.cert_pin_help(lang));
+            rows.row(
+                ui,
+                T::AllowSelfSigned.get(lang),
+                help.as_deref(),
+                SWITCH_WIDTH,
+                |ui, _| {
+                    out.commit |= theme::toggle(
+                        ui,
                         &mut st.draft.allow_self_signed,
                         T::AllowSelfSigned.get(lang),
                     )
                     .changed();
-                if st.draft.allow_self_signed {
-                    out.commit |= st.cert_pin_rows(ui, u, lang);
-                }
-            });
-            form.row(ui, T::CaFile.get(lang), |ui, label| {
-                let r = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut st.draft.ca_file)
-                            .hint_text(r"C:\Users\me\ca.pem")
-                            .char_limit(MAX_CA_PATH)
-                            .desired_width(w),
-                    )
-                    .labelled_by(label);
-                let c = st.conn_field(&r, &mut out);
-                out.commit |= c;
-                st.field_errors(ui, Field::CaFile, lang);
-                theme::help(ui, T::CaFileHelp.get(lang));
-            });
+                },
+            );
+            rows.row(
+                ui,
+                T::CaFile.get(lang),
+                Some(T::CaFileHelp.get(lang)),
+                CONTROL_WIDTH,
+                |ui, label| {
+                    let w = ui.available_width();
+                    let r = ui
+                        .add(
+                            egui::TextEdit::singleline(&mut st.draft.ca_file)
+                                .hint_text(r"C:\Users\me\ca.pem")
+                                .char_limit(MAX_CA_PATH)
+                                .desired_width(w),
+                        )
+                        .labelled_by(label);
+                    let c = st.conn_field(&r, &mut out);
+                    out.commit |= c;
+                    st.field_errors(ui, Field::CaFile, lang);
+                },
+            );
         }
-
-        // Only for a host that is complete and valid: no warnings about a half-typed value.
-        if valid_host(st.draft.broker_host.trim()) {
-            let resolved_private = u.private_broker.as_deref() == Some(st.draft.broker_host.trim());
-            // TLS problems, rapid drops and certificate changes are shown on the Status tab.
-            let warnings = connection_warnings_for(st.draft, resolved_private);
-            for (kind, text) in views::warning_callouts(&warnings, lang) {
-                theme::callout(ui, kind, &text);
-            }
-        }
-    });
-
-    theme::card(ui, T::HaSection.get(lang), |ui| {
-        let form = Form::new(ui, &labels);
-        let w = form.input_width();
-        form.row(ui, T::DiscoveryPrefix.get(lang), |ui, label| {
-            out.changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut st.draft.discovery_prefix)
-                        .char_limit(MAX_PREFIX)
-                        .desired_width(w),
-                )
-                .labelled_by(label)
-                .changed();
-            st.field_errors(ui, Field::DiscoveryPrefix, lang);
-            theme::help(ui, T::PrefixHelp.get(lang));
-        });
-        form.row(ui, T::DeviceId.get(lang), |ui, label| {
-            out.changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut st.draft.device_id)
-                        .hint_text(sanitize_device_id(st.machine_name))
-                        .char_limit(MAX_DEVICE_ID)
-                        .desired_width(w),
-                )
-                .labelled_by(label)
-                .changed();
-            st.field_errors(ui, Field::DeviceId, lang);
-            theme::help(ui, T::DeviceIdHelp.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            out.commit |= ui
-                .checkbox(&mut st.draft.ha_discovery, T::HaDiscovery.get(lang))
-                .changed();
-            theme::help(ui, T::HaDiscoveryHelp.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            out.commit |= ui
-                .checkbox(&mut st.draft.remote_settings, T::RemoteSettings.get(lang))
-                .changed();
-            theme::help(ui, T::RemoteSettingsHelp.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            out.commit |= ui
-                .checkbox(
-                    &mut st.draft.audio_device_name,
-                    T::AudioDeviceName.get(lang),
-                )
-                .changed();
-            theme::help(ui, T::AudioDeviceNameHelp.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            out.commit |= ui
-                .checkbox(&mut st.draft.idle_minutes, T::IdleMinutesSetting.get(lang))
-                .changed();
-            theme::help(ui, T::IdleMinutesHelp.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            out.commit |= ui
-                .checkbox(
-                    &mut st.draft.screen_sharing,
-                    T::ScreenSharingSetting.get(lang),
-                )
-                .changed();
-            theme::help(ui, T::ScreenSharingHelp.get(lang));
-        });
-        let sharing_label = |m: SharingToasts| match m {
-            SharingToasts::Queue => T::SharingToastsQueue.get(lang),
-            SharingToasts::Drop => T::SharingToastsDrop.get(lang),
-        };
-        form.row(ui, T::SharingToasts.get(lang), |ui, label| {
-            ui.add_enabled_ui(st.draft.screen_sharing, |ui| {
-                egui::ComboBox::from_id_salt("sharing_toasts")
+        rows.row(
+            ui,
+            T::Protocol.get(lang),
+            Some(T::ProtocolHelp.get(lang)),
+            CONTROL_WIDTH,
+            |ui, label| {
+                let w = ui.available_width();
+                egui::ComboBox::from_id_salt("protocol")
                     .width(w)
-                    .selected_text(sharing_label(st.draft.sharing_toasts))
+                    .selected_text(match st.draft.protocol {
+                        Protocol::V311 => "3.1.1",
+                        Protocol::V5 => "5",
+                    })
                     .show_ui(ui, |ui| {
-                        for m in [SharingToasts::Queue, SharingToasts::Drop] {
-                            out.commit |= ui
-                                .selectable_value(&mut st.draft.sharing_toasts, m, sharing_label(m))
-                                .changed();
-                        }
+                        out.commit |= ui
+                            .selectable_value(&mut st.draft.protocol, Protocol::V5, "5")
+                            .changed();
+                        out.commit |= ui
+                            .selectable_value(&mut st.draft.protocol, Protocol::V311, "3.1.1")
+                            .changed();
                     })
                     .response
                     .labelled_by(label);
-            });
-            theme::help(ui, T::SharingToastsHelp.get(lang));
-        });
-        form.row(ui, "", |ui, _| {
-            out.commit |= ui
-                .checkbox(&mut st.draft.popup_in_meeting, T::PopupInMeeting.get(lang))
-                .changed();
-            theme::help(ui, T::PopupInMeetingHelp.get(lang));
-        });
-    });
-
-    theme::card(ui, T::HomeSection.get(lang), |ui| {
-        theme::help(ui, T::HomeHelp.get(lang));
-        let mut remove = None;
-        for (i, m) in st.draft.home_gateway_macs.iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.monospace(m);
-                if ui.small_button(T::Remove.get(lang)).clicked() {
-                    remove = Some(i);
-                }
-            });
-        }
-        if let Some(i) = remove {
-            st.draft.home_gateway_macs.remove(i);
-            out.changed = true;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(st.mac_input)
-                    .hint_text("aa:bb:cc:dd:ee:ff")
-                    .char_limit(MAX_MAC_TEXT)
-                    .desired_width((UNIT * 22.0).min(ui.available_width())),
+            },
+        );
+        rows.row(
+            ui,
+            T::DeviceId.get(lang),
+            Some(T::DeviceIdHelp.get(lang)),
+            CONTROL_WIDTH,
+            |ui, label| {
+                let w = ui.available_width();
+                out.changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut st.draft.device_id)
+                            .hint_text(sanitize_device_id(st.machine_name))
+                            .char_limit(MAX_DEVICE_ID)
+                            .desired_width(w),
+                    )
+                    .labelled_by(label)
+                    .changed();
+                st.field_errors(ui, Field::DeviceId, lang);
+            },
+        );
+        rows.row(
+            ui,
+            T::DiscoveryPrefix.get(lang),
+            Some(T::PrefixHelp.get(lang)),
+            CONTROL_WIDTH,
+            |ui, label| {
+                let w = ui.available_width();
+                out.changed |= ui
+                    .add(
+                        egui::TextEdit::singleline(&mut st.draft.discovery_prefix)
+                            .char_limit(MAX_PREFIX)
+                            .desired_width(w),
+                    )
+                    .labelled_by(label)
+                    .changed();
+                st.field_errors(ui, Field::DiscoveryPrefix, lang);
+            },
+        );
+        for (value, label, help) in [
+            (
+                &mut st.draft.ha_discovery,
+                T::HaDiscovery,
+                T::HaDiscoveryHelp,
+            ),
+            (
+                &mut st.draft.remote_settings,
+                T::RemoteSettings,
+                T::RemoteSettingsHelp,
+            ),
+        ] {
+            rows.row(
+                ui,
+                label.get(lang),
+                Some(help.get(lang)),
+                SWITCH_WIDTH,
+                |ui, _| {
+                    out.commit |= theme::toggle(ui, value, label.get(lang)).changed();
+                },
             );
-            if theme::secondary_button(ui, T::AddMac.get(lang)).clicked()
-                && let Some(m) = normalize_mac(st.mac_input)
-            {
-                if !st.draft.home_gateway_macs.contains(&m) {
-                    st.draft.home_gateway_macs.push(m);
-                    out.changed = true;
-                }
-                st.mac_input.clear();
-            }
-            if theme::secondary_button(ui, T::UseCurrentNetwork.get(lang)).clicked() {
-                out.refresh_network = true;
-                for g in &u.gateways {
-                    if !st.draft.home_gateway_macs.contains(g) {
-                        st.draft.home_gateway_macs.push(g.clone());
-                        out.changed = true;
-                    }
-                }
-            }
-        });
-        if !st.mac_input.is_empty() && normalize_mac(st.mac_input).is_none() {
-            error_line(ui, &format!("{} {}", T::ProbMac.get(lang), st.mac_input));
         }
-        st.field_errors(ui, Field::GatewayMacs, lang);
     });
+    out
+}
 
-    theme::card(ui, T::GeneralSection.get(lang), |ui| {
-        let form = Form::new(ui, &labels);
-        let w = form.input_width();
-        form.row(ui, "", |ui, _| {
-            let mut auto = st.autostart;
-            if ui
-                .add_enabled(
-                    !st.installing,
-                    egui::Checkbox::new(&mut auto, T::StartWithWindows.get(lang)),
-                )
-                .changed()
-            {
-                out.autostart = Some(auto);
-            }
-            if let Some(e) = st.autostart_err {
-                error_line(ui, e);
-            }
-        });
-        let theme_label = |t: Theme| match t {
-            Theme::System => T::ThemeSystem.get(lang),
-            Theme::Light => T::ThemeLight.get(lang),
-            Theme::Dark => T::ThemeDark.get(lang),
-        };
-        form.row(ui, T::Theme.get(lang), |ui, label| {
-            egui::ComboBox::from_id_salt("theme")
-                .width(w)
-                .selected_text(theme_label(st.draft.theme))
-                .show_ui(ui, |ui| {
-                    for t in [Theme::System, Theme::Light, Theme::Dark] {
-                        out.changed |= ui
-                            .selectable_value(&mut st.draft.theme, t, theme_label(t))
-                            .changed();
-                    }
-                })
-                .response
-                .labelled_by(label);
-        });
-        let lang_label = |p: LanguagePref| match p {
-            LanguagePref::System => T::LangSystem.get(lang),
-            LanguagePref::English => "English",
-            LanguagePref::Dutch => "Nederlands",
-        };
-        form.row(ui, T::Language.get(lang), |ui, label| {
-            egui::ComboBox::from_id_salt("language")
-                .width(w)
-                .selected_text(lang_label(st.draft.language))
-                .show_ui(ui, |ui| {
-                    for p in [
-                        LanguagePref::System,
-                        LanguagePref::English,
-                        LanguagePref::Dutch,
-                    ] {
-                        out.changed |= ui
-                            .selectable_value(&mut st.draft.language, p, lang_label(p))
-                            .changed();
-                    }
-                })
-                .response
-                .labelled_by(label);
-        });
-        let update_label = |m: UpdateMode| match m {
-            UpdateMode::Auto => T::UpdateModeAuto.get(lang),
-            UpdateMode::Ask => T::UpdateModeAsk.get(lang),
-            UpdateMode::Off => T::UpdateModeOff.get(lang),
-        };
-        form.row(ui, T::UpdateMode.get(lang), |ui, label| {
+/// The General page: start with Windows, updates, theme, language, and the data.
+pub fn general_page(ui: &mut egui::Ui, st: &mut SettingsForm<'_>, lang: Lang) -> SettingsOutcome {
+    let mut out = SettingsOutcome::default();
+    let p = theme::palette(ui);
+    theme::page_header(ui, T::GeneralSection.get(lang), None);
+    let mut rows = Rows::new();
+    // Wide enough for an error under the switch.
+    let width = if st.autostart_err.is_some() {
+        CONTROL_WIDTH
+    } else {
+        SWITCH_WIDTH
+    };
+    rows.row(ui, T::StartWithWindows.get(lang), None, width, |ui, _| {
+        let mut auto = st.autostart;
+        if ui
+            .add_enabled_ui(!st.installing, |ui| {
+                theme::toggle(ui, &mut auto, T::StartWithWindows.get(lang))
+            })
+            .inner
+            .changed()
+        {
+            out.autostart = Some(auto);
+        }
+        if let Some(e) = st.autostart_err {
+            error_line(ui, e);
+        }
+    });
+    let update_label = |m: UpdateMode| match m {
+        UpdateMode::Auto => T::UpdateModeAuto.get(lang),
+        UpdateMode::Ask => T::UpdateModeAsk.get(lang),
+        UpdateMode::Off => T::UpdateModeOff.get(lang),
+    };
+    rows.row(
+        ui,
+        T::UpdateMode.get(lang),
+        Some(T::UpdateModeHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
             egui::ComboBox::from_id_salt("update_mode")
                 .width(w)
                 .selected_text(update_label(st.draft.update_mode))
@@ -594,37 +868,92 @@ pub fn settings_form(
                 })
                 .response
                 .labelled_by(label);
-            theme::help(ui, T::UpdateModeHelp.get(lang));
-        });
+        },
+    );
+    let theme_label = |t: Theme| match t {
+        Theme::System => T::ThemeSystem.get(lang),
+        Theme::Light => T::ThemeLight.get(lang),
+        Theme::Dark => T::ThemeDark.get(lang),
+    };
+    rows.row(ui, T::Theme.get(lang), None, CONTROL_WIDTH, |ui, label| {
+        let w = ui.available_width();
+        egui::ComboBox::from_id_salt("theme")
+            .width(w)
+            .selected_text(theme_label(st.draft.theme))
+            .show_ui(ui, |ui| {
+                for t in [Theme::System, Theme::Light, Theme::Dark] {
+                    out.changed |= ui
+                        .selectable_value(&mut st.draft.theme, t, theme_label(t))
+                        .changed();
+                }
+            })
+            .response
+            .labelled_by(label);
     });
+    let lang_label = |p: LanguagePref| match p {
+        LanguagePref::System => T::LangSystem.get(lang),
+        LanguagePref::English => "English",
+        LanguagePref::Dutch => "Nederlands",
+    };
+    rows.row(
+        ui,
+        T::Language.get(lang),
+        None,
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
+            egui::ComboBox::from_id_salt("language")
+                .width(w)
+                .selected_text(lang_label(st.draft.language))
+                .show_ui(ui, |ui| {
+                    for l in [
+                        LanguagePref::System,
+                        LanguagePref::Dutch,
+                        LanguagePref::English,
+                    ] {
+                        out.changed |= ui
+                            .selectable_value(&mut st.draft.language, l, lang_label(l))
+                            .changed();
+                    }
+                })
+                .response
+                .labelled_by(label);
+        },
+    );
 
-    theme::card(ui, T::DataSection.get(lang), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            if theme::secondary_button(ui, T::ResetStats.get(lang)).clicked() {
-                out.reset_stats = true;
-            }
-            let p = theme::palette(ui);
-            let installing = st.installing;
+    theme::group_title(ui, T::DataSection.get(lang));
+    let mut rows = Rows::new();
+    rows.row(ui, T::StatsRow.get(lang), None, CONTROL_WIDTH, |ui, _| {
+        if theme::secondary_button(ui, T::ResetStats.get(lang)).clicked() {
+            out.reset_stats = true;
+        }
+    });
+    let installing = st.installing;
+    rows.row(
+        ui,
+        T::AppDataRow.get(lang),
+        Some(T::RemoveDataHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, _| {
             ui.add_enabled_ui(!installing, |ui| {
                 if theme::secondary_button_colored(ui, T::RemoveData.get(lang), p.error).clicked() {
                     out.remove_data = true;
                 }
             });
-        });
-    });
-
+        },
+    );
     out.without_install_conflicts(st.installing)
 }
 
-/// Bottom bar of the Settings tab: save state on the left, the primary Save on the right.
-/// Returns true when Save was clicked.
+/// The save bar: save state on the left, the primary Save on the right. The window shows it
+/// only while there is something to tell. Returns true when Save was clicked.
 pub fn action_bar(ui: &mut egui::Ui, state: &SaveState, lang: Lang) -> bool {
     let p = theme::palette(ui);
     let mut save = false;
     ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             save = theme::primary_button(ui, T::Save.get(lang)).clicked();
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (icon, text, color) = match state {
                     SaveState::Idle => (None, String::new(), p.weak),
                     SaveState::Pending => (
@@ -648,7 +977,7 @@ pub fn action_bar(ui: &mut egui::Ui, state: &SaveState, lang: Lang) -> bool {
     save
 }
 
-/// What the About tab shows besides the fixed texts.
+/// What the About page shows besides the fixed texts.
 pub struct AboutView<'a> {
     pub logo: Option<&'a egui::TextureHandle>,
     /// This copy is the installed one (no install button).
@@ -686,7 +1015,7 @@ pub fn install_progress(ui: &mut egui::Ui, v: &InstallProgressView<'_>) {
     ui.add(egui::Label::new(v.text).wrap());
 }
 
-/// A button clicked on the About tab.
+/// A button clicked on the About page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AboutAction {
     Manual,
@@ -699,48 +1028,49 @@ pub enum AboutAction {
     InstallUpdate,
 }
 
-/// The About tab.
-pub fn about_tab(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<AboutAction> {
+/// The About page.
+pub fn about_page(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<AboutAction> {
     let p = theme::palette(ui);
     let mut action = None;
-    theme::card(ui, "Teams HA Link", |ui| {
-        ui.horizontal(|ui| {
-            if let Some(tex) = v.logo {
-                ui.add(
-                    egui::Image::new((tex.id(), egui::vec2(UNIT * 10.0, UNIT * 10.0)))
-                        .alt_text("Teams HA Link"),
-                );
-            }
-            ui.vertical(|ui| {
-                egui::Grid::new("about")
-                    .num_columns(2)
-                    .spacing([UNIT * 2.0, UNIT / 2.0])
-                    .show(ui, |ui| {
-                        ui.label(RichText::new(T::Version.get(lang)).color(p.weak));
-                        ui.label(APP_VERSION);
-                        ui.end_row();
-                        ui.label(RichText::new(T::Architecture.get(lang)).color(p.weak));
-                        ui.label(arch_name());
-                        ui.end_row();
-                        ui.label(RichText::new(T::Licence.get(lang)).color(p.weak));
-                        ui.label("MIT © 2026 Martijn Hoogenbosch");
-                        ui.end_row();
-                    });
-                ui.add_space(UNIT / 2.0);
-                theme::callout(ui, Callout::Info, T::NoAdmin.get(lang));
-            });
+    ui.horizontal_top(|ui| {
+        if let Some(tex) = v.logo {
+            ui.add(
+                egui::Image::new((tex.id(), egui::vec2(UNIT * 6.0, UNIT * 6.0)))
+                    .alt_text("Teams HA Link"),
+            );
+        }
+        ui.vertical(|ui| {
+            theme::page_header(
+                ui,
+                &format!("Teams HA Link {APP_VERSION}"),
+                Some(T::NoAdmin.get(lang)),
+            );
         });
-        ui.add_space(UNIT);
-        ui.horizontal_wrapped(|ui| {
-            for (a, text) in [
-                (AboutAction::Manual, T::Manual),
-                (AboutAction::Repository, T::Repository),
-                (AboutAction::OpenLogFolder, T::OpenLogFolder),
-                (AboutAction::CopyDiagnostics, T::CopyDiagnostics),
-            ] {
-                if theme::secondary_button(ui, text.get(lang)).clicked() {
-                    action = Some(a);
-                }
+    });
+    let mut rows = Rows::new();
+    rows.row(
+        ui,
+        T::Architecture.get(lang),
+        None,
+        CONTROL_WIDTH,
+        |ui, _| {
+            theme::value(ui, arch_name(), false);
+        },
+    );
+    rows.row(
+        ui,
+        T::UpdateMode.get(lang),
+        v.update_status,
+        CONTROL_WIDTH,
+        |ui, _| {
+            if v.update_ready && theme::primary_button(ui, T::InstallUpdateNow.get(lang)).clicked()
+            {
+                action = Some(AboutAction::InstallUpdate);
+            }
+            if v.can_check_updates
+                && theme::secondary_button(ui, T::CheckForUpdates.get(lang)).clicked()
+            {
+                action = Some(AboutAction::CheckForUpdates);
             }
             if !v.installed
                 && v.installing.is_none()
@@ -748,41 +1078,57 @@ pub fn about_tab(ui: &mut egui::Ui, v: &AboutView<'_>, lang: Lang) -> Option<Abo
             {
                 action = Some(AboutAction::Install);
             }
-            if v.can_check_updates
-                && theme::secondary_button(ui, T::CheckForUpdates.get(lang)).clicked()
-            {
-                action = Some(AboutAction::CheckForUpdates);
+        },
+    );
+    if let Some(progress) = &v.installing {
+        ui.add_space(UNIT / 2.0);
+        install_progress(ui, progress);
+    }
+    if let Some(e) = v.install_err {
+        ui.add_space(UNIT / 2.0);
+        theme::callout(
+            ui,
+            Callout::Error,
+            &T::InstallFailed.get(lang).replace("{}", e),
+        );
+    }
+    rows.row(
+        ui,
+        T::HelpGroup.get(lang),
+        Some(T::DiagnosticsHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, _| {
+            if theme::secondary_button(ui, T::CopyDiagnostics.get(lang)).clicked() {
+                action = Some(AboutAction::CopyDiagnostics);
             }
-        });
-        if let Some(text) = v.update_status {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(egui::Label::new(RichText::new(text).color(p.weak)).wrap());
-                if v.update_ready
-                    && theme::primary_button(ui, T::InstallUpdateNow.get(lang)).clicked()
-                {
-                    action = Some(AboutAction::InstallUpdate);
-                }
-            });
+            if theme::secondary_button(ui, T::OpenLogFolder.get(lang)).clicked() {
+                action = Some(AboutAction::OpenLogFolder);
+            }
+            if v.copied {
+                ui.horizontal(|ui| {
+                    theme::icon(ui, Icon::Ok, p.ok);
+                    ui.add(egui::Label::new(RichText::new(T::Copied.get(lang)).color(p.ok)).wrap());
+                });
+            }
+        },
+    );
+    rows.row(ui, T::ReadMore.get(lang), None, CONTROL_WIDTH, |ui, _| {
+        if theme::secondary_button(ui, T::Manual.get(lang)).clicked() {
+            action = Some(AboutAction::Manual);
         }
-        if let Some(progress) = &v.installing {
-            ui.add_space(UNIT / 2.0);
-            install_progress(ui, progress);
-        }
-        if let Some(e) = v.install_err {
-            theme::callout(
-                ui,
-                Callout::Error,
-                &T::InstallFailed.get(lang).replace("{}", e),
-            );
-        }
-        if v.copied {
-            ui.horizontal(|ui| {
-                theme::icon(ui, Icon::Ok, p.ok);
-                ui.label(RichText::new(T::Copied.get(lang)).color(p.ok));
-            });
+        if theme::secondary_button(ui, T::Repository.get(lang)).clicked() {
+            action = Some(AboutAction::Repository);
         }
     });
-    theme::help(ui, T::Disclaimer.get(lang));
+    rows.row(
+        ui,
+        T::Licence.get(lang),
+        Some(T::Disclaimer.get(lang)),
+        CONTROL_WIDTH,
+        |ui, _| {
+            theme::value(ui, "MIT © 2026 Martijn Hoogenbosch", false);
+        },
+    );
     action
 }
 
@@ -807,5 +1153,21 @@ mod tests {
         let out = clicked().without_install_conflicts(false);
         assert!(out.remove_data);
         assert_eq!(out.autostart, Some(false));
+    }
+
+    #[test]
+    fn unknown_is_its_own_value() {
+        assert_eq!(
+            tri_value(Tri::Unknown, T::YesLower, T::NoLower, true, Lang::Nl),
+            ("onbekend".to_owned(), false)
+        );
+        assert_eq!(
+            tri_value(Tri::Off, T::YesLower, T::NoLower, true, Lang::Nl),
+            ("nee".to_owned(), false)
+        );
+        assert_eq!(
+            tri_value(Tri::On, T::YesLower, T::NoLower, true, Lang::Nl),
+            ("ja".to_owned(), true)
+        );
     }
 }

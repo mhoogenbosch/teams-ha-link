@@ -755,7 +755,7 @@ pub enum UpdateCmd {
     SetMode(UpdateMode),
     /// The update question was answered: `true` Install, `false` Later.
     Answer(bool),
-    /// "Install now" on the About tab or in the tray: install a ready update at once.
+    /// "Install now" on the About page or in the tray: install a ready update at once.
     InstallNow,
     /// The window was asked to quit for the install, but the watch had undone the update
     /// by the time it got to it (a menu or dialog was open): this copy stays (#98).
@@ -765,7 +765,7 @@ pub enum UpdateCmd {
     Remote(String),
 }
 
-/// What the updater is doing, for the About tab.
+/// What the updater is doing, for the About page.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum UpdateStatus {
     #[default]

@@ -493,6 +493,9 @@ pub struct UiState {
     pub idle: IdleState,
     /// Screen sharing as published, or off (#3).
     pub sharing: SharingState,
+    /// The sound device name as published in `audio_output/attributes` (#4): `None` while
+    /// `audio_device_name` is off or the name is not known.
+    pub audio_name: Option<String>,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -889,6 +892,8 @@ pub struct Engine<P: Platform> {
     /// the same debounce as the kind.
     audio_name_raw: Option<String>,
     audio_name: Debounced<Option<String>>,
+    /// What the window shows as the published device name (`UiState::audio_name`).
+    audio_name_shown: Option<String>,
     /// The last `audio_output/attributes` payload sent, so it is only sent on a change.
     audio_attributes_sent: Option<String>,
     /// A publish of `audio_output/attributes` failed and none went out since: further
@@ -898,7 +903,7 @@ pub struct Engine<P: Platform> {
     /// The last `idle_minutes` state payload that went out (#5): a number, `None`, or empty
     /// (cleared, while the sensor is off). Only a change is sent.
     idle_sent: Option<String>,
-    /// The idle state as last read, for the Status tab (#5).
+    /// The idle state as last read, for the Sensors page (#5).
     idle_state: IdleState,
     /// Toasts held back while the screen is shared (#3). A held rich toast keeps its
     /// picture: in memory for one that came in held, as a checked file for one held after
@@ -918,7 +923,7 @@ pub struct Engine<P: Platform> {
     sharing_gate: Tri,
     /// A toast of this app may be on the screen until then (#3).
     toast_on_screen_until: Option<Instant>,
-    /// What the Status tab shows for screen sharing (#3).
+    /// What the Sensors page shows for screen sharing (#3).
     sharing_ui: SharingState,
     last_summary: Option<Summary>,
     conn: Option<Connection>,
@@ -1090,6 +1095,7 @@ impl<P: Platform> Engine<P> {
             session_locked: Tri::Unknown,
             audio_name_raw: None,
             audio_name: Debounced::new(None, DEBOUNCE),
+            audio_name_shown: None,
             audio_attributes_sent: None,
             audio_attributes_failing: false,
             idle_sent: None,
@@ -2818,7 +2824,7 @@ impl<P: Platform> Engine<P> {
     }
 
     /// After every evaluation (#3): when sharing begins, the toasts of this app that are on
-    /// the screen are taken away (a rich one is answered `suppressed`); the Status tab
+    /// the screen are taken away (a rich one is answered `suppressed`); the Sensors page
     /// follows the published value.
     fn sharing_changed(&mut self) {
         let state = self.sharing_now;
@@ -4050,6 +4056,11 @@ impl<P: Platform> Engine<P> {
             .audio_device_name
             .then(|| self.audio_name.get().clone())
             .flatten();
+        if name != self.audio_name_shown {
+            self.audio_name_shown.clone_from(&name);
+            let shown = name.clone();
+            self.shared.update(|u| u.audio_name = shown);
+        }
         let payload = audiooutput::attributes_payload(name.as_deref());
         if !force && self.audio_attributes_sent.as_deref() == Some(payload.as_str()) {
             return;
@@ -4460,12 +4471,18 @@ mod tests {
         );
         // By default only the kind: the attribute is `null`, once.
         assert_eq!(sent_attributes(&e), [r#"{"device_name":null}"#]);
+        assert_eq!(e.shared.snapshot().audio_name, None);
         // The user turns the name on.
         e.settings.audio_device_name = true;
         e.publish_audio_attributes(false);
         assert_eq!(
             sent_attributes(&e).last().unwrap(),
             r#"{"device_name":"Headset (Jabra)"}"#
+        );
+        // The window shows the name that goes out.
+        assert_eq!(
+            e.shared.snapshot().audio_name.as_deref(),
+            Some("Headset (Jabra)")
         );
         // The same name again: nothing new goes out.
         e.sample(false, t0 + DEBOUNCE * 2);
@@ -4489,6 +4506,7 @@ mod tests {
             sent_attributes(&e).last().unwrap(),
             r#"{"device_name":null}"#
         );
+        assert_eq!(e.shared.snapshot().audio_name, None);
         e.platform.audio_name = Some("Other name".into());
         e.sample(false, t0 + DEBOUNCE * 5);
         e.sample(false, t0 + DEBOUNCE * 6);
@@ -4592,7 +4610,7 @@ mod tests {
 
     /// #3: `screen_sharing` is debounced like the other signals and published as a binary
     /// sensor; turned off, the platform stops looking, the state is cleared, `info` drops
-    /// the key and the Status tab says off.
+    /// the key and the Sensors page says not sent.
     #[test]
     fn screen_sharing_is_published_and_can_be_turned_off() {
         assert!(Settings::default().screen_sharing, "on by default");

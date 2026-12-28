@@ -1304,7 +1304,7 @@ impl Updater {
                 out.extend(self.answer(result));
                 (next, out)
             }
-            // "Install now" (About tab or tray) while an update waits for a quiet moment is
+            // "Install now" (About page or tray) while an update waits for a quiet moment is
             // the user's choice: no quiet-moment check, the same install.
             (Phase::Asking(r) | Phase::Waiting(r), Event::Install)
             | (Phase::Waiting(r), Event::Quiet) => {

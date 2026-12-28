@@ -44,7 +44,7 @@ pub fn payload(minutes: Option<u32>) -> String {
     minutes.map_or_else(|| "None".to_owned(), |m| m.to_string())
 }
 
-/// What the Status tab shows for the sensor.
+/// What the Sensors page shows for the sensor.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum IdleState {
     /// The user turned the sensor off: nothing is read.

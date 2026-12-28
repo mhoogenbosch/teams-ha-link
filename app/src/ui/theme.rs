@@ -1,5 +1,6 @@
 //! Look of the window: typography, spacing, the light and dark styles, and the reusable
-//! widgets (cards, form rows, callouts, status pills, stat tiles, buttons).
+//! widgets (menu items, page and group titles, setting rows, switches, problem blocks,
+//! callouts, the meeting-time bars, buttons).
 //!
 //! The colours (and their WCAG contrast tests) live in `core::brand`. Both styles are
 //! installed; egui picks one from the Windows theme, or from the user's choice.
@@ -8,10 +9,9 @@
 //! bounds or minimums that give way to the available width, so the window works from its
 //! minimum size up to a full screen at any DPI. The headless render tests check this.
 
-use egui::text::LayoutJob;
 use egui::{
     self, Align, Color32, CornerRadius, FontFamily, FontId, Layout, Margin, RichText, Stroke,
-    TextFormat, TextStyle, Vec2,
+    TextStyle, Vec2,
 };
 
 use crate::core::brand::{self, Rgb};
@@ -19,12 +19,6 @@ use crate::core::brand::{self, Rgb};
 const fn c(rgb: Rgb) -> Color32 {
     Color32::from_rgb(rgb.0, rgb.1, rgb.2)
 }
-
-/// Tray-state colours, for the status pills.
-pub const TRAY_CONNECTED: Color32 = c(brand::TEAL);
-pub const TRAY_AMBER: Color32 = c(brand::TRAY_AMBER);
-pub const TRAY_RED: Color32 = c(brand::TRAY_RED);
-pub const TRAY_GRAY: Color32 = c(brand::TRAY_GRAY);
 
 /// Small icons, drawn with shapes: the bundled egui fonts (without the optional emoji
 /// fonts) have no glyphs for symbols such as a check mark or a warning sign.
@@ -38,12 +32,18 @@ pub enum Icon {
 
 /// One spacing unit; everything is a multiple of it.
 pub const UNIT: f32 = 8.0;
-/// Upper bound for input widths, so very wide windows keep a readable form.
-pub const MAX_INPUT_WIDTH: f32 = 360.0;
-/// Below this input width the form puts labels above the inputs.
-pub const MIN_INPUT_WIDTH: f32 = 200.0;
+/// Width of the control column of a setting row (text fields, choices).
+pub const CONTROL_WIDTH: f32 = 270.0;
+/// Width of the control column of a setting row with only a switch.
+pub const SWITCH_WIDTH: f32 = UNIT * 7.0;
+/// Below this label width a setting row puts its control under the label.
+const MIN_LABEL_WIDTH: f32 = 140.0;
 /// Upper bound for the content column.
 pub const MAX_CONTENT_WIDTH: f32 = 760.0;
+/// From this window width on, the menu is a column on the left; below it, a bar on top.
+pub const SIDE_MENU_FROM: f32 = 640.0;
+/// Width of the menu column.
+pub const MENU_WIDTH: f32 = 184.0;
 /// Preferred inner window size, in points.
 pub const WINDOW_SIZE: Vec2 = Vec2::new(720.0, 680.0);
 /// Smallest inner window size, in points.
@@ -65,15 +65,12 @@ pub fn initial_window_size(work_area: Option<Vec2>) -> Vec2 {
     );
     WINDOW_SIZE.min(room).max(WINDOW_MIN_SIZE)
 }
-/// Narrowest stat tile before the tiles stack.
-const MIN_TILE_WIDTH: f32 = 140.0;
-
-const CARD_MARGIN: i8 = 16;
-const TILE_MARGIN: i8 = 12;
 
 /// Theme-dependent colours, as egui colours.
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
+    pub nav: Color32,
+    pub off: Color32,
     pub accent: Color32,
     pub on_accent: Color32,
     pub ok: Color32,
@@ -91,6 +88,8 @@ pub struct Palette {
 
 const fn convert(p: brand::Palette) -> Palette {
     Palette {
+        nav: c(p.nav),
+        off: c(p.off),
         accent: c(p.accent),
         on_accent: c(p.on_accent),
         ok: c(p.ok),
@@ -120,6 +119,20 @@ pub fn install(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Dark, |s| apply(s, true));
 }
 
+/// Puts a font from the PC itself (Segoe UI on Windows) in front of the bundled ones. The
+/// bundled fonts stay behind it as fallback, for glyphs it lacks. Nothing is bundled.
+pub fn add_system_font(ctx: &egui::Context, name: &str, data: Vec<u8>) {
+    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
+    ctx.add_font(FontInsert {
+        name: name.to_owned(),
+        data: egui::FontData::from_owned(data),
+        families: vec![InsertFontFamily {
+            family: FontFamily::Proportional,
+            priority: FontPriority::Highest,
+        }],
+    });
+}
+
 fn apply(style: &mut egui::Style, dark: bool) {
     use FontFamily::{Monospace, Proportional};
     let p = if dark { DARK } else { LIGHT };
@@ -127,7 +140,7 @@ fn apply(style: &mut egui::Style, dark: bool) {
         (TextStyle::Small, FontId::new(12.5, Proportional)),
         (TextStyle::Body, FontId::new(15.0, Proportional)),
         (TextStyle::Button, FontId::new(15.0, Proportional)),
-        (TextStyle::Heading, FontId::new(18.0, Proportional)),
+        (TextStyle::Heading, FontId::new(22.0, Proportional)),
         (TextStyle::Monospace, FontId::new(14.0, Monospace)),
     ]
     .into();
@@ -136,8 +149,8 @@ fn apply(style: &mut egui::Style, dark: bool) {
     sp.item_spacing = egui::vec2(UNIT, UNIT);
     sp.button_padding = egui::vec2(1.5 * UNIT, 0.5 * UNIT);
     sp.interact_size = egui::vec2(5.0 * UNIT, 3.5 * UNIT);
-    sp.combo_width = MIN_INPUT_WIDTH;
-    sp.text_edit_width = MIN_INPUT_WIDTH;
+    sp.combo_width = CONTROL_WIDTH;
+    sp.text_edit_width = CONTROL_WIDTH;
     sp.window_margin = Margin::same(16);
 
     let v = &mut style.visuals;
@@ -173,8 +186,19 @@ fn apply(style: &mut egui::Style, dark: bool) {
     v.widgets.noninteractive.fg_stroke.color = p.text;
     v.widgets.noninteractive.bg_stroke.color = p.card_stroke;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.card_stroke);
+    for w in [&mut v.widgets.inactive, &mut v.widgets.open] {
+        w.bg_fill = p.card;
+        w.weak_bg_fill = p.card;
+        w.fg_stroke.color = p.text;
+    }
+    for w in [&mut v.widgets.hovered, &mut v.widgets.active] {
+        w.bg_fill = p.card_stroke;
+        w.weak_bg_fill = p.card_stroke;
+        w.fg_stroke.color = p.text;
+    }
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
-    v.widgets.active.bg_stroke = Stroke::new(1.5, p.accent);
+    // Also the keyboard focus (egui draws a focused widget as active): clearly visible.
+    v.widgets.active.bg_stroke = Stroke::new(2.0, p.accent);
     v.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
 }
 
@@ -205,134 +229,6 @@ fn framed<R>(
             ui.with_layout(Layout::top_down(Align::Min), add).inner
         })
         .inner
-}
-
-/// A titled card: rounded panel with a heading and its content, never wider than the
-/// available width.
-pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let p = palette(ui);
-    let outer = content_width(ui);
-    let r = framed(
-        ui,
-        outer,
-        p.card,
-        Stroke::new(1.0, p.card_stroke),
-        8.0,
-        CARD_MARGIN,
-        |ui| {
-            ui.label(RichText::new(title).heading().strong().color(p.text));
-            ui.add_space(UNIT / 2.0);
-            add(ui)
-        },
-    );
-    ui.add_space(UNIT * 1.5);
-    r
-}
-
-/// A settings form: a label column sized to the longest label, inputs of one width, and
-/// labels above the inputs when the window is too narrow for both side by side.
-#[derive(Clone, Copy, Debug)]
-pub struct Form {
-    label_width: f32,
-    input_width: f32,
-    stacked: bool,
-}
-
-impl Form {
-    /// `labels`: every label the form shows (also from other cards, so all cards line up).
-    pub fn new(ui: &egui::Ui, labels: &[&str]) -> Self {
-        let font = TextStyle::Body.resolve(ui.style());
-        let widest = ui.ctx().fonts_mut(|f| {
-            labels
-                .iter()
-                .map(|l| {
-                    f.layout_no_wrap((*l).to_owned(), font.clone(), Color32::WHITE)
-                        .size()
-                        .x
-                })
-                .fold(0.0, f32::max)
-        });
-        let label_width = (widest + 2.0 * UNIT).clamp(10.0 * UNIT, 28.0 * UNIT);
-        let avail = ui.available_width();
-        let gap = ui.spacing().item_spacing.x;
-        let beside = avail - label_width - gap;
-        let stacked = beside < MIN_INPUT_WIDTH;
-        let input_width = if stacked { avail } else { beside }.min(MAX_INPUT_WIDTH);
-        Self {
-            label_width,
-            input_width,
-            stacked,
-        }
-    }
-
-    /// Width for every input in the form.
-    pub fn input_width(&self) -> f32 {
-        self.input_width
-    }
-
-    /// One row: the label, then `add` with the input(s) and help text below each other.
-    /// The label lines up with the first line of the input, not with the whole block.
-    pub fn row<R>(
-        &self,
-        ui: &mut egui::Ui,
-        label: &str,
-        add: impl FnOnce(&mut egui::Ui, egui::Id) -> R,
-    ) -> R {
-        let p = palette(ui);
-        let text = RichText::new(label).color(p.text);
-        let r = if self.stacked {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = UNIT / 2.0;
-                let id = if label.is_empty() {
-                    ui.scope_id()
-                } else {
-                    ui.add(egui::Label::new(text).wrap()).id
-                };
-                ui.allocate_ui_with_layout(
-                    egui::vec2(self.input_width, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(self.input_width);
-                        ui.spacing_mut().item_spacing.y = UNIT / 2.0;
-                        add(ui, id)
-                    },
-                )
-                .inner
-            })
-            .inner
-        } else {
-            ui.horizontal_top(|ui| {
-                // Centre the label on the first input line (inputs are interact_size high).
-                let pad = ((ui.spacing().interact_size.y - ui.text_style_height(&TextStyle::Body))
-                    / 2.0)
-                    .max(0.0);
-                let id = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(self.label_width, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(self.label_width);
-                            ui.add_space(pad);
-                            ui.add(egui::Label::new(text).wrap()).id
-                        },
-                    )
-                    .inner;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(self.input_width, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| {
-                        ui.set_width(self.input_width);
-                        ui.spacing_mut().item_spacing.y = UNIT / 2.0;
-                        add(ui, id)
-                    },
-                )
-                .inner
-            })
-            .inner
-        };
-        ui.add_space(UNIT / 2.0);
-        r
-    }
 }
 
 /// Help text under a field, in the weaker text colour, wrapped.
@@ -373,87 +269,6 @@ pub fn callout(ui: &mut egui::Ui, kind: Callout, text: &str) {
         },
     );
     ui.add_space(UNIT / 2.0);
-}
-
-/// A status pill: coloured dot, label (weaker colour) and value, as one widget so it wraps
-/// as a whole in a `horizontal_wrapped` row. `sep` goes between label and value.
-pub fn pill(ui: &mut egui::Ui, label: &str, sep: &str, value: &str, color: Color32) {
-    let p = palette(ui);
-    let font = TextStyle::Body.resolve(ui.style());
-    let mut job = LayoutJob::default();
-    if !label.is_empty() {
-        job.append(
-            &format!("{label}{sep}"),
-            0.0,
-            TextFormat::simple(font.clone(), p.weak),
-        );
-    }
-    job.append(value, 0.0, TextFormat::simple(font, p.text));
-    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-    let pad = egui::vec2(10.0, 4.0);
-    let dot = ui.text_style_height(&TextStyle::Body) * 0.6;
-    let size = egui::vec2(
-        pad.x * 2.0 + dot + UNIT * 0.75 + galley.size().x,
-        pad.y * 2.0 + galley.size().y,
-    );
-    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
-        painter.rect(
-            rect,
-            CornerRadius::same(12),
-            color.gamma_multiply(0.15),
-            Stroke::new(1.0, color),
-            egui::StrokeKind::Inside,
-        );
-        let dot_center = egui::pos2(rect.left() + pad.x + dot / 2.0, rect.center().y);
-        painter.circle_filled(dot_center, dot * 0.45, color);
-        let text_pos = egui::pos2(
-            rect.left() + pad.x + dot + UNIT * 0.75,
-            rect.center().y - galley.size().y / 2.0,
-        );
-        painter.galley(text_pos, galley, p.text);
-    }
-}
-
-/// Stat tiles in equal columns that share the available width; they stack when the
-/// window is too narrow.
-pub fn stat_tiles(ui: &mut egui::Ui, tiles: &[(&str, String, String)]) {
-    let n = tiles.len().max(1) as f32;
-    let gap = UNIT;
-    let avail = ui.available_width();
-    if avail >= n * MIN_TILE_WIDTH + (n - 1.0) * gap {
-        let w = ((avail - (n - 1.0) * gap) / n).floor();
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
-            for (caption, value, sub) in tiles {
-                stat_tile(ui, w, caption, value, sub);
-            }
-        });
-    } else {
-        for (caption, value, sub) in tiles {
-            stat_tile(ui, avail, caption, value, sub);
-        }
-    }
-}
-
-fn stat_tile(ui: &mut egui::Ui, outer: f32, caption: &str, value: &str, sub: &str) {
-    let p = palette(ui);
-    framed(
-        ui,
-        outer,
-        p.panel,
-        Stroke::new(1.0, p.card_stroke),
-        8.0,
-        TILE_MARGIN,
-        |ui| {
-            ui.spacing_mut().item_spacing.y = UNIT / 2.0;
-            ui.label(RichText::new(caption).small().color(p.weak));
-            ui.label(RichText::new(value).size(24.0).strong().color(p.text));
-            // Keep tiles the same height when there is no sub line.
-            ui.label(RichText::new(if sub.is_empty() { " " } else { sub }).color(p.weak));
-        },
-    );
 }
 
 /// The primary button: accent fill, contrasting text.
@@ -552,4 +367,374 @@ pub fn icon(ui: &mut egui::Ui, icon: Icon, color: Color32) -> egui::Response {
         }
     }
     resp
+}
+
+/// Width of `text` in `style`, on one line.
+pub fn text_width(ui: &egui::Ui, text: &str, style: &TextStyle) -> f32 {
+    let font = style.resolve(ui.style());
+    ui.ctx().fonts_mut(|f| {
+        f.layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+            .size()
+            .x
+    })
+}
+
+/// The title of a page, with an optional line under it.
+pub fn page_header(ui: &mut egui::Ui, title: &str, sub: Option<&str>) {
+    let p = palette(ui);
+    ui.add(egui::Label::new(RichText::new(title).heading().strong().color(p.text)).wrap());
+    if let Some(sub) = sub {
+        ui.add(egui::Label::new(RichText::new(sub).color(p.weak)).wrap());
+    }
+    ui.add_space(UNIT * 1.5);
+}
+
+/// The title of a group of rows on a page.
+pub fn group_title(ui: &mut egui::Ui, title: &str) {
+    let p = palette(ui);
+    ui.add_space(UNIT * 2.5);
+    ui.add(egui::Label::new(RichText::new(title).size(17.0).strong().color(p.text)).wrap());
+    ui.add_space(UNIT / 4.0);
+}
+
+/// Setting rows of one group: the label (and its help) on the left, the control on the
+/// right, a line between the rows. In a narrow column the control goes under the label.
+#[derive(Debug)]
+pub struct Rows {
+    first: bool,
+}
+
+impl Default for Rows {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Rows {
+    pub fn new() -> Self {
+        Self { first: true }
+    }
+
+    /// One row. `control` is the width of the control column, at most the available width;
+    /// `add` gets the label id (for `labelled_by`).
+    pub fn row<R>(
+        &mut self,
+        ui: &mut egui::Ui,
+        label: &str,
+        help_text: Option<&str>,
+        control: f32,
+        add: impl FnOnce(&mut egui::Ui, egui::Id) -> R,
+    ) -> R {
+        if !std::mem::replace(&mut self.first, false) {
+            ui.add(egui::Separator::default().spacing(UNIT * 1.25));
+        }
+        let p = palette(ui);
+        let avail = ui.available_width();
+        let gap = UNIT * 2.0;
+        let cw = control.min(avail);
+        let lw = avail - cw - gap;
+        let left = |ui: &mut egui::Ui| {
+            let id = ui
+                .add(egui::Label::new(RichText::new(label).color(p.text)).wrap())
+                .id;
+            if let Some(h) = help_text {
+                help(ui, h);
+            }
+            id
+        };
+        if lw < MIN_LABEL_WIDTH {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = UNIT / 2.0;
+                let id = left(ui);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(avail, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| add(ui, id),
+                )
+                .inner
+            })
+            .inner
+        } else {
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                // Centre the label on the first control line (controls are interact_size high).
+                let pad = ((ui.spacing().interact_size.y - ui.text_style_height(&TextStyle::Body))
+                    / 2.0)
+                    .max(0.0);
+                let id = ui
+                    .allocate_ui_with_layout(
+                        egui::vec2(lw, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(lw);
+                            ui.spacing_mut().item_spacing.y = UNIT / 4.0;
+                            ui.add_space(pad);
+                            left(ui)
+                        },
+                    )
+                    .inner;
+                ui.allocate_ui_with_layout(
+                    egui::vec2(cw, 0.0),
+                    Layout::top_down(Align::Max),
+                    |ui| {
+                        ui.set_width(cw);
+                        ui.spacing_mut().item_spacing.y = UNIT / 2.0;
+                        add(ui, id)
+                    },
+                )
+                .inner
+            })
+            .inner
+        }
+    }
+}
+
+/// A value on the right of a row: right-aligned, wrapped, `strong` in the accent colour for
+/// an active state (the word itself carries the meaning, never the colour alone).
+pub fn value(ui: &mut egui::Ui, text: &str, strong: bool) {
+    let p = palette(ui);
+    if ui.layout().is_vertical() {
+        // On the first control line, like the label.
+        ui.add_space(
+            ((ui.spacing().interact_size.y - ui.text_style_height(&TextStyle::Body)) / 2.0)
+                .max(0.0),
+        );
+    }
+    let t = RichText::new(text);
+    let t = if strong {
+        t.strong().color(p.accent)
+    } else {
+        t.color(p.weak)
+    };
+    ui.add(egui::Label::new(t).wrap());
+}
+
+/// An on/off switch. `name` is what a screen reader says; the switch also shows its state
+/// by the position of the knob, not only by colour. Space or Enter toggles it.
+pub fn toggle(ui: &mut egui::Ui, on: &mut bool, name: &str) -> egui::Response {
+    let p = palette(ui);
+    let enabled = ui.is_enabled();
+    let size = egui::vec2(UNIT * 5.25, UNIT * 3.0);
+    let (rect, mut resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.clicked() {
+        *on = !*on;
+        resp.mark_changed();
+    }
+    let state = *on;
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, state, name));
+    if ui.is_rect_visible(rect) {
+        let t = ui.ctx().animate_bool_responsive(resp.id, state);
+        let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.5) };
+        let (fill, stroke, knob) = if state {
+            (p.accent, p.accent, p.on_accent)
+        } else {
+            (p.input, p.off, p.off)
+        };
+        let radius = rect.height() / 2.0;
+        let painter = ui.painter();
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(3.0),
+                CornerRadius::same((radius + 3.0) as u8),
+                Stroke::new(2.0, p.accent),
+                egui::StrokeKind::Outside,
+            );
+        }
+        painter.rect(
+            rect,
+            CornerRadius::same(radius as u8),
+            dim(fill),
+            Stroke::new(1.5, dim(stroke)),
+            egui::StrokeKind::Inside,
+        );
+        let x = egui::lerp((rect.left() + radius)..=(rect.right() - radius), t);
+        painter.circle_filled(egui::pos2(x, rect.center().y), radius * 0.6, dim(knob));
+    }
+    resp
+}
+
+/// A menu item: full `width` in the menu column, or as wide as its text in the menu bar.
+/// The selected one gets a bar on its left edge (not only a colour), `badge` is a count of
+/// problems drawn after the text. `name` is what a screen reader says.
+pub fn nav_item(
+    ui: &mut egui::Ui,
+    text: &str,
+    selected: bool,
+    badge: usize,
+    width: Option<f32>,
+    name: &str,
+) -> egui::Response {
+    let p = palette(ui);
+    let font = TextStyle::Body.resolve(ui.style());
+    let galley = ui
+        .ctx()
+        .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), p.text));
+    let badge_text = (badge > 0).then(|| badge.to_string());
+    let small = TextStyle::Small.resolve(ui.style());
+    let badge_galley = badge_text.as_ref().map(|b| {
+        ui.ctx()
+            .fonts_mut(|f| f.layout_no_wrap(b.clone(), small, p.panel))
+    });
+    let pad = if width.is_some() { UNIT * 1.5 } else { UNIT };
+    let badge_w = badge_galley
+        .as_ref()
+        .map_or(0.0, |g| (g.size().x + UNIT * 1.5).max(UNIT * 2.5) + UNIT);
+    let w = width.unwrap_or(galley.size().x + 2.0 * pad + badge_w);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, UNIT * 4.5), egui::Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Tab, true, selected, name));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        let r = CornerRadius::same(6);
+        if selected {
+            painter.rect_filled(rect, r, p.card);
+            let bar = egui::Rect::from_min_size(rect.min, egui::vec2(3.0, rect.height()));
+            painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+        } else if resp.hovered() {
+            painter.rect_filled(rect, r, p.card.gamma_multiply(0.6));
+        }
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.shrink(1.0),
+                r,
+                Stroke::new(2.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let text_pos = egui::pos2(rect.left() + pad, rect.center().y - galley.size().y / 2.0);
+        let color = if selected {
+            p.text
+        } else {
+            p.text.gamma_multiply(0.9)
+        };
+        painter.galley(text_pos, galley, color);
+        if let Some(g) = badge_galley {
+            let bw = (g.size().x + UNIT * 1.5).max(UNIT * 2.5);
+            let center = egui::pos2(rect.right() - pad - bw / 2.0, rect.center().y);
+            let pill = egui::Rect::from_center_size(center, egui::vec2(bw, UNIT * 2.5));
+            painter.rect_filled(pill, CornerRadius::same(10), p.error);
+            painter.galley(center - g.size() / 2.0, g, p.panel);
+        }
+    }
+    resp
+}
+
+/// A block for one problem: an icon and a short title, the explanation, and optionally a
+/// button to the place where it is solved. Returns true when the button was clicked.
+/// `primary`: the button is the accent-filled one.
+pub fn problem(
+    ui: &mut egui::Ui,
+    kind: Callout,
+    title: &str,
+    text: &str,
+    button: Option<(&str, bool)>,
+) -> bool {
+    let p = palette(ui);
+    let color = match kind {
+        Callout::Error => p.error,
+        Callout::Warning => p.warn,
+        Callout::Info => p.accent,
+    };
+    let kind_icon = match kind {
+        Callout::Error => Icon::Error,
+        Callout::Warning => Icon::Warning,
+        Callout::Info => Icon::Info,
+    };
+    let outer = ui.available_width();
+    let mut clicked = false;
+    let resp = egui::Frame::new()
+        .fill(p.card)
+        .corner_radius(6.0)
+        .inner_margin(Margin {
+            left: 16,
+            right: 12,
+            top: 10,
+            bottom: 10,
+        })
+        .show(ui, |ui| {
+            let inner = outer - 28.0;
+            ui.set_width(inner);
+            let bw = button.map_or(0.0, |(b, _)| {
+                text_width(ui, b, &TextStyle::Button) + 2.0 * ui.spacing().button_padding.x
+            });
+            let texts = |ui: &mut egui::Ui| {
+                ui.spacing_mut().item_spacing.y = UNIT / 4.0;
+                ui.horizontal_top(|ui| {
+                    icon(ui, kind_icon, color);
+                    ui.add(egui::Label::new(RichText::new(title).strong().color(p.text)).wrap());
+                });
+                ui.add(egui::Label::new(RichText::new(text).small().color(p.text)).wrap());
+            };
+            let button_ui = |ui: &mut egui::Ui| match button {
+                Some((b, true)) => primary_button(ui, b).clicked(),
+                Some((b, false)) => secondary_button(ui, b).clicked(),
+                None => false,
+            };
+            if button.is_some() && inner - bw - UNIT * 2.0 >= 240.0 {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = UNIT * 2.0;
+                    let tw = inner - bw - UNIT * 2.0;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(tw, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(tw);
+                            texts(ui);
+                        },
+                    );
+                    clicked = button_ui(ui);
+                });
+            } else {
+                ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                    texts(ui);
+                    if button.is_some() {
+                        ui.add_space(UNIT / 2.0);
+                        clicked = button_ui(ui);
+                    }
+                });
+            }
+        })
+        .response;
+    let stripe = egui::Rect::from_min_size(resp.rect.min, egui::vec2(3.0, resp.rect.height()));
+    ui.painter()
+        .rect_filled(stripe, CornerRadius::same(2), color);
+    ui.add_space(UNIT);
+    clicked
+}
+
+/// The meeting-time bars, oldest first; the last one is today, in the accent colour (and
+/// named "today" under the bars by the caller). `tips` is the hover text per bar; `name` is
+/// what a screen reader says for the whole chart.
+pub fn bars(ui: &mut egui::Ui, values: &[u64], tips: &[String], name: &str) {
+    let p = palette(ui);
+    let width = ui.available_width();
+    let height = UNIT * 10.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, name));
+    let count = values.len().max(1) as f32;
+    let gap = (width * 0.015).clamp(2.0, UNIT);
+    let bw = ((width - gap * (count - 1.0)) / count).max(1.0);
+    let max = values.iter().copied().max().unwrap_or(0).max(1) as f32;
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        for (i, v) in values.iter().enumerate() {
+            let bh = (height * *v as f32 / max).max(2.0);
+            let x = rect.left() + i as f32 * (bw + gap);
+            let bar = egui::Rect::from_min_max(
+                egui::pos2(x, rect.bottom() - bh),
+                egui::pos2(x + bw, rect.bottom()),
+            );
+            let color = if i + 1 == values.len() {
+                p.accent
+            } else {
+                p.off
+            };
+            painter.rect_filled(bar, CornerRadius::same(2), color);
+        }
+    }
+    if let Some(pos) = resp.hover_pos() {
+        let i = (((pos.x - rect.left()) / (bw + gap)) as usize).min(values.len().saturating_sub(1));
+        if let Some(t) = tips.get(i) {
+            resp.on_hover_text(t);
+        }
+    }
 }
