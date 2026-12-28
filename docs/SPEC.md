@@ -534,8 +534,11 @@ Rules for all signals:
     the light and the dark theme. Segoe UI (and its semibold for titles) is loaded from the
     Windows Fonts folder when present, at most 32 MiB and checked first (in epaint 0.38.1 a
     file its parsers refuse panics while building the fonts, and a damaged `head` that they
-    accept gives a panic or a hang at full CPU while drawing; the app's own check keeps both
-    out); never bundled, the bundled font otherwise.
+    accept gives a panic (a `debug_assert`; a release build is not measured) or a hang at
+    full CPU while drawing; the app's own check keeps both out); never bundled, the bundled
+    font otherwise. A page keeps a lane free on its right for the scroll bar, so the bar
+    never covers content and content does not move when it appears; a button whose text
+    does not fit wraps its text and grows in height.
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable with a visible focus, names for screen readers on the
   menu items and switches, meaning never by colour alone, readable at 100–200% scaling.

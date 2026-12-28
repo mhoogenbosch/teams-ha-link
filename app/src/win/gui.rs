@@ -12,8 +12,8 @@ use teams_ha_link::core::engine::{EngineCmd, SHUTDOWN_GUI_WAIT, Shared, UiState}
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T};
 use teams_ha_link::core::install::{
-    DownloadDeletion, InstallEvent, InstallStep, RunRepair, Version, confirm_replace,
-    install_progress, install_steps, run_repair,
+    DeleteError, DownloadDeletion, InstallError, InstallEvent, InstallStep, RunRepair, Version,
+    confirm_replace, install_progress, install_steps, run_repair,
 };
 use teams_ha_link::core::settings::{ManagedEdits, Settings, Theme, to_hex};
 use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
@@ -108,8 +108,8 @@ pub struct GuiApp {
     /// This exe is the installed copy (checked once at start).
     is_installed: bool,
     /// Deleting the download failed; the offer stays so it can be tried again.
-    download_err: Option<String>,
-    install_err: Option<String>,
+    download_err: Option<DeleteError>,
+    install_err: Option<InstallError>,
     /// An install running on its worker thread (#54).
     installing: Option<Installing>,
     /// For the install worker to wake the window when a step starts.
@@ -591,10 +591,14 @@ impl GuiApp {
         let progress = self.install_progress_text(lang);
         let update_status = self.updates.status();
         let update_text = update_status_text(update_status, lang);
+        let install_err = self
+            .install_err
+            .as_ref()
+            .map(|e| views::install_error_text(e, lang));
         let view = forms::AboutView {
             logo: self.logo.as_ref(),
             installed: self.is_installed,
-            install_err: self.install_err.as_deref(),
+            install_err: install_err.as_deref(),
             installing: progress
                 .as_ref()
                 .map(|(fraction, text)| forms::InstallProgressView {
@@ -755,7 +759,7 @@ impl GuiApp {
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     if !done {
-                        self.install_err = Some("the install stopped unexpectedly".into());
+                        self.install_err = Some(InstallError::Stopped);
                         self.installing = None;
                         return;
                     }
@@ -803,7 +807,9 @@ impl GuiApp {
                 theme::callout(
                     ui,
                     Callout::Error,
-                    &T::DeleteDownloadFailed.get(lang).replace("{}", e),
+                    &T::DeleteDownloadFailed
+                        .get(lang)
+                        .replace("{}", &views::delete_error_text(e, lang)),
                 );
             }
             ui.horizontal_wrapped(|ui| {
@@ -916,7 +922,9 @@ impl GuiApp {
             theme::callout(
                 ui,
                 Callout::Error,
-                &T::InstallFailed.get(lang).replace("{}", e),
+                &T::InstallFailed
+                    .get(lang)
+                    .replace("{}", &views::install_error_text(e, lang)),
             );
             shown = true;
         }
@@ -1104,7 +1112,9 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiv
         });
     if let Err(e) = spawned {
         let (tx, rx) = std::sync::mpsc::channel();
-        let _ = tx.send(InstallEvent::Failed(format!("start the install: {e}")));
+        let _ = tx.send(InstallEvent::Failed(InstallError::StartWorker(
+            e.to_string(),
+        )));
         return rx;
     }
     rx

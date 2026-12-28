@@ -7,6 +7,7 @@ use egui::{self, Color32, RichText};
 use super::theme::{self, Callout, Palette, UNIT};
 use crate::core::engine::{Feature, LimitReason, MqttStatus, UiState, Warning, is_plaintext};
 use crate::core::i18n::{Lang, T};
+use crate::core::install::{DeleteError, InstallError};
 use crate::core::mqtt::REFUSED;
 use crate::core::screenshare::SharingState;
 use crate::core::signals::Tri;
@@ -215,6 +216,49 @@ pub fn tls_text(e: &TlsError, lang: Lang) -> String {
         TlsError::CaFileNoCertificates => T::TlsCaNoCertificates.get(lang).to_owned(),
         TlsError::CaFileInvalid(d) => with(T::TlsCaInvalid, d),
         TlsError::Rustls(d) => with(T::TlsRefused, d),
+    }
+}
+
+/// Why installing stopped, in the user's language; a text from Windows stays as it came.
+pub fn install_error_text(e: &InstallError, lang: Lang) -> String {
+    let with = |t: T, detail: &str| t.get(lang).replace("{}", detail);
+    let plain = |t: T| t.get(lang).to_owned();
+    match e {
+        InstallError::NoAppDataFolder => plain(T::InstNoAppData),
+        InstallError::FolderIsLink => plain(T::InstFolderIsLink),
+        InstallError::ReadOwnExe(d) => with(T::InstReadOwnExe, d),
+        InstallError::OwnExeTooLarge => plain(T::InstOwnExeTooLarge),
+        InstallError::CreateFolder(d) => with(T::InstCreateFolder, d),
+        InstallError::WriteCopy(d) => with(T::InstWriteCopy, d),
+        InstallError::ReadCopyBack(d) => with(T::InstReadCopyBack, d),
+        InstallError::CopyTooLarge => plain(T::InstCopyTooLarge),
+        InstallError::CopyDiffers => plain(T::InstCopyDiffers),
+        InstallError::MarkUpdate(d) => with(T::InstMarkUpdate, d),
+        InstallError::RollbackNotPlain => plain(T::InstRollbackNotPlain),
+        InstallError::RemoveOldRollback(d) => with(T::InstRemoveOldRollback, d),
+        InstallError::KeepPrevious(d) => with(T::InstKeepPrevious, d),
+        InstallError::ReplaceExe(d) => with(T::InstReplaceExe, d),
+        InstallError::StartInstalledCopy(d) => with(T::InstStartCopy, d),
+        InstallError::StartWorker(d) => with(T::InstStartWorker, d),
+        InstallError::Stopped => plain(T::InstStopped),
+    }
+}
+
+/// Why deleting the download did not work, in the user's language; a text from Windows
+/// stays as it came.
+pub fn delete_error_text(e: &DeleteError, lang: Lang) -> String {
+    let with = |t: T, detail: &str| t.get(lang).replace("{}", detail);
+    let plain = |t: T| t.get(lang).to_owned();
+    match e {
+        DeleteError::InstalledCopy => plain(T::DelInstalledCopy),
+        DeleteError::ReadOwnExe(d) => with(T::DelReadOwnExe, d),
+        DeleteError::OwnExeTooLarge => plain(T::DelOwnExeTooLarge),
+        DeleteError::Open(d) => with(T::DelOpen, d),
+        DeleteError::Inspect(d) => with(T::DelInspect, d),
+        DeleteError::NotPlainFile => plain(T::DelNotPlainFile),
+        DeleteError::Differs => plain(T::DelDiffers),
+        DeleteError::Delete(d) => with(T::DelDelete, d),
+        DeleteError::InUse(last) => with(T::DelInUse, last.detail().unwrap_or("")),
     }
 }
 
@@ -639,6 +683,69 @@ mod tests {
             disconnect_text("I/O: Connection refused (os error 111)", Lang::Nl),
             "MQTT: I/O: Connection refused (os error 111)"
         );
+    }
+
+    /// Install and delete failures are said in the user's language with the Windows text
+    /// after it, never with the English words of the log (#122 point 2).
+    #[test]
+    fn install_texts_are_translated() {
+        let os = "Toegang geweigerd. (os error 5)";
+        assert_eq!(
+            install_error_text(&InstallError::CreateFolder(os.into()), Lang::Nl),
+            format!("de installatiemap kon niet worden gemaakt ({os})")
+        );
+        let in_use = DeleteError::InUse(Box::new(DeleteError::Delete(os.into())));
+        assert_eq!(
+            delete_error_text(&in_use, Lang::Nl),
+            format!("het bestand is nog in gebruik ({os})")
+        );
+        let d = || "x".to_owned();
+        let installs = [
+            InstallError::NoAppDataFolder,
+            InstallError::FolderIsLink,
+            InstallError::ReadOwnExe(d()),
+            InstallError::OwnExeTooLarge,
+            InstallError::CreateFolder(d()),
+            InstallError::WriteCopy(d()),
+            InstallError::ReadCopyBack(d()),
+            InstallError::CopyTooLarge,
+            InstallError::CopyDiffers,
+            InstallError::MarkUpdate(d()),
+            InstallError::RollbackNotPlain,
+            InstallError::RemoveOldRollback(d()),
+            InstallError::KeepPrevious(d()),
+            InstallError::ReplaceExe(d()),
+            InstallError::StartInstalledCopy(d()),
+            InstallError::StartWorker(d()),
+            InstallError::Stopped,
+        ];
+        for e in &installs {
+            let (nl, en) = (
+                install_error_text(e, Lang::Nl),
+                install_error_text(e, Lang::En),
+            );
+            assert_ne!(nl, en, "{e:?}");
+            assert!(!nl.contains("{}") && !nl.contains(&e.to_string()), "{e:?}");
+        }
+        let deletes = [
+            DeleteError::InstalledCopy,
+            DeleteError::ReadOwnExe(d()),
+            DeleteError::OwnExeTooLarge,
+            DeleteError::Open(d()),
+            DeleteError::Inspect(d()),
+            DeleteError::NotPlainFile,
+            DeleteError::Differs,
+            DeleteError::Delete(d()),
+            DeleteError::InUse(Box::new(DeleteError::Open(d()))),
+        ];
+        for e in &deletes {
+            let (nl, en) = (
+                delete_error_text(e, Lang::Nl),
+                delete_error_text(e, Lang::En),
+            );
+            assert_ne!(nl, en, "{e:?}");
+            assert!(!nl.contains("{}"), "{e:?}");
+        }
     }
 
     /// Unknown is never said as "no": every unknown part gets its own word.

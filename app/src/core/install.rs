@@ -378,8 +378,114 @@ impl InstallStep {
 pub enum InstallEvent {
     /// This step starts now ([`InstallStep::Done`]: everything ran).
     Step(InstallStep),
-    /// The install stopped; the message is shown.
-    Failed(String),
+    /// The install stopped; the reason is shown.
+    Failed(InstallError),
+}
+
+/// Why installing for this user, or installing an update, stopped. The window says the kind
+/// in the user's language and shows the text from Windows as it is; the log uses the
+/// English `Display`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstallError {
+    NoAppDataFolder,
+    /// The install folder (or `Programs`) is a link; the app does not install through it.
+    FolderIsLink,
+    /// Our own exe could not be read; the text is from Windows.
+    ReadOwnExe(String),
+    /// Our own exe is larger than the app ever is.
+    OwnExeTooLarge,
+    CreateFolder(String),
+    WriteCopy(String),
+    ReadCopyBack(String),
+    /// The copy read back is larger than the app ever is.
+    CopyTooLarge,
+    /// The copy read back differs from the running exe.
+    CopyDiffers,
+    MarkUpdate(String),
+    /// The rollback copy is not a plain file; the update does not replace it.
+    RollbackNotPlain,
+    RemoveOldRollback(String),
+    KeepPrevious(String),
+    ReplaceExe(String),
+    StartInstalledCopy(String),
+    /// The install worker could not be started.
+    StartWorker(String),
+    /// The install worker ended without saying it was done.
+    Stopped,
+}
+
+impl std::fmt::Display for InstallError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoAppDataFolder => write!(f, "local app data folder not found"),
+            Self::FolderIsLink => write!(f, "the install folder is a link; not installing"),
+            Self::ReadOwnExe(e) => write!(f, "read own exe: {e}"),
+            Self::OwnExeTooLarge => write!(f, "read own exe: file too large"),
+            Self::CreateFolder(e) => write!(f, "create folder: {e}"),
+            Self::WriteCopy(e) => write!(f, "write copy: {e}"),
+            Self::ReadCopyBack(e) => write!(f, "read copy back: {e}"),
+            Self::CopyTooLarge => write!(f, "read copy back: file too large"),
+            Self::CopyDiffers => write!(f, "the copy does not match the running exe"),
+            Self::MarkUpdate(e) => write!(f, "mark the update: {e}"),
+            Self::RollbackNotPlain => {
+                write!(f, "the rollback copy is not a plain file; not updating")
+            }
+            Self::RemoveOldRollback(e) => write!(f, "remove the old rollback copy: {e}"),
+            Self::KeepPrevious(e) => write!(f, "keep the previous exe: {e}"),
+            Self::ReplaceExe(e) => write!(f, "replace installed exe: {e}"),
+            Self::StartInstalledCopy(e) => write!(f, "start installed copy: {e}"),
+            Self::StartWorker(e) => write!(f, "start the install: {e}"),
+            Self::Stopped => write!(f, "the install stopped unexpectedly"),
+        }
+    }
+}
+
+/// Why deleting the downloaded copy did not work. Shown like [`InstallError`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeleteError {
+    /// The path is the installed copy (or our own exe); it is never deleted.
+    InstalledCopy,
+    /// Our own exe could not be read to compare with; the text is from Windows.
+    ReadOwnExe(String),
+    OwnExeTooLarge,
+    Open(String),
+    /// The opened file could not be inspected or read; the text is from Windows.
+    Inspect(String),
+    NotPlainFile,
+    /// Its content is not our own image; it is not deleted.
+    Differs,
+    Delete(String),
+    /// Still in use after the last try; the last `Open` or `Delete` failure.
+    InUse(Box<DeleteError>),
+}
+
+impl DeleteError {
+    /// The text from Windows in it, if any.
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::ReadOwnExe(e) | Self::Open(e) | Self::Inspect(e) | Self::Delete(e) => Some(e),
+            Self::InUse(inner) => inner.detail(),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for DeleteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InstalledCopy => write!(f, "that is the installed copy"),
+            Self::ReadOwnExe(e) | Self::Inspect(e) => write!(f, "{e}"),
+            Self::OwnExeTooLarge => write!(f, "file too large"),
+            Self::Open(e) => write!(f, "open: {e}"),
+            Self::NotPlainFile => write!(f, "not a plain file"),
+            Self::Differs => write!(
+                f,
+                "the file differs from the installed app; not deleting it"
+            ),
+            Self::Delete(e) => write!(f, "delete: {e}"),
+            Self::InUse(last) => write!(f, "the file is still in use ({last})"),
+        }
+    }
 }
 
 /// The steps that run, in order (without [`InstallStep::Done`]).
@@ -414,11 +520,14 @@ pub enum DownloadDeletion {
 
 /// The result after the last try: a file that was marked for deletion is pending, not
 /// still in use (review, #49).
-pub fn download_retry_outcome(marked: bool, last: &str) -> Result<DownloadDeletion, String> {
+pub fn download_retry_outcome(
+    marked: bool,
+    last: DeleteError,
+) -> Result<DownloadDeletion, DeleteError> {
     if marked {
         Ok(DownloadDeletion::Pending)
     } else {
-        Err(format!("the file is still in use ({last})"))
+        Err(DeleteError::InUse(Box::new(last)))
     }
 }
 
@@ -564,14 +673,17 @@ mod tests {
 
     #[test]
     fn a_file_marked_for_deletion_is_pending_not_in_use() {
+        let busy = || DeleteError::Open("sharing violation".into());
         assert_eq!(
-            download_retry_outcome(true, "x"),
+            download_retry_outcome(true, busy()),
             Ok(DownloadDeletion::Pending)
         );
+        let e = download_retry_outcome(false, busy()).unwrap_err();
         assert_eq!(
-            download_retry_outcome(false, "sharing violation"),
-            Err("the file is still in use (sharing violation)".into())
+            e.to_string(),
+            "the file is still in use (open: sharing violation)"
         );
+        assert_eq!(e.detail(), Some("sharing violation"));
     }
 
     #[test]

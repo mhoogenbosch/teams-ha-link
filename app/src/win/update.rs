@@ -1486,7 +1486,8 @@ impl Driver {
                 "the download changed after verification".into(),
             ));
         }
-        let installed = super::install::install_update(&bytes).map_err(InstallError::Install)?;
+        let installed = super::install::install_update(&bytes)
+            .map_err(|e| InstallError::Install(e.to_string()))?;
         self.pending = None;
         let started = if upd::confirms_start(r.version) {
             super::install::start_update_watch(r.version)
