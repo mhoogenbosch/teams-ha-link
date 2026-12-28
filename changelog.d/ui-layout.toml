@@ -1,4 +1,5 @@
 type = "improved"
+pr = 121
 
 [en]
 summary = "The window has a new layout: a menu with Overview, Sensors, Notifications, Connection, General and About, with the connection state always in view."
