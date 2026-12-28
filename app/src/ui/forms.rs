@@ -40,7 +40,7 @@ pub enum SaveState {
 /// Inline validation message under a field.
 pub fn error_line(ui: &mut egui::Ui, text: &str) {
     let p = theme::palette(ui);
-    ui.add(egui::Label::new(RichText::new(text).small().color(p.error)).wrap());
+    ui.add(egui::Label::new(theme::small(text).color(p.error)).wrap());
 }
 
 /// The state the settings pages edit or show. The window keeps it between frames.
@@ -119,14 +119,12 @@ impl SettingsForm<'_> {
         fields::commits(r, *self.conn_pending)
     }
 
-    /// The certificate a broker presented instead of the trusted one, when the user can
-    /// trust it here (self-signed on, TLS).
-    fn changed_cert(&self, u: &UiState) -> Option<String> {
-        if !(self.draft.transport.uses_tls() && self.draft.allow_self_signed) {
-            return None;
-        }
+    /// The certificate a broker presented instead of the trusted one, and whether the user
+    /// can trust it here (TLS with self-signed on, as before).
+    fn changed_cert(&self, u: &UiState) -> Option<(String, bool)> {
+        let can_trust = self.draft.transport.uses_tls() && self.draft.allow_self_signed;
         u.warnings.iter().find_map(|w| match w {
-            Warning::CertChanged(fp) => Some(fp.clone()),
+            Warning::CertChanged(fp) => Some((fp.clone(), can_trust)),
             _ => None,
         })
     }
@@ -158,7 +156,8 @@ fn tri_value(t: Tri, on: T, off: T, active: bool, lang: Lang) -> (String, bool) 
 }
 
 /// One row on the Sensors page: the value Home Assistant gets, and the switch when the user
-/// can turn the sensor off. Returns true when the switch was toggled.
+/// can turn the sensor off. `pending`: the switch differs from what the app sends now (not
+/// applied yet). Returns true when the switch was toggled.
 fn sensor(
     rows: &mut Rows,
     ui: &mut egui::Ui,
@@ -166,9 +165,10 @@ fn sensor(
     help: Option<&str>,
     (value, strong): (String, bool),
     switch: Option<(&mut bool, &str)>,
+    pending: Option<&str>,
 ) -> bool {
     let mut changed = false;
-    rows.row(ui, label, help, VALUE_WIDTH, |ui, _| {
+    rows.row(ui, label, help, VALUE_WIDTH, |ui, label_id| {
         let size = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
         ui.allocate_ui_with_layout(size, Layout::right_to_left(Align::Center), |ui| {
             if let Some((on, name)) = switch {
@@ -177,10 +177,29 @@ fn sensor(
                 // Keep the values in one column with those that have a switch.
                 ui.add_space(UNIT * 5.25);
             }
-            theme::value(ui, &value, strong);
+            // A screen reader says the row name with the value.
+            theme::value(ui, &value, strong).labelled_by(label_id);
         });
+        if let Some(p) = pending {
+            let pal = theme::palette(ui);
+            ui.add(egui::Label::new(theme::small(p).color(pal.warn)).wrap());
+        }
     });
     changed
+}
+
+/// What a sensor row with a switch shows: the value the app sends now (`None`: not sent),
+/// and whether the switch differs from that, because the change is not applied yet (for
+/// example while a field under Connection blocks saving). Never derived from the switch
+/// alone: the row tells what Home Assistant really gets.
+fn switched_value(
+    sent: Option<(String, bool)>,
+    switch_on: bool,
+    lang: Lang,
+) -> ((String, bool), bool) {
+    let pending = sent.is_some() != switch_on;
+    let value = sent.unwrap_or_else(|| (T::NotSent.get(lang).to_owned(), false));
+    (value, pending)
 }
 
 /// The Sensors page: per sensor the value Home Assistant gets now, with the switch next to
@@ -193,10 +212,12 @@ pub fn sensors_page(
 ) -> SettingsOutcome {
     let mut out = SettingsOutcome::default();
     let d = &u.derived;
-    let not_sent = || (T::NotSent.get(lang).to_owned(), false);
     theme::page_header(ui, T::SensorsTitle.get(lang), Some(T::SensorsSub.get(lang)));
+    // Compact rows: these are values, not fields (rows ~38 points high).
+    ui.spacing_mut().item_spacing.y = 0.0;
 
     theme::group_title(ui, T::GroupTeams.get(lang));
+    ui.add_space(UNIT / 2.0);
     let mut rows = Rows::new();
     for (label, value) in [
         (
@@ -217,18 +238,15 @@ pub fn sensors_page(
         ),
         (T::Video, tri_value(d.video_on, T::On, T::Off, true, lang)),
     ] {
-        sensor(&mut rows, ui, label.get(lang), None, value, None);
+        sensor(&mut rows, ui, label.get(lang), None, value, None, None);
     }
+    let not_applied = T::NotAppliedYet.get(lang);
     // You share your screen in Teams (#3): the switch turns the detection off.
-    let sharing = if st.draft.screen_sharing {
-        match u.sharing {
-            SharingState::Detected(t) => tri_value(t, T::Sharing, T::NotSharing, true, lang),
-            // Turned on but not applied yet.
-            SharingState::Off => (T::Unknown.get(lang).to_owned(), false),
-        }
-    } else {
-        not_sent()
+    let sent = match u.sharing {
+        SharingState::Detected(t) => Some(tri_value(t, T::Sharing, T::NotSharing, true, lang)),
+        SharingState::Off => None,
     };
+    let (sharing, pending) = switched_value(sent, st.draft.screen_sharing, lang);
     out.commit |= sensor(
         &mut rows,
         ui,
@@ -239,9 +257,11 @@ pub fn sensors_page(
             &mut st.draft.screen_sharing,
             T::ScreenSharingSetting.get(lang),
         )),
+        pending.then_some(not_applied),
     );
 
     theme::group_title(ui, T::GroupPc.get(lang));
+    ui.add_space(UNIT / 2.0);
     let mut rows = Rows::new();
     for (label, value) in [
         (
@@ -271,10 +291,10 @@ pub fn sensors_page(
             (audio_output_text(d.audio_output, lang).to_owned(), false),
         ),
     ] {
-        sensor(&mut rows, ui, label.get(lang), None, value, None);
+        sensor(&mut rows, ui, label.get(lang), None, value, None, None);
     }
     // The name of the sound device (#4), only when the user turns it on.
-    let name = if st.draft.audio_device_name {
+    let sent = u.audio_name_sent.then(|| {
         (
             u.audio_name.as_deref().map_or_else(
                 || T::Unknown.get(lang).to_owned(),
@@ -282,9 +302,8 @@ pub fn sensors_page(
             ),
             false,
         )
-    } else {
-        not_sent()
-    };
+    });
+    let (name, pending) = switched_value(sent, st.draft.audio_device_name, lang);
     out.commit |= sensor(
         &mut rows,
         ui,
@@ -295,16 +314,15 @@ pub fn sensors_page(
             &mut st.draft.audio_device_name,
             T::AudioDeviceName.get(lang),
         )),
+        pending.then_some(not_applied),
     );
     // Minutes since the last keyboard or mouse input (#5).
-    let idle = if st.draft.idle_minutes {
-        match u.idle {
-            IdleState::Minutes(m) => (format!("{m} {}", T::MinutesShort.get(lang)), false),
-            IdleState::Unknown | IdleState::Off => (T::Unknown.get(lang).to_owned(), false),
-        }
-    } else {
-        not_sent()
+    let sent = match u.idle {
+        IdleState::Minutes(m) => Some((format!("{m} {}", T::MinutesShort.get(lang)), false)),
+        IdleState::Unknown => Some((T::Unknown.get(lang).to_owned(), false)),
+        IdleState::Off => None,
     };
+    let (idle, pending) = switched_value(sent, st.draft.idle_minutes, lang);
     out.commit |= sensor(
         &mut rows,
         ui,
@@ -312,6 +330,7 @@ pub fn sensors_page(
         Some(T::IdleMinutesHelp.get(lang)),
         idle,
         Some((&mut st.draft.idle_minutes, T::IdleMinutesSetting.get(lang))),
+        pending.then_some(not_applied),
     );
     let home = match u.home {
         HomeState::AnyNetwork => T::AnyNetwork,
@@ -326,10 +345,12 @@ pub fn sensors_page(
         None,
         (home.get(lang).to_owned(), false),
         None,
+        None,
     );
 
     if !u.limitations.is_empty() {
         theme::group_title(ui, T::Limitations.get(lang));
+        ui.add_space(UNIT / 2.0);
         for (f, r) in &u.limitations {
             theme::callout(ui, Callout::Info, &views::limitation_text(*f, r, lang));
         }
@@ -431,30 +452,35 @@ pub fn connection_page(
     let mut out = SettingsOutcome::default();
     theme::page_header(ui, T::NavConnection.get(lang), Some(T::ConnSub.get(lang)));
 
-    if let Some(fp) = st.changed_cert(u) {
-        let text = views::cert_changed_text(&fp, lang);
-        // Deliberately not the accent-filled button: trusting needs a check first.
-        if theme::problem(
-            ui,
-            Callout::Error,
-            T::PrCertChanged.get(lang),
-            &text,
-            Some((T::CertTrustNew.get(lang), false)),
-        ) {
-            tracing::info!("the user trusted a changed broker certificate");
-            st.draft.cert_pin = fp;
-            out.commit = true;
+    if let Some((fp, can_trust)) = st.changed_cert(u) {
+        let mut text = views::cert_changed_text(&fp, lang);
+        if can_trust {
+            // Deliberately not the accent-filled button: trusting needs a check first.
+            if theme::problem(
+                ui,
+                Callout::Error,
+                T::PrCertChanged.get(lang),
+                &text,
+                Some((T::CertTrustNew.get(lang), false)),
+            ) {
+                tracing::info!("the user trusted a changed broker certificate");
+                st.draft.cert_pin = fp;
+                out.commit = true;
+            }
+        } else {
+            // The Overview page leads here: say why there is no button (#121 review N7).
+            text.push('\n');
+            text.push_str(T::CertTrustNeedsSelfSigned.get(lang));
+            theme::problem(ui, Callout::Error, T::PrCertChanged.get(lang), &text, None);
         }
     }
 
-    theme::help(ui, T::ConnectionHelp.get(lang));
-    ui.add_space(UNIT / 2.0);
     let mut rows = Rows::new();
     rows.row(ui, T::Host.get(lang), None, CONTROL_WIDTH, |ui, label| {
         let w = ui.available_width();
         let r = ui
             .add(
-                egui::TextEdit::singleline(&mut st.draft.broker_host)
+                theme::single_line(&mut st.draft.broker_host)
                     .hint_text("homeassistant.local")
                     .char_limit(MAX_HOST)
                     .desired_width(w),
@@ -513,7 +539,7 @@ pub fn connection_page(
             }
             let r = ui
                 .add(
-                    egui::TextEdit::singleline(st.port_text)
+                    theme::single_line(st.port_text)
                         .id(port_id)
                         .char_limit(5)
                         .desired_width(w),
@@ -534,7 +560,7 @@ pub fn connection_page(
             let w = ui.available_width();
             let r = ui
                 .add(
-                    egui::TextEdit::singleline(&mut st.draft.ws_path)
+                    theme::single_line(&mut st.draft.ws_path)
                         .char_limit(MAX_PATH)
                         .desired_width(w),
                 )
@@ -554,7 +580,7 @@ pub fn connection_page(
             let w = ui.available_width();
             let r = ui
                 .add(
-                    egui::TextEdit::singleline(&mut st.draft.username)
+                    theme::single_line(&mut st.draft.username)
                         .char_limit(MAX_USER)
                         .desired_width(w),
                 )
@@ -574,7 +600,7 @@ pub fn connection_page(
             let w = ui.available_width();
             let stored = st.password_stored && st.password.is_empty();
             let pw_id = ui.make_persistent_id("mqtt-password");
-            let mut edit = egui::TextEdit::singleline(st.password)
+            let mut edit = theme::single_line(st.password)
                 .id(pw_id)
                 // Paste works (#30); egui never copies or cuts out of a password field.
                 .password(true)
@@ -645,7 +671,7 @@ pub fn connection_page(
     ui.add_space(UNIT / 2.0);
     ui.horizontal_wrapped(|ui| {
         ui.add(
-            egui::TextEdit::singleline(st.mac_input)
+            theme::single_line(st.mac_input)
                 .hint_text("aa:bb:cc:dd:ee:ff")
                 .char_limit(MAX_MAC_TEXT)
                 .desired_width((UNIT * 22.0).min(ui.available_width())),
@@ -682,7 +708,7 @@ pub fn connection_page(
     let mut header = egui::CollapsingHeader::new(
         RichText::new(T::Advanced.get(lang))
             .size(16.0)
-            .strong()
+            .family(theme::strong_family())
             .color(pal.text),
     )
     .id_salt("advanced");
@@ -717,7 +743,7 @@ pub fn connection_page(
                     let w = ui.available_width();
                     let r = ui
                         .add(
-                            egui::TextEdit::singleline(&mut st.draft.ca_file)
+                            theme::single_line(&mut st.draft.ca_file)
                                 .hint_text(r"C:\Users\me\ca.pem")
                                 .char_limit(MAX_CA_PATH)
                                 .desired_width(w),
@@ -763,7 +789,7 @@ pub fn connection_page(
                 let w = ui.available_width();
                 out.changed |= ui
                     .add(
-                        egui::TextEdit::singleline(&mut st.draft.device_id)
+                        theme::single_line(&mut st.draft.device_id)
                             .hint_text(sanitize_device_id(st.machine_name))
                             .char_limit(MAX_DEVICE_ID)
                             .desired_width(w),
@@ -782,7 +808,7 @@ pub fn connection_page(
                 let w = ui.available_width();
                 out.changed |= ui
                     .add(
-                        egui::TextEdit::singleline(&mut st.draft.discovery_prefix)
+                        theme::single_line(&mut st.draft.discovery_prefix)
                             .char_limit(MAX_PREFIX)
                             .desired_width(w),
                     )
@@ -945,14 +971,52 @@ pub fn general_page(ui: &mut egui::Ui, st: &mut SettingsForm<'_>, lang: Lang) ->
     out.without_install_conflicts(st.installing)
 }
 
-/// The save bar: save state on the left, the primary Save on the right. The window shows it
-/// only while there is something to tell. Returns true when Save was clicked.
-pub fn action_bar(ui: &mut egui::Ui, state: &SaveState, lang: Lang) -> bool {
+/// A button clicked in the save bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarAction {
+    Save,
+    /// The fields to fix are under Connection.
+    ToConnection,
+}
+
+/// Whether the save bar shows: only while there is something to tell. Edits not applied
+/// yet, a save that failed, or for `shown_for` after a save that worked.
+pub fn save_bar_shown(
+    state: &SaveState,
+    since_saved: Option<std::time::Duration>,
+    shown_for: std::time::Duration,
+) -> bool {
+    match state {
+        SaveState::Idle => false,
+        SaveState::Pending | SaveState::Invalid | SaveState::Error(_) => true,
+        SaveState::Saved => since_saved.is_some_and(|t| t < shown_for),
+    }
+}
+
+/// Pending edits on Connection are applied when the user leaves it, never dropped (#28).
+pub fn commits_on_leaving(before: views::Section, now: views::Section) -> bool {
+    before == views::Section::Connection && now != views::Section::Connection
+}
+
+/// The save bar: save state on the left, the primary Save on the right. Every field that
+/// can block saving is on Connection; elsewhere the bar says so and leads there.
+pub fn action_bar(
+    ui: &mut egui::Ui,
+    state: &SaveState,
+    on_connection: bool,
+    lang: Lang,
+) -> Option<BarAction> {
     let p = theme::palette(ui);
-    let mut save = false;
+    let mut action = None;
+    let elsewhere = *state == SaveState::Invalid && !on_connection;
     ui.horizontal(|ui| {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            save = theme::primary_button(ui, T::Save.get(lang)).clicked();
+            if theme::primary_button(ui, T::Save.get(lang)).clicked() {
+                action = Some(BarAction::Save);
+            }
+            if elsewhere && theme::secondary_button(ui, T::OvToConnection.get(lang)).clicked() {
+                action = Some(BarAction::ToConnection);
+            }
             ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                 let (icon, text, color) = match state {
                     SaveState::Idle => (None, String::new(), p.weak),
@@ -962,6 +1026,11 @@ pub fn action_bar(ui: &mut egui::Ui, state: &SaveState, lang: Lang) -> bool {
                         p.warn,
                     ),
                     SaveState::Saved => (Some(Icon::Ok), T::Saved.get(lang).to_owned(), p.ok),
+                    SaveState::Invalid if elsewhere => (
+                        Some(Icon::Error),
+                        T::NotSavedConnection.get(lang).to_owned(),
+                        p.error,
+                    ),
                     SaveState::Invalid => {
                         (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
                     }
@@ -974,7 +1043,7 @@ pub fn action_bar(ui: &mut egui::Ui, state: &SaveState, lang: Lang) -> bool {
             });
         });
     });
-    save
+    action
 }
 
 /// What the About page shows besides the fixed texts.
@@ -1153,6 +1222,61 @@ mod tests {
         let out = clicked().without_install_conflicts(false);
         assert!(out.remove_data);
         assert_eq!(out.autostart, Some(false));
+    }
+
+    /// The row tells what Home Assistant really gets, not what the switch says (#121
+    /// review B1): a switch turned off while saving is blocked still shows the value that
+    /// goes out, marked as not applied yet; and the other way round.
+    #[test]
+    fn a_switch_row_follows_what_is_sent() {
+        let sent = || Some(("3 min".to_owned(), false));
+        assert_eq!(
+            switched_value(sent(), false, Lang::Nl),
+            (("3 min".to_owned(), false), true)
+        );
+        assert_eq!(
+            switched_value(sent(), true, Lang::Nl),
+            (("3 min".to_owned(), false), false)
+        );
+        assert_eq!(
+            switched_value(None, true, Lang::Nl),
+            (("niet gestuurd".to_owned(), false), true)
+        );
+        assert_eq!(
+            switched_value(None, false, Lang::En),
+            (("not sent".to_owned(), false), false)
+        );
+    }
+
+    #[test]
+    fn the_save_bar_shows_only_with_something_to_tell() {
+        use std::time::Duration;
+        let shown = Duration::from_secs(3);
+        let s = |state: SaveState, since: Option<u64>| {
+            save_bar_shown(&state, since.map(Duration::from_secs), shown)
+        };
+        assert!(!s(SaveState::Idle, None));
+        assert!(s(SaveState::Pending, None));
+        assert!(s(SaveState::Invalid, None));
+        assert!(s(SaveState::Error("disk full".into()), None));
+        assert!(s(SaveState::Saved, Some(1)));
+        assert!(!s(SaveState::Saved, Some(3)));
+        assert!(!s(SaveState::Saved, None));
+    }
+
+    #[test]
+    fn leaving_connection_applies_its_edits() {
+        use views::Section;
+        for s in Section::ALL {
+            assert_eq!(
+                commits_on_leaving(Section::Connection, s),
+                s != Section::Connection
+            );
+            if s != Section::Connection {
+                assert!(!commits_on_leaving(s, Section::Connection));
+                assert!(!commits_on_leaving(s, s));
+            }
+        }
     }
 
     #[test]

@@ -333,7 +333,8 @@ dan biedt ze aan ze over te nemen zonder dat er iets verloren gaat.
    **Enter** drukt, het veld verlaat of op **Opslaan** klikt in de balk die dan onderaan
    verschijnt; naar een ander onderdeel gaan past ze ook toe. De andere instellingen
    worden vanzelf opgeslagen. Klopt een veld niet, dan wordt het rood en staat erbij wat er
-   mis is. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
+   mis is. Zolang zo'n veld het opslaan tegenhoudt, staat de balk ook op de andere
+   onderdelen, met een knop **Naar Verbinding**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
    alle velden kloppen.
 4. Onder het menu springt de verbindingsstatus op "Verbonden". In Home Assistant verschijnt bij
    de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)". Heb je de
@@ -361,7 +362,8 @@ Over veiligheid:
   `openssl x509 -noout -fingerprint -sha256 -in <brokercertificaat>`. Laat de broker later
   een ander certificaat zien, dan verbindt de app niet en toont hij de nieuwe vingerafdruk op het **Overzicht** en
   bovenaan **Verbinding**. Heb je het certificaat zelf vervangen? Controleer het en klik daar
-  op **Nieuw certificaat vertrouwen**. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
+  op **Nieuw certificaat vertrouwen**. Die knop staat er alleen zolang TLS en
+  **Zelfondertekend certificaat toestaan** aan staan; anders zegt het blok dat. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
   de app het vertrouwde certificaat.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
   je ook een waarschuwing. Gebruik in dat geval TLS.
@@ -1090,13 +1092,16 @@ Sluit je het venster, dan verdwijnt alleen het venster; de app blijft draaien. M
 Het venster heeft links een menu (bovenaan als het venster smal is), met daaronder de
 verbindingsstatus en de broker:
 
-- **Overzicht**: één zin over je toestand, met daaronder microfoon, camera en scherm; per
+- **Overzicht**: één zin over je toestand, tijdens een vergadering met daaronder microfoon,
+  camera en scherm; per
   probleem een blok met een knop naar de plek waar je het oplost (het menu toont hoeveel het
   er zijn); de aanbiedingen om te installeren; en je vergadertijd: een staaf per dag voor de
   laatste 14 dagen, plus vandaag, gisteren, deze week, vorige week en het totaal.
 - **Sensoren**: per sensor de waarde die Home Assistant nu krijgt, met een schakelaar waar
   je hem kunt uitzetten (uit is "niet gestuurd"; "onbekend" is niet hetzelfde als "nee"), en
-  de beperkte functies.
+  de beperkte functies. De rij toont wat de app echt stuurt: zolang een wijziging nog niet
+  kan worden opgeslagen (een veld bij **Verbinding** moet verbeterd worden), staat er "nog
+  niet toegepast" onder de waarde.
 - **Meldingen**: wat Home Assistant mag laten zien terwijl je je scherm deelt en tijdens een
   gesprek.
 - **Verbinding**: alles uit hoofdstuk 5 en 6. De zeldzame opties (zelfondertekend
@@ -1110,8 +1115,9 @@ verbindingsstatus en de broker:
   updates**, **Logmap openen** en **Diagnose kopiëren** (zonder wachtwoorden; handig als je
   een probleem meldt).
 
-Op Windows gebruikt de app het lettertype Segoe UI van de pc zelf; is dat er niet, dan het
-lettertype dat in de app zit.
+Op Windows gebruikt de app het lettertype Segoe UI van de pc zelf, en de halfvette variant
+voor titels; een bestand dat ontbreekt, groter is dan 32 MiB of beschadigd is, slaat hij
+over, en dan gebruikt hij het lettertype dat in de app zit.
 
 ## 11. Problemen oplossen
 

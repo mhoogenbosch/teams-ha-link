@@ -504,22 +504,26 @@ Rules for all signals:
   - A menu on the left (on top below 640 points wide), with the MQTT state and broker
     host always in view, and the number of problems on Overview.
   - **Overview**: one sentence about the state (in a meeting or not, Teams not running,
-    nothing known yet, first start without a broker), microphone/camera/screen under it, a
+    nothing known yet, first start without a broker), microphone/camera/screen under it during
+    a meeting, a
     block per problem (connection and every warning) with a button to the place where it
     is solved, the install offers, and meeting time as 14 daily bars plus today, yesterday,
     this week, last week and total (a sentence instead before the first meeting).
   - **Sensors**: per sensor the value Home Assistant gets now (unknown is its own word,
     never "no"), with a switch for `screen_sharing`, `audio_device_name` and
-    `idle_minutes` (off = "not sent"); the limited functions.
+    `idle_minutes` (off = "not sent"); the value is what the engine sends, with "not applied
+    yet" while the switch differs from it (saving blocked); the limited functions.
   - **Notifications**: toasts while sharing (Show afterwards/Drop), camera popups while
     sharing (never, as far as sharing is seen), show camera popups during a call (#101).
   - **Connection** (validated, with clear inline errors; connection fields apply on Enter,
     focus loss, Save or leaving the page; a save bar shows only while there is something to
-    tell): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
+    tell, under the page so Tab reaches the fields first; an invalid field also shows it on
+    the other pages, with "Go to Connection"): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
     home gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
     text: encrypted but not verified) with the trusted fingerprint, optional CA file, MQTT
     version, device id, discovery prefix, MQTT discovery and remote settings. A changed
-    certificate shows at the top with "Trust the new certificate".
+    certificate shows at the top with "Trust the new certificate" (only with TLS and
+    self-signed on, as before; otherwise the block explains that).
   - **General** (auto-saves): start with Windows, updates (Install automatically/Ask before
     installing/Do not check, §2a), theme (Like Windows/Light/Dark, following Windows live),
     language (Like Windows/Nederlands/English), Reset statistics, Remove app data.
@@ -527,8 +531,9 @@ Rules for all signals:
     for updates" with the updater's status, "Open log folder", "Copy diagnostics" (no
     secrets in it).
   - Red only for problems and removing; colours in `core/brand.rs` with WCAG AA tests for
-    the light and the dark theme. Segoe UI is loaded from the PC when present (never
-    bundled), the bundled font otherwise.
+    the light and the dark theme. Segoe UI (and its semibold for titles) is loaded from the
+    Windows Fonts folder when present, at most 32 MiB and checked first (egui stops the app
+    on a font it cannot parse); never bundled, the bundled font otherwise.
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable with a visible focus, names for screen readers on the
   menu items and switches, meaning never by colour alone, readable at 100–200% scaling.

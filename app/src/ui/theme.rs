@@ -113,24 +113,65 @@ pub fn palette(ui: &egui::Ui) -> Palette {
     if ui.visuals().dark_mode { DARK } else { LIGHT }
 }
 
-/// Installs the light and dark styles. Call once at start-up.
+/// Installs the light and dark styles and the bundled fonts. Call once at start-up.
 pub fn install(ctx: &egui::Context) {
     ctx.style_mut_of(egui::Theme::Light, |s| apply(s, false));
     ctx.style_mut_of(egui::Theme::Dark, |s| apply(s, true));
+    set_fonts(ctx, None, None);
 }
 
-/// Puts a font from the PC itself (Segoe UI on Windows) in front of the bundled ones. The
-/// bundled fonts stay behind it as fallback, for glyphs it lacks. Nothing is bundled.
-pub fn add_system_font(ctx: &egui::Context, name: &str, data: Vec<u8>) {
-    use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-    ctx.add_font(FontInsert {
-        name: name.to_owned(),
-        data: egui::FontData::from_owned(data),
-        families: vec![InsertFontFamily {
-            family: FontFamily::Proportional,
-            priority: FontPriority::Highest,
-        }],
-    });
+/// Name of the font family for titles, the chosen menu item and the primary button.
+const STRONG: &str = "strong";
+
+/// The font family for titles: a semibold font from the PC when there is one, else the
+/// normal font (then size and colour still make the difference).
+pub fn strong_family() -> FontFamily {
+    FontFamily::Name(STRONG.into())
+}
+
+/// Sets the fonts: the bundled ones, with fonts from the PC itself (Segoe UI on Windows) in
+/// front when given. The bundled fonts stay behind them as fallback, for glyphs they lack.
+/// Nothing is bundled. Only pass data that passed `sysfont::check`: egui stops the app on a
+/// font it cannot read.
+pub fn set_fonts(ctx: &egui::Context, regular: Option<Vec<u8>>, semibold: Option<Vec<u8>>) {
+    let mut defs = egui::FontDefinitions::default();
+    let mut strong = defs
+        .families
+        .get(&FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+    for (name, data, normal) in [
+        ("system-regular", regular, true),
+        ("system-semibold", semibold, false),
+    ] {
+        let Some(data) = data else { continue };
+        defs.font_data.insert(
+            name.to_owned(),
+            std::sync::Arc::new(egui::FontData::from_owned(data)),
+        );
+        if normal {
+            defs.families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .insert(0, name.to_owned());
+        }
+        strong.insert(0, name.to_owned());
+    }
+    defs.families.insert(strong_family(), strong);
+    ctx.set_fonts(defs);
+}
+
+/// Line height of small text: about 1.4 times its size, so wrapped help reads easily.
+const SMALL_LINE: f32 = 17.5;
+
+/// Small text with room between its lines.
+pub fn small(text: &str) -> RichText {
+    RichText::new(text).small().line_height(Some(SMALL_LINE))
+}
+
+/// A one-line text field with its text in the middle of the field's height.
+pub fn single_line(text: &mut dyn egui::TextBuffer) -> egui::TextEdit<'_> {
+    egui::TextEdit::singleline(text).align(egui::Align2::LEFT_CENTER)
 }
 
 fn apply(style: &mut egui::Style, dark: bool) {
@@ -202,6 +243,58 @@ fn apply(style: &mut egui::Style, dark: bool) {
     v.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
 }
 
+/// The page area: the page itself, scrolling, with the save bar under it when `bar` is
+/// given. The bar is built after the page, so Tab reaches the fields before Save (#121
+/// review N6); its height is taken from the previous frame.
+pub fn page_area<R>(
+    ui: &mut egui::Ui,
+    page: impl FnOnce(&mut egui::Ui),
+    bar: Option<impl FnOnce(&mut egui::Ui) -> R>,
+) -> Option<R> {
+    let p = palette(ui);
+    let id = ui.make_persistent_id("save-bar-height");
+    let full = ui.available_rect_before_wrap();
+    let bar_h = if bar.is_some() {
+        ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(UNIT * 6.5)
+    } else {
+        0.0
+    };
+    let split = (full.max.y - bar_h).max(full.min.y);
+    let page_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, split));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
+        egui::Frame::new()
+            .inner_margin(Margin::symmetric(24, 20))
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        // Never wider than the window (set_max_width can also widen).
+                        ui.set_max_width(content_width(ui));
+                        page(ui);
+                    });
+            });
+    });
+    let bar = bar?;
+    let bar_rect = egui::Rect::from_min_max(egui::pos2(full.min.x, split), full.max);
+    let (inner, h) = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+            let r = egui::Frame::new()
+                .fill(p.card)
+                .inner_margin(Margin::symmetric(16, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    bar(ui)
+                });
+            (r.inner, r.response.rect.height())
+        })
+        .inner;
+    if (h - bar_h).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, h));
+        ui.ctx().request_repaint();
+    }
+    Some(inner)
+}
+
 /// Width of the content column: the available width, at most [`MAX_CONTENT_WIDTH`].
 pub fn content_width(ui: &egui::Ui) -> f32 {
     ui.available_width().min(MAX_CONTENT_WIDTH)
@@ -234,7 +327,7 @@ fn framed<R>(
 /// Help text under a field, in the weaker text colour, wrapped.
 pub fn help(ui: &mut egui::Ui, text: &str) {
     let p = palette(ui);
-    ui.add(egui::Label::new(RichText::new(text).small().color(p.weak)).wrap());
+    ui.add(egui::Label::new(small(text).color(p.weak)).wrap());
 }
 
 /// Kind of callout.
@@ -275,9 +368,13 @@ pub fn callout(ui: &mut egui::Ui, kind: Callout, text: &str) {
 pub fn primary_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = palette(ui);
     ui.add(
-        egui::Button::new(RichText::new(text).strong().color(p.on_accent))
-            .fill(p.accent)
-            .min_size(egui::vec2(UNIT * 12.0, UNIT * 4.0)),
+        egui::Button::new(
+            RichText::new(text)
+                .family(strong_family())
+                .color(p.on_accent),
+        )
+        .fill(p.accent)
+        .min_size(egui::vec2(UNIT * 12.0, UNIT * 4.0)),
     )
 }
 
@@ -382,7 +479,15 @@ pub fn text_width(ui: &egui::Ui, text: &str, style: &TextStyle) -> f32 {
 /// The title of a page, with an optional line under it.
 pub fn page_header(ui: &mut egui::Ui, title: &str, sub: Option<&str>) {
     let p = palette(ui);
-    ui.add(egui::Label::new(RichText::new(title).heading().strong().color(p.text)).wrap());
+    ui.add(
+        egui::Label::new(
+            RichText::new(title)
+                .size(22.0)
+                .family(strong_family())
+                .color(p.text),
+        )
+        .wrap(),
+    );
     if let Some(sub) = sub {
         ui.add(egui::Label::new(RichText::new(sub).color(p.weak)).wrap());
     }
@@ -393,7 +498,15 @@ pub fn page_header(ui: &mut egui::Ui, title: &str, sub: Option<&str>) {
 pub fn group_title(ui: &mut egui::Ui, title: &str) {
     let p = palette(ui);
     ui.add_space(UNIT * 2.5);
-    ui.add(egui::Label::new(RichText::new(title).size(17.0).strong().color(p.text)).wrap());
+    ui.add(
+        egui::Label::new(
+            RichText::new(title)
+                .size(17.0)
+                .family(strong_family())
+                .color(p.text),
+        )
+        .wrap(),
+    );
     ui.add_space(UNIT / 4.0);
 }
 
@@ -416,7 +529,8 @@ impl Rows {
     }
 
     /// One row. `control` is the width of the control column, at most the available width;
-    /// `add` gets the label id (for `labelled_by`).
+    /// `add` gets the label id (for `labelled_by`). The help text goes under the whole row,
+    /// over the full width.
     pub fn row<R>(
         &mut self,
         ui: &mut egui::Ui,
@@ -434,64 +548,67 @@ impl Rows {
         let cw = control.min(avail);
         let lw = avail - cw - gap;
         let left = |ui: &mut egui::Ui| {
-            let id = ui
-                .add(egui::Label::new(RichText::new(label).color(p.text)).wrap())
-                .id;
+            ui.add(egui::Label::new(RichText::new(label).color(p.text)).wrap())
+                .id
+        };
+        ui.vertical(|ui| {
+            ui.spacing_mut().item_spacing.y = UNIT / 4.0;
+            let r = if lw < MIN_LABEL_WIDTH {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = UNIT / 2.0;
+                    let id = left(ui);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(avail, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| add(ui, id),
+                    )
+                    .inner
+                })
+                .inner
+            } else {
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    // Centre the label on the first control line (controls are interact_size high).
+                    let pad = ((ui.spacing().interact_size.y
+                        - ui.text_style_height(&TextStyle::Body))
+                        / 2.0)
+                        .max(0.0);
+                    let id = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(lw, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.set_width(lw);
+                                ui.add_space(pad);
+                                left(ui)
+                            },
+                        )
+                        .inner;
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(cw, 0.0),
+                        Layout::top_down(Align::Max),
+                        |ui| {
+                            ui.set_width(cw);
+                            ui.spacing_mut().item_spacing.y = UNIT / 2.0;
+                            add(ui, id)
+                        },
+                    )
+                    .inner
+                })
+                .inner
+            };
             if let Some(h) = help_text {
                 help(ui, h);
             }
-            id
-        };
-        if lw < MIN_LABEL_WIDTH {
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = UNIT / 2.0;
-                let id = left(ui);
-                ui.allocate_ui_with_layout(
-                    egui::vec2(avail, 0.0),
-                    Layout::top_down(Align::Min),
-                    |ui| add(ui, id),
-                )
-                .inner
-            })
-            .inner
-        } else {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                // Centre the label on the first control line (controls are interact_size high).
-                let pad = ((ui.spacing().interact_size.y - ui.text_style_height(&TextStyle::Body))
-                    / 2.0)
-                    .max(0.0);
-                let id = ui
-                    .allocate_ui_with_layout(
-                        egui::vec2(lw, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(lw);
-                            ui.spacing_mut().item_spacing.y = UNIT / 4.0;
-                            ui.add_space(pad);
-                            left(ui)
-                        },
-                    )
-                    .inner;
-                ui.allocate_ui_with_layout(
-                    egui::vec2(cw, 0.0),
-                    Layout::top_down(Align::Max),
-                    |ui| {
-                        ui.set_width(cw);
-                        ui.spacing_mut().item_spacing.y = UNIT / 2.0;
-                        add(ui, id)
-                    },
-                )
-                .inner
-            })
-            .inner
-        }
+            r
+        })
+        .inner
     }
 }
 
 /// A value on the right of a row: right-aligned, wrapped, `strong` in the accent colour for
 /// an active state (the word itself carries the meaning, never the colour alone).
-pub fn value(ui: &mut egui::Ui, text: &str, strong: bool) {
+pub fn value(ui: &mut egui::Ui, text: &str, strong: bool) -> egui::Response {
     let p = palette(ui);
     if ui.layout().is_vertical() {
         // On the first control line, like the label.
@@ -506,7 +623,7 @@ pub fn value(ui: &mut egui::Ui, text: &str, strong: bool) {
     } else {
         t.color(p.weak)
     };
-    ui.add(egui::Label::new(t).wrap());
+    ui.add(egui::Label::new(t).wrap())
 }
 
 /// An on/off switch. `name` is what a screen reader says; the switch also shows its state
@@ -565,10 +682,13 @@ pub fn nav_item(
     name: &str,
 ) -> egui::Response {
     let p = palette(ui);
-    let font = TextStyle::Body.resolve(ui.style());
+    let mut font = TextStyle::Body.resolve(ui.style());
+    if selected {
+        font.family = strong_family();
+    }
     let galley = ui
         .ctx()
-        .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font.clone(), p.text));
+        .fonts_mut(|f| f.layout_no_wrap(text.to_owned(), font, p.text));
     let badge_text = (badge > 0).then(|| badge.to_string());
     let small = TextStyle::Small.resolve(ui.style());
     let badge_galley = badge_text.as_ref().map(|b| {
@@ -656,42 +776,47 @@ pub fn problem(
             let bw = button.map_or(0.0, |(b, _)| {
                 text_width(ui, b, &TextStyle::Button) + 2.0 * ui.spacing().button_padding.x
             });
-            let texts = |ui: &mut egui::Ui| {
-                ui.spacing_mut().item_spacing.y = UNIT / 4.0;
-                ui.horizontal_top(|ui| {
-                    icon(ui, kind_icon, color);
-                    ui.add(egui::Label::new(RichText::new(title).strong().color(p.text)).wrap());
-                });
-                ui.add(egui::Label::new(RichText::new(text).small().color(p.text)).wrap());
-            };
             let button_ui = |ui: &mut egui::Ui| match button {
                 Some((b, true)) => primary_button(ui, b).clicked(),
                 Some((b, false)) => secondary_button(ui, b).clicked(),
                 None => false,
             };
-            if button.is_some() && inner - bw - UNIT * 2.0 >= 240.0 {
-                ui.horizontal_top(|ui| {
-                    ui.spacing_mut().item_spacing.x = UNIT * 2.0;
-                    let tw = inner - bw - UNIT * 2.0;
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(tw, 0.0),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(tw);
-                            texts(ui);
-                        },
-                    );
+            // The icon in its own column; title, text (and a narrow button) beside it, all
+            // starting at the same edge.
+            let icon_w = ui.text_style_height(&TextStyle::Body) + UNIT;
+            let beside = button.is_some() && inner - icon_w - bw - UNIT * 2.0 >= 240.0;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = UNIT;
+                icon(ui, kind_icon, color);
+                let tw = if beside {
+                    inner - icon_w - bw - UNIT * 2.0
+                } else {
+                    inner - icon_w
+                };
+                ui.allocate_ui_with_layout(
+                    egui::vec2(tw, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(tw);
+                        ui.spacing_mut().item_spacing.y = UNIT / 4.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(title).family(strong_family()).color(p.text),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(egui::Label::new(small(text).color(p.text)).wrap());
+                        if button.is_some() && !beside {
+                            ui.add_space(UNIT / 2.0);
+                            clicked = button_ui(ui);
+                        }
+                    },
+                );
+                if beside {
+                    ui.add_space(UNIT);
                     clicked = button_ui(ui);
-                });
-            } else {
-                ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                    texts(ui);
-                    if button.is_some() {
-                        ui.add_space(UNIT / 2.0);
-                        clicked = button_ui(ui);
-                    }
-                });
-            }
+                }
+            });
         })
         .response;
     let stripe = egui::Rect::from_min_size(resp.rect.min, egui::vec2(3.0, resp.rect.height()));

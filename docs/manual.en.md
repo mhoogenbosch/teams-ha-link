@@ -324,7 +324,8 @@ it offers to take them over without losing anything.
 3. Connection fields (host, port, username, password and so on) take effect when you press
    **Enter**, leave the field, or click **Save** in the bar that appears at the bottom; going
    to another page applies them too. The other settings
-   are saved automatically. Fields with a problem turn red with an explanation. **Quit** and
+   are saved automatically. Fields with a problem turn red with an explanation. While one
+   blocks saving, the bar also shows on the other pages, with a button **Go to Connection**. **Quit** and
    signing out of Windows also save a pending edit, as long as all fields are valid.
 4. Under the menu, the connection state turns to "Connected". In Home Assistant, a new
    device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration. With the
@@ -352,7 +353,8 @@ About security:
   `openssl x509 -noout -fingerprint -sha256 -in <broker certificate>`. If the broker later
   presents a different certificate, the app does not connect and shows the new fingerprint on the **Overview** page and at
   the top of the **Connection** page. Replaced the certificate yourself? Check it and click
-  **Trust the new certificate** there.
+  **Trust the new certificate** there. That button is only there while TLS and **Allow
+  self-signed certificate** are on; otherwise the block says so.
   Changing the host, port or transport, or turning the option off, forgets the trusted
   certificate.
 - If you connect without encryption to an address outside your own network, the app warns
@@ -1065,13 +1067,15 @@ running. Use **Quit** to stop it.
 The window has a menu on the left (at the top when the window is narrow), with the
 connection state and the broker under it:
 
-- **Overview**: one sentence about your state, with microphone, camera and screen under it;
+- **Overview**: one sentence about your state, during a meeting with microphone, camera and
+  screen under it;
   a block per problem with a button to the place where you solve it (the menu shows how
   many there are); the offers to install; and your meeting time: a bar per day for the
   last 14 days, plus today, yesterday, this week, last week and the total.
 - **Sensors**: per sensor the value Home Assistant gets now, with a switch where you can
   turn it off (off is "not sent"; "unknown" is not the same as "no"), and the limited
-  functions.
+  functions. The row shows what the app really sends: while a change cannot be saved yet
+  (a field under **Connection** needs fixing), it says "not applied yet" under the value.
 - **Notifications**: what Home Assistant may show while you share your screen and during a
   call.
 - **Connection**: everything from chapters 5 and 6. The rare options (self-signed
@@ -1084,8 +1088,9 @@ connection state and the broker under it:
   **Open log folder** and **Copy diagnostics** (without passwords; handy when you report a
   problem).
 
-On Windows the app uses Segoe UI from the PC itself; without it, the font built into the
-app.
+On Windows the app uses Segoe UI from the PC itself, and its semibold for titles; a file
+that is missing, larger than 32 MiB or damaged is skipped, and then the font built into the
+app is used.
 
 ## 11. Troubleshooting
 

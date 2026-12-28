@@ -69,6 +69,10 @@ not to be.
   see that (best effort, see above; never queued), while the session is locked, or while
   Windows wants quiet (a Focus session, a full-screen app, presentation mode); a manual Do
   not disturb without a Focus session has no public API and is not seen.
+- The window reads Segoe UI (`segoeui.ttf`, and `seguisb.ttf` or `segoeuib.ttf` for titles)
+  read-only from the Windows Fonts folder that Windows reports (not from an environment
+  variable), at most 32 MiB per file, and checks each file before egui gets it; on any
+  problem it keeps the font built into the app. No font is bundled or sent anywhere.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 

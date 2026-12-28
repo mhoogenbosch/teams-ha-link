@@ -103,6 +103,10 @@ enum Case {
     Unsaved,
     /// An install is running (#54).
     Installing,
+    /// Saving is blocked by an invalid field under Connection, while a switch on Sensors
+    /// was turned off (not applied yet) and the broker certificate changed with
+    /// self-signed off (no trust button).
+    Blocked,
 }
 
 impl Case {
@@ -114,6 +118,7 @@ impl Case {
             Case::TeamsOff => "-teamsoff",
             Case::Unsaved => "-unsaved",
             Case::Installing => "-installing",
+            Case::Blocked => "-blocked",
         }
     }
 }
@@ -131,6 +136,8 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::Sensors, Case::TeamsOff),
         (Section::Connection, Case::Unsaved),
         (Section::About, Case::Installing),
+        (Section::Sensors, Case::Blocked),
+        (Section::Connection, Case::Blocked),
     ]);
     v
 }
@@ -183,6 +190,10 @@ fn state(case: Case) -> UiState {
     u.summary.meetings_last_week = 14;
     u.summary.minutes_total = 123_456;
     u.summary.meetings_total = 4321;
+    u.audio_name_sent = case == Case::Trouble;
+    if case == Case::Blocked {
+        u.warnings = vec![Warning::CertChanged("cd".repeat(32))];
+    }
     if case == Case::Trouble {
         u.mqtt =
             MqttStatus::Disconnected("TLS handshake failed: certificate does not match".into());
@@ -244,6 +255,11 @@ impl FormState {
             draft.device_id = "Not Valid!".into();
             draft.audio_device_name = true;
         }
+        if case == Case::Blocked {
+            draft.broker_host = "mqtt example".into();
+            draft.allow_self_signed = false;
+            draft.idle_minutes = false;
+        }
         Self {
             port_text: if draft.broker_port == 0 {
                 String::new()
@@ -285,109 +301,112 @@ fn window(
         .fill(p.nav)
         .inner_margin(egui::Margin::same(8));
     if side {
-        egui::Panel::left("menu")
+        egui::Panel::left("menu-side")
             .resizable(false)
             .exact_size(theme::MENU_WIDTH)
             .frame(menu_frame)
             .show(ui, |ui| views::menu(ui, &mut s, &info, lang, true));
     } else {
-        egui::Panel::top("menu")
+        egui::Panel::top("menu-top")
             .resizable(false)
             .frame(menu_frame)
             .show(ui, |ui| views::menu(ui, &mut s, &info, lang, false));
     }
-    if case == Case::Unsaved {
-        egui::Panel::bottom("actions")
-            .frame(
-                egui::Frame::new()
-                    .fill(p.card)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ui, |ui| {
-                let _ = forms::action_bar(ui, &SaveState::Pending, lang);
-            });
-    }
+    let bar_state = match case {
+        Case::Unsaved => SaveState::Pending,
+        Case::Blocked => SaveState::Invalid,
+        _ => SaveState::Idle,
+    };
+    let shown = forms::save_bar_shown(&bar_state, None, std::time::Duration::ZERO);
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(p.panel)
-                .inner_margin(egui::Margin::symmetric(24, 20)),
-        )
+        .frame(egui::Frame::new().fill(p.panel))
         .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    ui.set_max_width(theme::content_width(ui));
-                    let mut form = forms::SettingsForm {
-                        draft: &mut st.draft,
-                        password_stored: st.password_stored,
-                        password: &mut st.password,
-                        password_edit: &mut st.password_edit,
-                        port_text: &mut st.port_text,
-                        mac_input: &mut st.mac_input,
-                        conn_pending: &mut st.conn_pending,
-                        autostart: true,
-                        autostart_err: (case == Case::Trouble)
-                            .then_some("Access is denied. (0x80070005)"),
-                        machine_name: "DESKTOP-EXAMPLE01",
-                        installing: case == Case::Installing,
-                    };
-                    match section {
-                        Section::Overview => {
-                            let _ = views::overview_top(ui, u, lang);
-                            if case == Case::Trouble {
-                                // The longest install offer, as the window shows it there.
-                                theme::callout(
-                                    ui,
-                                    theme::Callout::Info,
-                                    &T::InstallOffer.get(lang).replace(
-                                        "{}",
-                                        r"C:\Users\someone.with.a.long.name\AppData\Local\Programs\Teams HA Link",
-                                    ),
-                                );
-                            }
-                            views::overview_stats(ui, u, lang);
-                        }
-                        Section::Sensors => {
-                            let _ = forms::sensors_page(ui, &mut form, u, lang);
-                        }
-                        Section::Notifications => {
-                            let _ = forms::notifications_page(ui, &mut form, lang);
-                        }
-                        Section::Connection => {
-                            let _ = forms::connection_page(ui, &mut form, u, lang);
-                        }
-                        Section::General => {
-                            let _ = forms::general_page(ui, &mut form, lang);
-                        }
-                        Section::About => {
-                            // The longest step text, as it shows during an install (#54).
-                            let step = T::InstallProgress
-                                .get(lang)
-                                .replacen("{}", "3", 1)
-                                .replacen("{}", "4", 1)
-                                .replacen("{}", T::InstallStepShortcut.get(lang), 1);
-                            let installing = case == Case::Installing;
-                            let status = T::UpdateStillWaiting.get(lang).replace("{}", "10.20.30");
-                            let view = forms::AboutView {
-                                logo: None,
-                                installed: false,
-                                install_err: (!installing)
-                                    .then_some("create folder: Access is denied. (os error 5)"),
-                                installing: installing.then_some(forms::InstallProgressView {
-                                    fraction: 0.5,
-                                    text: &step,
-                                }),
-                                copied: true,
-                                can_check_updates: true,
-                                update_status: Some(&status),
-                                update_ready: true,
-                            };
-                            let _ = forms::about_page(ui, &view, lang);
-                        }
-                    }
-                });
+            let _ = theme::page_area(
+                ui,
+                |ui| page(ui, section, case, u, lang, st),
+                shown.then_some(|ui: &mut egui::Ui| {
+                    forms::action_bar(ui, &bar_state, section == Section::Connection, lang)
+                }),
+            );
         });
+}
+
+/// One page, with the real code.
+fn page(
+    ui: &mut egui::Ui,
+    section: Section,
+    case: Case,
+    u: &UiState,
+    lang: Lang,
+    st: &mut FormState,
+) {
+    let mut form = forms::SettingsForm {
+        draft: &mut st.draft,
+        password_stored: st.password_stored,
+        password: &mut st.password,
+        password_edit: &mut st.password_edit,
+        port_text: &mut st.port_text,
+        mac_input: &mut st.mac_input,
+        conn_pending: &mut st.conn_pending,
+        autostart: true,
+        autostart_err: (case == Case::Trouble).then_some("Access is denied. (0x80070005)"),
+        machine_name: "DESKTOP-EXAMPLE01",
+        installing: case == Case::Installing,
+    };
+    match section {
+        Section::Overview => {
+            let _ = views::overview_top(ui, u, lang);
+            if case == Case::Trouble {
+                // The longest install offer, as the window shows it there.
+                theme::callout(
+                    ui,
+                    theme::Callout::Info,
+                    &T::InstallOffer.get(lang).replace(
+                        "{}",
+                        r"C:\Users\someone.with.a.long.name\AppData\Local\Programs\Teams HA Link",
+                    ),
+                );
+            }
+            views::overview_stats(ui, u, lang);
+        }
+        Section::Sensors => {
+            let _ = forms::sensors_page(ui, &mut form, u, lang);
+        }
+        Section::Notifications => {
+            let _ = forms::notifications_page(ui, &mut form, lang);
+        }
+        Section::Connection => {
+            let _ = forms::connection_page(ui, &mut form, u, lang);
+        }
+        Section::General => {
+            let _ = forms::general_page(ui, &mut form, lang);
+        }
+        Section::About => {
+            // The longest step text, as it shows during an install (#54).
+            let step = T::InstallProgress
+                .get(lang)
+                .replacen("{}", "3", 1)
+                .replacen("{}", "4", 1)
+                .replacen("{}", T::InstallStepShortcut.get(lang), 1);
+            let installing = case == Case::Installing;
+            let status = T::UpdateStillWaiting.get(lang).replace("{}", "10.20.30");
+            let view = forms::AboutView {
+                logo: None,
+                installed: false,
+                install_err: (!installing)
+                    .then_some("create folder: Access is denied. (os error 5)"),
+                installing: installing.then_some(forms::InstallProgressView {
+                    fraction: 0.5,
+                    text: &step,
+                }),
+                copied: true,
+                can_check_updates: true,
+                update_status: Some(&status),
+                update_ready: true,
+            };
+            let _ = forms::about_page(ui, &view, lang);
+        }
+    }
 }
 
 struct Rendered {

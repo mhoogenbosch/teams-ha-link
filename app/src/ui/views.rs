@@ -315,7 +315,7 @@ pub fn issues(u: &UiState, lang: Lang) -> Vec<Issue> {
     out
 }
 
-/// The headline and the line under it.
+/// The headline and the line under it (microphone, camera and screen, only in a meeting).
 fn headline(u: &UiState, lang: Lang) -> (&'static str, Option<String>) {
     let d = &u.derived;
     if u.mqtt == MqttStatus::NotConfigured {
@@ -342,6 +342,10 @@ fn headline(u: &UiState, lang: Lang) -> (&'static str, Option<String>) {
         Tri::Unknown => T::OvMeetingUnknown,
     }
     .get(lang);
+    // Microphone, camera and screen only matter during a meeting (#121 review N2).
+    if d.in_meeting != Tri::On {
+        return (title, None);
+    }
     let pick = |t: Tri, on: T, off: T, unknown: T| match t {
         Tri::On => on.get(lang),
         Tri::Off => off.get(lang),
@@ -587,8 +591,12 @@ mod tests {
         u.derived.teams_running = Tri::On;
         let (title, sub) = headline(&u, Lang::Nl);
         assert_eq!(title, "Niet bekend of je in een vergadering zit");
-        assert_eq!(sub.unwrap(), "Microfoon onbekend, camera onbekend.");
+        assert_eq!(sub, None);
         u.derived.in_meeting = Tri::On;
+        assert_eq!(
+            headline(&u, Lang::Nl).1.unwrap(),
+            "Microfoon onbekend, camera onbekend."
+        );
         u.derived.teams_mic_muted = Tri::On;
         u.derived.video_on = Tri::Off;
         u.sharing = SharingState::Detected(Tri::Off);

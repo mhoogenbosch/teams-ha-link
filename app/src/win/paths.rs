@@ -7,7 +7,8 @@ use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_LocalAppData, FOLDERID_Programs, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath,
+    FOLDERID_Fonts, FOLDERID_LocalAppData, FOLDERID_Programs, KNOWN_FOLDER_FLAG,
+    SHGetKnownFolderPath,
 };
 use windows::core::{GUID, PWSTR};
 
@@ -46,6 +47,12 @@ pub fn teams_log_dir() -> Option<PathBuf> {
             .join("MSTeams")
             .join("Logs")
     })
+}
+
+/// The Windows Fonts folder (`C:\Windows\Fonts`), from Windows itself rather than from an
+/// environment variable.
+pub fn fonts_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Fonts)
 }
 
 /// The per-user Start-menu "Programs" folder.

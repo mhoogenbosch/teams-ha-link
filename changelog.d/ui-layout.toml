@@ -3,8 +3,8 @@ pr = 121
 
 [en]
 summary = "The window has a new layout: a menu with Overview, Sensors, Notifications, Connection, General and About, with the connection state always in view."
-detail = "Overview tells your state in one sentence, shows each problem with a button to where you solve it, and your meeting time of the last 14 days as bars; Sensors shows the value Home Assistant gets now, with a switch where you can turn it off. On Connection the rare options are folded under Advanced, and on Windows the app uses the Segoe UI font of your PC."
+detail = "Overview tells your state in one sentence, shows each problem with a button to where you solve it, and your meeting time of the last 14 days as bars; Sensors shows the value Home Assistant gets now, with a switch where you can turn it off. On Connection the rare options are folded under Advanced, on Windows the app uses the Segoe UI font of your PC, and help texts are short with the details in the manual."
 
 [nl]
 summary = "Het venster heeft een nieuwe indeling: een menu met Overzicht, Sensoren, Meldingen, Verbinding, Algemeen en Over, met de verbindingsstatus altijd in beeld."
-detail = "Het Overzicht vertelt je toestand in één zin, toont elk probleem met een knop naar de plek waar je het oplost, en je vergadertijd van de laatste 14 dagen als staven; Sensoren toont de waarde die Home Assistant nu krijgt, met een schakelaar waar je hem kunt uitzetten. Bij Verbinding staan de zeldzame opties ingeklapt onder Geavanceerd, en op Windows gebruikt de app het lettertype Segoe UI van je pc."
+detail = "Het Overzicht vertelt je toestand in één zin, toont elk probleem met een knop naar de plek waar je het oplost, en je vergadertijd van de laatste 14 dagen als staven; Sensoren toont de waarde die Home Assistant nu krijgt, met een schakelaar waar je hem kunt uitzetten. Bij Verbinding staan de zeldzame opties ingeklapt onder Geavanceerd, op Windows gebruikt de app het lettertype Segoe UI van je pc, en de hulpteksten zijn kort met de details in de handleiding."

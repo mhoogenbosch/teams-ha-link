@@ -496,6 +496,9 @@ pub struct UiState {
     /// The sound device name as published in `audio_output/attributes` (#4): `None` while
     /// `audio_device_name` is off or the name is not known.
     pub audio_name: Option<String>,
+    /// The engine sends the sound device name: `audio_device_name` is on in the settings it
+    /// runs with. The window tells "off" apart from "not known" with it.
+    pub audio_name_sent: bool,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -892,8 +895,9 @@ pub struct Engine<P: Platform> {
     /// the same debounce as the kind.
     audio_name_raw: Option<String>,
     audio_name: Debounced<Option<String>>,
-    /// What the window shows as the published device name (`UiState::audio_name`).
-    audio_name_shown: Option<String>,
+    /// What the window shows: whether the name is sent and the published name
+    /// (`UiState::audio_name_sent`, `UiState::audio_name`).
+    audio_name_shown: (bool, Option<String>),
     /// The last `audio_output/attributes` payload sent, so it is only sent on a change.
     audio_attributes_sent: Option<String>,
     /// A publish of `audio_output/attributes` failed and none went out since: further
@@ -1095,7 +1099,7 @@ impl<P: Platform> Engine<P> {
             session_locked: Tri::Unknown,
             audio_name_raw: None,
             audio_name: Debounced::new(None, DEBOUNCE),
-            audio_name_shown: None,
+            audio_name_shown: (false, None),
             audio_attributes_sent: None,
             audio_attributes_failing: false,
             idle_sent: None,
@@ -4051,15 +4055,15 @@ impl<P: Platform> Engine<P> {
     /// marked as sent, so the next tick or evaluation tries again (#106 review K1); only
     /// the first failure in a row is a warning, until a publish goes out (#107 point 2).
     fn publish_audio_attributes(&mut self, force: bool) {
-        let name = self
-            .settings
-            .audio_device_name
-            .then(|| self.audio_name.get().clone())
-            .flatten();
-        if name != self.audio_name_shown {
-            self.audio_name_shown.clone_from(&name);
+        let on = self.settings.audio_device_name;
+        let name = on.then(|| self.audio_name.get().clone()).flatten();
+        if (on, &name) != (self.audio_name_shown.0, &self.audio_name_shown.1) {
+            self.audio_name_shown = (on, name.clone());
             let shown = name.clone();
-            self.shared.update(|u| u.audio_name = shown);
+            self.shared.update(|u| {
+                u.audio_name = shown;
+                u.audio_name_sent = on;
+            });
         }
         let payload = audiooutput::attributes_payload(name.as_deref());
         if !force && self.audio_attributes_sent.as_deref() == Some(payload.as_str()) {
@@ -4472,9 +4476,11 @@ mod tests {
         // By default only the kind: the attribute is `null`, once.
         assert_eq!(sent_attributes(&e), [r#"{"device_name":null}"#]);
         assert_eq!(e.shared.snapshot().audio_name, None);
+        assert!(!e.shared.snapshot().audio_name_sent);
         // The user turns the name on.
         e.settings.audio_device_name = true;
         e.publish_audio_attributes(false);
+        assert!(e.shared.snapshot().audio_name_sent);
         assert_eq!(
             sent_attributes(&e).last().unwrap(),
             r#"{"device_name":"Headset (Jabra)"}"#

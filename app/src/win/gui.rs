@@ -20,6 +20,7 @@ use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
 use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
+use teams_ha_link::ui::sysfont;
 use teams_ha_link::ui::theme::{self, Callout, UNIT};
 use teams_ha_link::ui::views::{self, Section};
 use tokio::sync::mpsc::UnboundedSender;
@@ -187,7 +188,7 @@ impl GuiApp {
         let lang = Lang::resolve(init.settings.language, init.windows_dutch);
         let tray = Tray::new(lang, autostart, init.settings.mqtt_enabled);
         theme::install(&cc.egui_ctx);
-        load_system_font(&cc.egui_ctx);
+        load_system_fonts(&cc.egui_ctx);
         let logo = eframe::icon_data::from_png_bytes(APP_PNG_256)
             .ok()
             .map(|icon| {
@@ -582,23 +583,6 @@ impl GuiApp {
             self.try_save();
         } else if out.changed {
             self.edited(&ctx);
-        }
-    }
-
-    /// The save bar shows only while there is something to tell: edits not applied yet,
-    /// a save that failed, or for a moment that it worked.
-    fn save_bar_shown(&self) -> bool {
-        match self.save_state {
-            SaveState::Idle => false,
-            SaveState::Pending | SaveState::Invalid | SaveState::Error(_) => true,
-            SaveState::Saved => self.saved_at.is_some_and(|t| t.elapsed() < SAVED_SHOWN),
-        }
-    }
-
-    /// The save bar.
-    fn action_bar(&mut self, ui: &mut egui::Ui, lang: Lang) {
-        if forms::action_bar(ui, &self.save_state, lang) {
-            self.try_save();
         }
     }
 
@@ -1211,7 +1195,7 @@ impl eframe::App for GuiApp {
             .fill(p.nav)
             .inner_margin(egui::Margin::same(8));
         if side {
-            egui::Panel::left("menu")
+            egui::Panel::left("menu-side")
                 .resizable(false)
                 .exact_size(theme::MENU_WIDTH)
                 .frame(menu_frame)
@@ -1219,69 +1203,69 @@ impl eframe::App for GuiApp {
                     views::menu(ui, &mut self.section, &info, lang, true);
                 });
         } else {
-            egui::Panel::top("menu")
+            egui::Panel::top("menu-top")
                 .resizable(false)
                 .frame(menu_frame)
                 .show(ui, |ui| {
                     views::menu(ui, &mut self.section, &info, lang, false);
                 });
         }
-        if self.save_bar_shown() {
-            egui::Panel::bottom("actions")
-                .frame(
-                    egui::Frame::new()
-                        .fill(p.card)
-                        .inner_margin(egui::Margin::symmetric(16, 10)),
-                )
-                .show(ui, |ui| self.action_bar(ui, lang));
-        }
+        let shown = forms::save_bar_shown(
+            &self.save_state,
+            self.saved_at.map(|t| t.elapsed()),
+            SAVED_SHOWN,
+        );
+        let save_state = self.save_state.clone();
+        let on_connection = self.section == Section::Connection;
         let mut go = None;
+        let mut bar_action = None;
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .inner_margin(egui::Margin::symmetric(24, 20)),
-            )
+            .frame(egui::Frame::new().fill(p.panel))
             .show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        // Never wider than the window (set_max_width can also widen).
-                        ui.set_max_width(theme::content_width(ui));
-                        match self.section {
-                            Section::Overview => {
-                                go = views::overview_top(ui, &u, lang);
-                                self.install_callouts(ui, lang);
-                                views::overview_stats(ui, &u, lang);
-                            }
-                            Section::About => self.about_page(ui, &u, lang),
-                            _ => self.settings_page(ui, &u, lang),
+                bar_action = theme::page_area(
+                    ui,
+                    |ui| match self.section {
+                        Section::Overview => {
+                            go = views::overview_top(ui, &u, lang);
+                            self.install_callouts(ui, lang);
+                            views::overview_stats(ui, &u, lang);
                         }
-                    });
+                        Section::About => self.about_page(ui, &u, lang),
+                        _ => self.settings_page(ui, &u, lang),
+                    },
+                    shown.then_some(|ui: &mut egui::Ui| {
+                        forms::action_bar(ui, &save_state, on_connection, lang)
+                    }),
+                )
+                .flatten();
             });
+        match bar_action {
+            Some(forms::BarAction::Save) => self.try_save(),
+            Some(forms::BarAction::ToConnection) => go = Some(Section::Connection),
+            None => {}
+        }
         if let Some(s) = go {
             self.section = s;
         }
         // Edits on Connection are applied when leaving it, never silently dropped (#28).
-        if before == Section::Connection && self.section != Section::Connection {
+        if forms::commits_on_leaving(before, self.section) {
             self.commit_pending();
         }
         self.confirm_dialog(&ctx, lang);
     }
 }
 
-/// Puts Segoe UI, the Windows font, in front of the bundled fonts when the file is there.
-/// Read from the PC itself at start, never bundled (licence); without it the bundled font
-/// stays.
-fn load_system_font(ctx: &egui::Context) {
-    let Some(dir) = std::env::var_os("WINDIR") else {
+/// Puts Segoe UI, the Windows font, in front of the bundled fonts, and its semibold (or
+/// bold) for titles, when the files are there and pass the check. Read from the Windows
+/// Fonts folder at start, never bundled (licence); without them the bundled font stays.
+fn load_system_fonts(ctx: &egui::Context) {
+    let Some(dir) = super::paths::fonts_dir() else {
+        tracing::info!("the Windows Fonts folder is unknown; using the bundled font");
         return;
     };
-    let path = PathBuf::from(dir).join("Fonts").join("segoeui.ttf");
-    match std::fs::read(&path) {
-        Ok(data) => theme::add_system_font(ctx, "Segoe UI", data),
-        Err(e) => tracing::info!(error = %e, "Segoe UI not found; using the bundled font"),
-    }
+    let regular = sysfont::load(&dir, &["segoeui.ttf"]);
+    let semibold = sysfont::load(&dir, &["seguisb.ttf", "segoeuib.ttf"]);
+    theme::set_fonts(ctx, regular, semibold);
 }
 
 /// The updater's status as one line on the About page (#2).
