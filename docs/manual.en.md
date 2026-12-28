@@ -65,8 +65,8 @@ What that means in practice:
 | Password storage | Windows DPAPI for your own account |
 
 If Windows refuses something anyway (for example because your company blocks it), the app
-keeps working with what is left and shows this under **Limited functions** on the Status
-tab. It never asks for more rights.
+keeps working with what is left and shows this under **Limited functions** on the **Sensors**
+page. It never asks for more rights.
 
 ## 3. Installing
 
@@ -87,7 +87,7 @@ There is no installer. The app is a single file.
    `Valid`); see [Code signing](CODESIGNING.md). A new certificate has no reputation with
    SmartScreen yet, so Windows may still show a blue "Windows protected your PC" window for a
    while: click **More info → Run anyway**. Older releases (up to v0.1.3) are not signed.
-4. The Status tab offers **Install for this user**. Click it: the app copies itself to
+4. The **Overview** page offers **Install for this user**. Click it: the app copies itself to
    `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, points the Start-menu
    shortcut (and **Start with Windows**, if it was on) there, and restarts from that
    folder. No administrator rights are needed. While it works, a progress bar shows the
@@ -96,7 +96,7 @@ There is no installer. The app is a single file.
    then offers to delete
    the downloaded file. A folder full of other downloads is not a safe place to start
    programs from, so it is best not to keep using the download. You can also install
-   later with the button on the About tab, or choose **Don't ask again**.
+   later with the button on the About page, or choose **Don't ask again**.
 
 How the copy is made safely: the app only copies its own running file, writes it to a new
 temporary file in the install folder, reads it back and compares size and SHA-256 before it
@@ -112,8 +112,8 @@ remove them. It only lists `teams-ha-link*.exe` files whose version information 
 "Teams HA Link" and that are not running; it never touches other files.
 
 On every start the app also checks **Start with Windows**: if it points to a file that no
-longer exists, or the installed copy runs while the entry starts another copy, the Status
-tab offers to repair it. A downloaded copy never takes autostart or the shortcut over from
+longer exists, or the installed copy runs while the entry starts another copy, the Overview
+page offers to repair it. A downloaded copy never takes autostart or the shortcut over from
 the installed copy.
 
 On the first start, the app places a shortcut called "Teams HA Link" in your Start menu.
@@ -135,7 +135,7 @@ waits for a quiet moment: you are not in a Teams meeting or call, and no app is 
 camera or microphone, for at least two minutes in a row. Only what the app knows for sure
 counts: if it cannot tell whether you are in a meeting, or whether the camera or microphone
 is in use, it treats that as busy and keeps waiting. Then the app replaces itself and
-restarts. While it waits, the About tab says "Version … is ready and installs at a quiet
+restarts. While it waits, the About page says "Version … is ready and installs at a quiet
 moment."
 
 If there has been no quiet moment 24 hours after the app downloaded and checked the new
@@ -148,7 +148,7 @@ window, and shows one notification once it has started: "Teams HA Link was updat
 version …". Your settings, statistics and connection stay as they were. In Home Assistant the
 entities are unavailable for a few seconds while the app restarts.
 
-**Your choice: the Updates setting.** Under **Settings**, next to the language, **Updates**
+**Your choice: the Updates setting.** Under **General**, **Updates**
 has three choices:
 
 | Choice | What happens |
@@ -157,7 +157,7 @@ has three choices:
 | **Ask before installing** | Checks once a day. When a checked update is ready, a notification asks **Install** or **Later**. Nothing happens until you click **Install**. **Later** skips this version until the app restarts; after closing the notification, **Check for updates** shows the question again |
 | **Do not check** | The app never contacts GitHub by itself |
 
-With every choice, **Check for updates** on the About tab looks right away. With **Install
+With every choice, **Check for updates** on the About page looks right away. With **Install
 automatically** a found update then still waits for a quiet moment; with the other two
 choices you get the question. Home Assistant cannot change this setting.
 
@@ -193,14 +193,14 @@ random name, and is locked while it is checked and installed.
 
 **A refused update.** If a check fails, or the download or the install goes wrong, the app
 deletes the download, keeps running the version you have, and writes the reason in the log
-(About → **Open log folder**). The About tab shows "The update did not work out". A download
+(About → **Open log folder**). The About page shows "The update did not work out". A download
 or install that went wrong (a dropped connection, a virus scanner holding the file) is tried
 again later, after about 15 minutes and then twice as long each time, at most three times
 per version; a download that fails a check is not tried again. Either way the app does not try that version again by itself until it restarts;
 **Check for updates** tries again right away. Nothing is ever installed half-way: the old
 exe is only replaced once the new one has been written and read back completely.
 
-**Install now.** As soon as an update is downloaded and checked, the About tab shows
+**Install now.** As soon as an update is downloaded and checked, the About page shows
 **Install now** next to "Version … is ready", and the tray menu gets **Install update …
 now**. Clicking it installs right away, also during a meeting: it is your choice. The
 install itself is the same as the automatic one, with the same checks and the same way
@@ -249,7 +249,7 @@ replaces it). To go back:
 1. Set **Updates** to **Do not check**, otherwise the app installs the new version again.
 2. Quit the app (tray icon → **Quit**).
 3. Start `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` and click
-   **Install for this user** on the About tab. The app asks before it replaces the newer
+   **Install for this user** on the About page. The app asks before it replaces the newer
    version; choose **Replace**.
 
 **Updating by hand.** This always works, and it is the route for versions up to 0.2.1,
@@ -261,10 +261,10 @@ which do not update themselves yet, or when **Updates** is off:
    from the tray first: v0.1.2 no longer recognises a running v0.1.0 and would start next
    to it.
 2. Download the new exe (see step 1 above) and start it.
-3. On the Status tab, click **Install for this user**. The new version replaces the
+3. On the **Overview** page, click **Install for this user**. The new version replaces the
    installed copy, keeps your settings and statistics, and offers to delete the download.
-   If you chose **Don't ask again** earlier, the Status tab no longer shows this; the
-   **Install for this user** button is then on the About tab.
+   If you chose **Don't ask again** earlier, the Overview page no longer shows this; the
+   **Install for this user** button is then on the About page.
 
 If the installed copy is newer than the one you start, the app asks before it replaces it.
 
@@ -307,24 +307,27 @@ it offers to take them over without losing anything.
 
 ## 5. First connection
 
-1. Click the tray icon to open the window, and go to **Settings**.
-2. Under **MQTT broker**, fill in:
-   - **Host**: the address of your Home Assistant or broker, for example
+1. Click the tray icon to open the window, and go to **Connection** in the menu. On the
+   first start the **Overview** page has a button **Go to Connection**.
+2. Fill in:
+   - **Address**: the address of your Home Assistant or broker, for example
      `homeassistant.local` or `192.168.1.10`. Just the name or address: no `mqtt://`
      and no port.
    - **Port**: `1883` for a normal connection, `8883` for TLS.
-   - **Transport**: TCP, TLS, WebSocket (WS) or secure WebSocket (WSS). Choose **TLS** (or
+   - **Connection type**: TCP, TLS, WebSocket (WS) or secure WebSocket (WSS). Choose **TLS** (or
      WSS) whenever your broker supports it. Plain TCP or WS is only acceptable on a home
      network you trust; the app then shows a warning, because your login travels
      unencrypted (see "About security" below).
    - **Username** and **Password**: the user from step 4.
-   - **MQTT version**: `5` by default. Only choose `3.1.1` if your broker is too old for
+   - **MQTT version** (under **Advanced**): `5` by default. Only choose `3.1.1` if your broker is too old for
      MQTT 5.
 3. Connection fields (host, port, username, password and so on) take effect when you press
-   **Enter**, leave the field, or click **Save** in the bar at the bottom. The other settings
-   are saved automatically. Fields with a problem turn red with an explanation. **Quit** and
+   **Enter**, leave the field, or click **Save** in the bar that appears at the bottom; going
+   to another page applies them too. The other settings
+   are saved automatically. Fields with a problem turn red with an explanation. While one
+   blocks saving, the bar also shows on the other pages, with a button **Go to Connection**. **Quit** and
    signing out of Windows also save a pending edit, as long as all fields are valid.
-4. On the **Status** tab, the MQTT pill turns to "connected". In Home Assistant, a new
+4. Under the menu, the connection state turns to "Connected". In Home Assistant, a new
    device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration. With the
    [Teams HA Link integration](#the-teams-ha-link-integration-recommended) installed, the
    PC also shows up under **Discovered**; add it there.
@@ -343,19 +346,21 @@ About security:
   never appears in logs or in the diagnostics.
 - With **TLS** or **WSS**, the broker's certificate is checked against the certificates
   Windows trusts. Does your broker use its own certificate authority? Choose its CA file
-  under **CA certificate**.
-- **Allow self-signed certificate** encrypts the connection without a certificate
+  under **Advanced → CA certificate**.
+- **Allow self-signed certificate** (under **Advanced**) encrypts the connection without a certificate
   authority. The app trusts the first certificate the broker presents and shows its
-  SHA-256 fingerprint under the checkbox; compare it once with
+  SHA-256 fingerprint under the switch; compare it once with
   `openssl x509 -noout -fingerprint -sha256 -in <broker certificate>`. If the broker later
-  presents a different certificate, the app does not connect and shows the new fingerprint.
-  Replaced the certificate yourself? Check it and click **Trust the new certificate**.
+  presents a different certificate, the app does not connect and shows the new fingerprint on the **Overview** page and at
+  the top of the **Connection** page. Replaced the certificate yourself? Check it and click
+  **Trust the new certificate** there. That button is only there while TLS and **Allow
+  self-signed certificate** are on; otherwise the block says so.
   Changing the host, port or transport, or turning the option off, forgets the trusted
   certificate.
 - If you connect without encryption to an address outside your own network, the app warns
   you too. Use TLS in that case.
 
-**Discovery prefix** stays `homeassistant` unless you changed it in Home Assistant.
+Under **Connection → Advanced**: **Discovery prefix** stays `homeassistant` unless you changed it in Home Assistant.
 **Device id** is the name used in topics and entity IDs. It is your PC name by default.
 **Create the entities with MQTT discovery** is on by default. Leave it to the
 [Teams HA Link integration](#the-teams-ha-link-integration-recommended) to turn it off: its
@@ -363,17 +368,20 @@ repair asks the app, and you allow it on the PC (see
 [Settings from Home Assistant](#settings-from-home-assistant)). Turning it off yourself
 while Home Assistant runs makes MQTT drop the device before the integration can read its
 area, name and labels.
-**Send the name of the sound device to Home Assistant** is off by default: the sensor
+The **Sensors** page shows per sensor the value Home Assistant gets now; three have a
+switch, and off means "not sent".
+**Send the name of the sound device to Home Assistant** (the switch at **Name of the sound
+device**) is off by default: the sensor
 **Audio output** then sends only the kind (headset, speakers or other). Turn it on to also
 show the name of your communications playback device, as Windows shows it under Sound.
-**Send the idle minutes to Home Assistant** is on by default: the sensor **Idle minutes**
+**Send the idle minutes to Home Assistant** (the switch at **Idle minutes**) is on by default: the sensor **Idle minutes**
 counts the minutes since your last keyboard, mouse, touch or pen input. It is one number
 and goes only to your own broker, but its history in Home Assistant's recorder does show
 when you are active at the PC (an activity profile); turn it off if you do not want that.
 Turn it off and the app reads nothing any more and the entity goes away (with MQTT
 discovery the app removes it; with the Teams HA Link integration it becomes unavailable
 and you can then delete it).
-**Detect screen sharing in Teams** is on by default: the sensor **Screen sharing** shows
+**Detect screen sharing in Teams** (the switch at **Screen sharing**) is on by default: the sensor **Screen sharing** shows
 when you share your screen in a Teams call, and notifications from Home Assistant are held
 back meanwhile, so a doorbell picture does not appear on a shared screen. The app only reads
 whether Teams shows its **Stop sharing** button, never what is on the screen. This is a best
@@ -385,7 +393,8 @@ has ended (also for at least 5 seconds); a moment in which the Teams window cann
 does not count as stopped. During a
 call a new notification can be up to 3 seconds late: the app first takes a fresh look at the
 Teams window.
-**Toasts while sharing** chooses what happens to those notifications:
+On the **Notifications** page, **Notifications** under *While you share your screen*
+chooses what happens to those notifications:
 **Show afterwards (if still current)** (the default) shows them once sharing ends, but only
 within their own time (the `timeout` of a notification with buttons, 60 seconds for an
 ordinary one). At most 10 wait; once sharing ends they are shown in order, with
@@ -396,13 +405,13 @@ of the app that are on screen when you start sharing are taken away. Turn the de
 off and nothing is held back, and the sensor goes away like Idle minutes.
 A camera popup (a window with a large picture, see
 [A camera popup with a large picture](#a-camera-popup-with-a-large-picture)) is never held
-back: while you share it is not shown at all. **Show camera popups during a call** (on by
+back: while you share it is not shown at all. **Show camera popups** (Notifications page, *During a call*) (on by
 default) keeps it away during every call when you turn it off.
 
 ## 6. Only at home: the home network
 
-With a laptop, you probably only want to send data when you are at home. Under **Home
-network** you can add the MAC address of your router:
+With a laptop, you probably only want to send data when you are at home. On the **Connection**
+page, under **Only connect at home**, you can add the MAC address of your router:
 
 1. Connect to your home network.
 2. Click **Use current network**. The router's MAC address is added to the list.
@@ -455,7 +464,7 @@ Good to know: the app also keeps a small retained message on the topic
 `teamshalink/<device id>/info`, with the app version, architecture and the list of
 functions, plus a random installation id. It contains no personal data. It is meant for
 tools that want to find the app. The app also reads it back: when another PC publishes
-there with the same device id, the Status tab warns you to give one of them a different
+there with the same device id, the **Overview** page warns you to give one of them a different
 **Device id**. A message left by an earlier installation on this PC (after a reinstall) does
 not count: the app only compares after its own message has come back.
 
@@ -496,7 +505,7 @@ The companion integration may change one setting, and only that one: **Create th
 with MQTT discovery**. The home networks, broker, username, password and TLS settings can
 never be read or changed over MQTT; the MAC addresses of your home networks never go to the
 broker. Turn **Home Assistant may turn MQTT discovery on or off (asks you first)** off under
-**Settings** to refuse every change; it is on by default.
+**Connection → Advanced** to refuse every change; it is on by default.
 
 **Every change asks you first.** A notification on the PC says what Home Assistant wants to
 change, with **Allow**, **Decline** and **Don't ask again**. Only after **Allow** does the
@@ -504,7 +513,7 @@ app change the setting, and another notification confirms it. **Decline**, closi
 notification with the X or no answer while it is on screen (about 25 seconds) leaves
 everything as it was. A click on the notification itself, not on a button, also leaves
 everything as it was. **Don't ask again** also turns off **Home Assistant may turn MQTT
-discovery on or off** under **Settings**. One question at a time. So a stream of questions
+discovery on or off** under **Connection → Advanced**. One question at a time. So a stream of questions
 cannot wear you down: after **Decline**, the X or no answer, the app declines every change
 for 10 minutes without asking, and after 3 of them until the app restarts. To allow
 questions again sooner, turn **Home Assistant may turn MQTT discovery on or off** off and on
@@ -621,7 +630,7 @@ connection is back, the right numbers show up again.
   counts in the hour in which it reaches 60 seconds. After **Reset statistics** the message
   also holds `reset_at`, the moment of the reset.
 - Numbers only go down at the start of a new day or week, or when you click **Reset
-  statistics** in Settings (with confirmation).
+  statistics** under **General** (with confirmation).
 
 For graphs and the Home Assistant statistics, use **Meeting minutes total** and **Meetings
 total**. They only go up and also catch up correctly after a period offline. You can feed
@@ -937,7 +946,7 @@ the app checks that itself (see below).
 
 **Falling back to a toast.** When the popup is not shown (`suppressed`, see below), the
 automation can send a plain toast instead. The popup answers `suppressed` at once, so the
-toast is not late; a toast follows its own rules while you share (**Toasts while sharing**)
+toast is not late; a toast follows its own rules while you share (**Notifications** (Notifications page, while sharing))
 and has no picture here. `mode: restart` lets a second ring start over: the new popup
 replaces the old one. `continue_on_error: true` keeps the automation going when
 `show_popup` itself fails (the camera gives no picture, the PC is offline): then
@@ -1018,7 +1027,7 @@ answers `suppressed` straight away, or closes when it is already on the screen, 
 - you share your screen in Teams, as far as the app can see that (**Detect screen sharing
   in Teams**, best effort: see [First connection](#5-first-connection); during a call the app
   first takes a fresh look at the Teams window, which can delay the popup by up to 3
-  seconds). Whether **Toasts while sharing** says show afterwards or drop does not matter for
+  seconds). Whether **Notifications** (Notifications page, while sharing) says show afterwards or drop does not matter for
   popups. On top of that the popup window asks Windows to keep it out of screen captures
   (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 and later), so in most screen sharing apps,
   also those the app cannot detect, the window is missing from the recording: you see what
@@ -1031,7 +1040,7 @@ answers `suppressed` straight away, or closes when it is already on the screen, 
   public Windows API, so the app cannot see it. A packaged app in a window (Settings, the
   new Teams) or an open Start menu does not count. The app's log says which source asked
   for quiet, and for every popup that is shown it notes what Windows said;
-- you are in a call and turned **Show camera popups during a call** off (on by default).
+- you are in a call and turned **Show camera popups** (Notifications page, *During a call*) off (on by default).
 
 When the app cannot tell (for example the Teams window cannot be read), the popup is shown.
 
@@ -1055,14 +1064,34 @@ Left-click opens the window. Right-click gives the menu: **Open**, **Connect/Dis
 **Start with Windows** and **Quit**. Closing the window only hides it; the app keeps
 running. Use **Quit** to stop it.
 
-The window has three tabs:
+The window has a menu on the left (at the top when the window is narrow), with the
+connection state and the broker under it:
 
-- **Status**: all signals, the MQTT connection, the home network, and your meeting time.
-- **Settings**: everything from chapters 5 and 6, plus start with Windows, theme,
-  language and **Updates** (see [Updating](#updating)).
+- **Overview**: one sentence about your state, during a meeting with microphone, camera and
+  screen under it;
+  a block per problem with a button to the place where you solve it (the menu shows how
+  many there are); the offers to install; and your meeting time: a bar per day for the
+  last 14 days, plus today, yesterday, this week, last week and the total.
+- **Sensors**: per sensor the value Home Assistant gets now, with a switch where you can
+  turn it off (off is "not sent"; "unknown" is not the same as "no"), and the limited
+  functions. The row shows what the app really sends: when a change could not be saved (a
+  field under **Connection** needs fixing, or saving failed), it says "not applied yet" under
+  the value.
+- **Notifications**: what Home Assistant may show while you share your screen and during a
+  call.
+- **Connection**: everything from chapters 5 and 6. The rare options (self-signed
+  certificate, CA certificate, MQTT version, device id, discovery prefix, MQTT discovery
+  and what Home Assistant may change) are folded under **Advanced**. A bar at the bottom
+  appears while a connection edit is not applied yet; going to another page applies it.
+- **General**: start with Windows, **Updates** (see [Updating](#updating)), theme,
+  language, **Reset statistics** and **Remove app data**.
 - **About**: version, architecture, licence, links to this manual, **Check for updates**,
   **Open log folder** and **Copy diagnostics** (without passwords; handy when you report a
   problem).
+
+On Windows the app uses Segoe UI from the PC itself, and its semibold for titles; a file
+that is missing, larger than 32 MiB or damaged is skipped, and then the font built into the
+app is used.
 
 ## 11. Troubleshooting
 
@@ -1074,8 +1103,8 @@ is the first instance", with the reason), and the running copy logs each later s
 found it ("another launch asked for the window", at most once per 10 seconds); add those
 lines when you report it.
 
-**The MQTT pill stays on "disconnected" or "connecting".**
-Check the host, port and transport. Do port and transport belong together (1883 with
+**The connection state stays on "Disconnected" or "Connecting…".**
+Check the address, port and connection type. Do port and connection type belong together (1883 with
 TCP, 8883 with TLS)? Is the username and password right? The log file (About → **Open log
 folder**) says what went wrong.
 
@@ -1121,8 +1150,8 @@ The connection drops again within seconds every time the app connects. Until thi
 solved, the app reconnects only every few minutes. There are two usual causes:
 
 - **Two PCs use the same device id**, for example after copying settings to a new laptop.
-  The broker then keeps kicking one of them off. Give each PC its own **Device id** in
-  Settings.
+  The broker then keeps kicking one of them off. Give each PC its own **Device id** under
+  Connection → Advanced.
 - **An oversized retained message** sits on one of the app's topics (its command topics
   under `teamshalink/<device id>/` or `homeassistant/status`). The app refuses packets
   over 1 MiB and has to disconnect, and the broker sends the same message again after
@@ -1137,7 +1166,7 @@ automatically.
 
 ## 12. Removing the app
 
-1. In the window, go to **Settings → Remove app data** and confirm. This removes your
+1. In the window, go to **General → Remove app data** and confirm. This removes your
    settings, statistics, logs, the autostart entry, the Start-menu shortcut and the
    installed copy in `%LOCALAPPDATA%\Programs\TeamsHaLink\`, and quits the app. While
    it runs, the installed exe cannot be deleted, so it is moved to your temp folder

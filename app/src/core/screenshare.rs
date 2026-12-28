@@ -304,7 +304,7 @@ impl<T> Held<T> {
     }
 }
 
-/// What the Status tab shows for screen sharing.
+/// What the Sensors page shows for screen sharing.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SharingState {
     /// The user turned the detection off.

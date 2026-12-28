@@ -363,7 +363,7 @@ pub enum Warning {
     /// No TLS and no home-network list: the app also connects (in plain text) on foreign
     /// networks such as hotel or office wifi.
     PlaintextAnyNetwork,
-    TlsSetup(String),
+    TlsSetup(tls::TlsError),
     /// The broker keeps dropping us right after connecting.
     RapidDisconnects,
     /// The broker presented a different self-signed certificate than the trusted one; the
@@ -493,6 +493,12 @@ pub struct UiState {
     pub idle: IdleState,
     /// Screen sharing as published, or off (#3).
     pub sharing: SharingState,
+    /// The sound device name as published in `audio_output/attributes` (#4): `None` while
+    /// `audio_device_name` is off or the name is not known.
+    pub audio_name: Option<String>,
+    /// The engine sends the sound device name: `audio_device_name` is on in the settings it
+    /// runs with. The window tells "off" apart from "not known" with it.
+    pub audio_name_sent: bool,
 }
 
 type Notifier = Box<dyn Fn() + Send + Sync>;
@@ -889,6 +895,9 @@ pub struct Engine<P: Platform> {
     /// the same debounce as the kind.
     audio_name_raw: Option<String>,
     audio_name: Debounced<Option<String>>,
+    /// What the window shows: whether the name is sent and the published name
+    /// (`UiState::audio_name_sent`, `UiState::audio_name`).
+    audio_name_shown: (bool, Option<String>),
     /// The last `audio_output/attributes` payload sent, so it is only sent on a change.
     audio_attributes_sent: Option<String>,
     /// A publish of `audio_output/attributes` failed and none went out since: further
@@ -898,7 +907,7 @@ pub struct Engine<P: Platform> {
     /// The last `idle_minutes` state payload that went out (#5): a number, `None`, or empty
     /// (cleared, while the sensor is off). Only a change is sent.
     idle_sent: Option<String>,
-    /// The idle state as last read, for the Status tab (#5).
+    /// The idle state as last read, for the Sensors page (#5).
     idle_state: IdleState,
     /// Toasts held back while the screen is shared (#3). A held rich toast keeps its
     /// picture: in memory for one that came in held, as a checked file for one held after
@@ -918,7 +927,7 @@ pub struct Engine<P: Platform> {
     sharing_gate: Tri,
     /// A toast of this app may be on the screen until then (#3).
     toast_on_screen_until: Option<Instant>,
-    /// What the Status tab shows for screen sharing (#3).
+    /// What the Sensors page shows for screen sharing (#3).
     sharing_ui: SharingState,
     last_summary: Option<Summary>,
     conn: Option<Connection>,
@@ -1090,6 +1099,7 @@ impl<P: Platform> Engine<P> {
             session_locked: Tri::Unknown,
             audio_name_raw: None,
             audio_name: Debounced::new(None, DEBOUNCE),
+            audio_name_shown: (false, None),
             audio_attributes_sent: None,
             audio_attributes_failing: false,
             idle_sent: None,
@@ -1737,12 +1747,10 @@ impl<P: Platform> Engine<P> {
             let extra = if s.ca_file.is_empty() {
                 Ok(Vec::new())
             } else {
-                read_limited(&s.ca_file)
-                    .and_then(|b| tls::parse_ca_pem(&b).map_err(|e| e.to_string()))
+                read_limited(&s.ca_file).and_then(|b| tls::parse_ca_pem(&b))
             };
             let built = extra.and_then(|extra| {
                 tls::build_client_config(tls::native_roots(), extra, pin.clone())
-                    .map_err(|e| e.to_string())
             });
             match built {
                 Ok(c) => Some(Arc::new(c)),
@@ -2818,7 +2826,7 @@ impl<P: Platform> Engine<P> {
     }
 
     /// After every evaluation (#3): when sharing begins, the toasts of this app that are on
-    /// the screen are taken away (a rich one is answered `suppressed`); the Status tab
+    /// the screen are taken away (a rich one is answered `suppressed`); the Sensors page
     /// follows the published value.
     fn sharing_changed(&mut self) {
         let state = self.sharing_now;
@@ -4045,11 +4053,16 @@ impl<P: Platform> Engine<P> {
     /// marked as sent, so the next tick or evaluation tries again (#106 review K1); only
     /// the first failure in a row is a warning, until a publish goes out (#107 point 2).
     fn publish_audio_attributes(&mut self, force: bool) {
-        let name = self
-            .settings
-            .audio_device_name
-            .then(|| self.audio_name.get().clone())
-            .flatten();
+        let on = self.settings.audio_device_name;
+        let name = on.then(|| self.audio_name.get().clone()).flatten();
+        if (on, &name) != (self.audio_name_shown.0, &self.audio_name_shown.1) {
+            self.audio_name_shown = (on, name.clone());
+            let shown = name.clone();
+            self.shared.update(|u| {
+                u.audio_name = shown;
+                u.audio_name_sent = on;
+            });
+        }
         let payload = audiooutput::attributes_payload(name.as_deref());
         if !force && self.audio_attributes_sent.as_deref() == Some(payload.as_str()) {
             return;
@@ -4282,12 +4295,13 @@ fn remove_file_quietly(path: Option<&std::path::Path>) {
     }
 }
 
-fn read_limited(path: &str) -> Result<Vec<u8>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("CA file: {e}"))?;
+fn read_limited(path: &str) -> Result<Vec<u8>, tls::TlsError> {
+    let unreadable = |e: std::io::Error| tls::TlsError::CaFileUnreadable(e.to_string());
+    let meta = std::fs::metadata(path).map_err(unreadable)?;
     if meta.len() > tls::MAX_CA_FILE as u64 {
-        return Err("CA file too large".into());
+        return Err(tls::TlsError::CaFileTooLarge);
     }
-    std::fs::read(path).map_err(|e| format!("CA file: {e}"))
+    std::fs::read(path).map_err(unreadable)
 }
 
 #[cfg(test)]
@@ -4460,12 +4474,20 @@ mod tests {
         );
         // By default only the kind: the attribute is `null`, once.
         assert_eq!(sent_attributes(&e), [r#"{"device_name":null}"#]);
+        assert_eq!(e.shared.snapshot().audio_name, None);
+        assert!(!e.shared.snapshot().audio_name_sent);
         // The user turns the name on.
         e.settings.audio_device_name = true;
         e.publish_audio_attributes(false);
+        assert!(e.shared.snapshot().audio_name_sent);
         assert_eq!(
             sent_attributes(&e).last().unwrap(),
             r#"{"device_name":"Headset (Jabra)"}"#
+        );
+        // The window shows the name that goes out.
+        assert_eq!(
+            e.shared.snapshot().audio_name.as_deref(),
+            Some("Headset (Jabra)")
         );
         // The same name again: nothing new goes out.
         e.sample(false, t0 + DEBOUNCE * 2);
@@ -4489,6 +4511,7 @@ mod tests {
             sent_attributes(&e).last().unwrap(),
             r#"{"device_name":null}"#
         );
+        assert_eq!(e.shared.snapshot().audio_name, None);
         e.platform.audio_name = Some("Other name".into());
         e.sample(false, t0 + DEBOUNCE * 5);
         e.sample(false, t0 + DEBOUNCE * 6);
@@ -4592,7 +4615,7 @@ mod tests {
 
     /// #3: `screen_sharing` is debounced like the other signals and published as a binary
     /// sensor; turned off, the platform stops looking, the state is cleared, `info` drops
-    /// the key and the Status tab says off.
+    /// the key and the Sensors page says not sent.
     #[test]
     fn screen_sharing_is_published_and_can_be_turned_off() {
         assert!(Settings::default().screen_sharing, "on by default");

@@ -22,10 +22,19 @@ use rustls::{
 /// Maximum size of a CA file.
 pub const MAX_CA_FILE: usize = 1024 * 1024;
 
-#[derive(Debug)]
+/// Why TLS could not be set up. The window says the kind in the user's language and shows
+/// the text from Windows or the TLS library as it is; the log uses the English `Display`.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsError {
     NoRoots,
-    CaFile(String),
+    /// The CA file could not be read; the text is from Windows.
+    CaFileUnreadable(String),
+    CaFileTooLarge,
+    CaFileNoCertificates,
+    /// The CA file is not valid PEM or holds a certificate that cannot be used; the text
+    /// is from the PEM parser or rustls.
+    CaFileInvalid(String),
+    /// rustls refused the configuration; the text is from rustls.
     Rustls(String),
 }
 
@@ -33,7 +42,11 @@ impl std::fmt::Display for TlsError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             TlsError::NoRoots => write!(f, "no trusted root certificates available"),
-            TlsError::CaFile(e) => write!(f, "CA file: {e}"),
+            TlsError::CaFileUnreadable(e) | TlsError::CaFileInvalid(e) => {
+                write!(f, "CA file: {e}")
+            }
+            TlsError::CaFileTooLarge => write!(f, "CA file too large"),
+            TlsError::CaFileNoCertificates => write!(f, "CA file: no certificates found"),
             TlsError::Rustls(e) => write!(f, "TLS setup: {e}"),
         }
     }
@@ -53,13 +66,13 @@ fn provider() -> Arc<CryptoProvider> {
 /// Parses PEM certificates from a CA file's contents.
 pub fn parse_ca_pem(pem: &[u8]) -> Result<Vec<CertificateDer<'static>>, TlsError> {
     if pem.len() > MAX_CA_FILE {
-        return Err(TlsError::CaFile("file too large".into()));
+        return Err(TlsError::CaFileTooLarge);
     }
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(pem)
         .collect::<Result<_, _>>()
-        .map_err(|e| TlsError::CaFile(format!("{e:?}")))?;
+        .map_err(|e| TlsError::CaFileInvalid(format!("{e:?}")))?;
     if certs.is_empty() {
-        return Err(TlsError::CaFile("no certificates found".into()));
+        return Err(TlsError::CaFileNoCertificates);
     }
     Ok(certs)
 }
@@ -266,7 +279,9 @@ pub fn build_client_config(
     let mut roots = RootCertStore::empty();
     let (_added, _ignored) = roots.add_parsable_certificates(system_roots);
     for c in extra_ca {
-        roots.add(c).map_err(|e| TlsError::CaFile(e.to_string()))?;
+        roots
+            .add(c)
+            .map_err(|e| TlsError::CaFileInvalid(e.to_string()))?;
     }
     let provider = provider();
     let builder = ClientConfig::builder_with_provider(provider.clone())

@@ -1,9 +1,12 @@
 //! Headless layout tests for the window, plus an optional PNG render.
 //!
-//! The window is built the same way as on Windows (header panel, bottom bar, scrolling
-//! content column) at the minimum window size, at a 1080 px wide window at 150 % scaling and
-//! at the start size on a 1280x800 screen, and at the minimum width tall enough to show every
-//! card, in light and dark. The Status, Settings and About tabs are the real code (#31). The tests fail when anything is drawn past the right edge.
+//! The window is built the same way as on Windows (menu, save bar, scrolling content) with
+//! the real code of every page, in light and dark, in English and Dutch, at the start size
+//! (720x680, menu on the left) and the minimum size (520x440, menu on top), and at both
+//! widths tall enough that nothing scrolls out of view (widgets outside the visible part
+//! are not painted). Besides the normal state: problems, the first start, Teams not
+//! running, unsaved connection edits and a running install. The tests fail when anything
+//! is drawn past the right edge.
 //!
 //! Set `TEAMSHALINK_UI_PNG=<dir>` to also write PNG renders (a small software rasteriser of
 //! egui's own triangles) to look at the result without a Windows machine.
@@ -19,12 +22,16 @@ use egui::{Context, Pos2, RawInput, Rect, TextStyle, TextureId, Vec2, ViewportId
 use super::fields::PasswordEdit;
 use super::forms::{self, SaveState};
 use super::theme;
-use super::views::{self, Tab};
+use super::views::{self, Section};
 use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, Warning};
 use crate::core::i18n::{Lang, T};
+use crate::core::idle::IdleState;
 use crate::core::presence::Presence;
+use crate::core::screenshare::SharingState;
 use crate::core::settings::{Settings, Transport};
 use crate::core::signals::Tri;
+use crate::core::stats::HistoryEntry;
+use crate::core::tls::TlsError;
 
 /// A window size in logical points with its scale factor.
 #[derive(Clone, Copy, Debug)]
@@ -34,33 +41,34 @@ struct Screen {
     ppp: f32,
 }
 
-fn screens() -> [Screen; 4] {
-    [
-        Screen {
-            name: "min-520x440",
-            points: theme::WINDOW_MIN_SIZE,
-            ppp: 1.0,
-        },
-        Screen {
-            name: "1080px-150pct",
-            points: Vec2::new(720.0, 667.0),
-            ppp: 1.5,
-        },
-        // 1280x800 at 100 % with a 48 px taskbar: the start size the app picks there (#34).
-        Screen {
-            name: "1280x800-100pct",
-            points: theme::initial_window_size(Some(Vec2::new(1280.0, 752.0))),
-            ppp: 1.0,
-        },
-        // Minimum width but tall enough that nothing scrolls out of view: widgets outside
-        // the visible part are not painted, so only this one checks every card (#31).
-        Screen {
-            name: "min-width-tall",
-            points: Vec2::new(theme::WINDOW_MIN_SIZE.x, 2400.0),
-            ppp: 1.0,
-        },
-    ]
-}
+const START: Screen = Screen {
+    name: "720x680",
+    points: theme::WINDOW_SIZE,
+    ppp: 1.0,
+};
+const MIN: Screen = Screen {
+    name: "520x440",
+    points: theme::WINDOW_MIN_SIZE,
+    ppp: 1.0,
+};
+/// The start width, tall enough to show every part of every page.
+const START_TALL: Screen = Screen {
+    name: "720-tall",
+    points: Vec2::new(720.0, 2000.0),
+    ppp: 1.0,
+};
+/// The minimum width, tall enough to show every part of every page.
+const MIN_TALL: Screen = Screen {
+    name: "520-tall",
+    points: Vec2::new(520.0, 2400.0),
+    ppp: 1.0,
+};
+/// A 1080 px wide screen at 150 %: the start size in points, drawn with 1.5 pixels each.
+const HIDPI: Screen = Screen {
+    name: "720x667-150pct",
+    points: Vec2::new(720.0, 667.0),
+    ppp: 1.5,
+};
 
 #[test]
 fn start_size_fits_the_work_area() {
@@ -80,12 +88,79 @@ fn start_size_fits_the_work_area() {
     assert_eq!(theme::initial_window_size(None), theme::WINDOW_SIZE);
 }
 
-fn busy_state() -> UiState {
+/// The state a page is drawn in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Case {
+    /// Connected, in a meeting, 14 days of statistics.
+    Normal,
+    /// Not connected: a changed certificate and other warnings, invalid fields, limited
+    /// functions.
+    Trouble,
+    /// No broker set up yet.
+    FirstStart,
+    /// Teams not running, no statistics yet.
+    TeamsOff,
+    /// Connection edits that are not applied yet: the save bar.
+    Unsaved,
+    /// An install is running (#54).
+    Installing,
+    /// Saving is blocked by an invalid field under Connection, while a switch on Sensors
+    /// was turned off (not applied yet) and the broker certificate changed with
+    /// self-signed off (no trust button).
+    Blocked,
+}
+
+impl Case {
+    fn name(self) -> &'static str {
+        match self {
+            Case::Normal => "",
+            Case::Trouble => "-trouble",
+            Case::FirstStart => "-firststart",
+            Case::TeamsOff => "-teamsoff",
+            Case::Unsaved => "-unsaved",
+            Case::Installing => "-installing",
+            Case::Blocked => "-blocked",
+        }
+    }
+}
+
+/// Every page in the normal state, plus the special states on the pages they change.
+fn cases() -> Vec<(Section, Case)> {
+    let mut v: Vec<(Section, Case)> = Section::ALL.iter().map(|s| (*s, Case::Normal)).collect();
+    v.extend([
+        (Section::Overview, Case::Trouble),
+        (Section::Connection, Case::Trouble),
+        (Section::Sensors, Case::Trouble),
+        (Section::Overview, Case::FirstStart),
+        (Section::Connection, Case::FirstStart),
+        (Section::Overview, Case::TeamsOff),
+        (Section::Sensors, Case::TeamsOff),
+        (Section::Connection, Case::Unsaved),
+        (Section::About, Case::Installing),
+        (Section::Sensors, Case::Blocked),
+        (Section::Connection, Case::Blocked),
+    ]);
+    v
+}
+
+fn state(case: Case) -> UiState {
     let mut u = UiState::default();
+    if case == Case::FirstStart {
+        u.mqtt = MqttStatus::NotConfigured;
+        return u;
+    }
     u.mqtt = MqttStatus::Connected;
     u.home = HomeState::Home;
+    u.gateways = vec!["aa:bb:cc:dd:ee:03".into()];
+    if case == Case::TeamsOff {
+        u.derived.teams_running = Tri::Off;
+        u.derived.mic_in_use = Tri::Off;
+        u.derived.session_locked = Tri::Off;
+        u.idle = IdleState::Unknown;
+        return u;
+    }
     u.derived.teams_running = Tri::On;
-    u.derived.presence = Presence::DoNotDisturb;
+    u.derived.presence = Presence::InAMeeting;
     u.derived.in_meeting = Tri::On;
     u.derived.teams_mic_muted = Tri::On;
     u.derived.video_on = Tri::Off;
@@ -93,149 +168,249 @@ fn busy_state() -> UiState {
     u.derived.camera_in_use = Tri::Unknown;
     u.derived.system_mic_muted = Tri::Off;
     u.derived.session_locked = Tri::Off;
-    u.summary.minutes_today = 125;
-    u.summary.meetings_today = 4;
-    u.summary.minutes_yesterday = 2380;
+    u.sharing = SharingState::Detected(Tri::Off);
+    u.idle = IdleState::Minutes(3);
+    u.audio_name = Some("Headset (Jabra Evolve2 65 Flex)".into());
+    let minutes = [40, 75, 0, 0, 35, 125, 90, 60, 100, 0, 0, 80, 140, 50];
+    u.summary.history = minutes
+        .iter()
+        .enumerate()
+        .map(|(i, m)| HistoryEntry {
+            date: format!("2030-01-{:02}", i + 1),
+            minutes: *m,
+            meetings: u32::from(*m > 0) * 2,
+        })
+        .collect();
+    u.summary.minutes_today = 50;
+    u.summary.meetings_today = 2;
+    u.summary.minutes_yesterday = 140;
     u.summary.meetings_yesterday = 5;
-    u.summary.minutes_week = 12345;
-    u.summary.meetings_week = 31;
-    u.warnings = vec![
-        Warning::PlaintextCredentials,
-        Warning::RapidDisconnects,
-        Warning::CertChanged("cd".repeat(32)),
-    ];
-    u.gateways = vec!["aa:bb:cc:dd:ee:03".into()];
-    u.limitations = vec![
-        (
-            Feature::UiAutomation,
-            LimitReason::Unavailable("meeting window not readable".into()),
-        ),
-        (
-            Feature::SessionEvents,
-            LimitReason::NotFound("0x80070490".into()),
-        ),
-    ];
+    u.summary.minutes_week = 250;
+    u.summary.meetings_week = 9;
+    u.summary.minutes_last_week = 380;
+    u.summary.meetings_last_week = 14;
+    u.summary.minutes_total = 123_456;
+    u.summary.meetings_total = 4321;
+    u.audio_name_sent = case == Case::Trouble;
+    if case == Case::Blocked {
+        u.warnings = vec![Warning::CertChanged("cd".repeat(32))];
+    }
+    if case == Case::Trouble {
+        u.mqtt =
+            MqttStatus::Disconnected("TLS handshake failed: certificate does not match".into());
+        u.warnings = vec![
+            Warning::PlaintextCredentials,
+            Warning::RapidDisconnects,
+            Warning::CertChanged("cd".repeat(32)),
+            Warning::DuplicateDeviceId,
+            Warning::TlsSetup(TlsError::CaFileUnreadable(
+                "The system cannot find the file specified. (os error 2)".into(),
+            )),
+        ];
+        u.limitations = vec![
+            (
+                Feature::UiAutomation,
+                LimitReason::Unavailable("meeting window not readable".into()),
+            ),
+            (
+                Feature::SessionEvents,
+                LimitReason::NotFound("0x80070490".into()),
+            ),
+        ];
+    }
     u
 }
 
-/// What the Settings form edits, kept between passes like the window keeps it.
+const STORED_BLOB: &str = "5ec2e7a1b10b";
+
+/// What the settings pages edit, kept between passes like the window keeps it.
 struct FormState {
     draft: Settings,
+    password_stored: bool,
     password: String,
     password_edit: PasswordEdit,
     port_text: String,
     mac_input: String,
     conn_pending: bool,
-    /// Draw the About tab with an install running (#54).
-    installing: bool,
 }
 
 impl FormState {
     /// Every optional row visible: WebSocket path, username, stored password, self-signed
-    /// with a pinned certificate, CA file, home network addresses (#31).
-    fn busy() -> Self {
+    /// with a pinned certificate, CA file, home network addresses (#31). In trouble also
+    /// fields with errors.
+    fn for_case(case: Case) -> Self {
         let mut draft = Settings::default();
-        draft.broker_host = "mqtt.example.invalid".into();
-        draft.transport = Transport::Wss;
-        draft.broker_port = 443;
-        draft.username = "homeassistant-user".into();
-        draft.password_protected = "00".into();
-        draft.allow_self_signed = true;
-        draft.cert_pin = "ab".repeat(32);
-        draft.ca_file = r"C:\Users\someone\Documents\certificates\home-ca.pem".into();
-        draft.home_gateway_macs = vec!["aa:bb:cc:dd:ee:01".into(), "aa:bb:cc:dd:ee:02".into()];
+        if case != Case::FirstStart {
+            draft.broker_host = "mqtt.example.invalid".into();
+            draft.transport = Transport::Wss;
+            draft.broker_port = 443;
+            draft.username = "homeassistant-user".into();
+            // Stands in for the encrypted password; it must never be drawn.
+            draft.password_protected = STORED_BLOB.into();
+            draft.allow_self_signed = true;
+            draft.cert_pin = "ab".repeat(32);
+            draft.ca_file = r"C:\Users\someone\Documents\certificates\home-ca.pem".into();
+            draft.home_gateway_macs = vec!["aa:bb:cc:dd:ee:01".into(), "aa:bb:cc:dd:ee:02".into()];
+            draft.screen_sharing = true;
+            draft.idle_minutes = true;
+        }
+        if case == Case::Trouble {
+            draft.device_id = "Not Valid!".into();
+            draft.audio_device_name = true;
+        }
+        if case == Case::Blocked {
+            draft.broker_host = "mqtt example".into();
+            draft.allow_self_signed = false;
+            draft.idle_minutes = false;
+        }
         Self {
-            port_text: draft.broker_port.to_string(),
+            port_text: if draft.broker_port == 0 {
+                String::new()
+            } else {
+                draft.broker_port.to_string()
+            },
+            password_stored: !draft.password_protected.is_empty(),
             draft,
             password: String::new(),
             password_edit: PasswordEdit::default(),
-            mac_input: "aa:bb".into(),
-            conn_pending: false,
-            installing: false,
+            mac_input: if case == Case::Trouble {
+                "aa:bb".into()
+            } else {
+                String::new()
+            },
+            conn_pending: case == Case::Unsaved,
         }
     }
 }
 
-/// Builds the whole window for one frame, with the real Status, Settings and About code.
-fn window(ui: &mut egui::Ui, tab: Tab, u: &UiState, lang: Lang, st: &mut FormState) {
+/// Builds the whole window for one frame, with the real code of every page.
+fn window(
+    ui: &mut egui::Ui,
+    section: Section,
+    case: Case,
+    u: &UiState,
+    lang: Lang,
+    st: &mut FormState,
+) {
     let p = theme::palette(ui);
-    let mut t = tab;
-    egui::Panel::top("header")
-        .frame(
-            egui::Frame::new()
-                .fill(p.card)
-                .inner_margin(egui::Margin::symmetric(16, 12)),
-        )
-        .show(ui, |ui| views::header(ui, None, &mut t, &u.mqtt, lang));
-    if tab == Tab::Settings {
-        egui::Panel::bottom("actions")
-            .frame(
-                egui::Frame::new()
-                    .fill(p.card)
-                    .inner_margin(egui::Margin::symmetric(16, 10)),
-            )
-            .show(ui, |ui| {
-                // The longest save-state text.
-                let _ = forms::action_bar(ui, &SaveState::Pending, lang);
-            });
+    let mut s = section;
+    let side = ui.available_width() >= theme::SIDE_MENU_FROM;
+    let info = views::MenuInfo {
+        mqtt: &u.mqtt,
+        host: &st.draft.broker_host,
+        problems: views::issues(u, lang).len(),
+    };
+    let menu_frame = egui::Frame::new()
+        .fill(p.nav)
+        .inner_margin(egui::Margin::same(8));
+    if side {
+        egui::Panel::left("menu-side")
+            .resizable(false)
+            .exact_size(theme::MENU_WIDTH)
+            .frame(menu_frame)
+            .show(ui, |ui| views::menu(ui, &mut s, &info, lang, true));
+    } else {
+        egui::Panel::top("menu-top")
+            .resizable(false)
+            .frame(menu_frame)
+            .show(ui, |ui| views::menu(ui, &mut s, &info, lang, false));
     }
+    let bar_state = match case {
+        Case::Unsaved => SaveState::Pending,
+        Case::Blocked => SaveState::Invalid,
+        _ => SaveState::Idle,
+    };
+    let shown = forms::save_bar_shown(&bar_state, None, std::time::Duration::ZERO);
     egui::CentralPanel::default()
-        .frame(
-            egui::Frame::new()
-                .fill(p.panel)
-                .inner_margin(egui::Margin::same(16)),
-        )
+        .frame(egui::Frame::new().fill(p.panel))
         .show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink(false)
-                .show(ui, |ui| {
-                    ui.set_max_width(theme::content_width(ui));
-                    match tab {
-                        Tab::Status => views::status_view(ui, u, lang),
-                        Tab::Settings => {
-                            let mut form = forms::SettingsForm {
-                                draft: &mut st.draft,
-                                password_stored: true,
-                                password: &mut st.password,
-                                password_edit: &mut st.password_edit,
-                                port_text: &mut st.port_text,
-                                mac_input: &mut st.mac_input,
-                                conn_pending: &mut st.conn_pending,
-                                autostart: true,
-                                autostart_err: Some("Access is denied. (0x80070005)"),
-                                machine_name: "DESKTOP-EXAMPLE01",
-                                installing: false,
-                            };
-                            let _ = forms::settings_form(ui, &mut form, u, lang);
-                        }
-                        Tab::About => {
-                            // The longest step text, as it shows during an install (#54).
-                            let step = T::InstallProgress
-                                .get(lang)
-                                .replacen("{}", "3", 1)
-                                .replacen("{}", "4", 1)
-                                .replacen("{}", T::InstallStepShortcut.get(lang), 1);
-                            let view = forms::AboutView {
-                                logo: None,
-                                installed: false,
-                                install_err: (!st.installing)
-                                    .then_some("create folder: Access is denied. (os error 5)"),
-                                installing: st.installing.then_some(forms::InstallProgressView {
-                                    fraction: 0.5,
-                                    text: &step,
-                                }),
-                                copied: true,
-                                can_check_updates: true,
-                                update_status: Some(
-                                    &T::UpdateWaiting.get(lang).replace("{}", "10.20.30"),
-                                ),
-                                update_ready: true,
-                            };
-                            let _ = forms::about_tab(ui, &view, lang);
-                        }
-                    }
-                });
+            let _ = theme::page_area(
+                ui,
+                |ui| page(ui, section, case, u, lang, st),
+                shown.then_some(|ui: &mut egui::Ui| {
+                    forms::action_bar(ui, &bar_state, section == Section::Connection, lang)
+                }),
+            );
         });
+}
+
+/// One page, with the real code.
+fn page(
+    ui: &mut egui::Ui,
+    section: Section,
+    case: Case,
+    u: &UiState,
+    lang: Lang,
+    st: &mut FormState,
+) {
+    let mut form = forms::SettingsForm {
+        draft: &mut st.draft,
+        password_stored: st.password_stored,
+        password: &mut st.password,
+        password_edit: &mut st.password_edit,
+        port_text: &mut st.port_text,
+        mac_input: &mut st.mac_input,
+        conn_pending: &mut st.conn_pending,
+        autostart: true,
+        autostart_err: (case == Case::Trouble).then_some("Access is denied. (0x80070005)"),
+        machine_name: "DESKTOP-EXAMPLE01",
+        installing: case == Case::Installing,
+        save_blocked: case == Case::Blocked,
+    };
+    match section {
+        Section::Overview => {
+            let _ = views::overview_top(ui, u, lang);
+            if case == Case::Trouble {
+                // The longest install offer, as the window shows it there.
+                theme::callout(
+                    ui,
+                    theme::Callout::Info,
+                    &T::InstallOffer.get(lang).replace(
+                        "{}",
+                        r"C:\Users\someone.with.a.long.name\AppData\Local\Programs\Teams HA Link",
+                    ),
+                );
+            }
+            views::overview_stats(ui, u, lang);
+        }
+        Section::Sensors => {
+            let _ = forms::sensors_page(ui, &mut form, u, lang);
+        }
+        Section::Notifications => {
+            let _ = forms::notifications_page(ui, &mut form, lang);
+        }
+        Section::Connection => {
+            let _ = forms::connection_page(ui, &mut form, u, lang);
+        }
+        Section::General => {
+            let _ = forms::general_page(ui, &mut form, lang);
+        }
+        Section::About => {
+            // The longest step text, as it shows during an install (#54).
+            let step = T::InstallProgress
+                .get(lang)
+                .replacen("{}", "3", 1)
+                .replacen("{}", "4", 1)
+                .replacen("{}", T::InstallStepShortcut.get(lang), 1);
+            let installing = case == Case::Installing;
+            let status = T::UpdateStillWaiting.get(lang).replace("{}", "10.20.30");
+            let view = forms::AboutView {
+                logo: None,
+                installed: false,
+                install_err: (!installing)
+                    .then_some("create folder: Access is denied. (os error 5)"),
+                installing: installing.then_some(forms::InstallProgressView {
+                    fraction: 0.5,
+                    text: &step,
+                }),
+                copied: true,
+                can_check_updates: true,
+                update_status: Some(&status),
+                update_ready: true,
+            };
+            let _ = forms::about_page(ui, &view, lang);
+        }
+    }
 }
 
 struct Rendered {
@@ -245,11 +420,7 @@ struct Rendered {
     textures: HashMap<TextureId, egui::ColorImage>,
 }
 
-fn render(screen: Screen, dark: bool, tab: Tab, lang: Lang) -> Rendered {
-    render_with(screen, dark, tab, lang, false)
-}
-
-fn render_with(screen: Screen, dark: bool, tab: Tab, lang: Lang, installing: bool) -> Rendered {
+fn render(screen: Screen, dark: bool, section: Section, case: Case, lang: Lang) -> Rendered {
     let ctx = Context::default();
     theme::install(&ctx);
     ctx.set_theme(if dark {
@@ -257,9 +428,8 @@ fn render_with(screen: Screen, dark: bool, tab: Tab, lang: Lang, installing: boo
     } else {
         egui::Theme::Light
     });
-    let u = busy_state();
-    let mut st = FormState::busy();
-    st.installing = installing;
+    let u = state(case);
+    let mut st = FormState::for_case(case);
     let mut textures: HashMap<TextureId, egui::ColorImage> = HashMap::new();
     let mut last = None;
     // A few passes: egui sizes some things from the previous pass.
@@ -273,7 +443,7 @@ fn render_with(screen: Screen, dark: bool, tab: Tab, lang: Lang, installing: boo
             .entry(ViewportId::ROOT)
             .or_default()
             .native_pixels_per_point = Some(screen.ppp);
-        let mut out = ctx.run_ui(input, |ui| window(ui, tab, &u, lang, &mut st));
+        let mut out = ctx.run_ui(input, |ui| window(ui, section, case, &u, lang, &mut st));
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
                 let egui::ImageData::Color(img) = &delta.image;
@@ -329,45 +499,176 @@ fn assert_fits(r: &Rendered, screen: Screen, what: &str) {
     }
 }
 
-#[test]
-fn window_fits_at_minimum_and_large_sizes() {
-    for screen in screens() {
-        for dark in [false, true] {
-            for lang in [Lang::En, Lang::Nl] {
-                for (tab, installing) in [
-                    (Tab::Status, false),
-                    (Tab::Settings, false),
-                    (Tab::About, false),
-                    (Tab::About, true),
-                ] {
-                    let r = render_with(screen, dark, tab, lang, installing);
-                    let what = format!(
-                        "{} {tab:?} {lang:?} dark={dark} installing={installing}",
-                        screen.name
-                    );
-                    assert_fits(&r, screen, &what);
-                    if let Some(dir) = std::env::var_os("TEAMSHALINK_UI_PNG") {
-                        let name = format!(
-                            "{}-{:?}{}-{:?}-{}.png",
-                            screen.name,
-                            tab,
-                            if installing { "-installing" } else { "" },
-                            lang,
-                            if dark { "dark" } else { "light" }
-                        )
-                        .to_lowercase();
-                        write_png(&r, screen, &std::path::Path::new(&dir).join(name));
-                    }
+/// Draws every case on `screen` in light and dark, English and Dutch, checks that nothing
+/// is drawn past the right edge, and writes the PNGs when asked.
+fn check_screen(screen: Screen) {
+    for dark in [false, true] {
+        for lang in [Lang::En, Lang::Nl] {
+            for (section, case) in cases() {
+                let r = render(screen, dark, section, case, lang);
+                let what = format!("{} {section:?} {case:?} {lang:?} dark={dark}", screen.name);
+                assert_fits(&r, screen, &what);
+                if let Some(dir) = std::env::var_os("TEAMSHALINK_UI_PNG") {
+                    let name = format!(
+                        "{}-{:?}{}-{:?}-{}.png",
+                        screen.name,
+                        section,
+                        case.name(),
+                        lang,
+                        if dark { "dark" } else { "light" }
+                    )
+                    .to_lowercase();
+                    write_png(&r, screen, &std::path::Path::new(&dir).join(name));
                 }
             }
         }
     }
 }
 
+// One test per size, so they run at the same time.
+#[test]
+fn fits_at_start_size() {
+    check_screen(START);
+}
+
+#[test]
+fn fits_at_minimum_size() {
+    check_screen(MIN);
+}
+
+#[test]
+fn fits_at_start_width_fully_shown() {
+    check_screen(START_TALL);
+}
+
+#[test]
+fn fits_at_minimum_width_fully_shown() {
+    check_screen(MIN_TALL);
+}
+
+#[test]
+fn fits_at_150_percent() {
+    check_screen(HIDPI);
+}
+
+/// The menu is a column at the start size and a bar on top at the minimum size; the
+/// connection state is in both.
+#[test]
+fn menu_moves_on_top_in_a_narrow_window() {
+    const { assert!(theme::WINDOW_SIZE.x >= theme::SIDE_MENU_FROM) };
+    const { assert!(theme::WINDOW_MIN_SIZE.x < theme::SIDE_MENU_FROM) };
+    for screen in [START, MIN] {
+        let r = render(screen, false, Section::Overview, Case::Normal, Lang::Nl);
+        let texts = shown_texts(&r);
+        assert!(
+            texts.iter().any(|t| t == "Verbonden"),
+            "{}: {texts:?}",
+            screen.name
+        );
+        assert!(
+            texts.iter().any(|t| t == "mqtt.example.invalid"),
+            "{}",
+            screen.name
+        );
+    }
+}
+
+/// The stored password never shows: the field shows a hint, never the encrypted value.
+#[test]
+fn stored_password_is_never_drawn() {
+    for screen in [START, MIN] {
+        let r = render(screen, true, Section::Connection, Case::Normal, Lang::En);
+        let texts = shown_texts(&r);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == T::PasswordSavedHint.get(Lang::En)),
+            "{texts:?}"
+        );
+        assert!(texts.iter().all(|t| !t.contains(STORED_BLOB)), "{texts:?}");
+    }
+}
+
+/// The text of a button sits in the middle of its height, whatever layout the button is
+/// in: egui took the text position from the parent layout, so in a row aligned to the top
+/// (the problem blocks) the text sat at the top (#121).
+#[test]
+fn button_text_is_centred_vertically() {
+    use egui::{Align, Layout};
+    for dark in [false, true] {
+        for layout in [
+            Layout::left_to_right(Align::Min),
+            Layout::left_to_right(Align::Center),
+            Layout::right_to_left(Align::Center),
+            Layout::top_down(Align::Min),
+        ] {
+            let ctx = Context::default();
+            theme::install(&ctx);
+            ctx.set_theme(if dark {
+                egui::Theme::Dark
+            } else {
+                egui::Theme::Light
+            });
+            let mut buttons = Vec::new();
+            let mut out = None;
+            for _ in 0..2 {
+                buttons.clear();
+                let mut o = ctx.run_ui(RawInput::default(), |ui| {
+                    ui.with_layout(layout, |ui| {
+                        for (text, primary) in
+                            [("Naar Verbinding", true), ("Certificaat bekijken", false)]
+                        {
+                            let r = if primary {
+                                theme::primary_button(ui, text)
+                            } else {
+                                theme::secondary_button(ui, text)
+                            };
+                            buttons.push((text, r.rect));
+                        }
+                        let r =
+                            theme::secondary_button_colored(ui, "Verwijderen", egui::Color32::RED);
+                        buttons.push(("Verwijderen", r.rect));
+                    });
+                });
+                o.textures_delta.clear();
+                out = Some(o);
+            }
+            let out = out.unwrap();
+            for (text, rect) in &buttons {
+                let t = out
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == *text => Some(t),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{text} not drawn"));
+                let mid = t.pos.y + t.galley.rect.center().y;
+                assert!(
+                    (mid - rect.center().y).abs() <= 1.0,
+                    "{text} in {layout:?}: text middle {mid:.1}, button middle {:.1}",
+                    rect.center().y
+                );
+            }
+        }
+    }
+}
+
+/// Every text drawn, as egui laid it out.
+fn shown_texts(r: &Rendered) -> Vec<String> {
+    r.shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Every UI string must have a glyph in the bundled fonts (no tofu boxes).
 #[test]
 fn all_texts_and_icons_have_glyphs() {
-    let r = render(screens()[0], true, Tab::Status, Lang::En);
+    let r = render(MIN, true, Section::Overview, Case::Normal, Lang::En);
     let font = r.ctx.style_of(egui::Theme::Dark).text_styles[&TextStyle::Body].clone();
     r.ctx.fonts_mut(|f| {
         for t in T::ALL {

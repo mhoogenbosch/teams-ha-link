@@ -12,7 +12,7 @@ Only the latest release gets security fixes.
 Please **do not open a public issue** for a security problem. Use GitHub's private
 "Report a vulnerability" button on the Security tab of this repository. Include:
 
-- the version (About tab) and architecture;
+- the version (About page) and architecture;
 - what an attacker can do, and what they need for it (for example: control of the MQTT
   broker, a position on the network, a local account);
 - steps to reproduce, if you have them.
@@ -69,6 +69,10 @@ not to be.
   see that (best effort, see above; never queued), while the session is locked, or while
   Windows wants quiet (a Focus session, a full-screen app, presentation mode); a manual Do
   not disturb without a Focus session has no public API and is not seen.
+- The window reads Segoe UI (`segoeui.ttf`, and `seguisb.ttf` or `segoeuib.ttf` for titles)
+  read-only from the Windows Fonts folder that Windows reports (not from an environment
+  variable), at most 32 MiB per file, and checks each file before egui gets it; on any
+  problem it keeps the font built into the app. No font is bundled or sent anywhere.
 - It only installs an update that passes every check of the update path below, and never
   runs a downloaded file that failed one.
 
@@ -164,7 +168,7 @@ exe renames the previous exe back (only a start of some copy does this; the shor
 Autostart point at the missing exe). **Remove app data** deletes the previous exe, the
 failed exe and the marker. A download or install error is retried after 15 minutes,
 doubling, at most 3 times per version; a failed verification is not retried. **Install
-now** (About tab or tray) only skips the wait for a quiet moment; it installs the same
+now** (About page or tray) only skips the wait for a quiet moment; it installs the same
 verified download through the same path. In the
 automatic mode the install waits until the user is known not to be in a meeting or call
 and the camera and microphone are known not to be in use (unknown counts as busy); only when

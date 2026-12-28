@@ -48,10 +48,80 @@ macro_rules! strings {
 }
 
 strings! {
-    AppName => "Teams HA Link", "Teams HA Link";
-    TabStatus => "Status", "Status";
-    TabSettings => "Settings", "Instellingen";
-    TabAbout => "About", "Over";
+    NavOverview => "Overview", "Overzicht";
+    NavSensors => "Sensors", "Sensoren";
+    NavNotifications => "Notifications", "Meldingen";
+    NavConnection => "Connection", "Verbinding";
+    NavAbout => "About", "Over";
+    NavProblems => "problems: {}", "problemen: {}";
+
+    OvInMeeting => "You are in a meeting", "Je zit in een vergadering";
+    OvNotInMeeting => "You are not in a meeting", "Je zit niet in een vergadering";
+    OvMeetingUnknown => "Not known whether you are in a meeting", "Niet bekend of je in een vergadering zit";
+    OvTeamsNotRunning => "Teams is not running", "Teams draait niet";
+    OvTeamsNotRunningSub => "As soon as Teams runs, you see here what the app sees.", "Zodra Teams draait, zie je hier wat de app ziet.";
+    OvNothingKnown => "Nothing known yet", "Nog niets bekend";
+    OvNothingKnownSub => "The app cannot tell yet whether Teams is running. Sensors shows what Home Assistant gets.", "De app kan nog niet zien of Teams draait. Bij Sensoren zie je wat Home Assistant krijgt.";
+    OvFirstStart => "Not connected to Home Assistant yet", "Nog niet verbonden met Home Assistant";
+    OvFirstStartSub => "First fill in your MQTT broker, under Connection.", "Vul eerst je MQTT-broker in, bij Verbinding.";
+    OvToConnection => "Go to Connection", "Naar Verbinding";
+    OvMicMuted => "microphone muted", "microfoon gedempt";
+    OvMicOn => "microphone on", "microfoon aan";
+    OvMicUnknown => "microphone unknown", "microfoon onbekend";
+    OvCamOn => "camera on", "camera aan";
+    OvCamOff => "camera off", "camera uit";
+    OvCamUnknown => "camera unknown", "camera onbekend";
+    OvScreenShared => "screen shared", "scherm gedeeld";
+    OvScreenNotShared => "screen not shared", "scherm niet gedeeld";
+    OvScreenUnknown => "screen sharing unknown", "scherm delen onbekend";
+
+    PrNoConnection => "No connection to the broker", "Geen verbinding met de broker";
+    PrCertChanged => "No connection: the broker has a different certificate", "Geen verbinding: de broker heeft een ander certificaat";
+    PrInvalidSettings => "The connection settings are not right", "De verbindingsgegevens kloppen niet";
+    PrInvalidSettingsText => "Fix the fields marked in red under Connection.", "Verbeter de rood gemarkeerde velden bij Verbinding.";
+    PrPlaintext => "The connection is not encrypted", "De verbinding is niet versleuteld";
+    PrSelfSigned => "Self-signed certificate", "Zelfondertekend certificaat";
+    PrTls => "TLS could not be set up", "TLS kon niet worden ingesteld";
+    TlsNoRoots => "Windows has no trusted root certificates to check the broker with.", "Windows heeft geen vertrouwde basiscertificaten om de broker mee te controleren.";
+    TlsCaUnreadable => "The CA file could not be read: {}", "Het CA-bestand kon niet worden gelezen: {}";
+    TlsCaTooLarge => "The CA file is larger than 1 MiB.", "Het CA-bestand is groter dan 1 MiB.";
+    TlsCaNoCertificates => "The CA file holds no certificates.", "Het CA-bestand bevat geen certificaten.";
+    TlsCaInvalid => "The CA file cannot be used: {}", "Het CA-bestand is niet bruikbaar: {}";
+    TlsRefused => "The TLS settings were refused: {}", "De TLS-instellingen zijn geweigerd: {}";
+    PrRefused => "The broker refused the connection ({}).", "De broker weigerde de verbinding ({}).";
+    PrRapid => "The broker keeps closing the connection", "De broker verbreekt steeds de verbinding";
+    PrDuplicate => "Another PC uses the same device id", "Een andere pc gebruikt hetzelfde apparaat-id";
+    PrViewCertificate => "View certificate", "Certificaat bekijken";
+
+    SensorsTitle => "What Home Assistant sees", "Dit ziet Home Assistant";
+    SensorsSub => "The values of this moment. What has a switch, you can turn off: then the app does not send it.", "De waarden van dit moment. Wat een schakelaar heeft, kun je uitzetten: dan stuurt de app het niet.";
+    GroupTeams => "You in Teams", "Jij in Teams";
+    GroupPc => "This PC", "Deze pc";
+    NotSent => "not sent", "niet gestuurd";
+    NotAppliedYet => "not applied yet", "nog niet toegepast";
+    AudioDeviceNameRow => "Name of the sound device", "Naam van het geluidsapparaat";
+    ScreenSharingSensorHelp => "Only looks at the Stop sharing button in Teams, never at your screen. It can miss a share, for example from another app.", "Kijkt alleen naar de knop Delen stoppen in Teams, nooit naar je scherm. Het kan delen missen, bijvoorbeeld vanuit een andere app.";
+
+    NotifSub => "What Home Assistant may show on this PC.", "Wat Home Assistant op deze pc mag laten zien.";
+    GroupWhileSharing => "While you share your screen", "Tijdens het delen van je scherm";
+    WhileSharingHelp => "Notifications from Home Assistant are held back while you share your screen in Teams. When in doubt, a notification is shown anyway.", "Meldingen van Home Assistant worden tegengehouden terwijl je in Teams je scherm deelt. Bij twijfel wordt een melding toch getoond.";
+    SharingOffHint => "Turn on Screen sharing under Sensors to use this.", "Zet Scherm delen bij Sensoren aan om dit te gebruiken.";
+    CameraPopups => "Camera popups", "Camerapopups";
+    NotShown => "not shown", "niet getoond";
+    SharingNotDetected => "sharing is not detected", "delen wordt niet herkend";
+    PopupsWhileSharingHelp => "Only when the app sees the sharing: Screen sharing under Sensors must be on.", "Alleen als de app het delen ziet: Scherm delen bij Sensoren moet aan staan.";
+    GroupDuringCall => "During a call", "Tijdens een gesprek";
+
+    ConnSub => "The MQTT broker of your Home Assistant.", "De MQTT-broker van je Home Assistant.";
+    Advanced => "Advanced", "Geavanceerd";
+
+    StatsRow => "Meeting statistics", "Vergaderstatistieken";
+    AppDataRow => "The app and all your settings", "De app en al je instellingen";
+    RemoveDataHelp => "Removes your settings, statistics, logs and the app from this PC, and quits.", "Verwijdert je instellingen, statistieken, logbestanden en de app van deze pc, en sluit af.";
+
+    HelpGroup => "Need help?", "Hulp nodig?";
+    DiagnosticsHelp => "The diagnostics contain no password.", "De diagnose bevat geen wachtwoord.";
+    ReadMore => "Read more", "Meer lezen";
 
     Teams => "Teams", "Teams";
     Presence => "Presence", "Aanwezigheid";
@@ -61,11 +131,10 @@ strings! {
     Mic => "Microphone", "Microfoon";
     Camera => "Camera", "Camera";
     SystemMic => "System microphone", "Systeemmicrofoon";
-    Locked => "Screen", "Scherm";
+    Locked => "Lock", "Vergrendeling";
     AudioOutput => "Audio output", "Audio-uitvoer";
-    Idle => "Idle", "Inactief";
+    Idle => "Idle minutes", "Inactieve minuten";
     ScreenSharing => "Screen sharing", "Scherm delen";
-    Mqtt => "MQTT", "MQTT";
     HomeNetwork => "Home network", "Thuisnetwerk";
 
     Running => "running", "actief";
@@ -97,7 +166,11 @@ strings! {
     MqttNotConfigured => "not set up yet", "nog niet ingesteld";
     MqttAway => "paused (not on the home network)", "gepauzeerd (niet op het thuisnetwerk)";
 
-    Totals => "Meeting time", "Vergadertijd";
+    Totals => "Meeting time, last 14 days", "Vergadertijd, laatste 14 dagen";
+    DaysAgo => "{} days ago", "{} dagen geleden";
+    TodayLower => "today", "vandaag";
+    NoStatsYet => "No meetings counted yet. After your first meeting, your meeting time shows here.", "Nog geen vergaderingen geteld. Na je eerste vergadering zie je hier je vergadertijd.";
+    HoursShort => "h", "u";
     Today => "Today", "Vandaag";
     Yesterday => "Yesterday", "Gisteren";
     ThisWeek => "This week", "Deze week";
@@ -116,62 +189,58 @@ strings! {
     PresencePresenting => "presenting", "presenteert";
     PresenceOffline => "offline", "offline";
 
-    BrokerSection => "MQTT broker", "MQTT-broker";
-    Host => "Host", "Host";
+    Host => "Address", "Adres";
     Port => "Port", "Poort";
-    Transport => "Transport", "Verbinding";
+    Transport => "Connection type", "Soort verbinding";
     Protocol => "MQTT version", "MQTT-versie";
     WsPath => "WebSocket path", "WebSocket-pad";
     Username => "Username", "Gebruikersnaam";
     Password => "Password", "Wachtwoord";
-    PasswordStored => "A password is stored (encrypted). Type to replace it.", "Er is een wachtwoord opgeslagen (versleuteld). Typ om het te vervangen.";
     PasswordClear => "Remove password", "Wachtwoord verwijderen";
     AllowSelfSigned => "Allow self-signed certificate", "Zelfondertekend certificaat toestaan";
-    SelfSignedWarning => "Warning: the broker's certificate is not checked by a certificate authority. The app trusts the first certificate it sees and refuses a different one until you confirm it, so check the fingerprint below once.", "Let op: het certificaat van de broker wordt niet door een certificaatautoriteit gecontroleerd. De app vertrouwt het eerste certificaat dat hij ziet en weigert een ander certificaat tot je dat bevestigt; controleer de vingerafdruk hieronder dus één keer.";
+    SelfSignedWarning => "Warning: the broker's certificate is not checked by a certificate authority. The app trusts the first certificate it sees and refuses a different one until you confirm it, so check its fingerprint once under Connection, Advanced.", "Let op: het certificaat van de broker wordt niet door een certificaatautoriteit gecontroleerd. De app vertrouwt het eerste certificaat dat hij ziet en weigert een ander certificaat tot je dat bevestigt; controleer de vingerafdruk dus één keer bij Verbinding, Geavanceerd.";
     CertPinned => "Trusted certificate (SHA-256):", "Vertrouwd certificaat (SHA-256):";
     CertNotPinnedYet => "No certificate trusted yet: the first certificate the broker presents will be trusted.", "Nog geen certificaat vertrouwd: het eerste certificaat dat de broker laat zien, wordt vertrouwd.";
     CertPinHelp => "Compare with: openssl x509 -noout -fingerprint -sha256 -in <broker certificate>", "Vergelijk met: openssl x509 -noout -fingerprint -sha256 -in <brokercertificaat>";
-    CertChangedWarning => "The broker presented a different certificate than the trusted one, so the app does not connect. If you replaced the broker certificate yourself, check the new fingerprint and trust it in Settings. Otherwise someone may be pretending to be your broker.", "De broker liet een ander certificaat zien dan het vertrouwde, dus de app verbindt niet. Heb je het brokercertificaat zelf vervangen, controleer dan de nieuwe vingerafdruk en vertrouw hem bij Instellingen. Zo niet, dan doet iemand zich misschien voor als jouw broker.";
+    CertChangedWarning => "The broker presented a different certificate than the trusted one, so the app does not connect. If you replaced the broker certificate yourself, check the new fingerprint and trust it under Connection. Otherwise someone may be pretending to be your broker.", "De broker liet een ander certificaat zien dan het vertrouwde, dus de app verbindt niet. Heb je het brokercertificaat zelf vervangen, controleer dan de nieuwe vingerafdruk en vertrouw hem bij Verbinding. Zo niet, dan doet iemand zich misschien voor als jouw broker.";
     CertNewFingerprint => "New certificate (SHA-256):", "Nieuw certificaat (SHA-256):";
     CertTrustNew => "Trust the new certificate", "Nieuw certificaat vertrouwen";
-    DuplicateDeviceIdWarning => "Another PC uses the same device id. The two overwrite each other's state in Home Assistant and can mark each other offline. Give one of them a different device id in Settings.", "Een andere pc gebruikt hetzelfde apparaat-id. De twee overschrijven elkaars status in Home Assistant en kunnen elkaar offline melden. Geef een van beide een ander apparaat-id bij Instellingen.";
+    CertTrustNeedsSelfSigned => "You can only trust it here with TLS and Allow self-signed certificate on (under Advanced).", "Vertrouwen kan hier alleen met TLS en Zelfondertekend certificaat toestaan aan (bij Geavanceerd).";
+    DuplicateDeviceIdWarning => "Another PC uses the same device id. The two overwrite each other's state in Home Assistant and can mark each other offline. Give one of them a different device id under Connection, Advanced.", "Een andere pc gebruikt hetzelfde apparaat-id. De twee overschrijven elkaars status in Home Assistant en kunnen elkaar offline melden. Geef een van beide een ander apparaat-id bij Verbinding, Geavanceerd.";
     PlaintextAlso => "Also:", "Verder:";
     PlaintextPublicShort => "the broker is not on a private network", "de broker staat niet op een privénetwerk";
     PlaintextCredentialsShort => "your username and password are sent readable", "je gebruikersnaam en wachtwoord gaan leesbaar over de lijn";
     PlaintextAnyNetworkShort => "without a home network this also happens on other networks", "zonder thuisnetwerk gebeurt dit ook op andere netwerken";
     PlaintextCredentialsWarning => "Warning: your MQTT username and password are sent without encryption. Anyone on the same network can read them. Use TLS.", "Let op: je MQTT-gebruikersnaam en -wachtwoord gaan onversleuteld over het netwerk. Iedereen op hetzelfde netwerk kan ze lezen. Gebruik TLS.";
-    PlaintextAnyNetworkWarning => "Warning: no TLS and no home network set. On other networks (office, hotel, train) your data is sent unencrypted too. Use TLS, or add your home network below.", "Let op: geen TLS en geen thuisnetwerk ingesteld. Ook op andere netwerken (kantoor, hotel, trein) gaan je gegevens dan onversleuteld over de lijn. Gebruik TLS, of voeg hieronder je thuisnetwerk toe.";
+    PlaintextAnyNetworkWarning => "Warning: no TLS and no home network set. On other networks (office, hotel, train) your data is sent unencrypted too. Use TLS, or set your home network under Connection.", "Let op: geen TLS en geen thuisnetwerk ingesteld. Ook op andere netwerken (kantoor, hotel, trein) gaan je gegevens dan onversleuteld over de lijn. Gebruik TLS, of stel bij Verbinding je thuisnetwerk in.";
     RapidDisconnectsWarning => "The broker closes the connection right after connecting (possible causes: another device with the same device id, or an oversized retained message on a subscribed topic). Reconnecting slowly until this is solved; see the manual.", "De broker verbreekt de verbinding steeds direct na het verbinden (mogelijke oorzaken: een ander apparaat met hetzelfde apparaat-id, of een te groot retained bericht op een topic waar de app op geabonneerd is). Tot dat is opgelost, verbindt de app langzaam opnieuw; zie de handleiding.";
     CaFile => "CA certificate", "CA-certificaat";
     PlaintextWarning => "Warning: this connection is not encrypted and the broker is not on a private network. Your MQTT password and data travel in plain text. Use TLS.", "Let op: deze verbinding is niet versleuteld en de broker staat niet op een privénetwerk. Je MQTT-wachtwoord en gegevens gaan leesbaar over het internet. Gebruik TLS.";
-    HaSection => "Home Assistant", "Home Assistant";
     DiscoveryPrefix => "Discovery prefix", "Discovery-prefix";
     DeviceId => "Device id", "Apparaat-id";
-    HomeSection => "Home network", "Thuisnetwerk";
-    HomeHelp => "Only connect when the router (default gateway) has one of these MAC addresses. Leave empty to always connect.", "Alleen verbinden als de router (standaardgateway) een van deze MAC-adressen heeft. Laat leeg om altijd te verbinden.";
+    HomeSection => "Only connect at home", "Alleen thuis verbinden";
+    HomeHelp => "Only connect when the router has one of these MAC addresses. Leave empty to always connect.", "Alleen verbinden als de router een van deze MAC-adressen heeft. Laat leeg om altijd te verbinden.";
     UseCurrentNetwork => "Use current network", "Huidig netwerk gebruiken";
     Remove => "Remove", "Verwijderen";
     AddMac => "Add", "Toevoegen";
     GeneralSection => "General", "Algemeen";
     StartWithWindows => "Start with Windows", "Starten met Windows";
     Theme => "Theme", "Thema";
-    ThemeSystem => "System", "Systeem";
+    ThemeSystem => "Like Windows", "Zoals Windows";
     ThemeLight => "Light", "Licht";
     ThemeDark => "Dark", "Donker";
     Language => "Language", "Taal";
-    LangSystem => "System", "Systeem";
+    LangSystem => "Like Windows", "Zoals Windows";
     Saved => "Saved.", "Opgeslagen.";
     Save => "Save", "Opslaan";
     YesLower => "yes", "ja";
     NoLower => "no", "nee";
     PasswordSavedHint => "saved, type to replace", "opgeslagen, typ om te vervangen";
     PasswordClearPending => "removed when saved", "wordt verwijderd bij opslaan";
-    NowSection => "Right now", "Nu";
-    ConnectionHelp => "Connection changes apply when you press Enter, leave the field or click Save.", "Wijzigingen in de verbinding gaan in als je op Enter drukt, het veld verlaat of op Opslaan klikt.";
     HostHelp => "Name or IP address of your broker, without mqtt:// and without port.", "Naam of IP-adres van je broker, zonder mqtt:// en zonder poort.";
     TransportHelp => "Choose TLS (or WSS) whenever your broker supports it.", "Kies TLS (of WSS) als je broker dat ondersteunt.";
     PortHelp => "Usually 1883 for TCP and 8883 for TLS.", "Meestal 1883 voor TCP en 8883 voor TLS.";
-    ProtocolHelp => "Version 5 works with Mosquitto and other current brokers. Choose 3.1.1 only for an old broker.", "Versie 5 werkt met Mosquitto en andere actuele brokers. Kies 3.1.1 alleen voor een oude broker.";
+    ProtocolHelp => "Choose 3.1.1 only for an old broker.", "Kies 3.1.1 alleen voor een oude broker.";
     CaFileHelp => "Optional: a PEM file with your own CA certificate.", "Optioneel: een PEM-bestand met je eigen CA-certificaat.";
     PrefixHelp => "The MQTT discovery prefix of Home Assistant, usually homeassistant.", "Het MQTT-discoveryvoorvoegsel van Home Assistant, meestal homeassistant.";
     DeviceIdHelp => "Leave empty to use the computer name.", "Laat leeg om de computernaam te gebruiken.";
@@ -181,16 +250,15 @@ strings! {
     AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
     IdleMinutesSetting => "Send the idle minutes to Home Assistant", "Inactieve minuten naar Home Assistant sturen";
     ScreenSharingSetting => "Detect screen sharing in Teams", "Scherm delen in Teams herkennen";
-    ScreenSharingHelp => "Sends Screen sharing to Home Assistant and holds toasts from Home Assistant back while you share your screen in Teams. The app only reads whether Teams shows its Stop sharing button, never the screen. A best effort, not a guarantee: a share that just began can take up to about 15 seconds to be noticed, sharing from other apps is not seen, and when the app cannot tell, the toast is shown.", "Stuurt Scherm delen naar Home Assistant en houdt meldingen van Home Assistant tegen terwijl je je scherm deelt in Teams. De app leest alleen of Teams de knop Delen stoppen toont, nooit het scherm. Een zo goed mogelijke poging, geen garantie: een net begonnen deelsessie kan tot ongeveer 15 seconden onopgemerkt blijven, delen vanuit andere apps ziet de app niet, en als de app het niet weet, wordt de melding getoond.";
-    PopupInMeeting => "Show camera popups during a call", "Camerapopups tonen tijdens een gesprek";
-    PopupInMeetingHelp => "A camera popup from Home Assistant (for example the doorbell) is a window with a large picture in the bottom-right corner. It is not shown while you share your screen in Teams (as far as the app can see that), while the PC is locked, or during a Focus session or a full-screen app; turn this off to keep it away during every call too.", "Een camerapopup van Home Assistant (bijvoorbeeld de deurbel) is een venster met een grote foto rechtsonder. Die verschijnt niet terwijl je in Teams je scherm deelt (voor zover de app dat ziet), als de pc vergrendeld is, of tijdens een focussessie of een app op volledig scherm; zet dit uit om hem ook tijdens elk gesprek weg te houden.";
-    SharingToasts => "Toasts while sharing", "Meldingen tijdens delen";
+    PopupInMeeting => "Show camera popups", "Camerapopups tonen";
+    PopupInMeetingHelp => "A large picture in the bottom-right corner, for example from the doorbell. Never on a locked PC, during Focus or with a full-screen app.", "Een grote foto rechtsonder, bijvoorbeeld van de deurbel. Nooit bij een vergrendelde pc, een focussessie of een app op volledig scherm.";
+    SharingToasts => "Notifications", "Meldingen";
     SharingToastsQueue => "Show afterwards (if still current)", "Daarna tonen (als nog actueel)";
     SharingToastsDrop => "Drop", "Weggooien";
-    SharingToastsHelp => "Afterwards: shown when sharing ends, but only within the toast's own time (60 seconds for a plain one); at most 10 wait. A toast with buttons that is not shown tells Home Assistant suppressed.", "Daarna: getoond als het delen stopt, maar alleen binnen de eigen tijd van de melding (60 seconden voor een gewone); er wachten er hoogstens 10. Een melding met knoppen die niet getoond wordt, meldt suppressed aan Home Assistant.";
-    IdleMinutesHelp => "Minutes since your last keyboard, mouse, touch or pen input, from Windows. Only that number, only to your own broker: no key presses, no hooks. Its history in Home Assistant shows when you are active; turn it off if you do not want that.", "Minuten sinds je laatste invoer met toetsenbord, muis, aanraking of pen, uit Windows. Alleen dat getal, alleen naar je eigen broker: geen toetsaanslagen, geen hooks. De geschiedenis in Home Assistant laat zien wanneer je actief bent; zet het uit als je dat niet wilt.";
-    AudioDeviceNameHelp => "With the sensor Audio output (headset, speakers or other), for example \"Headset (Jabra Evolve2 65)\". Off by default: then only the kind.", "Bij de sensor Audio-uitvoer (headset, speakers of anders), bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Standaard uit: dan alleen het soort.";
-    RemoteSettingsHelp => "Through the Teams HA Link integration. Each change needs your Allow on this PC. Home networks, broker, password and TLS settings never.", "Via de integratie Teams HA Link. Elke wijziging vraagt eerst om Toestaan op deze pc. Thuisnetwerken, broker-, wachtwoord- en TLS-instellingen nooit.";
+    SharingToastsHelp => "Afterwards: shown when you stop sharing, unless the notification has expired by then.", "Daarna: getoond als je stopt met delen, tenzij de melding dan al verlopen is.";
+    IdleMinutesHelp => "Minutes since you last used the keyboard, mouse, touch or pen. In Home Assistant this shows when you are active.", "Minuten sinds je toetsenbord, muis, aanraking of pen gebruikte. In Home Assistant zie je daaraan wanneer je actief bent.";
+    AudioDeviceNameHelp => "For example \"Headset (Jabra Evolve2 65)\". Off: Home Assistant only gets the kind (headset, speakers).", "Bijvoorbeeld \"Headset (Jabra Evolve2 65)\". Uit: Home Assistant krijgt alleen het soort (headset, speakers).";
+    RemoteSettingsHelp => "Each change asks for your Allow on this PC first. Broker, password, TLS and home networks can never be changed this way.", "Elke wijziging vraagt eerst om Toestaan op deze pc. Broker, wachtwoord, TLS en thuisnetwerken kunnen zo nooit veranderen.";
     ConfirmTitle => "Home Assistant wants to change a setting", "Home Assistant wil een instelling wijzigen";
     ConfirmDiscoveryOff => "Turn off MQTT discovery? The Teams HA Link integration then creates the entities.", "MQTT-discovery uitzetten? De integratie Teams HA Link maakt dan de entiteiten.";
     ConfirmDiscoveryOn => "Turn MQTT discovery back on?", "MQTT-discovery weer aanzetten?";
@@ -202,6 +270,7 @@ strings! {
     ChangedDiscoveryOn => "MQTT discovery is now on.", "MQTT-discovery staat nu aan.";
     PendingApply => "Not applied yet: press Enter, leave the field or click Save.", "Nog niet toegepast: druk op Enter, verlaat het veld of klik op Opslaan.";
     NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
+    NotSavedConnection => "Not saved: a field under Connection needs fixing.", "Niet opgeslagen: een veld bij Verbinding moet verbeterd worden.";
     DataSection => "Data", "Gegevens";
     ResetStats => "Reset statistics", "Statistieken wissen";
     ResetStatsConfirm => "Really reset all meeting statistics? This cannot be undone.", "Echt alle vergaderstatistieken wissen? Dit kan niet ongedaan worden gemaakt.";
@@ -235,7 +304,7 @@ strings! {
     UpdateModeAuto => "Install automatically", "Automatisch installeren";
     UpdateModeAsk => "Ask before installing", "Eerst vragen";
     UpdateModeOff => "Do not check", "Niet zoeken";
-    UpdateModeHelp => "Looks on GitHub once a day. Only versions signed by the maker are installed. Automatic installs wait until you are not in a meeting or call and the camera and microphone are free.", "Kijkt eens per dag op GitHub. Alleen versies die de maker heeft ondertekend worden geïnstalleerd. Automatisch installeren wacht tot je niet in een vergadering of gesprek zit en camera en microfoon vrij zijn.";
+    UpdateModeHelp => "Checks GitHub once a day and only installs versions signed by the maker. Automatic installs wait until you are not in a meeting or call and the camera and microphone are free.", "Kijkt eens per dag op GitHub en installeert alleen versies die de maker heeft ondertekend. Automatisch installeren wacht tot je niet in een vergadering of gesprek zit en camera en microfoon vrij zijn.";
     CheckForUpdates => "Check for updates", "Zoeken naar updates";
     UpdateChecking => "Looking for updates…", "Zoeken naar updates…";
     UpdateUpToDate => "Teams HA Link is up to date.", "Teams HA Link is bijgewerkt.";
@@ -259,10 +328,9 @@ strings! {
     Yes => "Yes", "Ja";
     Cancel => "Cancel", "Annuleren";
 
-    Version => "Version", "Versie";
     Architecture => "Architecture", "Architectuur";
     Licence => "Licence", "Licentie";
-    Repository => "Repository", "Repository";
+    Repository => "Source code", "Broncode";
     Manual => "Manual", "Handleiding";
     OpenLogFolder => "Open log folder", "Logmap openen";
     CopyDiagnostics => "Copy diagnostics", "Diagnose kopiëren";
@@ -336,7 +404,7 @@ pub fn presence_text(p: Presence, lang: Lang) -> &'static str {
     k.get(lang)
 }
 
-/// The kind of the communications playback device (#4), for the Status tab.
+/// The kind of the communications playback device (#4), for the Sensors page.
 pub fn audio_output_text(o: AudioOutput, lang: Lang) -> &'static str {
     match o {
         AudioOutput::Headset => T::HeadsetState,

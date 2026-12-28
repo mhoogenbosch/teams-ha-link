@@ -65,7 +65,7 @@ Concreet:
 | Wachtwoord bewaren | Windows DPAPI voor jouw eigen account |
 
 Weigert Windows toch iets, bijvoorbeeld door een bedrijfsbeleid? Dan werkt de app door met
-wat wel kan en zie je op het tabblad Status een blok **Beperkte functies**. Om meer rechten
+wat wel kan en zie je bij **Sensoren** een blok **Beperkte functies**. Om meer rechten
 vraagt de app nooit.
 
 ## 3. Installeren
@@ -90,7 +90,7 @@ Er is geen installatieprogramma: de app is één bestand.
    reputatie, dus Windows kan nog een tijd een blauw venster "Uw pc is beveiligd" tonen: klik
    dan op **Meer informatie → Toch uitvoeren**. Oudere releases (tot en met v0.1.3) zijn niet
    ondertekend.
-4. Op het tabblad Status staat **Installeren voor deze gebruiker**. Klik erop: de app
+4. Op het **Overzicht** staat **Installeren voor deze gebruiker**. Klik erop: de app
    kopieert zichzelf naar `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.exe`, laat
    de snelkoppeling in het Startmenu (en **Starten met Windows**, als dat aan stond)
    daarheen wijzen en start opnieuw vanuit die map. Beheerdersrechten zijn niet nodig.
@@ -98,8 +98,8 @@ Er is geen installatieprogramma: de app is één bestand.
    omdat Windows de nieuwe exe controleert. Gaat er iets mis, dan zie je de reden en komt
    de knop terug. De geïnstalleerde kopie biedt daarna aan het gedownloade bestand te verwijderen. Tussen
    allerlei andere downloads is geen veilige plek om programma's te starten, dus gebruik
-   de download liever niet meer. Je kunt ook later installeren met de knop op het
-   tabblad Over, of kiezen voor **Niet meer vragen**.
+   de download liever niet meer. Je kunt ook later installeren met de knop bij
+   Over, of kiezen voor **Niet meer vragen**.
 
 Zo gebeurt het kopiëren veilig: de app kopieert alleen zijn eigen draaiende bestand, schrijft
 het naar een nieuw tijdelijk bestand in de installatiemap, leest het terug en vergelijkt
@@ -117,7 +117,7 @@ versie-informatie "Teams HA Link" zegt en die niet draaien; andere bestanden laa
 
 Bij elke start controleert de app ook **Starten met Windows**: wijst die naar een bestand
 dat niet meer bestaat, of draait de geïnstalleerde kopie terwijl de autostart een andere
-kopie start, dan biedt het tabblad Status aan dat te herstellen. Een gedownloade kopie neemt
+kopie start, dan biedt het **Overzicht** aan dat te herstellen. Een gedownloade kopie neemt
 de autostart of de snelkoppeling nooit over van de geïnstalleerde kopie.
 
 Bij de eerste start zet de app een snelkoppeling "Teams HA Link" in je Startmenu. Die heeft
@@ -139,7 +139,7 @@ hieronder). Daarna wacht hij op een rustig moment: je zit niet in een Teams-verg
 -gesprek, en geen enkele app gebruikt je camera of microfoon, minstens twee minuten achter
 elkaar. Alleen wat de app zeker weet telt: weet hij niet of je in een vergadering zit, of
 camera of microfoon in gebruik is, dan geldt dat als bezet en wacht hij verder. Pas dan
-vervangt de app zichzelf en start opnieuw. Zolang hij wacht, staat op het tabblad Over:
+vervangt de app zichzelf en start opnieuw. Zolang hij wacht, staat bij Over:
 "Versie … staat klaar en wordt op een rustig moment geïnstalleerd."
 
 Is er 24 uur nadat de app de nieuwe versie heeft gedownload en gecontroleerd nog geen rustig
@@ -153,7 +153,7 @@ openen, en geeft één melding zodra hij gestart is: "Teams HA Link is bijgewerk
 …". Je instellingen, statistieken en verbinding blijven zoals ze waren. In Home Assistant zijn de
 entiteiten een paar seconden niet beschikbaar terwijl de app opnieuw start.
 
-**Jouw keuze: de instelling Updates.** Onder **Instellingen**, naast de taal, heeft
+**Jouw keuze: de instelling Updates.** Onder **Algemeen** heeft
 **Updates** drie keuzes:
 
 | Keuze | Wat er gebeurt |
@@ -162,7 +162,7 @@ entiteiten een paar seconden niet beschikbaar terwijl de app opnieuw start.
 | **Eerst vragen** | Kijkt eens per dag. Staat er een gecontroleerde update klaar, dan vraagt een melding **Installeren** of **Later**. Er gebeurt niets tot je op **Installeren** klikt. **Later** slaat deze versie over tot de app opnieuw start; heb je de melding gesloten, dan toont **Zoeken naar updates** de vraag opnieuw |
 | **Niet zoeken** | De app neemt uit zichzelf nooit contact op met GitHub |
 
-Bij elke keuze kijkt **Zoeken naar updates** op het tabblad Over meteen. Bij **Automatisch
+Bij elke keuze kijkt **Zoeken naar updates** bij Over meteen. Bij **Automatisch
 installeren** wacht een gevonden update dan nog steeds op een rustig moment; bij de andere
 twee keuzes krijg je de vraag. Home Assistant kan deze instelling niet wijzigen.
 
@@ -200,7 +200,7 @@ geïnstalleerd wordt.
 
 **Een geweigerde update.** Faalt een controle, of gaat de download of de installatie mis,
 dan verwijdert de app de download, blijft de versie draaien die je hebt, en schrijft de
-reden in het logboek (Over → **Logmap openen**). Op het tabblad Over staat dan "De update is
+reden in het logboek (Over → **Logmap openen**). Bij Over staat dan "De update is
 niet gelukt". Een download of installatie die misging (een weggevallen verbinding, een
 virusscanner die het bestand vasthoudt) probeert de app later opnieuw, na ongeveer 15 minuten
 en daarna telkens twee keer zo lang, hoogstens drie keer per versie; een download die een controle niet doorstaat, probeert hij niet opnieuw. Daarna
@@ -208,7 +208,7 @@ probeert de app die versie uit zichzelf pas opnieuw na een herstart; **Zoeken na
 probeert het meteen opnieuw. Er wordt nooit half geïnstalleerd: de oude exe wordt pas
 vervangen als de nieuwe helemaal is weggeschreven en teruggelezen.
 
-**Nu installeren.** Zodra een update is gedownload en gecontroleerd, staat op het tabblad
+**Nu installeren.** Zodra een update is gedownload en gecontroleerd, staat bij
 Over **Nu installeren** naast "Versie … staat klaar", en krijgt het menu in het systeemvak
 **Update … nu installeren**. Een klik installeert meteen, ook tijdens een vergadering: dat is
 jouw keuze. De installatie zelf is dezelfde als de automatische, met dezelfde controles en
@@ -254,8 +254,8 @@ vervangt). Zo ga je terug:
 
 1. Zet **Updates** op **Niet zoeken**, anders installeert de app de nieuwe versie opnieuw.
 2. Sluit de app af (pictogram in het systeemvak → **Afsluiten**).
-3. Start `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` en klik op het
-   tabblad Over op **Installeren voor deze gebruiker**. De app vraagt eerst of hij de nieuwere
+3. Start `%LOCALAPPDATA%\Programs\TeamsHaLink\teams-ha-link.previous.exe` en klik bij
+   Over op **Installeren voor deze gebruiker**. De app vraagt eerst of hij de nieuwere
    versie mag vervangen; kies **Vervangen**.
 
 **Met de hand bijwerken.** Dit werkt altijd, en het is de route voor versies tot en met
@@ -267,11 +267,10 @@ vervangt). Zo ga je terug:
    venster naar voren. Kom je van v0.1.0, sluit die dan eerst af via het systeemvak: v0.1.2
    herkent een draaiende v0.1.0 niet meer en zou ernaast starten.
 2. Download de nieuwe exe (zie stap 1 hierboven) en start hem.
-3. Klik op het tabblad Status op **Installeren voor deze gebruiker**. De nieuwe versie
+3. Klik op het **Overzicht** op **Installeren voor deze gebruiker**. De nieuwe versie
    vervangt de geïnstalleerde kopie, houdt je instellingen en statistieken, en biedt aan de
    download te verwijderen. Koos je eerder **Niet meer vragen**, dan staat dit niet meer op
-   het tabblad Status; de knop **Installeren voor deze gebruiker** staat dan op het tabblad
-   Over.
+   het Overzicht; de knop **Installeren voor deze gebruiker** staat dan bij Over.
 
 Is de geïnstalleerde kopie nieuwer dan de kopie die je start, dan vraagt de app eerst of je
 hem wilt vervangen.
@@ -316,25 +315,28 @@ dan biedt ze aan ze over te nemen zonder dat er iets verloren gaat.
 
 ## 5. De eerste verbinding
 
-1. Klik op het pictogram om het venster te openen en ga naar **Instellingen**.
-2. Vul onder **MQTT-broker** in:
-   - **Host**: het adres van je Home Assistant of broker, bijvoorbeeld
+1. Klik op het pictogram om het venster te openen en ga in het menu naar **Verbinding**. Bij
+   de eerste start heeft het **Overzicht** een knop **Naar Verbinding**.
+2. Vul in:
+   - **Adres**: het adres van je Home Assistant of broker, bijvoorbeeld
      `homeassistant.local` of `192.168.1.10`. Alleen de naam of het adres, dus zonder
      `mqtt://` en zonder poort.
    - **Poort**: `1883` voor een gewone verbinding, `8883` voor TLS.
-   - **Verbinding**: TCP, TLS, WebSocket (WS) of beveiligde WebSocket (WSS). Kies **TLS**
+   - **Soort verbinding**: TCP, TLS, WebSocket (WS) of beveiligde WebSocket (WSS). Kies **TLS**
      (of WSS) als je broker dat ondersteunt. Gewoon TCP of WS kan alleen op een
      thuisnetwerk dat je vertrouwt; de app laat dan een waarschuwing zien, omdat je login
      onversleuteld over de lijn gaat (zie "Over veiligheid" hieronder).
    - **Gebruikersnaam** en **Wachtwoord**: de gebruiker uit hoofdstuk 4.
-   - **MQTT-versie**: standaard `5`. Kies alleen `3.1.1` als je broker te oud is voor
+   - **MQTT-versie** (onder **Geavanceerd**): standaard `5`. Kies alleen `3.1.1` als je broker te oud is voor
      MQTT 5.
 3. Verbindingsvelden (host, poort, gebruikersnaam, wachtwoord enzovoort) gaan in als je op
-   **Enter** drukt, het veld verlaat of onderaan op **Opslaan** klikt. De andere instellingen
+   **Enter** drukt, het veld verlaat of op **Opslaan** klikt in de balk die dan onderaan
+   verschijnt; naar een ander onderdeel gaan past ze ook toe. De andere instellingen
    worden vanzelf opgeslagen. Klopt een veld niet, dan wordt het rood en staat erbij wat er
-   mis is. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
+   mis is. Zolang zo'n veld het opslaan tegenhoudt, staat de balk ook op de andere
+   onderdelen, met een knop **Naar Verbinding**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
    alle velden kloppen.
-4. Op het tabblad **Status** springt MQTT op "verbonden". In Home Assistant verschijnt bij
+4. Onder het menu springt de verbindingsstatus op "Verbonden". In Home Assistant verschijnt bij
    de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)". Heb je de
    [integratie Teams HA Link](#de-integratie-teams-ha-link-aanbevolen) geïnstalleerd, dan
    staat de pc ook onder **Ontdekt**; voeg hem daar toe.
@@ -353,19 +355,20 @@ Over veiligheid:
   Windows-account. Het komt nooit in een logbestand of in de diagnose.
 - Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
   certificaten die Windows vertrouwt. Heeft je broker een eigen certificaatautoriteit?
-  Kies dan het CA-bestand bij **CA-certificaat**.
-- **Zelfondertekend certificaat toestaan** versleutelt de verbinding zonder
+  Kies dan het CA-bestand bij **Geavanceerd → CA-certificaat**.
+- **Zelfondertekend certificaat toestaan** (onder **Geavanceerd**) versleutelt de verbinding zonder
   certificaatautoriteit. De app vertrouwt het eerste certificaat dat de broker laat zien en
-  toont de SHA-256-vingerafdruk onder het vinkje; vergelijk die één keer met
+  toont de SHA-256-vingerafdruk onder de schakelaar; vergelijk die één keer met
   `openssl x509 -noout -fingerprint -sha256 -in <brokercertificaat>`. Laat de broker later
-  een ander certificaat zien, dan verbindt de app niet en toont hij de nieuwe vingerafdruk.
-  Heb je het certificaat zelf vervangen? Controleer het en klik op **Nieuw certificaat
-  vertrouwen**. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
+  een ander certificaat zien, dan verbindt de app niet en toont hij de nieuwe vingerafdruk op het **Overzicht** en
+  bovenaan **Verbinding**. Heb je het certificaat zelf vervangen? Controleer het en klik daar
+  op **Nieuw certificaat vertrouwen**. Die knop staat er alleen zolang TLS en
+  **Zelfondertekend certificaat toestaan** aan staan; anders zegt het blok dat. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
   de app het vertrouwde certificaat.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
   je ook een waarschuwing. Gebruik in dat geval TLS.
 
-**Discovery-prefix** laat je op `homeassistant` staan, tenzij je dat in Home Assistant hebt
+Onder **Verbinding → Geavanceerd**: **Discovery-prefix** laat je op `homeassistant` staan, tenzij je dat in Home Assistant hebt
 veranderd. **Apparaat-id** is de naam in de topics en entiteit-ID's; standaard is dat de
 naam van je pc.
 **Entiteiten aanmaken met MQTT-discovery** staat standaard aan. Laat het uitzetten over aan
@@ -374,18 +377,22 @@ reparatiemelding vraagt het de app, en jij staat het toe op de pc (zie
 [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)). Zet je hem zelf
 uit terwijl Home Assistant draait, dan haalt MQTT het apparaat weg voordat de integratie de
 ruimte, naam en labels kan overnemen.
-**Naam van het geluidsapparaat naar Home Assistant sturen** staat standaard uit: de sensor
+**Sensoren** toont per sensor de waarde die Home Assistant nu krijgt; drie hebben een
+schakelaar, en uit betekent "niet gestuurd".
+**Naam van het geluidsapparaat naar Home Assistant sturen** (de schakelaar bij **Naam van
+het geluidsapparaat**) staat standaard uit: de sensor
 **Audio output** (in de integratie: Audio-uitvoer) stuurt dan alleen het soort (headset,
 speakers of anders). Zet het aan om ook de naam van je communicatie-afspeelapparaat te
 tonen, zoals Windows die bij Geluid laat zien.
-**Inactieve minuten naar Home Assistant sturen** staat standaard aan: de sensor **Idle
+**Inactieve minuten naar Home Assistant sturen** (de schakelaar bij **Inactieve minuten**)
+staat standaard aan: de sensor **Idle
 minutes** (in de integratie: Inactieve minuten) telt de minuten sinds je laatste
 invoer met toetsenbord, muis, aanraking of pen. Het is één getal en gaat alleen naar je
 eigen broker, maar de geschiedenis in de recorder van Home Assistant laat wel zien wanneer
 je actief bent aan de pc (een activiteitsprofiel); zet het uit als je dat niet wilt. Zet
 je het uit, dan leest de app niets meer en verdwijnt de entiteit (met MQTT-discovery haalt de app hem weg; bij de
 integratie Teams HA Link wordt hij onbeschikbaar en kun je hem daarna verwijderen).
-**Scherm delen in Teams herkennen** staat standaard aan: de sensor **Screen sharing** (in de
+**Scherm delen in Teams herkennen** (de schakelaar bij **Scherm delen**) staat standaard aan: de sensor **Screen sharing** (in de
 integratie: Scherm delen) laat zien wanneer je in een Teams-gesprek je scherm deelt, en
 meldingen van Home Assistant worden zolang tegengehouden, zodat een deurbelfoto niet op een
 gedeeld scherm verschijnt. De app leest alleen of Teams de knop **Delen stoppen** toont, nooit
@@ -397,8 +404,8 @@ duidelijk laat zien dat het delen gestopt is (minstens 5 seconden) of het gespre
 (ook minstens 5 seconden); een moment waarop het Teams-venster niet te lezen is, telt niet als
 gestopt. Tijdens een gesprek
 kan een nieuwe melding tot 3 seconden later komen: de app kijkt eerst opnieuw naar het
-Teams-venster. **Meldingen tijdens delen** bepaalt wat er met die meldingen
-gebeurt: **Daarna tonen (als nog actueel)** (standaard) toont ze als het delen stopt, maar
+Teams-venster. Bij **Meldingen** bepaalt **Meldingen** onder *Tijdens het delen van je
+scherm* wat er met die meldingen gebeurt: **Daarna tonen (als nog actueel)** (standaard) toont ze als het delen stopt, maar
 alleen binnen hun eigen tijd (de `timeout` van een melding met knoppen, 60 seconden voor een
 gewone). Er wachten er hoogstens 10; als het delen stopt, verschijnen ze op volgorde, met
 hoogstens 5 meldingen met knoppen tegelijk open (de rest volgt zodra die beantwoord zijn).
@@ -408,13 +415,13 @@ Meldingen van de app die op het scherm staan als je begint te delen, worden wegg
 je het herkennen uit, dan wordt niets tegengehouden en verdwijnt de sensor, net als bij Idle
 minutes. Een camerapopup (een venster met een grote foto, zie
 [Een camerapopup met een grote foto](#een-camerapopup-met-een-grote-foto)) wacht nooit: zolang
-je deelt verschijnt hij helemaal niet. **Camerapopups tonen tijdens een gesprek** (standaard
+je deelt verschijnt hij helemaal niet. **Camerapopups tonen** (onderdeel Meldingen, *Tijdens een gesprek*) (standaard
 aan) houdt hem tijdens elk gesprek weg als je het uitzet.
 
 ## 6. Alleen thuis: het thuisnetwerk
 
 Op een laptop wil je waarschijnlijk alleen thuis gegevens versturen. Daarvoor voeg je bij
-**Thuisnetwerk** het MAC-adres van je router toe:
+**Verbinding**, onder **Alleen thuis verbinden**, het MAC-adres van je router toe:
 
 1. Zorg dat je thuis bent en op je eigen netwerk zit.
 2. Klik op **Huidig netwerk gebruiken**. Het MAC-adres van je router komt in de lijst.
@@ -468,7 +475,7 @@ Verder zet de app een klein, blijvend (retained) bericht op het topic
 `teamshalink/<apparaat-id>/info`, met de versie, de architectuur, de lijst met functies en
 een willekeurig installatie-id. Daar staan geen persoonlijke gegevens in. Het is bedoeld
 voor hulpmiddelen die de app willen vinden. De app leest het ook zelf terug: publiceert een
-andere pc daar met hetzelfde apparaat-id, dan waarschuwt het tabblad Status je om een van
+andere pc daar met hetzelfde apparaat-id, dan waarschuwt het **Overzicht** je om een van
 beide een ander **Apparaat-id** te geven. Een bericht van een eerdere installatie op deze pc
 (na opnieuw installeren) telt niet mee: de app vergelijkt pas als zijn eigen bericht is
 teruggekomen.
@@ -510,7 +517,7 @@ andere wordt genegeerd en in het logboek genoteerd. Deze topics blijven binnen
 De companion-integratie mag één instelling wijzigen, en alleen die: **Entiteiten aanmaken met
 MQTT-discovery**. De thuisnetwerken, broker, gebruikersnaam, wachtwoord en TLS-instellingen
 zijn via MQTT nooit te lezen of te wijzigen; de MAC-adressen van je thuisnetwerken gaan nooit
-naar de broker. Zet bij **Instellingen** de optie **Home Assistant mag MQTT-discovery aan- of
+naar de broker. Zet bij **Verbinding → Geavanceerd** de optie **Home Assistant mag MQTT-discovery aan- of
 uitzetten (vraagt het je eerst)** uit om elke wijziging te weigeren; standaard staat hij aan.
 
 **Elke wijziging vraagt het je eerst.** Een melding op de pc zegt wat Home Assistant wil
@@ -518,7 +525,7 @@ wijzigen, met **Toestaan**, **Weigeren** en **Niet meer vragen**. Pas na **Toest
 de app de instelling, en een tweede melding bevestigt dat. **Weigeren**, de melding
 wegklikken met het kruisje of geen antwoord zolang hij op het scherm staat (zo'n 25
 seconden) laat alles zoals het was. Een klik op de melding zelf, niet op een knop, laat ook
-alles zoals het was. **Niet meer vragen** zet bovendien bij **Instellingen** de optie **Home
+alles zoals het was. **Niet meer vragen** zet bovendien bij **Verbinding → Geavanceerd** de optie **Home
 Assistant mag MQTT-discovery aan- of uitzetten** uit. Eén vraag tegelijk. Zodat een stroom
 vragen je niet murw maakt: na **Weigeren**, het kruisje of geen antwoord weigert de app 10
 minuten lang elke wijziging zonder te vragen, en na 3 daarvan tot de app opnieuw start. Wil
@@ -643,7 +650,7 @@ terug is, staan de juiste getallen weer in Home Assistant.
   companion erom vraagt. Minuten worden per uur afgerond, zodat de uren samen ongeveer het
   dagtotaal geven. Een vergadering telt in het uur waarin hij 60 seconden haalt. Na
   **Statistieken wissen** staat in het bericht ook `reset_at`, het moment van wissen.
-- Getallen gaan alleen omlaag bij een nieuwe dag of week, of als je bij Instellingen op
+- Getallen gaan alleen omlaag bij een nieuwe dag of week, of als je bij Algemeen op
   **Statistieken wissen** klikt (na bevestiging).
 
 Voor grafieken en de statistieken van Home Assistant gebruik je **Meeting minutes total** en
@@ -961,7 +968,7 @@ niet nodig: dat controleert de app zelf (zie hieronder).
 **Terugvallen op een melding.** Verschijnt de popup niet (`suppressed`, zie hieronder), dan
 kan de automatisering in plaats daarvan een gewone melding sturen. De popup antwoordt
 `suppressed` meteen, dus de melding komt niet te laat; een melding volgt tijdens het delen
-haar eigen regels (**Meldingen tijdens delen**) en heeft hier geen foto. Met `mode: restart`
+haar eigen regels (**Meldingen** (onderdeel Meldingen, tijdens het delen)) en heeft hier geen foto. Met `mode: restart`
 begint een tweede keer aanbellen opnieuw: de nieuwe popup vervangt de oude. Met
 `continue_on_error: true` gaat de automatisering door als `show_popup` zelf een fout geeft
 (de camera levert geen foto, de pc is offline): dan is `popup` niet gezet en volgt de
@@ -1042,7 +1049,7 @@ geen zin. Hij antwoordt meteen `suppressed`, of sluit als hij al op het scherm s
 - je in Teams je scherm deelt, voor zover de app dat ziet (**Scherm delen in Teams
   herkennen**, naar beste kunnen: zie [De eerste verbinding](#5-de-eerste-verbinding); tijdens een gesprek kijkt
   de app eerst opnieuw naar het Teams-venster, waardoor de popup tot 3 seconden later kan
-  komen). Of **Meldingen tijdens delen** op daarna tonen of weggooien staat, maakt voor
+  komen). Of **Meldingen** (onderdeel Meldingen, tijdens het delen) op daarna tonen of weggooien staat, maakt voor
   popups niet uit. Daarnaast vraagt het popupvenster Windows om het buiten schermopnamen te
   houden (`WDA_EXCLUDEFROMCAPTURE`, Windows 10 2004 en later), zodat het venster in de
   meeste apps die je scherm delen, ook apps die de app niet herkent, ontbreekt in de opname:
@@ -1055,7 +1062,7 @@ geen zin. Hij antwoordt meteen `suppressed`, of sluit als hij al op het scherm s
   openbare Windows-API, dus dat ziet de app niet. Een verpakte app in een venster
   (Instellingen, de nieuwe Teams) of een open Startmenu telt niet mee. In het logboek van de
   app staat welke bron om rust vroeg, en bij elke getoonde popup wat Windows zei;
-- je in een gesprek zit en **Camerapopups tonen tijdens een gesprek** uit hebt gezet
+- je in een gesprek zit en **Camerapopups tonen** (onderdeel Meldingen, *Tijdens een gesprek*) uit hebt gezet
   (standaard aan).
 
 Als de app het niet weet (bijvoorbeeld omdat het Teams-venster niet te lezen is), wordt de
@@ -1082,14 +1089,35 @@ Met de linkermuisknop open je het venster. Met de rechtermuisknop krijg je het m
 Sluit je het venster, dan verdwijnt alleen het venster; de app blijft draaien. Met
 **Afsluiten** stop je hem echt.
 
-Het venster heeft drie tabbladen:
+Het venster heeft links een menu (bovenaan als het venster smal is), met daaronder de
+verbindingsstatus en de broker:
 
-- **Status**: alle signalen, de MQTT-verbinding, het thuisnetwerk en je vergadertijd.
-- **Instellingen**: alles uit hoofdstuk 5 en 6, plus starten met Windows, thema, taal en
-  **Updates** (zie [Bijwerken](#bijwerken)).
+- **Overzicht**: één zin over je toestand, tijdens een vergadering met daaronder microfoon,
+  camera en scherm; per
+  probleem een blok met een knop naar de plek waar je het oplost (het menu toont hoeveel het
+  er zijn); de aanbiedingen om te installeren; en je vergadertijd: een staaf per dag voor de
+  laatste 14 dagen, plus vandaag, gisteren, deze week, vorige week en het totaal.
+- **Sensoren**: per sensor de waarde die Home Assistant nu krijgt, met een schakelaar waar
+  je hem kunt uitzetten (uit is "niet gestuurd"; "onbekend" is niet hetzelfde als "nee"), en
+  de beperkte functies. De rij toont wat de app echt stuurt: kon een wijziging niet worden
+  opgeslagen (een veld bij **Verbinding** moet verbeterd worden, of het opslaan mislukte), dan
+  staat er "nog niet toegepast" onder de waarde.
+- **Meldingen**: wat Home Assistant mag laten zien terwijl je je scherm deelt en tijdens een
+  gesprek.
+- **Verbinding**: alles uit hoofdstuk 5 en 6. De zeldzame opties (zelfondertekend
+  certificaat, CA-certificaat, MQTT-versie, apparaat-id, discovery-prefix, MQTT-discovery en
+  wat Home Assistant mag wijzigen) staan ingeklapt onder **Geavanceerd**. Onderaan verschijnt
+  een balk zolang een wijziging in de verbinding nog niet is toegepast; naar een ander
+  onderdeel gaan past hem toe.
+- **Algemeen**: starten met Windows, **Updates** (zie [Bijwerken](#bijwerken)), thema, taal,
+  **Statistieken wissen** en **App-gegevens verwijderen**.
 - **Over**: versie, architectuur, licentie, links naar deze handleiding, **Zoeken naar
   updates**, **Logmap openen** en **Diagnose kopiëren** (zonder wachtwoorden; handig als je
   een probleem meldt).
+
+Op Windows gebruikt de app het lettertype Segoe UI van de pc zelf, en de halfvette variant
+voor titels; een bestand dat ontbreekt, groter is dan 32 MiB of beschadigd is, slaat hij
+over, en dan gebruikt hij het lettertype dat in de app zit.
 
 ## 11. Problemen oplossen
 
@@ -1102,13 +1130,13 @@ logt latere starts die hem vonden ("another launch asked for the window", hoogui
 10 seconden); stuur die
 regels mee als je het meldt.
 
-**MQTT blijft op "niet verbonden" of "verbinden…" staan.**
-Controleer host, poort en verbinding. Horen poort en verbinding bij elkaar (1883 met TCP,
+**De verbindingsstatus blijft op "Niet verbonden" of "Verbinden…" staan.**
+Controleer adres, poort en soort verbinding. Horen poort en soort verbinding bij elkaar (1883 met TCP,
 8883 met TLS)? Kloppen gebruikersnaam en wachtwoord? In het logbestand (Over → **Logmap
 openen**) staat wat er misging.
 
 **Er staat "gepauzeerd (niet op het thuisnetwerk)".**
-Je huidige router staat niet in de lijst bij Thuisnetwerk. Klik thuis op **Huidig netwerk
+Je huidige router staat niet in de lijst bij Alleen thuis verbinden. Klik thuis op **Huidig netwerk
 gebruiken**, of maak de lijst leeg.
 
 **Aanwezigheid blijft "onbekend".**
@@ -1153,7 +1181,7 @@ van deze twee dingen:
 
 - **Twee pc's gebruiken hetzelfde apparaat-id**, bijvoorbeeld nadat je de instellingen naar
   een nieuwe laptop hebt gekopieerd. De broker gooit er dan steeds één van de twee uit. Geef
-  elke pc bij Instellingen een eigen **Apparaat-id**.
+  elke pc bij Verbinding → Geavanceerd een eigen **Apparaat-id**.
 - **Er staat een te groot retained bericht** op een van de topics van de app (de
   opdracht-topics onder `teamshalink/<apparaat-id>/` of `homeassistant/status`). De app
   weigert pakketten groter dan 1 MiB en moet dan de verbinding verbreken, en de broker
@@ -1167,7 +1195,7 @@ herstart van Home Assistant stuurt de app alles vanzelf opnieuw.
 
 ## 12. De app verwijderen
 
-1. Ga in het venster naar **Instellingen → App-gegevens verwijderen** en bevestig. Je
+1. Ga in het venster naar **Algemeen → App-gegevens verwijderen** en bevestig. Je
    instellingen, statistieken, logbestanden, de autostart, de snelkoppeling in het
    Startmenu en de geïnstalleerde kopie in `%LOCALAPPDATA%\Programs\TeamsHaLink\`
    verdwijnen, en de app sluit af. Zolang de geïnstalleerde exe draait, kan hij niet

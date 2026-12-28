@@ -1,38 +1,64 @@
-//! Platform-independent parts of the window: the header with tabs and the Status view.
-//! The Settings and About tabs stay in the Windows GUI because they act on the system, but
-//! they are built from the same `theme` widgets.
+//! Platform-independent parts of the window: the menu with the connection state, the
+//! Overview page (state, problems, meeting time) and the list of problems. The pages with
+//! settings live in `forms`.
 
 use egui::{self, Color32, RichText};
 
-use super::theme::{self, Callout, UNIT};
-use crate::core::engine::{
-    Feature, HomeState, LimitReason, MqttStatus, UiState, Warning, is_plaintext,
-};
-use crate::core::i18n::{Lang, T, audio_output_text, presence_text};
-use crate::core::idle::IdleState;
+use super::theme::{self, Callout, Palette, UNIT};
+use crate::core::engine::{Feature, LimitReason, MqttStatus, UiState, Warning, is_plaintext};
+use crate::core::i18n::{Lang, T};
+use crate::core::mqtt::REFUSED;
 use crate::core::screenshare::SharingState;
 use crate::core::signals::Tri;
 use crate::core::stats::Summary;
 use crate::core::tls;
+use crate::core::tls::TlsError;
 
-/// The window's tabs.
+/// The parts of the window, in menu order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tab {
-    Status,
-    Settings,
+pub enum Section {
+    Overview,
+    Sensors,
+    Notifications,
+    Connection,
+    General,
     About,
 }
 
-/// Short connection state for the header pill, in the tray-state colours.
-pub fn mqtt_status(s: &MqttStatus, lang: Lang) -> (&'static str, Color32) {
+impl Section {
+    pub const ALL: [Section; 6] = [
+        Section::Overview,
+        Section::Sensors,
+        Section::Notifications,
+        Section::Connection,
+        Section::General,
+        Section::About,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Section::Overview => T::NavOverview,
+            Section::Sensors => T::NavSensors,
+            Section::Notifications => T::NavNotifications,
+            Section::Connection => T::NavConnection,
+            Section::General => T::GeneralSection,
+            Section::About => T::NavAbout,
+        }
+        .get(lang)
+    }
+}
+
+/// Connection state for the menu: text and the colour of its dot. The text carries the
+/// meaning; the colour only repeats it.
+pub fn mqtt_status(s: &MqttStatus, lang: Lang, p: &Palette) -> (&'static str, Color32) {
     match s {
-        MqttStatus::Connected => (T::MqttConnected.get(lang), theme::TRAY_CONNECTED),
-        MqttStatus::Connecting => (T::MqttConnecting.get(lang), theme::TRAY_AMBER),
-        MqttStatus::Disabled => (T::MqttDisabled.get(lang), theme::TRAY_GRAY),
-        MqttStatus::NotConfigured => (T::MqttNotConfigured.get(lang), theme::TRAY_GRAY),
-        MqttStatus::InvalidSettings => (T::MqttNotConfigured.get(lang), theme::TRAY_RED),
-        MqttStatus::Away => (T::MqttAway.get(lang), theme::TRAY_GRAY),
-        MqttStatus::Disconnected(_) => (T::MqttDisconnected.get(lang), theme::TRAY_RED),
+        MqttStatus::Connected => (T::MqttConnected.get(lang), p.accent),
+        MqttStatus::Connecting => (T::MqttConnecting.get(lang), p.warn),
+        MqttStatus::Disabled => (T::MqttDisabled.get(lang), p.off),
+        MqttStatus::NotConfigured => (T::MqttNotConfigured.get(lang), p.off),
+        MqttStatus::InvalidSettings => (T::MqttNotConfigured.get(lang), p.error),
+        MqttStatus::Away => (T::MqttAway.get(lang), p.off),
+        MqttStatus::Disconnected(_) => (T::MqttDisconnected.get(lang), p.error),
     }
 }
 
@@ -45,60 +71,164 @@ pub fn truncate(s: &str, n: usize) -> String {
     out
 }
 
-/// Header: app icon and name, the MQTT pill on the right, then the tab buttons.
-pub fn header(
-    ui: &mut egui::Ui,
-    logo: Option<&egui::TextureHandle>,
-    tab: &mut Tab,
-    mqtt: &MqttStatus,
-    lang: Lang,
-) {
-    let p = theme::palette(ui);
-    ui.horizontal(|ui| {
-        if let Some(tex) = logo {
-            ui.add(
-                egui::Image::new((tex.id(), egui::vec2(UNIT * 4.0, UNIT * 4.0)))
-                    .alt_text("Teams HA Link"),
-            );
-        }
-        ui.label(
-            RichText::new("Teams HA Link")
-                .size(20.0)
-                .strong()
-                .color(p.text),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (text, color) = mqtt_status(mqtt, lang);
-            theme::pill(ui, "MQTT", " ", text, color);
-        });
-    });
-    ui.add_space(UNIT);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = UNIT / 2.0;
-        for (t, label) in [
-            (Tab::Status, T::TabStatus),
-            (Tab::Settings, T::TabSettings),
-            (Tab::About, T::TabAbout),
-        ] {
-            let selected = *tab == t;
-            let text = RichText::new(label.get(lang));
-            let text = if selected { text.strong() } else { text };
-            if ui
-                .add(
-                    egui::Button::selectable(selected, text)
-                        .min_size(egui::vec2(UNIT * 10.0, UNIT * 4.0)),
+/// `s` with its first letter in upper case.
+pub fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
+/// What the menu shows besides the items.
+#[derive(Clone, Copy, Debug)]
+pub struct MenuInfo<'a> {
+    pub mqtt: &'a MqttStatus,
+    /// The saved broker host, under the connection state.
+    pub host: &'a str,
+    /// Problems on the Overview page, as a count on its item.
+    pub problems: usize,
+}
+
+/// The menu: a column with the connection state at the bottom (`side`), or for a narrow
+/// window a bar of items with the connection state on the line under it.
+pub fn menu(ui: &mut egui::Ui, section: &mut Section, info: &MenuInfo<'_>, lang: Lang, side: bool) {
+    let items = |ui: &mut egui::Ui, section: &mut Section, width: Option<f32>| {
+        for s in Section::ALL {
+            let badge = if s == Section::Overview {
+                info.problems
+            } else {
+                0
+            };
+            let name = if badge > 0 {
+                format!(
+                    "{}, {}",
+                    s.label(lang),
+                    T::NavProblems.get(lang).replace("{}", &badge.to_string())
                 )
-                .clicked()
-            {
-                *tab = t;
+            } else {
+                s.label(lang).to_owned()
+            };
+            if theme::nav_item(ui, s.label(lang), *section == s, badge, width, &name).clicked() {
+                *section = s;
             }
         }
-    });
+    };
+    if side {
+        ui.spacing_mut().item_spacing.y = UNIT / 2.0;
+        let w = ui.available_width();
+        items(ui, section, Some(w));
+        ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+            connection_state(ui, info, lang, true);
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(UNIT / 2.0, UNIT / 2.0);
+            items(ui, section, None);
+        });
+        connection_state(ui, info, lang, false);
+    }
+}
+
+/// The connection state: a dot, the state and the broker host. In the column on two lines,
+/// in the bar on one.
+fn connection_state(ui: &mut egui::Ui, info: &MenuInfo<'_>, lang: Lang, column: bool) {
+    let p = theme::palette(ui);
+    let (text, color) = mqtt_status(info.mqtt, lang, &p);
+    let text = capitalize(text);
+    let dot = |ui: &mut egui::Ui| {
+        let size = ui.text_style_height(&egui::TextStyle::Body);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(size * 0.7, size), egui::Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), size * 0.25, color);
+    };
+    let host = truncate(info.host, 60);
+    if column {
+        // bottom_up: the host first, so it ends up under the state.
+        if !host.is_empty() {
+            ui.horizontal(|ui| {
+                // Under the state text, past the dot.
+                ui.add_space(ui.text_style_height(&egui::TextStyle::Body) * 0.7 + UNIT / 2.0);
+                ui.add(egui::Label::new(RichText::new(host).small().color(p.weak)).wrap());
+            });
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = UNIT / 2.0;
+            dot(ui);
+            ui.add(egui::Label::new(RichText::new(text).strong().color(p.text)).wrap());
+        });
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = UNIT / 2.0;
+            dot(ui);
+            ui.label(RichText::new(text).strong().color(p.text));
+            if !host.is_empty() {
+                ui.label(RichText::new(host).color(p.weak));
+            }
+        });
+    }
 }
 
 /// Callouts for a list of warnings. The plaintext warnings become one callout: the most
 /// severe one in full, the others as a short list (#32).
 pub fn warning_callouts(warnings: &[Warning], lang: Lang) -> Vec<(Callout, String)> {
+    issues_for(warnings, lang)
+        .into_iter()
+        .map(|i| (i.kind, i.text))
+        .collect()
+}
+
+/// One problem on the Overview page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Issue {
+    pub kind: Callout,
+    pub title: &'static str,
+    pub text: String,
+    /// The button text and where it leads.
+    pub button: Option<(&'static str, Section)>,
+}
+
+/// A SHA-256 fingerprint in hex, as shown (`AB:CD:…`).
+pub fn fingerprint_text(hex: &str) -> String {
+    tls::parse_fingerprint(hex)
+        .map(|f| tls::fingerprint_display(&f))
+        .unwrap_or_default()
+}
+
+/// Text for a changed certificate: the warning and the new fingerprint.
+pub fn cert_changed_text(fp: &str, lang: Lang) -> String {
+    format!(
+        "{}\n{} {}",
+        T::CertChangedWarning.get(lang),
+        T::CertNewFingerprint.get(lang),
+        fingerprint_text(fp)
+    )
+}
+
+/// Why TLS could not be set up, in the user's language; a text from Windows or the TLS
+/// library stays as it came.
+pub fn tls_text(e: &TlsError, lang: Lang) -> String {
+    let with = |t: T, detail: &str| t.get(lang).replace("{}", detail);
+    match e {
+        TlsError::NoRoots => T::TlsNoRoots.get(lang).to_owned(),
+        TlsError::CaFileUnreadable(d) => with(T::TlsCaUnreadable, d),
+        TlsError::CaFileTooLarge => T::TlsCaTooLarge.get(lang).to_owned(),
+        TlsError::CaFileNoCertificates => T::TlsCaNoCertificates.get(lang).to_owned(),
+        TlsError::CaFileInvalid(d) => with(T::TlsCaInvalid, d),
+        TlsError::Rustls(d) => with(T::TlsRefused, d),
+    }
+}
+
+/// Why the connection dropped: a refusal by the broker in the user's language with the
+/// broker's code; other reasons come from the network or MQTT library and stay as they are.
+fn disconnect_text(reason: &str, lang: Lang) -> String {
+    match reason.strip_prefix(REFUSED) {
+        Some(code) => T::PrRefused.get(lang).replace("{}", &truncate(code, 60)),
+        None => format!("MQTT: {}", truncate(reason, 120)),
+    }
+}
+
+fn issues_for(warnings: &[Warning], lang: Lang) -> Vec<Issue> {
+    let to_conn = Some((T::OvToConnection.get(lang), Section::Connection));
     let mut out = Vec::new();
     let mut plain: Vec<&Warning> = warnings.iter().filter(|w| is_plaintext(w)).collect();
     // Most severe first.
@@ -127,210 +257,257 @@ pub fn warning_callouts(warnings: &[Warning], lang: Lang) -> Vec<(Callout, Strin
                 text.push_str(short.get(lang));
             }
         }
-        out.push((Callout::Warning, text));
+        out.push(Issue {
+            kind: Callout::Warning,
+            title: T::PrPlaintext.get(lang),
+            text,
+            button: to_conn,
+        });
     }
     for w in warnings.iter().filter(|w| !is_plaintext(w)) {
-        out.push(match w {
-            Warning::SelfSigned => (Callout::Warning, T::SelfSignedWarning.get(lang).to_owned()),
+        let (kind, title, text, button) = match w {
+            Warning::SelfSigned => (
+                Callout::Warning,
+                T::PrSelfSigned,
+                T::SelfSignedWarning.get(lang).to_owned(),
+                to_conn,
+            ),
             Warning::RapidDisconnects => (
                 Callout::Warning,
+                T::PrRapid,
                 T::RapidDisconnectsWarning.get(lang).to_owned(),
+                None,
             ),
-            Warning::TlsSetup(e) => (Callout::Error, format!("TLS: {e}")),
+            Warning::TlsSetup(e) => (Callout::Error, T::PrTls, tls_text(e, lang), to_conn),
             Warning::DuplicateDeviceId => (
                 Callout::Warning,
+                T::PrDuplicate,
                 T::DuplicateDeviceIdWarning.get(lang).to_owned(),
+                to_conn,
             ),
             Warning::CertChanged(fp) => (
                 Callout::Error,
-                format!(
-                    "{}\n{} {}",
-                    T::CertChangedWarning.get(lang),
-                    T::CertNewFingerprint.get(lang),
-                    tls::parse_fingerprint(fp)
-                        .map(|f| tls::fingerprint_display(&f))
-                        .unwrap_or_default()
-                ),
+                T::PrCertChanged,
+                cert_changed_text(fp, lang),
+                Some((T::PrViewCertificate.get(lang), Section::Connection)),
             ),
             // Handled above.
             Warning::PlaintextPublic
             | Warning::PlaintextCredentials
             | Warning::PlaintextAnyNetwork => continue,
+        };
+        out.push(Issue {
+            kind,
+            title: title.get(lang),
+            text,
+            button,
         });
     }
     out
 }
 
-/// The Status tab.
-pub fn status_view(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
-    let pal = theme::palette(ui);
-    let d = &u.derived;
-    let word = |t: Tri, on: T, off: T| match t {
-        Tri::On => on.get(lang),
-        Tri::Off => off.get(lang),
-        Tri::Unknown => T::Unknown.get(lang),
-    };
-
-    for (kind, text) in warning_callouts(&u.warnings, lang) {
-        theme::callout(ui, kind, &text);
+/// Every problem the Overview page shows (and the menu counts): the connection first, then
+/// the warnings.
+pub fn issues(u: &UiState, lang: Lang) -> Vec<Issue> {
+    let to_conn = Some((T::OvToConnection.get(lang), Section::Connection));
+    // A changed certificate or a failed TLS setup already says that there is no
+    // connection, and why.
+    let explained = u
+        .warnings
+        .iter()
+        .any(|w| matches!(w, Warning::CertChanged(_) | Warning::TlsSetup(_)));
+    let mut out = Vec::new();
+    match &u.mqtt {
+        MqttStatus::Disconnected(reason) if !explained => out.push(Issue {
+            kind: Callout::Error,
+            title: T::PrNoConnection.get(lang),
+            text: disconnect_text(reason, lang),
+            button: to_conn,
+        }),
+        MqttStatus::InvalidSettings => out.push(Issue {
+            kind: Callout::Error,
+            title: T::PrInvalidSettings.get(lang),
+            text: T::PrInvalidSettingsText.get(lang).to_owned(),
+            button: to_conn,
+        }),
+        _ => {}
     }
-    if let MqttStatus::Disconnected(reason) = &u.mqtt {
-        theme::callout(
-            ui,
-            Callout::Error,
-            &format!(
-                "MQTT: {} ({})",
-                T::MqttDisconnected.get(lang),
-                truncate(reason, 120)
-            ),
+    out.extend(issues_for(&u.warnings, lang));
+    // Errors before warnings; otherwise in the order above.
+    out.sort_by_key(|i| match i.kind {
+        Callout::Error => 0,
+        Callout::Warning => 1,
+        Callout::Info => 2,
+    });
+    out
+}
+
+/// The headline and the line under it (microphone, camera and screen, only in a meeting).
+fn headline(u: &UiState, lang: Lang) -> (&'static str, Option<String>) {
+    let d = &u.derived;
+    if u.mqtt == MqttStatus::NotConfigured {
+        return (
+            T::OvFirstStart.get(lang),
+            Some(T::OvFirstStartSub.get(lang).to_owned()),
         );
     }
-    if !u.warnings.is_empty() || matches!(u.mqtt, MqttStatus::Disconnected(_)) {
-        ui.add_space(UNIT);
+    if d.teams_running == Tri::Off {
+        return (
+            T::OvTeamsNotRunning.get(lang),
+            Some(T::OvTeamsNotRunningSub.get(lang).to_owned()),
+        );
     }
+    if d.teams_running == Tri::Unknown && d.in_meeting == Tri::Unknown {
+        return (
+            T::OvNothingKnown.get(lang),
+            Some(T::OvNothingKnownSub.get(lang).to_owned()),
+        );
+    }
+    let title = match d.in_meeting {
+        Tri::On => T::OvInMeeting,
+        Tri::Off => T::OvNotInMeeting,
+        Tri::Unknown => T::OvMeetingUnknown,
+    }
+    .get(lang);
+    // Microphone, camera and screen only matter during a meeting (#121 review N2).
+    if d.in_meeting != Tri::On {
+        return (title, None);
+    }
+    let pick = |t: Tri, on: T, off: T, unknown: T| match t {
+        Tri::On => on.get(lang),
+        Tri::Off => off.get(lang),
+        Tri::Unknown => unknown.get(lang),
+    };
+    let mut parts = vec![
+        pick(
+            d.teams_mic_muted,
+            T::OvMicMuted,
+            T::OvMicOn,
+            T::OvMicUnknown,
+        ),
+        pick(d.video_on, T::OvCamOn, T::OvCamOff, T::OvCamUnknown),
+    ];
+    // Only when the user lets the app look for screen sharing (#3).
+    if let SharingState::Detected(t) = u.sharing {
+        parts.push(pick(
+            t,
+            T::OvScreenShared,
+            T::OvScreenNotShared,
+            T::OvScreenUnknown,
+        ));
+    }
+    (title, Some(format!("{}.", capitalize(&parts.join(", ")))))
+}
 
-    theme::card(ui, T::NowSection.get(lang), |ui| {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(UNIT, UNIT);
-            let sep = ": ";
-            let pills: [(T, &str, Color32); 10] = [
-                (
-                    T::Teams,
-                    word(d.teams_running, T::Running, T::NotRunning),
-                    tri(d.teams_running, theme::TRAY_CONNECTED, theme::TRAY_GRAY),
-                ),
-                (
-                    T::Presence,
-                    presence_text(d.presence, lang),
-                    theme::TRAY_GRAY,
-                ),
-                (
-                    T::Meeting,
-                    word(d.in_meeting, T::YesLower, T::NoLower),
-                    tri(d.in_meeting, theme::TRAY_RED, theme::TRAY_GRAY),
-                ),
-                (
-                    T::TeamsMic,
-                    word(d.teams_mic_muted, T::Muted, T::Unmuted),
-                    tri(d.teams_mic_muted, theme::TRAY_AMBER, theme::TRAY_CONNECTED),
-                ),
-                (
-                    T::Video,
-                    word(d.video_on, T::On, T::Off),
-                    tri(d.video_on, theme::TRAY_RED, theme::TRAY_GRAY),
-                ),
-                (
-                    T::Mic,
-                    word(d.mic_in_use, T::InUse, T::NotInUse),
-                    tri(d.mic_in_use, theme::TRAY_AMBER, theme::TRAY_GRAY),
-                ),
-                (
-                    T::Camera,
-                    word(d.camera_in_use, T::InUse, T::NotInUse),
-                    tri(d.camera_in_use, theme::TRAY_AMBER, theme::TRAY_GRAY),
-                ),
-                (
-                    T::SystemMic,
-                    word(d.system_mic_muted, T::Muted, T::Unmuted),
-                    tri(d.system_mic_muted, theme::TRAY_AMBER, theme::TRAY_CONNECTED),
-                ),
-                (
-                    T::Locked,
-                    word(d.session_locked, T::LockedState, T::UnlockedState),
-                    tri(d.session_locked, theme::TRAY_GRAY, theme::TRAY_CONNECTED),
-                ),
-                (
-                    T::AudioOutput,
-                    audio_output_text(d.audio_output, lang),
-                    theme::TRAY_GRAY,
-                ),
-            ];
-            for (label, value, color) in pills {
-                theme::pill(ui, label.get(lang), sep, value, color);
-            }
-            let (home_text, home_color) = match u.home {
-                HomeState::AnyNetwork => (T::AnyNetwork.get(lang), theme::TRAY_GRAY),
-                HomeState::Home => (T::AtHome.get(lang), theme::TRAY_CONNECTED),
-                HomeState::Away => (T::Away.get(lang), theme::TRAY_AMBER),
-                HomeState::Unknown => (T::Unknown.get(lang), theme::TRAY_GRAY),
-            };
-            theme::pill(ui, T::HomeNetwork.get(lang), sep, home_text, home_color);
-            // Minutes since the last keyboard or mouse input (#5).
-            let idle_text = match u.idle {
-                IdleState::Off => T::Off.get(lang).to_owned(),
-                IdleState::Unknown => T::Unknown.get(lang).to_owned(),
-                IdleState::Minutes(m) => format!("{m} {}", T::MinutesShort.get(lang)),
-            };
-            theme::pill(ui, T::Idle.get(lang), sep, &idle_text, theme::TRAY_GRAY);
-            // You share your screen in Teams (#3).
-            let (sharing_text, sharing_color) = match u.sharing {
-                SharingState::Off => (T::Off.get(lang), theme::TRAY_GRAY),
-                SharingState::Detected(t) => (
-                    word(t, T::Sharing, T::NotSharing),
-                    tri(t, theme::TRAY_AMBER, theme::TRAY_GRAY),
-                ),
-            };
-            theme::pill(
-                ui,
-                T::ScreenSharing.get(lang),
-                sep,
-                sharing_text,
-                sharing_color,
-            );
-        });
-    });
+/// The top of the Overview page: one sentence about the state with microphone, camera and
+/// screen under it, then a block per problem. Returns the section a button leads to.
+pub fn overview_top(ui: &mut egui::Ui, u: &UiState, lang: Lang) -> Option<Section> {
+    let mut go = None;
+    let (title, sub) = headline(u, lang);
+    theme::page_header(ui, title, sub.as_deref());
+    if u.mqtt == MqttStatus::NotConfigured {
+        if theme::primary_button(ui, T::OvToConnection.get(lang)).clicked() {
+            go = Some(Section::Connection);
+        }
+        ui.add_space(UNIT * 1.5);
+    }
+    for i in issues(u, lang) {
+        let button = i.button.map(|(b, _)| (b, true));
+        if theme::problem(ui, i.kind, i.title, &i.text, button) {
+            go = i.button.map(|(_, s)| s);
+        }
+    }
+    go
+}
 
-    let sum = &u.summary;
-    let min = T::MinutesShort.get(lang);
-    let mt = T::MeetingsWord.get(lang);
-    theme::card(ui, T::Totals.get(lang), |ui| {
-        theme::stat_tiles(ui, &stat_tiles(sum, lang));
-        ui.add_space(UNIT);
-        egui::Grid::new("totals")
-            .num_columns(3)
-            .spacing([UNIT * 3.0, UNIT])
-            .show(ui, |ui| {
-                for (label, minutes, meetings) in [
-                    (
-                        T::LastWeek,
-                        sum.minutes_last_week,
-                        u64::from(sum.meetings_last_week),
-                    ),
-                    (T::Total, sum.minutes_total, sum.meetings_total),
-                ] {
-                    ui.label(RichText::new(label.get(lang)).color(pal.weak));
-                    ui.label(format!("{minutes} {min}"));
-                    ui.label(format!("{meetings} {mt}"));
-                    ui.end_row();
-                }
-            });
-    });
-
-    if !u.limitations.is_empty() {
-        theme::card(ui, T::Limitations.get(lang), |ui| {
-            for (f, r) in &u.limitations {
-                theme::callout(ui, Callout::Info, &limitation_text(*f, r, lang));
-            }
-        });
+/// Minutes as "50 min", "4 h 10" or "4 h".
+pub fn duration_text(minutes: u64, lang: Lang) -> String {
+    let (h, m) = (minutes / 60, minutes % 60);
+    let hs = T::HoursShort.get(lang);
+    match (h, m) {
+        (0, m) => format!("{m} {}", T::MinutesShort.get(lang)),
+        (h, 0) => format!("{h} {hs}"),
+        (h, m) => format!("{h} {hs} {m}"),
     }
 }
 
-/// The Today, Yesterday and This week tiles: caption, minutes and number of meetings.
-pub fn stat_tiles(sum: &Summary, lang: Lang) -> [(&'static str, String, String); 3] {
-    let min = T::MinutesShort.get(lang);
+/// The rows under the bars: period, meeting time and number of meetings.
+pub fn totals(sum: &Summary, lang: Lang) -> [(&'static str, String, String); 5] {
     let mt = T::MeetingsWord.get(lang);
     [
-        (T::Today, sum.minutes_today, sum.meetings_today),
-        (T::Yesterday, sum.minutes_yesterday, sum.meetings_yesterday),
-        (T::ThisWeek, sum.minutes_week, sum.meetings_week),
+        (T::Today, sum.minutes_today, u64::from(sum.meetings_today)),
+        (
+            T::Yesterday,
+            sum.minutes_yesterday,
+            u64::from(sum.meetings_yesterday),
+        ),
+        (T::ThisWeek, sum.minutes_week, u64::from(sum.meetings_week)),
+        (
+            T::LastWeek,
+            sum.minutes_last_week,
+            u64::from(sum.meetings_last_week),
+        ),
+        (T::Total, sum.minutes_total, sum.meetings_total),
     ]
     .map(|(caption, minutes, meetings)| {
         (
             caption.get(lang),
-            format!("{minutes} {min}"),
+            duration_text(minutes, lang),
             format!("{meetings} {mt}"),
         )
     })
+}
+
+/// Meeting time on the Overview page: a bar per day for the last 14 days (today last),
+/// then the totals. Before the first meeting a sentence instead of empty bars.
+pub fn overview_stats(ui: &mut egui::Ui, u: &UiState, lang: Lang) {
+    let p = theme::palette(ui);
+    let sum = &u.summary;
+    theme::group_title(ui, T::Totals.get(lang));
+    let empty = sum.minutes_total == 0 && sum.history.iter().all(|h| h.minutes == 0);
+    if empty {
+        ui.add(egui::Label::new(RichText::new(T::NoStatsYet.get(lang)).color(p.weak)).wrap());
+        return;
+    }
+    if !sum.history.is_empty() {
+        let values: Vec<u64> = sum.history.iter().map(|h| h.minutes).collect();
+        let tips: Vec<String> = sum
+            .history
+            .iter()
+            .map(|h| {
+                format!(
+                    "{}: {}, {} {}",
+                    h.date,
+                    duration_text(h.minutes, lang),
+                    h.meetings,
+                    T::MeetingsWord.get(lang)
+                )
+            })
+            .collect();
+        ui.add_space(UNIT / 2.0);
+        theme::bars(ui, &values, &tips, T::Totals.get(lang));
+        ui.horizontal(|ui| {
+            let ago = T::DaysAgo
+                .get(lang)
+                .replace("{}", &(sum.history.len() - 1).to_string());
+            ui.label(RichText::new(ago).small().color(p.weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(T::TodayLower.get(lang)).small().color(p.weak));
+            });
+        });
+        ui.add_space(UNIT);
+    }
+    egui::Grid::new("totals")
+        .num_columns(3)
+        .spacing([UNIT * 3.0, UNIT / 2.0])
+        .show(ui, |ui| {
+            for (caption, time, meetings) in totals(sum, lang) {
+                ui.label(RichText::new(caption).color(p.weak));
+                ui.label(RichText::new(time).strong().color(p.text));
+                ui.label(RichText::new(meetings).color(p.weak));
+                ui.end_row();
+            }
+        });
 }
 
 /// Translated name of a feature.
@@ -351,7 +528,7 @@ pub fn feature_text(f: Feature, lang: Lang) -> &'static str {
     .get(lang)
 }
 
-/// "Feature: reason" for the Limited functions card, translated. The raw error code stays
+/// "Feature: reason" for the Limited functions list, translated. The raw error code stays
 /// in the log and the diagnostics.
 pub fn limitation_text(f: Feature, r: &LimitReason, lang: Lang) -> String {
     let reason = match r {
@@ -364,15 +541,6 @@ pub fn limitation_text(f: Feature, r: &LimitReason, lang: Lang) -> String {
         LimitReason::Unavailable(_) => T::ReasonNotAvailable,
     };
     format!("{}: {}", feature_text(f, lang), reason.get(lang))
-}
-
-/// Colour for a three-state signal: `on`, `off`, or gray when unknown.
-pub fn tri(t: Tri, on: Color32, off: Color32) -> Color32 {
-    match t {
-        Tri::On => on,
-        Tri::Off => off,
-        Tri::Unknown => theme::TRAY_GRAY,
-    }
 }
 
 #[cfg(test)]
@@ -398,6 +566,114 @@ mod tests {
         let single = warning_callouts(&[Warning::PlaintextCredentials], Lang::Nl);
         assert_eq!(single.len(), 1);
         assert_eq!(single[0].1, T::PlaintextCredentialsWarning.get(Lang::Nl));
+    }
+
+    /// Every warning and every connection problem is on the Overview page, with a title;
+    /// a changed certificate does not also count as "no connection".
+    #[test]
+    fn every_problem_is_listed_once() {
+        let mut u = UiState {
+            mqtt: MqttStatus::Disconnected("connection refused".into()),
+            warnings: vec![
+                Warning::SelfSigned,
+                Warning::RapidDisconnects,
+                Warning::DuplicateDeviceId,
+                Warning::PlaintextCredentials,
+            ],
+            ..UiState::default()
+        };
+        let list = issues(&u, Lang::Nl);
+        assert_eq!(list.len(), 5);
+        assert_eq!(list[0].title, T::PrNoConnection.get(Lang::Nl));
+        assert!(list[0].text.contains("connection refused"));
+        u.warnings.push(Warning::CertChanged("ab".repeat(32)));
+        let list = issues(&u, Lang::Nl);
+        assert_eq!(list.len(), 5);
+        let cert = list
+            .iter()
+            .find(|i| i.title == T::PrCertChanged.get(Lang::Nl))
+            .unwrap();
+        assert!(cert.text.contains("AB:AB"));
+        assert_eq!(cert.button.unwrap().1, Section::Connection);
+        u.mqtt = MqttStatus::InvalidSettings;
+        u.warnings.clear();
+        assert_eq!(
+            issues(&u, Lang::En)[0].title,
+            T::PrInvalidSettings.get(Lang::En)
+        );
+    }
+
+    /// The app's own words in a problem are translated; a text from Windows, the TLS library
+    /// or the broker stays as it came. A failed TLS setup does not also count as "no
+    /// connection" (#121 review point 2).
+    #[test]
+    fn problem_texts_are_translated() {
+        let os = "Het systeem kan het opgegeven bestand niet vinden. (os error 2)";
+        let u = UiState {
+            mqtt: MqttStatus::Disconnected("TLS".into()),
+            warnings: vec![Warning::TlsSetup(TlsError::CaFileUnreadable(os.into()))],
+            ..UiState::default()
+        };
+        let list = issues(&u, Lang::Nl);
+        assert_eq!(list.len(), 1);
+        assert_eq!(
+            list[0].text,
+            format!("Het CA-bestand kon niet worden gelezen: {os}")
+        );
+        for e in [
+            TlsError::NoRoots,
+            TlsError::CaFileUnreadable("x".into()),
+            TlsError::CaFileTooLarge,
+            TlsError::CaFileNoCertificates,
+            TlsError::CaFileInvalid("x".into()),
+            TlsError::Rustls("x".into()),
+        ] {
+            assert_ne!(tls_text(&e, Lang::Nl), tls_text(&e, Lang::En), "{e:?}");
+            assert!(!tls_text(&e, Lang::Nl).contains("{}"));
+        }
+        assert_eq!(
+            disconnect_text(&format!("{REFUSED}NotAuthorized"), Lang::Nl),
+            "De broker weigerde de verbinding (NotAuthorized)."
+        );
+        assert_eq!(
+            disconnect_text("I/O: Connection refused (os error 111)", Lang::Nl),
+            "MQTT: I/O: Connection refused (os error 111)"
+        );
+    }
+
+    /// Unknown is never said as "no": every unknown part gets its own word.
+    #[test]
+    fn headline_tells_unknown_apart() {
+        let mut u = UiState {
+            mqtt: MqttStatus::Connected,
+            ..UiState::default()
+        };
+        assert_eq!(headline(&u, Lang::Nl).0, "Nog niets bekend");
+        u.derived.teams_running = Tri::Off;
+        assert_eq!(headline(&u, Lang::Nl).0, "Teams draait niet");
+        u.derived.teams_running = Tri::On;
+        let (title, sub) = headline(&u, Lang::Nl);
+        assert_eq!(title, "Niet bekend of je in een vergadering zit");
+        assert_eq!(sub, None);
+        u.derived.in_meeting = Tri::On;
+        assert_eq!(
+            headline(&u, Lang::Nl).1.unwrap(),
+            "Microfoon onbekend, camera onbekend."
+        );
+        u.derived.teams_mic_muted = Tri::On;
+        u.derived.video_on = Tri::Off;
+        u.sharing = SharingState::Detected(Tri::Off);
+        let (title, sub) = headline(&u, Lang::Nl);
+        assert_eq!(title, "Je zit in een vergadering");
+        assert_eq!(
+            sub.unwrap(),
+            "Microfoon gedempt, camera uit, scherm niet gedeeld."
+        );
+        u.mqtt = MqttStatus::NotConfigured;
+        assert_eq!(
+            headline(&u, Lang::En).0,
+            "Not connected to Home Assistant yet"
+        );
     }
 
     #[test]
@@ -442,24 +718,30 @@ mod tests {
     }
 
     #[test]
-    fn every_stat_tile_shows_minutes_and_meetings() {
+    fn every_total_shows_time_and_meetings() {
         let sum = Summary {
             minutes_today: 30,
             meetings_today: 2,
             minutes_yesterday: 45,
             meetings_yesterday: 3,
-            minutes_week: 120,
+            minutes_week: 250,
             meetings_week: 7,
+            minutes_last_week: 120,
+            meetings_last_week: 4,
+            minutes_total: 12345,
+            meetings_total: 310,
             ..Summary::default()
         };
-        let tiles = stat_tiles(&sum, Lang::Nl);
         assert_eq!(
-            tiles.map(|(c, m, n)| format!("{c}|{m}|{n}")),
+            totals(&sum, Lang::Nl).map(|(c, m, n)| format!("{c}|{m}|{n}")),
             [
                 "Vandaag|30 min|2 vergaderingen",
                 "Gisteren|45 min|3 vergaderingen",
-                "Deze week|120 min|7 vergaderingen",
+                "Deze week|4 u 10|7 vergaderingen",
+                "Vorige week|2 u|4 vergaderingen",
+                "Totaal|205 u 45|310 vergaderingen",
             ]
         );
+        assert_eq!(duration_text(61, Lang::En), "1 h 1");
     }
 }
