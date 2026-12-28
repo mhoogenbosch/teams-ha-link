@@ -4,6 +4,27 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.4.0 — 2026-12-28
+
+**In short:** The window has a new layout with a menu; your settings stay as they are and nothing changes in Home Assistant.
+
+### 👍 Improved
+
+- The window has a new layout: a menu with Overview, Sensors, Notifications, Connection, General and About, with the connection state always in view. Overview tells your state in one sentence, shows each problem with a button to where you solve it, and your meeting time of the last 14 days as bars; Sensors shows the value Home Assistant gets now, with a switch where you can turn it off. On Connection the rare options are folded under Advanced, on Windows the app uses the Segoe UI font of your PC, and help texts are short with the details in the manual. (#121)
+- The app now uses newer versions of the libraries tokio, zune-jpeg and tray-icon.
+
+### 🐛 Fixed
+
+- The scroll bar no longer covers the switches, buttons with a long text stay inside the window, and install errors are in your language. A page keeps room on its right for the scroll bar, so nothing moves when it appears. When installing or deleting the download fails, the app explains why in English or Dutch, with the message from Windows after it. (#122)
+- A picture the app cannot read no longer stops the app: only that toast picture or camera popup is refused. Before, a bug in the image decoder that one received picture triggered ended the whole app, and Home Assistant saw it go offline. Now the app refuses that picture, writes a warning to its log and keeps running; any other error still stops the app as before. (#123)
+
+<details><summary>Under the hood: 2 dependency updates</summary>
+
+- Bump tray-icon from 0.28.0 to 0.29.0 (#120)
+- Bump the cargo-minor-patch group with 2 updates (#119)
+
+</details>
+
 ## v0.3.2 — 2026-12-27
 
 **In short:** v0.3.0 and v0.3.1 were never released (a hand test of the v0.3.0 draft found that Screen sharing did not turn off again; the release check of v0.3.1 stopped on a new advisory for a Linux-only dependency that is not in the Windows app); everything from them is in 0.3.2, together with that fix. New for Home Assistant: sensors for where the sound of calls goes, your idle minutes and screen sharing in Teams, a camera popup with a large picture, and the integration's update entity can ask the app to look for an update now; with the Teams HA Link integration these need version 0.4.0 or newer.

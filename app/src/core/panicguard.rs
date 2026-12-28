@@ -13,6 +13,12 @@
 //! would turn into an abort) ends the app with code 2 as well. The mark is reset however
 //! [`refuse_panics`] ends, so code after it on the same thread stops the app again.
 
+// With `panic = "abort"` no panic unwinds, so a picture would stop the app again.
+#[cfg(panic = "abort")]
+compile_error!(
+    "core::panicguard needs panic = \"unwind\": a decoder panic must unwind to the picture check"
+);
+
 use std::cell::Cell;
 use std::panic::UnwindSafe;
 
