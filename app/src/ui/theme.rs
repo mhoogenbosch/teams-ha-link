@@ -38,6 +38,12 @@ pub const CONTROL_WIDTH: f32 = 270.0;
 pub const SWITCH_WIDTH: f32 = UNIT * 7.0;
 /// Below this label width a setting row puts its control under the label.
 const MIN_LABEL_WIDTH: f32 = 140.0;
+/// Room on the right of a page for its scroll bar (egui draws it over the content, up to
+/// `bar_width` 10 wide when hovered), plus a gap: the content never runs under it. With
+/// [`PAGE_RIGHT_MARGIN`] the content keeps its 24-point margin to the window edge.
+pub const SCROLL_LANE: f32 = 16.0;
+/// The page's own right margin; the scroll bar sits in it and in [`SCROLL_LANE`].
+const PAGE_RIGHT_MARGIN: i8 = 8;
 /// Upper bound for the content column.
 pub const MAX_CONTENT_WIDTH: f32 = 760.0;
 /// From this window width on, the menu is a column on the left; below it, a bar on top.
@@ -263,13 +269,21 @@ pub fn page_area<R>(
     let page_rect = egui::Rect::from_min_max(full.min, egui::pos2(full.max.x, split));
     ui.scope_builder(egui::UiBuilder::new().max_rect(page_rect), |ui| {
         egui::Frame::new()
-            .inner_margin(Margin::symmetric(24, 20))
+            .inner_margin(Margin {
+                left: 24,
+                right: PAGE_RIGHT_MARGIN,
+                top: 20,
+                bottom: 20,
+            })
             .show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        // Never wider than the window (set_max_width can also widen).
-                        ui.set_max_width(content_width(ui));
+                        // Never wider than the window (set_max_width can also widen), and
+                        // the scroll bar's lane stays free whether it shows or not, so the
+                        // content never jumps.
+                        let w = (ui.available_width() - SCROLL_LANE).min(MAX_CONTENT_WIDTH);
+                        ui.set_max_width(w.max(0.0));
                         page(ui);
                     });
             });
@@ -293,11 +307,6 @@ pub fn page_area<R>(
         ui.ctx().request_repaint();
     }
     Some(inner)
-}
-
-/// Width of the content column: the available width, at most [`MAX_CONTENT_WIDTH`].
-pub fn content_width(ui: &egui::Ui) -> f32 {
-    ui.available_width().min(MAX_CONTENT_WIDTH)
 }
 
 /// Runs `add` in a framed box exactly `outer` points wide (border included).
@@ -364,24 +373,46 @@ pub fn callout(ui: &mut egui::Ui, kind: Callout, text: &str) {
     ui.add_space(UNIT / 2.0);
 }
 
-/// A button of a fixed height with its text in the middle. egui places a button's text by
-/// the layout it is in, so in a row aligned to the top the text sat at the top of the
-/// button (#121). The button is laid out in a rect of its own, centred both ways.
+/// A button with its text in the middle. egui places a button's text by the layout it is
+/// in, so in a row aligned to the top the text sat at the top of the button (#121). The
+/// button is laid out in a rect of its own, centred both ways. It is one line high when the
+/// text fits; otherwise it is as wide as the room there is and the text wraps, so a long
+/// text or a large scale never sticks out of a narrow window.
 fn button(
     ui: &mut egui::Ui,
     text: RichText,
     fill: Option<Color32>,
     min_width: f32,
 ) -> egui::Response {
-    let galley = egui::WidgetText::from(text.clone()).into_galley(
-        ui,
-        Some(egui::TextWrapMode::Extend),
-        f32::INFINITY,
-        TextStyle::Button,
-    );
-    let width = (galley.size().x + 2.0 * ui.spacing().button_padding.x).max(min_width);
-    let (_, rect) = ui.allocate_space(egui::vec2(width, UNIT * 4.0));
+    let pad = ui.spacing().button_padding;
+    let galley = |ui: &egui::Ui, mode, width| {
+        egui::WidgetText::from(text.clone()).into_galley(ui, Some(mode), width, TextStyle::Button)
+    };
+    let one_line = galley(ui, egui::TextWrapMode::Extend, f32::INFINITY)
+        .size()
+        .x
+        + 2.0 * pad.x;
+    // A wrapping row moves a button that does not fit to the next line, so there the whole
+    // line width counts; elsewhere what is left.
+    let room = if ui.layout().main_wrap() {
+        ui.max_rect().width()
+    } else {
+        ui.available_width()
+    }
+    .max(2.0 * pad.x + UNIT);
+    let wide = one_line.max(min_width);
+    let (size, wrap) = if wide <= room {
+        (egui::vec2(wide, UNIT * 4.0), false)
+    } else {
+        let wrapped = galley(ui, egui::TextWrapMode::Wrap, room - 2.0 * pad.x);
+        let height = (wrapped.size().y + 2.0 * pad.y).max(UNIT * 4.0);
+        (egui::vec2(room, height), true)
+    };
+    let (_, rect) = ui.allocate_space(size);
     let mut b = egui::Button::new(text);
+    if wrap {
+        b = b.wrap();
+    }
     if let Some(f) = fill {
         b = b.fill(f);
     }

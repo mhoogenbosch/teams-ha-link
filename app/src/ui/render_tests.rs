@@ -26,6 +26,7 @@ use super::views::{self, Section};
 use crate::core::engine::{Feature, HomeState, LimitReason, MqttStatus, UiState, Warning};
 use crate::core::i18n::{Lang, T};
 use crate::core::idle::IdleState;
+use crate::core::install::InstallError;
 use crate::core::presence::Presence;
 use crate::core::screenshare::SharingState;
 use crate::core::settings::{Settings, Transport};
@@ -62,6 +63,12 @@ const MIN_TALL: Screen = Screen {
     name: "520-tall",
     points: Vec2::new(520.0, 2400.0),
     ppp: 1.0,
+};
+/// The minimum size at 200 %: the narrowest window with the largest text in pixels.
+const MIN_200: Screen = Screen {
+    name: "520x440-200pct",
+    points: theme::WINDOW_MIN_SIZE,
+    ppp: 2.0,
 };
 /// A 1080 px wide screen at 150 %: the start size in points, drawn with 1.5 pixels each.
 const HIDPI: Screen = Screen {
@@ -393,12 +400,17 @@ fn page(
                 .replacen("{}", "4", 1)
                 .replacen("{}", T::InstallStepShortcut.get(lang), 1);
             let installing = case == Case::Installing;
+            let install_err = (!installing).then(|| {
+                views::install_error_text(
+                    &InstallError::CreateFolder("Access is denied. (os error 5)".into()),
+                    lang,
+                )
+            });
             let status = T::UpdateStillWaiting.get(lang).replace("{}", "10.20.30");
             let view = forms::AboutView {
                 logo: None,
                 installed: false,
-                install_err: (!installing)
-                    .then_some("create folder: Access is denied. (os error 5)"),
+                install_err: install_err.as_deref(),
                 installing: installing.then_some(forms::InstallProgressView {
                     fraction: 0.5,
                     text: &step,
@@ -421,6 +433,19 @@ struct Rendered {
 }
 
 fn render(screen: Screen, dark: bool, section: Section, case: Case, lang: Lang) -> Rendered {
+    render_with(screen, dark, section, case, lang, 4, |_| Vec::new())
+}
+
+/// [`render`] over `passes` frames, with `events(pass)` as the input of each.
+fn render_with(
+    screen: Screen,
+    dark: bool,
+    section: Section,
+    case: Case,
+    lang: Lang,
+    passes: usize,
+    events: impl Fn(usize) -> Vec<egui::Event>,
+) -> Rendered {
     let ctx = Context::default();
     theme::install(&ctx);
     ctx.set_theme(if dark {
@@ -433,9 +458,10 @@ fn render(screen: Screen, dark: bool, section: Section, case: Case, lang: Lang) 
     let mut textures: HashMap<TextureId, egui::ColorImage> = HashMap::new();
     let mut last = None;
     // A few passes: egui sizes some things from the previous pass.
-    for _ in 0..4 {
+    for pass in 0..passes {
         let mut input = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, screen.points)),
+            events: events(pass),
             ..RawInput::default()
         };
         input
@@ -549,6 +575,184 @@ fn fits_at_minimum_width_fully_shown() {
 #[test]
 fn fits_at_150_percent() {
     check_screen(HIDPI);
+}
+
+#[test]
+fn fits_at_minimum_size_200_percent() {
+    check_screen(MIN_200);
+}
+
+/// The scroll bar has a lane of its own: on a page scrolled down, with the pointer over it
+/// so the bar shows, no text or line reaches into the bar, and the content has the same
+/// right edge as on a page that does not scroll (it does not jump when the bar appears).
+#[test]
+fn scroll_bar_has_room_of_its_own() {
+    let right_edge = |r: &Rendered| {
+        r.shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, .. }
+                    if (points[0].y - points[1].y).abs() < 0.5
+                        && points[0].x > theme::MENU_WIDTH =>
+                {
+                    Some(points[0].x.max(points[1].x))
+                }
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max)
+    };
+    for dark in [false, true] {
+        let w = START.points.x;
+        let page_middle = Pos2::new(f32::midpoint(theme::MENU_WIDTH, w), START.points.y / 2.0);
+        let r = render_with(
+            START,
+            dark,
+            Section::Sensors,
+            Case::Blocked,
+            Lang::Nl,
+            30,
+            |pass| {
+                let mut ev = vec![egui::Event::PointerMoved(page_middle)];
+                if pass == 1 {
+                    ev.push(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -400.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                ev
+            },
+        );
+        // The bar: a narrow, tall filled rect at the right of the page.
+        let bar = r
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Rect(b)
+                    if b.rect.width() <= 10.5
+                        && b.rect.height() > 40.0
+                        && b.rect.min.x > w - 48.0
+                        && b.fill.a() > 0 =>
+                {
+                    Some(b.rect)
+                }
+                _ => None,
+            })
+            .reduce(egui::Rect::union)
+            .expect("the scroll bar is drawn");
+        // The widest the bar gets (hovered), from its right edge.
+        let widest_left = bar.max.x - 10.0;
+        let texts_right = r
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if t.pos.x > theme::MENU_WIDTH => {
+                    Some(t.pos.x + t.galley.rect.max.x)
+                }
+                _ => None,
+            })
+            .fold(f32::MIN, f32::max);
+        let edge = right_edge(&r);
+        assert!(
+            texts_right <= widest_left && edge <= widest_left,
+            "dark={dark}: content reaches x = {:.1}, the bar starts at {widest_left:.1}",
+            texts_right.max(edge)
+        );
+        let still = render(START_TALL, dark, Section::Sensors, Case::Blocked, Lang::Nl);
+        assert!(
+            (right_edge(&still) - edge).abs() < 0.5,
+            "dark={dark}: the content edge moves when the bar shows: {:.1} vs {edge:.1}",
+            right_edge(&still)
+        );
+        if let Some(dir) = std::env::var_os("TEAMSHALINK_UI_PNG") {
+            let name = format!(
+                "720x680-sensors-blocked-scrolled-nl-{}.png",
+                if dark { "dark" } else { "light" }
+            );
+            write_png(&r, START, &std::path::Path::new(&dir).join(name));
+        }
+    }
+}
+
+/// A button whose text does not fit wraps inside the room there is, grows in height and
+/// keeps its text in the middle: in a problem block and in a page column, on the minimum
+/// width at 200 %.
+#[test]
+fn a_long_button_text_wraps_inside_the_window() {
+    let long = "Een heel lange knoptekst die op een smal venster echt niet op één regel past";
+    let ctx = Context::default();
+    theme::install(&ctx);
+    let mut rects = Vec::new();
+    let mut out = None;
+    for _ in 0..3 {
+        rects.clear();
+        let mut input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MIN_200.points)),
+            ..RawInput::default()
+        };
+        input
+            .viewports
+            .entry(ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(MIN_200.ppp);
+        let mut o = ctx.run_ui(input, |ui| {
+            ui.set_width(300.0);
+            let _ = theme::problem(
+                ui,
+                theme::Callout::Error,
+                "Titel",
+                "Tekst",
+                Some((long, true)),
+            );
+            rects.push((ui.max_rect(), theme::secondary_button(ui, long).rect));
+            ui.horizontal_wrapped(|ui| {
+                let _ = theme::secondary_button(ui, "Kort");
+                let r = theme::primary_button(ui, long).rect;
+                rects.push((ui.max_rect(), r));
+            });
+        });
+        o.textures_delta.clear();
+        out = Some(o);
+    }
+    let out = out.unwrap();
+    let texts: Vec<_> = out
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text().replace('\n', " ") == long => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(texts.len(), 3, "the long text is drawn three times");
+    for t in &texts {
+        let text = t.galley.rect.translate(t.pos.to_vec2());
+        assert!(text.max.x <= 300.5, "text reaches x = {:.1}", text.max.x);
+        assert!(t.galley.rows.len() > 1, "the text wraps");
+    }
+    for (room, b) in &rects {
+        assert!(
+            b.max.x <= room.max.x + 0.5,
+            "button reaches x = {:.1}",
+            b.max.x
+        );
+        assert!(
+            b.height() > theme::UNIT * 4.0,
+            "the button grows: {:.1}",
+            b.height()
+        );
+        let t = texts
+            .iter()
+            .find(|t| b.contains_rect(t.galley.rect.translate(t.pos.to_vec2())))
+            .expect("text inside its button");
+        let mid = t.pos.y + t.galley.rect.center().y;
+        assert!(
+            (mid - b.center().y).abs() <= 1.0,
+            "text middle {mid:.1}, button middle {:.1}",
+            b.center().y
+        );
+    }
 }
 
 /// The menu is a column at the start size and a bar on top at the minimum size; the

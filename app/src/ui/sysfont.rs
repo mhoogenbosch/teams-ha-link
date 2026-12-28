@@ -3,7 +3,8 @@
 //! it panic while building the font family (`text/family.rs`), and the panic hook ends the
 //! app; a file they accept with a broken `head` table is worse, because the parsers then
 //! assume units per em 0 or a missing head, which gives an invalid glyph scale when text is
-//! drawn (a panic in `text/glyph_atlas.rs` in a debug build), and units per em 1 makes
+//! drawn: a panic in a debug build, from the `debug_assert` in `text/glyph_atlas.rs:161`.
+//! What such a file does in a release build has not been measured. Units per em 1 makes
 //! drawing hang at full CPU. So a file is read with a size limit and checked here first;
 //! on any problem the bundled font stays.
 

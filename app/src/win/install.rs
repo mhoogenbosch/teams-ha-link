@@ -18,12 +18,12 @@ use std::path::{Path, PathBuf};
 
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::install::{
-    CONFIRM_FLAG, DownloadDeletion, FAILED_EXE, FoundExe, HANDOVER_FLAG, INSTALLED_EXE,
-    INSTALLED_FROM_FLAG, PREVIOUS_EXE, UPDATED_FLAG, UPDATING_MARKER, Version, WATCH_FLAG,
-    download_retry_outcome, file_id_known, file_index_id, handover_image_plausible,
-    handover_process_plausible, install_dir, installed_exe, is_install_tmp_name, is_leftover_name,
-    is_running, posix_delete_unsupported, removed_name, same_path, select_leftovers,
-    transient_delete_error, version_block_ok,
+    CONFIRM_FLAG, DeleteError, DownloadDeletion, FAILED_EXE, FoundExe, HANDOVER_FLAG,
+    INSTALLED_EXE, INSTALLED_FROM_FLAG, InstallError, PREVIOUS_EXE, UPDATED_FLAG, UPDATING_MARKER,
+    Version, WATCH_FLAG, download_retry_outcome, file_id_known, file_index_id,
+    handover_image_plausible, handover_process_plausible, install_dir, installed_exe,
+    is_install_tmp_name, is_leftover_name, is_running, posix_delete_unsupported, removed_name,
+    same_path, select_leftovers, transient_delete_error, version_block_ok,
 };
 use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{
@@ -124,14 +124,20 @@ fn file_id(path: &Path) -> Option<(u64, [u8; 16])> {
     file_id_known(&id.1).then_some(id)
 }
 
-fn read_exe(path: &Path) -> Result<Vec<u8>, String> {
-    let f = fs::File::open(path).map_err(|e| e.to_string())?;
+/// Why [`read_exe`] failed: the text from Windows, or larger than the app ever is.
+enum ExeRead {
+    Io(String),
+    TooLarge,
+}
+
+fn read_exe(path: &Path) -> Result<Vec<u8>, ExeRead> {
+    let f = fs::File::open(path).map_err(|e| ExeRead::Io(e.to_string()))?;
     let mut buf = Vec::new();
     f.take(MAX_EXE + 1)
         .read_to_end(&mut buf)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| ExeRead::Io(e.to_string()))?;
     if buf.len() as u64 > MAX_EXE {
-        return Err("file too large".into());
+        return Err(ExeRead::TooLarge);
     }
     Ok(buf)
 }
@@ -318,9 +324,12 @@ pub fn remove_leftovers(
 }
 
 /// Copies our own running image to the install folder and returns the installed path.
-pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
+pub fn install(current_exe: &Path) -> Result<PathBuf, InstallError> {
     let t = std::time::Instant::now();
-    let image = read_exe(current_exe).map_err(|e| format!("read own exe: {e}"))?;
+    let image = read_exe(current_exe).map_err(|e| match e {
+        ExeRead::Io(e) => InstallError::ReadOwnExe(e),
+        ExeRead::TooLarge => InstallError::OwnExeTooLarge,
+    })?;
     let read_ms = u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX);
     install_image(&image, read_ms, false)
 }
@@ -329,20 +338,20 @@ pub fn install(current_exe: &Path) -> Result<PathBuf, String> {
 /// but the running installed exe is first renamed to [`PREVIOUS_EXE`] (Windows lets a
 /// running exe be renamed, not replaced), which stays for a manual rollback. Returns the
 /// installed path.
-pub fn install_update(image: &[u8]) -> Result<PathBuf, String> {
+pub fn install_update(image: &[u8]) -> Result<PathBuf, InstallError> {
     install_image(image, 0, true)
 }
 
-fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<PathBuf, String> {
-    let lad = paths::local_app_data().ok_or("local app data folder not found")?;
+fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<PathBuf, InstallError> {
+    let lad = paths::local_app_data().ok_or(InstallError::NoAppDataFolder)?;
     let dir = install_dir(&lad);
     let programs = lad.join("Programs");
     if is_reparse_point(&programs) || is_reparse_point(&dir) {
-        return Err("the install folder is a link; not installing".into());
+        return Err(InstallError::FolderIsLink);
     }
-    fs::create_dir_all(&dir).map_err(|e| format!("create folder: {e}"))?;
+    fs::create_dir_all(&dir).map_err(|e| InstallError::CreateFolder(e.to_string()))?;
     if is_reparse_point(&dir) {
-        return Err("the install folder is a link; not installing".into());
+        return Err(InstallError::FolderIsLink);
     }
     remove_stale_tmps(&dir);
     // Each part is timed: a slow one shows in the log (#54). Writing a new exe and reading
@@ -366,13 +375,16 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
     let write_ms = ms(t);
     let t = std::time::Instant::now();
     let verified = written
-        .map_err(|e| format!("write copy: {e}"))
+        .map_err(|e| InstallError::WriteCopy(e.to_string()))
         .and_then(|()| {
-            let back = read_exe(&tmp).map_err(|e| format!("read copy back: {e}"))?;
+            let back = read_exe(&tmp).map_err(|e| match e {
+                ExeRead::Io(e) => InstallError::ReadCopyBack(e),
+                ExeRead::TooLarge => InstallError::CopyTooLarge,
+            })?;
             if back.len() == image.len() && sha256(&back) == hash {
                 Ok(())
             } else {
-                Err("the copy does not match the running exe".into())
+                Err(InstallError::CopyDiffers)
             }
         });
     let verify_ms = ms(t);
@@ -388,7 +400,7 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
     // update was interrupted (and not that the user deleted the exe).
     if moved && let Err(e) = fs::write(&marker, b"") {
         let _ = fs::remove_file(&tmp);
-        return Err(format!("mark the update: {e}"));
+        return Err(InstallError::MarkUpdate(e.to_string()));
     }
     if moved && let Err(e) = move_to_previous(&target, &previous) {
         let _ = fs::remove_file(&tmp);
@@ -403,7 +415,7 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
         } else {
             let _ = fs::remove_file(&marker);
         }
-        return Err(format!("replace installed exe: {e}"));
+        return Err(InstallError::ReplaceExe(e.to_string()));
     }
     if moved {
         let _ = fs::remove_file(&marker);
@@ -421,14 +433,14 @@ fn install_image(image: &[u8], read_ms: u64, keep_previous: bool) -> Result<Path
 
 /// Renames the installed exe (which may be running) to [`PREVIOUS_EXE`], replacing an older
 /// rollback copy. Only a plain file is replaced, never a link.
-fn move_to_previous(target: &Path, previous: &Path) -> Result<(), String> {
+fn move_to_previous(target: &Path, previous: &Path) -> Result<(), InstallError> {
     if let Ok(m) = fs::symlink_metadata(previous) {
         if !m.is_file() || m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-            return Err("the rollback copy is not a plain file; not updating".into());
+            return Err(InstallError::RollbackNotPlain);
         }
-        fs::remove_file(previous).map_err(|e| format!("remove the old rollback copy: {e}"))?;
+        fs::remove_file(previous).map_err(|e| InstallError::RemoveOldRollback(e.to_string()))?;
     }
-    fs::rename(target, previous).map_err(|e| format!("keep the previous exe: {e}"))
+    fs::rename(target, previous).map_err(|e| InstallError::KeepPrevious(e.to_string()))
 }
 
 /// Starts the updated installed copy (#2); it waits for this process to exit and then
@@ -667,7 +679,7 @@ fn remove_stale_tmps(dir: &Path) {
 }
 
 /// Starts the installed copy, which waits for this process to exit before it starts.
-pub fn relaunch(installed: &Path, from: &Path) -> Result<(), String> {
+pub fn relaunch(installed: &Path, from: &Path) -> Result<(), InstallError> {
     std::process::Command::new(installed)
         .arg(HANDOVER_FLAG)
         .arg(std::process::id().to_string())
@@ -676,7 +688,7 @@ pub fn relaunch(installed: &Path, from: &Path) -> Result<(), String> {
         .current_dir(installed.parent().unwrap_or(installed))
         .spawn()
         .map(|_| ())
-        .map_err(|e| format!("start installed copy: {e}"))
+        .map_err(|e| InstallError::StartInstalledCopy(e.to_string()))
 }
 
 /// The process that installed us, kept open so it can be waited on again (#56).
@@ -804,24 +816,28 @@ const DELETE_RETRY: std::time::Duration = std::time::Duration::from_millis(250);
 
 enum DeleteFailure {
     /// In use: worth another try.
-    Busy(String),
+    Busy(DeleteError),
     /// Marked for deletion, but the name is still there because another program has the
     /// file open. Opening it again would only fail with "access denied".
     Pending,
-    Refused(String),
+    Refused(DeleteError),
 }
 
 /// Deletes the downloaded copy that installed us, but only when it is not the installed
 /// exe and its content is exactly our own image. Retries while the file is in use and
 /// checks afterwards that the name is really gone; every failure is returned, never
 /// swallowed.
-pub fn delete_download(path: &Path, current_exe: &Path) -> Result<DownloadDeletion, String> {
+pub fn delete_download(path: &Path, current_exe: &Path) -> Result<DownloadDeletion, DeleteError> {
     if is_installed(path) || same_file(path, current_exe) {
-        return Err("that is the installed copy".into());
+        return Err(DeleteError::InstalledCopy);
     }
-    let ours = read_exe(current_exe)?;
+    let ours = read_exe(current_exe).map_err(|e| match e {
+        ExeRead::Io(e) => DeleteError::ReadOwnExe(e),
+        ExeRead::TooLarge => DeleteError::OwnExeTooLarge,
+    })?;
     let our_hash = sha256(&ours);
-    let mut last = String::new();
+    // Only read when every try was in use; then a try has set it.
+    let mut last = DeleteError::Delete(String::new());
     let mut marked = false;
     for attempt in 0..DELETE_TRIES {
         if attempt > 0 {
@@ -845,7 +861,7 @@ pub fn delete_download(path: &Path, current_exe: &Path) -> Result<DownloadDeleti
             Err(DeleteFailure::Pending) => marked = true,
         }
     }
-    download_retry_outcome(marked, &last)
+    download_retry_outcome(marked, last)
 }
 
 /// One attempt: opens the file without following links, with sharing that keeps others
@@ -861,11 +877,11 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
         FILE_SHARE_READ, FileDispositionInfo, FileDispositionInfoEx, SetFileInformationByHandle,
     };
     const GENERIC_READ: u32 = 0x8000_0000;
-    let busy_or_refused = |e: &std::io::Error, what: &str| {
+    let busy_or_refused = |e: &std::io::Error, what: fn(String) -> DeleteError| {
         if transient_delete_error(e.raw_os_error()) {
-            DeleteFailure::Busy(format!("{what}: {e}"))
+            DeleteFailure::Busy(what(e.to_string()))
         } else {
-            DeleteFailure::Refused(format!("{what}: {e}"))
+            DeleteFailure::Refused(what(e.to_string()))
         }
     };
     let file = match fs::OpenOptions::new()
@@ -878,23 +894,21 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
         Ok(f) => f,
         // Already gone (deleted by hand, or a pending delete finished): nothing to do.
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(busy_or_refused(&e, "open")),
+        Err(e) => return Err(busy_or_refused(&e, DeleteError::Open)),
     };
     let meta = file
         .metadata()
-        .map_err(|e| DeleteFailure::Refused(e.to_string()))?;
+        .map_err(|e| DeleteFailure::Refused(DeleteError::Inspect(e.to_string())))?;
     if !meta.is_file() || meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(DeleteFailure::Refused("not a plain file".into()));
+        return Err(DeleteFailure::Refused(DeleteError::NotPlainFile));
     }
     let mut theirs = Vec::new();
     (&file)
         .take(MAX_EXE + 1)
         .read_to_end(&mut theirs)
-        .map_err(|e| DeleteFailure::Refused(e.to_string()))?;
+        .map_err(|e| DeleteFailure::Refused(DeleteError::Inspect(e.to_string())))?;
     if theirs.len() != len || &sha256(&theirs) != hash {
-        return Err(DeleteFailure::Refused(
-            "the file differs from the installed app; not deleting it".into(),
-        ));
+        return Err(DeleteFailure::Refused(DeleteError::Differs));
     }
     let info = FILE_DISPOSITION_INFO_EX {
         Flags: FILE_DISPOSITION_INFO_EX_FLAGS(
@@ -937,7 +951,7 @@ fn delete_if_same(path: &Path, len: usize, hash: &[u8; 32]) -> Result<(), Delete
     drop(file);
     if let Err(e) = set {
         let io = std::io::Error::from_raw_os_error(e.code().0 & 0xffff);
-        return Err(busy_or_refused(&io, "delete"));
+        return Err(busy_or_refused(&io, DeleteError::Delete));
     }
     // Check that the name is really gone, not merely "delete pending".
     if fs::symlink_metadata(path).is_ok() {
