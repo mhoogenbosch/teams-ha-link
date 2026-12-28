@@ -24,6 +24,7 @@ pub mod meeting;
 pub mod micbutton;
 pub mod mqtt;
 pub mod netgate;
+pub mod panicguard;
 pub mod popup;
 pub mod presence;
 pub mod probe;

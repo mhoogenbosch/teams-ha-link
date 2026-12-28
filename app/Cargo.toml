@@ -33,8 +33,10 @@ jiff = { version = "=1.1.1", default-features = false, features = ["std", "serde
 # rendered headlessly in tests on every platform. Same version eframe uses; no new crates.
 egui = { version = "=0.38.1", default-features = false, features = ["default_fonts"] }
 # Rich toasts (#59): the received PNG/JPEG is decoded in Rust and written again as a fresh
-# PNG, so Windows' own decoders never see the received bytes. Both are already in the tree
-# (via arboard's `image` and `tiff`); zune-jpeg runs with `set_use_unsafe(false)`.
+# PNG, so Windows' own decoders never see the received bytes. png is already in the tree
+# on Windows (via arboard's `image`); on the Windows targets this app is zune-jpeg's only
+# user (`tiff` pulls it in elsewhere). Without its features `x86` and `neon` zune-jpeg is
+# built with `forbid(unsafe_code)`; `set_use_unsafe(false)` is set as well.
 png = "=0.18.1"
 zune-jpeg = { version = "=0.5.19", default-features = false, features = ["std"] }
 # SHA-256 of the broker certificate for trust on first use (#15). Already in the tree via rustls.

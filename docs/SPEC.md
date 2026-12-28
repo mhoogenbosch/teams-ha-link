@@ -582,8 +582,12 @@ The app runs on managed company laptops. Treat every input as hostile.
 8. **`unsafe`** only in small, documented FFI wrappers (`// SAFETY:` comment on each block);
    `#![deny(unsafe_op_in_unsafe_fn)]`, clippy pedantic-clean where reasonable, no
    `unwrap()`/`expect()` on runtime data (panics only for programmer errors).
-   A panic hook writes a crash note to the log; the app then exits cleanly (LWT marks it
-   offline).
+   A panic hook writes a crash note to the log and ends the app with exit code 2 (LWT
+   marks it offline; the update watch reads 2 as a crash). The one exception is checking a
+   received picture (rich toast, camera popup): there `core/panicguard.rs` marks the thread,
+   the hook lets that one panic unwind to the check, which refuses the picture (`invalid`)
+   and logs a warning with only the code location. A second panic while it unwinds, or any
+   panic after the check on the same thread, still ends the app with code 2.
 9. **Supply chain**: minimal dependency tree; `Cargo.lock` committed; `cargo deny`
    (licences MIT-compatible only, no unknown registries/git deps, bans duplicates where
    feasible, advisories) and `cargo audit` in CI; `RUSTFLAGS` hardening for MSVC

@@ -1,0 +1,113 @@
+//! The app's panic hook, and the one place where a panic does not stop the app: checking a
+//! received picture (a toast image or a camera popup). A panic is a programmer error, so
+//! the hook logs a crash note and ends the app with exit code 2 (Home Assistant marks it
+//! offline through the Last Will, and the updater reads code 2 as a crash). A picture,
+//! though, comes from outside; a bug in the PNG or JPEG decoder that one picture triggers
+//! must cost that picture, not the app.
+//!
+//! The hook runs before the stack unwinds, on the thread that panicked, so a
+//! `catch_unwind` alone never gets the chance: the hook would already have ended the app.
+//! [`refuse_panics`] therefore marks its thread while it runs; the hook lets exactly one
+//! panic in that window unwind back to it, and treats everything else as before. A second
+//! panic before the first one is caught (a `Drop` that panics while unwinding, which Rust
+//! would turn into an abort) ends the app with code 2 as well. The mark is reset however
+//! [`refuse_panics`] ends, so code after it on the same thread stops the app again.
+
+use std::cell::Cell;
+use std::panic::UnwindSafe;
+
+/// Exit code of a crash.
+pub const CRASH_EXIT_CODE: i32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    /// Every panic stops the app.
+    Off,
+    /// Inside [`refuse_panics`]: the next panic unwinds back to it.
+    Armed,
+    /// That panic is unwinding; another one now stops the app.
+    Unwinding,
+}
+
+thread_local! {
+    static STATE: Cell<State> = const { Cell::new(State::Off) };
+}
+
+/// Runs `check` and returns `None` when it panics, with this thread marked so the app's
+/// hook lets that panic unwind back here instead of ending the app. Only for checking a
+/// received picture; the caller logs the refusal, without picture data.
+pub fn refuse_panics<T>(check: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
+    /// Puts back the state from before, also when this frame unwinds.
+    struct Restore(State);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = STATE.try_with(|s| s.set(self.0));
+        }
+    }
+    let _restore = Restore(STATE.with(|s| s.replace(State::Armed)));
+    std::panic::catch_unwind(check).ok()
+}
+
+/// Whether the hook lets this panic unwind: the thread is in [`refuse_panics`] and no other
+/// panic is unwinding there yet. Marks it as unwinding.
+fn may_unwind() -> bool {
+    STATE
+        .try_with(|s| {
+            let armed = s.get() == State::Armed;
+            if armed {
+                s.set(State::Unwinding);
+            }
+            armed
+        })
+        .unwrap_or(false)
+}
+
+/// Installs the app's panic hook: a panic while a picture is checked ([`refuse_panics`])
+/// is logged as a warning and unwinds; any other panic logs a crash note and exits with
+/// [`CRASH_EXIT_CODE`].
+pub fn install_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        if may_unwind() {
+            // Only the code location: the message could carry values from the picture.
+            tracing::warn!(location = %loc, "a picture check panicked; only that picture is refused");
+            return;
+        }
+        // The payload is a programmer error message; no user data flows into panics.
+        let msg = info
+            .payload()
+            .downcast_ref::<&str>()
+            .map(|s| (*s).to_owned())
+            .or_else(|| info.payload().downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        tracing::error!(location = %loc, message = %msg, "crash: the app stops (Home Assistant marks it offline via the Last Will)");
+        std::process::exit(CRASH_EXIT_CODE);
+    }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Without the hook (the test process has the default one): a panic is caught, the
+    /// state is back to off afterwards, also when nested.
+    #[test]
+    fn the_mark_is_reset_however_it_ends() {
+        assert_eq!(refuse_panics(|| 7), Some(7));
+        assert_eq!(STATE.with(Cell::get), State::Off);
+        assert_eq!(
+            refuse_panics(|| -> u8 { panic!("test: decoder bug") }),
+            None
+        );
+        assert_eq!(STATE.with(Cell::get), State::Off);
+        let outer = refuse_panics(|| {
+            let inner = refuse_panics(|| -> u8 { panic!("test: inner") });
+            (inner, STATE.with(Cell::get))
+        });
+        assert_eq!(outer, Some((None, State::Armed)));
+        assert_eq!(STATE.with(Cell::get), State::Off);
+    }
+}
