@@ -564,7 +564,7 @@ mod tests {
             .iter()
             .find(|i| i.title == T::PrCertChanged.get(Lang::Nl))
             .unwrap();
-        assert!(cert.text.contains("AB:AB"), "{}", cert.text);
+        assert!(cert.text.contains("AB:AB"));
         assert_eq!(cert.button.unwrap().1, Section::Connection);
         u.mqtt = MqttStatus::InvalidSettings;
         u.warnings.clear();
