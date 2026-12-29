@@ -18,7 +18,8 @@ use super::commands::{self, Inbound};
 use super::debounce::{DEBOUNCE, Debounced};
 use super::discovery::{self, Topics};
 use super::files;
-use super::i18n::{Lang, T};
+use super::hapage::{self, HaPage};
+use super::i18n::{self, Lang, T};
 use super::idle::{self, IdleState};
 use super::loghealth::{self, LogHealth};
 use super::logparse::LogState;
@@ -255,6 +256,9 @@ pub trait Platform {
     }
     /// Closes popup `serial` if it is still on the screen, and lets go of its picture.
     fn hide_popup(&mut self, _serial: u64) {}
+    /// Opens a page of the user's own Home Assistant in the default browser. Called only for
+    /// a click in a camera popup (SPEC 7.4); must not wait for the browser.
+    fn open_page(&mut self, _page: &HaPage) {}
     /// Whether Windows wants quiet now (#101): Do not disturb through a Focus session, a
     /// full-screen app, presentation mode or the screen saver. `None` when it cannot say.
     /// Read when a popup arrives and on every tick while one is on the screen, so it must
@@ -887,6 +891,9 @@ struct CurrentPopup {
     title: Option<String>,
     width: u32,
     timeout: Duration,
+    /// The Home Assistant page a click on the picture opens (`popup_actions`).
+    path: Option<String>,
+    buttons: Vec<popup::PopupButton>,
     stage: PopupStage,
 }
 
@@ -2946,10 +2953,13 @@ impl<P: Platform> Engine<P> {
             image,
             timeout,
             width,
+            path,
+            buttons,
         } = r;
         tracing::info!(
             bytes = image.len(),
             width,
+            buttons = buttons.len(),
             timeout_s = timeout.as_secs(),
             "camera popup requested"
         );
@@ -2964,6 +2974,8 @@ impl<P: Platform> Engine<P> {
             title,
             width,
             timeout,
+            path,
+            buttons,
             stage: PopupStage::Decoding {
                 deadline: now + POPUP_DECODE_TIMEOUT,
             },
@@ -3060,11 +3072,21 @@ impl<P: Platform> Engine<P> {
                 let Some(p) = self.popup.as_ref() else {
                     return;
                 };
+                let lang = self.lang();
                 let view = PopupView {
                     title: p.title.clone(),
                     image,
                     width: p.width,
                     timeout: p.timeout,
+                    opens: p.path.is_some(),
+                    buttons: p
+                        .buttons
+                        .iter()
+                        .map(|b| popup::ButtonView {
+                            title: b.title.clone(),
+                            confirm: b.confirm.then(|| i18n::click_again(&b.title, lang)),
+                        })
+                        .collect(),
                 };
                 self.popup_check_then_show(view, now);
             }
@@ -3202,33 +3224,71 @@ impl<P: Platform> Engine<P> {
         }
     }
 
-    /// The window reported a click, or that it could not be shown (#101).
+    /// The window reported a click, or that it could not be shown (#101). A button or a page
+    /// counts only here: for the popup with this serial, and only while it is on the screen
+    /// for the engine too. A click that crosses the timeout, a lock or a share comes too late
+    /// and does nothing.
     fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
-        let reason = match outcome {
-            popup::Outcome::Clicked => popup::Reason::Clicked,
-            popup::Outcome::Failed => popup::Reason::Suppressed,
+        let shown =
+            |p: &&CurrentPopup| p.serial == serial && matches!(p.stage, PopupStage::Shown { .. });
+        let (p, behind) = match (
+            self.popup_prev.as_ref().filter(shown),
+            self.popup.as_ref().filter(shown),
+        ) {
+            (Some(prev), _) => (prev, true),
+            (None, Some(current)) => (current, false),
+            (None, None) => return,
         };
-        if self.popup_prev.as_ref().is_some_and(|p| p.serial == serial) {
-            tracing::info!(outcome = ?outcome, "camera popup ended");
-            self.end_prev_popup(reason);
-            return;
-        }
-        let shown = self
-            .popup
-            .as_ref()
-            .is_some_and(|p| p.serial == serial && matches!(p.stage, PopupStage::Shown { .. }));
-        if !shown {
-            // A late click on a popup that already ended.
-            return;
-        }
+        let (reason, button, path) = match outcome {
+            popup::Outcome::Clicked => (popup::Reason::Clicked, None, p.path.clone()),
+            popup::Outcome::Closed => (popup::Reason::Clicked, None, None),
+            popup::Outcome::Failed => (popup::Reason::Suppressed, None, None),
+            popup::Outcome::Button(i) => match p.buttons.get(usize::from(i)) {
+                Some(b) => (popup::Reason::Clicked, Some(b.id.clone()), b.path.clone()),
+                // Cannot happen: the window got its buttons from this popup.
+                None => (popup::Reason::Clicked, None, None),
+            },
+        };
         tracing::info!(outcome = ?outcome, "camera popup ended");
-        self.finish_popup(reason);
+        if behind {
+            self.end_prev_popup_with(button.as_deref(), reason);
+        } else {
+            self.finish_popup_with(button.as_deref(), reason);
+        }
+        if let Some(path) = path {
+            self.open_ha_page(&path);
+        }
+    }
+
+    /// Opens the page of a click in a popup, on the address the user set on this PC. Without
+    /// that address nothing opens, and a toast says what is missing. The page and the address
+    /// never go into the log.
+    fn open_ha_page(&mut self, path: &str) {
+        if let Some(page) = hapage::page(&self.settings.ha_url, path) {
+            tracing::info!("opening a Home Assistant page after a click in the popup");
+            self.platform.open_page(&page);
+            return;
+        }
+        tracing::warn!("no page opened: the Home Assistant address is empty or not valid");
+        let lang = self.lang();
+        let hint = ToastContent {
+            title: Some(T::PageNotOpened.get(lang).to_owned()),
+            message: T::PageNotOpenedHelp.get(lang).to_owned(),
+        };
+        if let Err(e) = self.platform.show_toast(&hint) {
+            tracing::warn!(error = %e, "toast could not be shown");
+        }
     }
 
     /// Ends the current popup with its one answer: closes the window, lets go of the
     /// picture, and publishes `reason` (not rate limited: one popup at a time, and the
     /// requests were rate limited when they came in).
     fn finish_popup(&mut self, reason: popup::Reason) {
+        self.finish_popup_with(None, reason);
+    }
+
+    /// [`Self::finish_popup`], with the button the user chose.
+    fn finish_popup_with(&mut self, button: Option<&str>, reason: popup::Reason) {
         let Some(p) = self.popup.take() else {
             return;
         };
@@ -3244,16 +3304,21 @@ impl<P: Platform> Engine<P> {
             PopupStage::Checking { .. } => {}
             PopupStage::Shown { .. } => self.platform.hide_popup(p.serial),
         }
-        self.publish_popup_result(&popup::result_payload(&p.id, reason));
+        self.publish_popup_result(&popup::answer_payload(&p.id, button, reason));
         // A popup that waited on the screen behind this one is the current one again.
         self.popup = self.popup_prev.take();
     }
 
     /// Ends the popup that waited on the screen behind a newer one, with its one answer.
     fn end_prev_popup(&mut self, reason: popup::Reason) {
+        self.end_prev_popup_with(None, reason);
+    }
+
+    /// [`Self::end_prev_popup`], with the button the user chose.
+    fn end_prev_popup_with(&mut self, button: Option<&str>, reason: popup::Reason) {
         if let Some(prev) = self.popup_prev.take() {
             self.platform.hide_popup(prev.serial);
-            self.publish_popup_result(&popup::result_payload(&prev.id, reason));
+            self.publish_popup_result(&popup::answer_payload(&prev.id, button, reason));
         }
     }
 
@@ -4344,6 +4409,8 @@ mod tests {
         /// Camera popups shown (#101), their closes, and what `popup_quiet` says.
         popups: Vec<(u64, PopupView)>,
         popups_hidden: Vec<u64>,
+        /// Home Assistant pages opened by a click.
+        pages: Vec<String>,
         popup_fails: bool,
         quiet: Option<bool>,
         /// How often `popup_quiet` was asked (#107 point 10).
@@ -4423,6 +4490,9 @@ mod tests {
         }
         fn hide_popup(&mut self, serial: u64) {
             self.popups_hidden.push(serial);
+        }
+        fn open_page(&mut self, page: &HaPage) {
+            self.pages.push(page.as_str().to_owned());
         }
         fn popup_quiet(&mut self) -> Option<bool> {
             self.quiet_reads += 1;
@@ -6987,6 +7057,151 @@ mod tests {
         pump_popups(&mut e, t0);
         assert_eq!(answers_for(&e, "b"), ["suppressed"]);
         assert!(e.popup.is_none());
+    }
+
+    const ACTIONS: &str = r#","path":"/lovelace/door","buttons":[
+        {"id":"talk","title":"Talk","path":"/lovelace/talk"},
+        {"id":"open","title":"Open","confirm":true}]"#;
+
+    /// Every `popup/result` so far, as it went out.
+    fn popup_results(e: &Engine<Fake>) -> Vec<serde_json::Value> {
+        let topic = e.topics().popup_result();
+        e.sent
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _)| *t == topic)
+            .map(|(_, p)| serde_json::from_str(p).unwrap())
+            .collect()
+    }
+
+    /// Shows a popup with [`ACTIONS`]; returns its serial.
+    fn show_actions(e: &mut Engine<Fake>, id: &str, now: Instant) -> u64 {
+        send_popup(e, id, ACTIONS);
+        pump_popups(e, now);
+        e.platform.popups.last().unwrap().0
+    }
+
+    /// `popup_actions`: the chosen button is in the one answer, and only a page of the
+    /// user's own address opens.
+    #[test]
+    fn popup_buttons_answer_once_and_open_only_their_page() {
+        let mut e = popup_engine();
+        e.settings.ha_url = "https://ha.example.com:8123/".into();
+        e.settings.language = super::super::settings::LanguagePref::English;
+        let t0 = Instant::now();
+        let s = show_actions(&mut e, "a", t0);
+        let view = &e.platform.popups[0].1;
+        assert!(view.opens);
+        assert_eq!(view.buttons[0].confirm, None);
+        assert_eq!(
+            view.buttons[1].confirm.as_deref(),
+            Some("Click again: Open")
+        );
+        assert_eq!(e.platform.pages.len(), 0, "nothing opens without a click");
+        // A button without a page.
+        e.on_popup_outcome(s, popup::Outcome::Button(1));
+        assert_eq!(
+            popup_results(&e),
+            [serde_json::json!({"id":"a","button":"open","reason":"clicked"})]
+        );
+        assert_eq!(e.platform.pages.len(), 0);
+        assert_eq!(e.platform.popups_hidden, [s]);
+        // The same click again, or another one: too late.
+        e.on_popup_outcome(s, popup::Outcome::Button(1));
+        e.on_popup_outcome(s, popup::Outcome::Button(0));
+        e.on_popup_outcome(s, popup::Outcome::Clicked);
+        assert_eq!(popup_results(&e).len(), 1);
+        assert_eq!(e.platform.pages.len(), 0);
+        // A button with a page.
+        let s = show_actions(&mut e, "b", t0);
+        e.on_popup_outcome(s, popup::Outcome::Button(0));
+        assert_eq!(popup_results(&e)[1]["button"], "talk");
+        assert_eq!(
+            e.platform.pages,
+            ["https://ha.example.com:8123/lovelace/talk"]
+        );
+        // The picture: the popup's own page, and an answer without a button.
+        let s = show_actions(&mut e, "c", t0);
+        e.on_popup_outcome(s, popup::Outcome::Clicked);
+        assert_eq!(
+            popup_results(&e)[2],
+            serde_json::json!({"id":"c","reason":"clicked"})
+        );
+        assert_eq!(
+            e.platform.pages[1],
+            "https://ha.example.com:8123/lovelace/door"
+        );
+        // Closed with another mouse button: nothing opens.
+        let s = show_actions(&mut e, "d", t0);
+        e.on_popup_outcome(s, popup::Outcome::Closed);
+        assert_eq!(popup_results(&e)[3]["reason"], "clicked");
+        assert_eq!(e.platform.pages.len(), 2);
+        assert_eq!(e.platform.toasts.len(), 0);
+    }
+
+    /// Without the address on this PC nothing opens; the answer still goes out and a toast
+    /// says what is missing.
+    #[test]
+    fn popup_page_needs_the_address_of_this_pc() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        for (n, url) in ["", "https://ha.example.com/x"].into_iter().enumerate() {
+            e.settings.ha_url = url.into();
+            let s = show_actions(&mut e, &format!("p{n}"), t0);
+            e.on_popup_outcome(s, popup::Outcome::Clicked);
+            assert_eq!(popup_results(&e).len(), n + 1);
+            assert_eq!(e.platform.pages.len(), 0);
+            assert_eq!(e.platform.toasts.len(), n + 1);
+        }
+    }
+
+    /// A click that crosses the end of the popup does nothing: no button in the answer, no
+    /// page.
+    #[test]
+    fn popup_buttons_end_with_the_popup() {
+        let mut e = popup_engine();
+        e.settings.ha_url = "https://ha.example.com".into();
+        let t0 = Instant::now();
+        let s = show_actions(&mut e, "a", t0);
+        e.popup_tick(t0 + Duration::from_secs(15));
+        e.on_popup_outcome(s, popup::Outcome::Button(0));
+        let s = show_actions(&mut e, "b", t0);
+        e.session_locked = Tri::On;
+        e.popup_tick(t0 + Duration::from_secs(1));
+        e.on_popup_outcome(s, popup::Outcome::Button(1));
+        e.session_locked = Tri::Off;
+        assert_eq!(answers_for(&e, "a"), ["timeout"]);
+        assert_eq!(answers_for(&e, "b"), ["suppressed"]);
+        assert_eq!(e.platform.pages.len(), 0);
+        // Still on the screen behind a newer one: its buttons work, with its own answer.
+        let s = show_actions(&mut e, "c", t0);
+        send_popup(&mut e, "d", "");
+        e.on_popup_outcome(s, popup::Outcome::Button(0));
+        let last = popup_results(&e).pop().unwrap();
+        assert_eq!(
+            last,
+            serde_json::json!({"id":"c","button":"talk","reason":"clicked"})
+        );
+        assert_eq!(e.platform.pages.len(), 1);
+        assert_eq!(e.popup.as_ref().unwrap().id, "d");
+    }
+
+    /// The address stays on this PC: not in any message, whatever the settings say.
+    #[test]
+    fn the_home_assistant_address_never_goes_to_the_broker() {
+        let mut e = popup_engine();
+        e.settings.ha_url = "https://secret-host.example".into();
+        let t0 = Instant::now();
+        let s = show_actions(&mut e, "a", t0);
+        e.on_popup_outcome(s, popup::Outcome::Clicked);
+        e.publish_everything();
+        let sent = e.sent.lock().unwrap();
+        assert!(!sent.is_empty());
+        for (t, p) in sent.iter() {
+            assert!(!p.contains("secret-host"), "{t}");
+        }
+        assert!(!managed::state_payload(&e.settings).contains("secret-host"));
     }
 
     /// #101: one popup at a time; a new one replaces the current one, on the screen or

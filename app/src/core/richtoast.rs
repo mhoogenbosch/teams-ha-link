@@ -46,7 +46,7 @@ pub const MAX_PENDING: usize = 5;
 pub const MAX_BUTTONS: usize = 3;
 const MAX_ID: usize = 64;
 const MAX_BUTTON_ID: usize = 32;
-const MAX_BUTTON_TITLE_CHARS: usize = 40;
+pub const MAX_BUTTON_TITLE_CHARS: usize = 40;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MIN_TIMEOUT_SECS: u64 = 5;
 pub const MAX_TIMEOUT_SECS: u64 = 300;
@@ -142,7 +142,7 @@ pub fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn valid_button_id(s: &str) -> bool {
+pub(super) fn valid_button_id(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= MAX_BUTTON_ID
         && s.bytes()

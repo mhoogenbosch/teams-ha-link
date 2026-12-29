@@ -10,6 +10,7 @@ pub mod debounce;
 pub mod discovery;
 pub mod engine;
 pub mod files;
+pub mod hapage;
 pub mod i18n;
 pub mod ico;
 pub mod idle;
@@ -44,7 +45,8 @@ pub mod updaterequest;
 
 /// Application version, from Cargo.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Fixed repository URL (the only web address the app ever opens, together with the manuals).
+/// Fixed repository URL. Together with the manuals the only fixed web addresses the app opens;
+/// a page of the user's own Home Assistant comes from [`hapage`].
 pub const REPO_URL: &str = "https://github.com/mhoogenbosch/teams-ha-link";
 /// Fixed manual URLs.
 pub const MANUAL_URL_EN: &str =

@@ -5,6 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use super::hapage;
 use super::netgate::normalize_mac;
 use super::screenshare::SharingToasts;
 
@@ -167,6 +168,10 @@ pub struct Settings {
     /// popup that arrives while `in_meeting` is on is answered `suppressed`, and one on the
     /// screen closes when a call begins.
     pub popup_in_meeting: bool,
+    /// The address of the user's Home Assistant, for pages a click in a camera popup opens
+    /// ([`super::hapage`]). Typed on this PC only: Home Assistant cannot read or change it,
+    /// and it never goes to the broker. Empty (the default): nothing is opened.
+    pub ha_url: String,
 }
 
 impl Default for Settings {
@@ -200,6 +205,7 @@ impl Default for Settings {
             screen_sharing: true,
             sharing_toasts: SharingToasts::Queue,
             popup_in_meeting: true,
+            ha_url: String::new(),
         }
     }
 }
@@ -246,6 +252,7 @@ pub enum Field {
     DiscoveryPrefix,
     DeviceId,
     GatewayMacs,
+    HaUrl,
 }
 
 /// Validation problems. Rendered into the UI language by the GUI.
@@ -260,6 +267,7 @@ pub enum Problem {
     PrefixInvalid,
     DeviceIdInvalid,
     MacInvalid(String),
+    HaUrlInvalid,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -470,6 +478,9 @@ impl Settings {
         if !self.device_id.is_empty() && !valid_device_id(&self.device_id) {
             push(Field::DeviceId, Problem::DeviceIdInvalid);
         }
+        if !self.ha_url.is_empty() && !hapage::valid_base(&self.ha_url) {
+            push(Field::HaUrl, Problem::HaUrlInvalid);
+        }
         if self.home_gateway_macs.len() > MAX_MACS {
             push(Field::GatewayMacs, Problem::MacInvalid(String::new()));
         }
@@ -508,6 +519,7 @@ impl Settings {
         self.discovery_prefix = self.discovery_prefix.trim().to_owned();
         self.device_id = self.device_id.trim().to_owned();
         self.ca_file = self.ca_file.trim().to_owned();
+        self.ha_url = self.ha_url.trim().to_owned();
         self.cert_pin = if self.allow_self_signed && self.transport.uses_tls() {
             super::tls::parse_fingerprint(self.cert_pin.trim())
                 .map(|fp| super::tls::fingerprint_hex(&fp))
@@ -719,6 +731,27 @@ mod tests {
         s = Settings::default();
         assert_eq!(s.validate().len(), 1); // only "host empty"
         assert_eq!(s.blocking_errors(), vec![]);
+    }
+
+    #[test]
+    fn home_assistant_address() {
+        assert_eq!(Settings::from_toml("").unwrap().ha_url, "");
+        let mut s = Settings {
+            ha_url: " https://ha.example.com:8123/ ".into(),
+            ..Settings::default()
+        };
+        s.normalize();
+        assert_eq!(s.ha_url, "https://ha.example.com:8123/");
+        assert_eq!(s.blocking_errors(), []);
+        for bad in ["ha.example.com", "https://ha.example.com/lovelace", "x:y"] {
+            s.ha_url = bad.into();
+            let e = s.blocking_errors();
+            assert_eq!(e.len(), 1, "{bad}");
+            assert_eq!(
+                (e[0].field, &e[0].problem),
+                (Field::HaUrl, &Problem::HaUrlInvalid)
+            );
+        }
     }
 
     #[test]

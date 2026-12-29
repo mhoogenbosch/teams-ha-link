@@ -10,6 +10,7 @@ use std::time::Duration;
 use teams_ha_link::core::audiooutput::AudioOutput;
 use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
+use teams_ha_link::core::hapage::HaPage;
 use teams_ha_link::core::popup::PopupView;
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
@@ -435,6 +436,10 @@ impl Platform for WinPlatform {
         if let Some(host) = self.popup.as_ref() {
             host.hide(serial);
         }
+    }
+
+    fn open_page(&mut self, page: &HaPage) {
+        super::shell::open_page(page);
     }
 
     fn popup_quiet(&mut self) -> Option<bool> {

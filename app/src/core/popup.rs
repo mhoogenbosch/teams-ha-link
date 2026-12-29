@@ -38,15 +38,38 @@
 //!   refused).
 //!
 //! One popup at a time. It never takes the keyboard focus: the window cannot be activated,
-//! so Esc cannot reach it either; a click closes it. No buttons, and nothing on the PC is
-//! started or opened.
+//! so Esc cannot reach it either; a click closes it.
+//!
+//! ## Buttons and pages (capability `popup_actions`)
+//!
+//! Two more optional fields in `popup/show`:
+//!
+//! ```json
+//! {"path": "/lovelace/door",
+//!  "buttons": [{"id": "talk", "title": "Talk", "path": "/lovelace/door"},
+//!              {"id": "open", "title": "Open the door", "confirm": true}]}
+//! ```
+//!
+//! * `path`: the Home Assistant page a click on the picture opens. Never an address, only a
+//!   path ([`super::hapage`]); it is joined to the address the user set on this PC, and
+//!   nothing opens while that is empty. Without `path` the click just closes the popup.
+//! * `buttons`: at most [`MAX_BUTTONS`]. `id` and `title` as for a rich toast. `confirm`:
+//!   the first click only asks "click again" and falls back after [`CONFIRM_TIME`]; a second
+//!   click within that time counts. `path`: a page that opens with the click as well.
+//! * The answer to a chosen button is `{"id", "button": "open", "reason": "clicked"}`;
+//!   every other answer keeps its two fields.
+//!
+//! A button only counts while its popup is on the screen, and a popup with one of these
+//! fields ignores clicks in its first [`CLICK_GUARD`]: somebody who was just clicking there
+//! must not open a door ([`Clicks`]).
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
 
-use super::richtoast::valid_id;
+use super::hapage;
+use super::richtoast::{MAX_BUTTON_TITLE_CHARS, MAX_BUTTONS, valid_button_id, valid_id};
 use super::screenshare::Gate;
 use super::signals::Tri;
 use super::toastimage::{self, ImageError, Limits, Rgba};
@@ -79,6 +102,25 @@ pub const MAX_UPSCALE: f64 = 2.0;
 /// Share of the work area the popup may take, in each direction.
 pub const SCREEN_SHARE: f64 = 0.9;
 const MAX_TITLE_CHARS: usize = 120;
+/// A popup with buttons or a page ignores clicks that begin within this time after it
+/// appeared.
+pub const CLICK_GUARD: Duration = Duration::from_millis(700);
+/// How long a button with `confirm` waits for its second click.
+pub const CONFIRM_TIME: Duration = Duration::from_secs(5);
+/// The second click may not be the second half of a double click (Windows' default
+/// double-click time is 500 ms).
+pub const CONFIRM_GUARD: Duration = Duration::from_millis(600);
+
+/// A button of a popup (`popup_actions`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PopupButton {
+    pub id: String,
+    pub title: String,
+    /// Needs a second click.
+    pub confirm: bool,
+    /// The Home Assistant page that opens with it, a checked path.
+    pub path: Option<String>,
+}
 
 /// A validated popup request. The picture is still the received file.
 #[derive(Clone, PartialEq, Eq)]
@@ -88,6 +130,9 @@ pub struct PopupRequest {
     pub image: Vec<u8>,
     pub timeout: Duration,
     pub width: u32,
+    /// The Home Assistant page a click on the picture opens, a checked path.
+    pub path: Option<String>,
+    pub buttons: Vec<PopupButton>,
 }
 
 /// Never prints the picture (#101: never in a log).
@@ -102,7 +147,9 @@ impl std::fmt::Debug for PopupRequest {
             .field("image_bytes", &self.image.len())
             .field("timeout", &self.timeout)
             .field("width", &self.width)
-            .finish()
+            .field("opens", &self.path.is_some())
+            .field("buttons", &self.buttons.len())
+            .finish_non_exhaustive()
     }
 }
 
@@ -110,6 +157,17 @@ impl std::fmt::Debug for PopupRequest {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Refused {
     pub id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ButtonJson {
+    id: String,
+    title: String,
+    #[serde(default)]
+    confirm: Option<bool>,
+    #[serde(default)]
+    path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -123,6 +181,10 @@ struct PopupJson {
     timeout: Option<u64>,
     #[serde(default)]
     width: Option<u32>,
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    buttons: Option<Vec<ButtonJson>>,
 }
 
 /// Parses a `popup/show` payload. `clean` is the text cleaner of toasts (control and bidi
@@ -160,6 +222,31 @@ pub fn parse(
         Some(w) if (MIN_WIDTH..=MAX_WIDTH).contains(&w) => w,
         Some(_) => return Err(refused()),
     };
+    let bad_path = |p: &Option<String>| p.as_deref().is_some_and(|p| !hapage::valid_path(p));
+    if bad_path(&j.path) {
+        return Err(refused());
+    }
+    let asked = j.buttons.unwrap_or_default();
+    if asked.len() > MAX_BUTTONS {
+        return Err(refused());
+    }
+    let mut buttons: Vec<PopupButton> = Vec::with_capacity(asked.len());
+    for b in asked {
+        let title = clean(&b.title.replace('\n', " "), MAX_BUTTON_TITLE_CHARS);
+        if !valid_button_id(&b.id)
+            || title.is_empty()
+            || buttons.iter().any(|x| x.id == b.id)
+            || bad_path(&b.path)
+        {
+            return Err(refused());
+        }
+        buttons.push(PopupButton {
+            id: b.id,
+            title,
+            confirm: b.confirm.unwrap_or(false),
+            path: b.path,
+        });
+    }
     let image = toastimage::decode_base64_max(&j.image, MAX_IMAGE_BYTES).map_err(|_| refused())?;
     Ok(PopupRequest {
         id: j.id,
@@ -167,6 +254,8 @@ pub fn parse(
         image,
         timeout,
         width,
+        path: j.path,
+        buttons,
     })
 }
 
@@ -199,13 +288,130 @@ pub fn result_payload(id: &str, reason: Reason) -> String {
     json!({ "id": id, "reason": reason.as_str() }).to_string()
 }
 
+/// The `popup/result` payload, with the button the user chose, if any.
+pub fn answer_payload(id: &str, button: Option<&str>, reason: Reason) -> String {
+    match button {
+        Some(b) => json!({ "id": id, "button": b, "reason": reason.as_str() }).to_string(),
+        None => result_payload(id, reason),
+    }
+}
+
 /// What the window reported about a shown popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// The user clicked it.
+    /// The user clicked it (the picture or the title): opens the popup's page, if any.
     Clicked,
+    /// The user closed it with another mouse button: opens nothing.
+    Closed,
+    /// The user chose this button (and confirmed it, when it asks for that).
+    Button(u8),
     /// Windows could not show it.
     Failed,
+}
+
+/// What is under the mouse in the popup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    /// The picture, the title or the edge.
+    Picture,
+    /// A button, counted from 0.
+    Button(usize),
+    /// Between or next to the buttons: a near miss does nothing.
+    Gap,
+}
+
+/// What a mouse message leads to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Click {
+    Nothing,
+    /// A button now asks for its second click, or no longer does: draw the buttons again.
+    Repaint,
+    /// The popup ends with this outcome.
+    Done(Outcome),
+}
+
+/// Decides which clicks count. The window hands over its left-button messages and draws
+/// [`Self::asking`]; every rule about time is here, so it can be tested without a window.
+#[derive(Clone, Debug)]
+pub struct Clicks {
+    /// Per button: needs a second click.
+    confirm: Vec<bool>,
+    /// The popup has buttons or a page. Without them a click only closes it, and counts
+    /// when the button is let go, as before `popup_actions`.
+    guarded: bool,
+    shown_at: Instant,
+    pressed: Option<Target>,
+    asking: Option<(usize, Instant)>,
+}
+
+impl Clicks {
+    pub fn new(view: &PopupView, shown_at: Instant) -> Self {
+        Self {
+            confirm: view.buttons.iter().map(|b| b.confirm.is_some()).collect(),
+            guarded: view.opens || !view.buttons.is_empty(),
+            shown_at,
+            pressed: None,
+            asking: None,
+        }
+    }
+
+    /// The button that asks for its second click now.
+    pub fn asking(&self) -> Option<usize> {
+        self.asking.map(|(b, _)| b)
+    }
+
+    /// The left button went down on `target`.
+    pub fn press(&mut self, target: Target, now: Instant) {
+        let too_soon = now.saturating_duration_since(self.shown_at) < CLICK_GUARD
+            || self.asking.is_some_and(|(b, since)| {
+                target == Target::Button(b) && now.saturating_duration_since(since) < CONFIRM_GUARD
+            });
+        self.pressed = (!too_soon).then_some(target);
+    }
+
+    /// The left button came up on `target`: a click when it also went down there.
+    pub fn release(&mut self, target: Target, now: Instant) -> Click {
+        let pressed = self.pressed.take();
+        if !self.guarded {
+            return Click::Done(Outcome::Clicked);
+        }
+        if pressed != Some(target) {
+            return Click::Nothing;
+        }
+        // A question whose time is up does not count any more, also when the timer is late.
+        let expired = self.expire(now);
+        match target {
+            Target::Gap => {
+                if expired {
+                    Click::Repaint
+                } else {
+                    Click::Nothing
+                }
+            }
+            Target::Picture => Click::Done(Outcome::Clicked),
+            Target::Button(b) => {
+                let Some(&confirm) = self.confirm.get(b) else {
+                    return Click::Nothing;
+                };
+                if confirm && self.asking() != Some(b) {
+                    self.asking = Some((b, now));
+                    return Click::Repaint;
+                }
+                u8::try_from(b).map_or(Click::Nothing, |b| Click::Done(Outcome::Button(b)))
+            }
+        }
+    }
+
+    /// Ends a question that waited [`CONFIRM_TIME`]; `true` when it did.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        let over = self
+            .asking
+            .is_some_and(|(_, since)| now.saturating_duration_since(since) >= CONFIRM_TIME);
+        if over {
+            self.asking = None;
+        }
+        over
+    }
 }
 
 /// The background of the popup; a transparent picture is put on it.
@@ -273,6 +479,17 @@ pub struct PopupView {
     /// The picture's wanted width in logical pixels.
     pub width: u32,
     pub timeout: Duration,
+    /// A click on the picture opens a page.
+    pub opens: bool,
+    pub buttons: Vec<ButtonView>,
+}
+
+/// A button as the window draws it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ButtonView {
+    pub title: String,
+    /// Needs a second click; this text is on the button while it waits for that.
+    pub confirm: Option<String>,
 }
 
 /// A rectangle in physical pixels.
@@ -291,18 +508,41 @@ impl Rect {
     pub fn height(&self) -> i32 {
         self.bottom - self.top
     }
+    pub fn contains(&self, x: i32, y: i32) -> bool {
+        (self.left..self.right).contains(&x) && (self.top..self.bottom).contains(&y)
+    }
 }
 
 /// Where the window goes and what is drawn where, in physical pixels; `title` and `image`
 /// are relative to the window.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Layout {
     pub window: Rect,
     pub title: Option<Rect>,
     pub image: Rect,
-    /// Font height of the title.
+    /// One per button, below the picture.
+    pub buttons: Vec<Rect>,
+    /// Font height of the title and the buttons.
     pub font_px: i32,
 }
+
+impl Layout {
+    /// What is at this point of the window.
+    pub fn target(&self, x: i32, y: i32) -> Target {
+        if let Some(b) = self.buttons.iter().position(|r| r.contains(x, y)) {
+            Target::Button(b)
+        } else if !self.buttons.is_empty() && y >= self.image.bottom {
+            Target::Gap
+        } else {
+            Target::Picture
+        }
+    }
+}
+
+/// Height of a button, in logical pixels: easy to hit, also with a finger.
+const BUTTON_HEIGHT: f64 = 40.0;
+/// Narrower than this the buttons go below each other.
+const MIN_BUTTON_WIDTH: f64 = 120.0;
 
 fn px(logical: f64, scale: f64) -> i32 {
     (logical * scale).round() as i32
@@ -311,7 +551,9 @@ fn px(logical: f64, scale: f64) -> i32 {
 /// Lays the popup out in the bottom-right corner of `work` (the primary display's work
 /// area, so above the taskbar) at `dpi`. The picture gets `width` logical pixels, at most
 /// [`MAX_UPSCALE`] times its own width, and the whole popup at most [`SCREEN_SHARE`] of
-/// the work area in each direction; the aspect ratio is kept.
+/// the work area in each direction; the aspect ratio is kept. `buttons` go next to each other
+/// below the picture, or below each other when that would make them too narrow to read; a
+/// picture narrower than its buttons is centred above them.
 pub fn layout(
     img_w: usize,
     img_h: usize,
@@ -319,15 +561,44 @@ pub fn layout(
     dpi: u32,
     work: Rect,
     has_title: bool,
+    buttons: usize,
 ) -> Layout {
     let scale = f64::from(dpi.max(48)) / 96.0;
+    // At most MAX_BUTTONS.
+    let n = i32::try_from(buttons).unwrap_or(0);
+    let rows = i32::from(n > 0);
+    let side_by_side = layout_rows(img_w, img_h, width, scale, work, has_title, (n, rows));
+    let too_narrow = side_by_side
+        .buttons
+        .first()
+        .is_some_and(|b| f64::from(b.width()) < MIN_BUTTON_WIDTH * scale);
+    if n > 1 && too_narrow {
+        layout_rows(img_w, img_h, width, scale, work, has_title, (1, n))
+    } else {
+        side_by_side
+    }
+}
+
+/// [`layout`] with the buttons in this many columns and rows.
+fn layout_rows(
+    img_w: usize,
+    img_h: usize,
+    width: u32,
+    scale: f64,
+    work: Rect,
+    has_title: bool,
+    (cols, rows): (i32, i32),
+) -> Layout {
     let margin = px(12.0, scale);
     let pad = px(4.0, scale).max(1);
     let title_h = if has_title { px(32.0, scale) } else { 0 };
+    let button_h = px(BUTTON_HEIGHT, scale);
+    let buttons_h = rows * (button_h + pad);
     let (iw, ih) = (img_w.max(1) as f64, img_h.max(1) as f64);
     let mut w = (f64::from(width) * scale).min(iw * MAX_UPSCALE);
     let avail_w = f64::from(work.width()) * SCREEN_SHARE - f64::from(2 * pad);
-    let avail_h = f64::from(work.height()) * SCREEN_SHARE - f64::from(2 * pad + title_h);
+    let avail_h =
+        f64::from(work.height()) * SCREEN_SHARE - f64::from(2 * pad + title_h + buttons_h);
     let mut h = w * ih / iw;
     let fit = (avail_w / w).min(avail_h / h).min(1.0);
     if fit > 0.0 {
@@ -336,10 +607,37 @@ pub fn layout(
     }
     let w = (w.round() as i32).max(1);
     let h = (h.round() as i32).max(1);
-    let win_w = w + 2 * pad;
-    let win_h = h + 2 * pad + title_h;
+    // The buttons need some width, also below a small or a tall picture.
+    let content_w = if rows == 0 {
+        w
+    } else {
+        w.max(f64::from(px(f64::from(MIN_WIDTH), scale)).min(avail_w) as i32)
+    };
+    let win_w = content_w + 2 * pad;
+    let win_h = h + 2 * pad + title_h + buttons_h;
     let left = (work.right - margin - win_w).max(work.left);
     let top = (work.bottom - margin - win_h).max(work.top);
+    let image_left = pad + (content_w - w) / 2;
+    let image = Rect {
+        left: image_left,
+        top: title_h + pad,
+        right: image_left + w,
+        bottom: title_h + pad + h,
+    };
+    let button_w = (content_w - (cols - 1).max(0) * pad) / cols.max(1);
+    let buttons = (0..rows)
+        .flat_map(|row| (0..cols).map(move |col| (row, col)))
+        .map(|(row, col)| {
+            let left = pad + col * (button_w + pad);
+            let top = image.bottom + pad + row * (button_h + pad);
+            Rect {
+                left,
+                top,
+                right: left + button_w,
+                bottom: top + button_h,
+            }
+        })
+        .collect();
     Layout {
         window: Rect {
             left,
@@ -353,12 +651,8 @@ pub fn layout(
             right: win_w - pad - px(4.0, scale),
             bottom: title_h,
         }),
-        image: Rect {
-            left: pad,
-            top: title_h + pad,
-            right: pad + w,
-            bottom: title_h + pad + h,
-        },
+        image,
+        buttons,
         font_px: px(15.0, scale),
     }
 }
@@ -484,11 +778,7 @@ mod tests {
         let without = Refused { id: None };
         let i = img();
         for (payload, want) in [
-            // Unknown fields: no buttons, no link, no actions.
-            (
-                format!(r#"{{"id":"x1","image":"{i}","buttons":[]}}"#),
-                &with_id,
-            ),
+            // Unknown fields: a page is a path, never an address.
             (
                 format!(r#"{{"id":"x1","image":"{i}","url":"http://x"}}"#),
                 &with_id,
@@ -676,7 +966,7 @@ mod tests {
 
     #[test]
     fn layout_in_the_bottom_right_corner_above_the_taskbar() {
-        let l = layout(1920, 1080, 640, 96, work_1080(), true);
+        let l = layout(1920, 1080, 640, 96, work_1080(), true, 0);
         assert_eq!(l.image.width(), 640);
         assert_eq!(l.image.height(), 360);
         assert_eq!(l.window.right, 1920 - 12);
@@ -685,7 +975,7 @@ mod tests {
         assert_eq!(l.window.height(), 360 + 8 + 32);
         assert_eq!(l.title.unwrap().height(), 32);
         // Without a title there is no title strip.
-        let l = layout(1920, 1080, 640, 96, work_1080(), false);
+        let l = layout(1920, 1080, 640, 96, work_1080(), false, 0);
         assert!(l.title.is_none());
         assert_eq!((l.image.top, l.window.height()), (4, 368));
         // A taskbar on the left or at the top: the work area says where.
@@ -695,7 +985,7 @@ mod tests {
             right: 1920,
             bottom: 1080,
         };
-        let l = layout(1920, 1080, 400, 96, w, true);
+        let l = layout(1920, 1080, 400, 96, w, true, 0);
         assert_eq!((l.window.right, l.window.bottom), (1908, 1068));
         // A primary display that is not at 0,0 in the virtual desktop.
         let w = Rect {
@@ -704,7 +994,7 @@ mod tests {
             right: 0,
             bottom: 1400,
         };
-        let l = layout(1920, 1080, 640, 96, w, true);
+        let l = layout(1920, 1080, 640, 96, w, true, 0);
         assert_eq!(l.window.right, -12);
     }
 
@@ -717,13 +1007,13 @@ mod tests {
             right: 3840,
             bottom: 2088,
         };
-        let l = layout(2560, 1440, 640, 144, w, true);
+        let l = layout(2560, 1440, 640, 144, w, true, 0);
         assert_eq!((l.image.width(), l.image.height()), (960, 540));
         assert_eq!(l.window.right, 3840 - 18);
         assert_eq!(l.title.unwrap().height(), 48);
         assert_eq!(l.font_px, 23);
         // 200 % with width 1200: 2400 physical.
-        let l = layout(3840, 2160, 1200, 192, w, true);
+        let l = layout(3840, 2160, 1200, 192, w, true, 0);
         assert_eq!(l.image.width(), 2400);
     }
 
@@ -736,14 +1026,14 @@ mod tests {
             right: 1366,
             bottom: 728,
         };
-        let l = layout(1920, 1080, 1600, 96, w, true);
+        let l = layout(1920, 1080, 1600, 96, w, true, 0);
         assert!(f64::from(l.window.width()) <= 1366.0 * SCREEN_SHARE + 1.0);
         assert!(f64::from(l.window.height()) <= 728.0 * SCREEN_SHARE + 1.0);
         let ratio = f64::from(l.image.width()) / f64::from(l.image.height());
         assert!((ratio - 16.0 / 9.0).abs() < 0.01, "{ratio}");
         assert!(l.window.left >= 0 && l.window.top >= 0);
         // A tall picture is limited by the height.
-        let l = layout(1080, 1920, 1200, 96, work_1080(), false);
+        let l = layout(1080, 1920, 1200, 96, work_1080(), false, 0);
         assert!(f64::from(l.window.height()) <= 1032.0 * SCREEN_SHARE + 1.0);
         let ratio = f64::from(l.image.height()) / f64::from(l.image.width());
         assert!((ratio - 16.0 / 9.0).abs() < 0.02, "{ratio}");
@@ -751,13 +1041,13 @@ mod tests {
 
     #[test]
     fn small_pictures_are_enlarged_at_most_twice() {
-        let l = layout(320, 180, 1200, 96, work_1080(), true);
+        let l = layout(320, 180, 1200, 96, work_1080(), true, 0);
         assert_eq!((l.image.width(), l.image.height()), (640, 360));
         // Within twice: the wanted width.
-        let l = layout(640, 360, 1000, 96, work_1080(), true);
+        let l = layout(640, 360, 1000, 96, work_1080(), true, 0);
         assert_eq!(l.image.width(), 1000);
         // A tiny picture stays tiny rather than a blur.
-        let l = layout(8, 8, 640, 96, work_1080(), false);
+        let l = layout(8, 8, 640, 96, work_1080(), false, 0);
         assert_eq!(l.image.width(), 16);
     }
 
@@ -865,5 +1155,241 @@ mod tests {
         let v: serde_json::Value =
             serde_json::from_str(&result_payload("i", Reason::Replaced)).unwrap();
         assert_eq!(v, json!({"id": "i", "reason": "replaced"}));
+    }
+
+    fn with(extra: &str) -> Result<PopupRequest, Refused> {
+        p(&format!(r#"{{"id":"x1","image":"{}",{extra}}}"#, img()))
+    }
+
+    #[test]
+    fn buttons_and_pages() {
+        let r = with(
+            r#""path":"/lovelace/door","buttons":[
+                {"id":"talk","title":"Talk","path":"/lovelace/door?kiosk"},
+                {"id":"open","title":"Open\nthe door","confirm":true},
+                {"id":"no","title":"Ignore","confirm":false,"path":null}]"#,
+        )
+        .unwrap();
+        assert_eq!(r.path.as_deref(), Some("/lovelace/door"));
+        assert_eq!(r.buttons.len(), 3);
+        assert_eq!(r.buttons[0].path.as_deref(), Some("/lovelace/door?kiosk"));
+        assert!(!r.buttons[0].confirm);
+        assert_eq!(r.buttons[1].title, "Open the door");
+        assert!(r.buttons[1].confirm);
+        assert_eq!(
+            (r.buttons[2].confirm, r.buttons[2].path.as_ref()),
+            (false, None)
+        );
+        let s = format!("{r:?}");
+        assert!(!s.contains("lovelace") && !s.contains("Talk"), "{s}");
+        // Left out, null and empty are the same: a popup as before.
+        for none in [
+            r#""buttons":[]"#,
+            r#""buttons":null,"path":null"#,
+            r#""width":640"#,
+        ] {
+            let r = with(none).unwrap();
+            assert_eq!((r.path, r.buttons.len()), (None, 0), "{none}");
+        }
+    }
+
+    #[test]
+    fn bad_buttons_and_pages_refuse_the_popup() {
+        let b = |fields: &str| format!(r#""buttons":[{{"id":"a","title":"A"{fields}}}]"#);
+        assert!(with(&b("")).is_ok());
+        for bad in [
+            b(r#","path":"https://other.example/""#),
+            b(r#","path":"//other.example""#),
+            b(r#","path":"""#),
+            b(r#","path":"\\\\server\\share""#),
+            b(r#","path":5"#),
+            b(r#","url":"/lovelace""#),
+            b(r#","confirm":"yes""#),
+            b(r#","confirm":1"#),
+            r#""buttons":[{"id":"a"}]"#.to_owned(),
+            r#""buttons":[{"title":"A"}]"#.to_owned(),
+            r#""buttons":[{"id":"A","title":"A"}]"#.to_owned(),
+            r#""buttons":[{"id":"","title":"A"}]"#.to_owned(),
+            r#""buttons":[{"id":"a","title":" "}]"#.to_owned(),
+            r#""buttons":[{"id":"a","title":"A"},{"id":"a","title":"B"}]"#.to_owned(),
+            r#""buttons":[{"id":"a","title":"A"},{"id":"b","title":"A"},{"id":"c","title":"A"},{"id":"d","title":"A"}]"#.to_owned(),
+            r#""buttons":{"id":"a","title":"A"}"#.to_owned(),
+            r#""buttons":"a""#.to_owned(),
+            r#""path":"https://other.example/""#.to_owned(),
+            r#""path":"/auth/authorize""#.to_owned(),
+            r#""path":"""#.to_owned(),
+            r#""path":["/lovelace"]"#.to_owned(),
+        ] {
+            assert_eq!(
+                with(&bad).unwrap_err().id.as_deref(),
+                Some("x1"),
+                "{bad}"
+            );
+        }
+    }
+
+    fn view(opens: bool, confirm: &[bool]) -> PopupView {
+        PopupView {
+            title: None,
+            image: prepare(&png_of(4, 3, png::ColorType::Rgb)).unwrap(),
+            width: 640,
+            timeout: Duration::from_secs(15),
+            opens,
+            buttons: confirm
+                .iter()
+                .map(|c| ButtonView {
+                    title: "B".into(),
+                    confirm: c.then(|| "Click again".into()),
+                })
+                .collect(),
+        }
+    }
+
+    fn click(c: &mut Clicks, t: Target, at: Instant) -> Click {
+        c.press(t, at);
+        c.release(t, at + Duration::from_millis(80))
+    }
+
+    const BUTTON0: Target = Target::Button(0);
+    const BUTTON1: Target = Target::Button(1);
+
+    #[test]
+    fn a_plain_popup_closes_on_any_click_as_before() {
+        let t0 = Instant::now();
+        let mut c = Clicks::new(&view(false, &[]), t0);
+        // At once, and also when the press began before the popup appeared.
+        assert_eq!(
+            c.release(Target::Picture, t0),
+            Click::Done(Outcome::Clicked)
+        );
+    }
+
+    #[test]
+    fn early_and_stray_clicks_do_not_count() {
+        let t0 = Instant::now();
+        let ms = |ms| t0 + Duration::from_millis(ms);
+        for v in [view(true, &[]), view(false, &[false]), view(true, &[false])] {
+            let mut c = Clicks::new(&v, t0);
+            for t in [Target::Picture, BUTTON0] {
+                // Let go without a press here: it began before the popup appeared.
+                assert_eq!(c.release(t, ms(5000)), Click::Nothing);
+                assert_eq!(click(&mut c, t, ms(0)), Click::Nothing);
+                assert_eq!(click(&mut c, t, ms(699)), Click::Nothing);
+            }
+            // Pressed too early, let go later.
+            c.press(Target::Picture, ms(600));
+            assert_eq!(c.release(Target::Picture, ms(900)), Click::Nothing);
+            // Dragged from one place to another.
+            c.press(Target::Picture, ms(1000));
+            assert_eq!(c.release(BUTTON0, ms(1100)), Click::Nothing);
+            assert_eq!(click(&mut c, Target::Gap, ms(1200)), Click::Nothing);
+            assert_eq!(
+                click(&mut c, Target::Picture, ms(1300)),
+                Click::Done(Outcome::Clicked)
+            );
+        }
+        let mut c = Clicks::new(&view(false, &[false, false]), t0);
+        assert_eq!(
+            click(&mut c, BUTTON1, ms(700)),
+            Click::Done(Outcome::Button(1))
+        );
+        // A button that does not exist.
+        assert_eq!(click(&mut c, Target::Button(2), ms(900)), Click::Nothing);
+    }
+
+    #[test]
+    fn a_button_with_confirm_needs_a_second_click_in_time() {
+        let t0 = Instant::now();
+        let ms = |ms| t0 + Duration::from_millis(ms);
+        let mut c = Clicks::new(&view(false, &[true, true]), t0);
+        assert_eq!(click(&mut c, BUTTON0, ms(1000)), Click::Repaint);
+        assert_eq!(c.asking(), Some(0));
+        // The second half of a double click is not the answer.
+        assert_eq!(click(&mut c, BUTTON0, ms(1200)), Click::Nothing);
+        assert_eq!(c.asking(), Some(0));
+        assert_eq!(
+            click(&mut c, BUTTON0, ms(2000)),
+            Click::Done(Outcome::Button(0))
+        );
+        // Too late: it asks again instead, also when the timer did not come.
+        let mut c = Clicks::new(&view(false, &[true, true]), t0);
+        assert_eq!(click(&mut c, BUTTON0, ms(1000)), Click::Repaint);
+        assert!(!c.expire(ms(6000)));
+        assert_eq!(click(&mut c, BUTTON0, ms(6100)), Click::Repaint);
+        assert_eq!(c.asking(), Some(0));
+        assert!(c.expire(ms(11_200)));
+        assert_eq!(c.asking(), None);
+        assert!(!c.expire(ms(12_000)));
+        // Another button asks for itself: one click each is not two clicks.
+        assert_eq!(click(&mut c, BUTTON0, ms(13_000)), Click::Repaint);
+        assert_eq!(click(&mut c, BUTTON1, ms(14_000)), Click::Repaint);
+        assert_eq!(c.asking(), Some(1));
+        assert_eq!(click(&mut c, BUTTON0, ms(15_000)), Click::Repaint);
+    }
+
+    #[test]
+    fn layout_with_buttons() {
+        let plain = layout(1920, 1080, 640, 96, work_1080(), true, 0);
+        assert_eq!(plain.buttons, []);
+        assert_eq!(plain.target(0, 0), Target::Picture);
+        assert_eq!(plain.target(300, plain.image.bottom + 1), Target::Picture);
+        let l = layout(1920, 1080, 640, 96, work_1080(), true, 3);
+        assert_eq!(l.image, plain.image);
+        assert_eq!(l.window.height(), plain.window.height() + 44);
+        assert_eq!(l.window.bottom, plain.window.bottom);
+        assert_eq!(l.buttons.len(), 3);
+        for b in &l.buttons {
+            assert_eq!((b.width(), b.height()), (210, 40));
+            assert_eq!(b.top, l.image.bottom + 4);
+        }
+        assert!(l.buttons[2].right <= l.window.width() - 4);
+        let b1 = l.buttons[1];
+        assert_eq!(l.target(b1.left, b1.top), BUTTON1);
+        assert_eq!(l.target(b1.right - 1, b1.bottom - 1), BUTTON1);
+        assert_eq!(l.target(b1.right, b1.top), Target::Gap);
+        assert_eq!(l.target(b1.left, b1.bottom), Target::Gap);
+        assert_eq!(l.target(b1.left, b1.top - 1), Target::Gap);
+        assert_eq!(l.target(b1.left, l.image.bottom - 1), Target::Picture);
+        assert_eq!(l.target(10, 5), Target::Picture, "the title");
+    }
+
+    #[test]
+    fn narrow_popups_stack_their_buttons_and_stay_on_the_screen() {
+        // A small picture: the buttons get their width, the picture is centred.
+        let l = layout(40, 30, 640, 96, work_1080(), false, 3);
+        assert_eq!(l.window.width(), 248);
+        assert_eq!(l.image.width(), 80);
+        assert_eq!(l.image.left, 4 + (240 - 80) / 2);
+        assert_eq!(l.buttons.len(), 3);
+        assert!(l.buttons.iter().all(|b| b.width() == 240 && b.left == 4));
+        assert_eq!(l.buttons[1].top, l.buttons[0].bottom + 4);
+        // A tall picture on a small screen at 200 %: still within 90 %.
+        let w = Rect {
+            left: 0,
+            top: 0,
+            right: 1366,
+            bottom: 728,
+        };
+        for buttons in 0..=3 {
+            let l = layout(1080, 1920, 1600, 192, w, true, buttons);
+            assert!(f64::from(l.window.height()) <= 728.0 * SCREEN_SHARE + 1.0);
+            assert!(f64::from(l.window.width()) <= 1366.0 * SCREEN_SHARE + 1.0);
+            assert_eq!(l.buttons.len(), buttons);
+            if let Some(last) = l.buttons.last() {
+                assert!(last.bottom < l.window.height());
+            }
+        }
+    }
+
+    #[test]
+    fn a_chosen_button_is_in_the_answer() {
+        let v = |b| -> serde_json::Value {
+            serde_json::from_str(&answer_payload("i", b, Reason::Clicked)).unwrap()
+        };
+        assert_eq!(
+            v(Some("open")),
+            json!({"id": "i", "button": "open", "reason": "clicked"})
+        );
+        assert_eq!(v(None), json!({"id": "i", "reason": "clicked"}));
     }
 }

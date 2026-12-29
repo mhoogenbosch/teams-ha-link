@@ -218,6 +218,12 @@ strings! {
     PlaintextWarning => "Warning: this connection is not encrypted and the broker is not on a private network. Your MQTT password and data travel in plain text. Use TLS.", "Let op: deze verbinding is niet versleuteld en de broker staat niet op een privénetwerk. Je MQTT-wachtwoord en gegevens gaan leesbaar over het internet. Gebruik TLS.";
     DiscoveryPrefix => "Discovery prefix", "Discovery-prefix";
     DeviceId => "Device id", "Apparaat-id";
+    HaUrlSection => "Home Assistant pages", "Pagina's van Home Assistant";
+    HaUrlLabel => "Home Assistant address", "Adres van Home Assistant";
+    HaUrlHelp => "For camera popups: a click can open a page of this address in your browser. Leave empty to open nothing. The address stays on this PC; Home Assistant cannot see or change it.", "Voor camerapopups: een klik kan een pagina op dit adres openen in je browser. Laat leeg om niets te openen. Het adres blijft op deze pc; Home Assistant kan het niet zien of wijzigen.";
+    PageNotOpened => "Page not opened", "Pagina niet geopend";
+    PageNotOpenedHelp => "Enter the address of your Home Assistant in Teams HA Link, on the Connection page.", "Vul in Teams HA Link bij Verbinding het adres van je Home Assistant in.";
+    ClickAgain => "Click again:", "Klik nogmaals:";
     HomeSection => "Only connect at home", "Alleen thuis verbinden";
     HomeHelp => "Only connect when the router has one of these MAC addresses. Leave empty to always connect.", "Alleen verbinden als de router een van deze MAC-adressen heeft. Laat leeg om altijd te verbinden.";
     UseCurrentNetwork => "Use current network", "Huidig netwerk gebruiken";
@@ -395,7 +401,14 @@ strings! {
     ProbCaFile => "Choose a .pem, .crt or .cer file.", "Kies een .pem-, .crt- of .cer-bestand.";
     ProbPrefix => "Letters, digits, _ - and / only; no # or +.", "Alleen letters, cijfers, _ - en /; geen # of +.";
     ProbDeviceId => "Lowercase letters, digits and _ only (max 64).", "Alleen kleine letters, cijfers en _ (max. 64).";
+    ProbHaUrl => "Enter only the address, starting with https:// or http://, for example https://ha.example.com:8123", "Vul alleen het adres in, beginnend met https:// of http://, bijvoorbeeld https://ha.example.com:8123";
     ProbMac => "Not a valid MAC address:", "Geen geldig MAC-adres:";
+}
+
+/// What a popup button says while it waits for its second click. The question comes first, so
+/// it stays readable when a long title does not fit.
+pub fn click_again(title: &str, lang: Lang) -> String {
+    format!("{} {title}", T::ClickAgain.get(lang))
 }
 
 /// Text for a validation problem.
@@ -409,6 +422,7 @@ pub fn problem_text(p: &Problem, lang: Lang) -> String {
         Problem::CaFileInvalid => T::ProbCaFile.get(lang).to_owned(),
         Problem::PrefixInvalid => T::ProbPrefix.get(lang).to_owned(),
         Problem::DeviceIdInvalid => T::ProbDeviceId.get(lang).to_owned(),
+        Problem::HaUrlInvalid => T::ProbHaUrl.get(lang).to_owned(),
         Problem::MacInvalid(m) => format!("{} {m}", T::ProbMac.get(lang)),
     }
 }

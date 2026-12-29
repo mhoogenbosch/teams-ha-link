@@ -473,7 +473,7 @@ not count: the app only compares after its own message has come back.
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, and `update_install`
+`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`, and `update_install`
 from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
 Screen sharing, and update requests from Home Assistant came in app 0.3.2; the companion
 integration supports them from v0.4.0. With plain MQTT discovery the three sensors need no
@@ -915,8 +915,8 @@ small. A camera popup is a window of the app itself with a title and a large pic
 bottom-right corner of your main screen, just above the taskbar. It never takes the keyboard
 from the window you are typing in. It closes by itself after its time, or when you click it.
 Esc does not close it: the popup never gets the keyboard (it would need a keyboard hook, which
-the app does not use). There are no buttons, and nothing on the PC is started or opened. One
-popup at a time: a new one replaces the one on the screen.
+the app does not use). It can have [buttons, and open a page](#buttons-and-pages-in-a-camera-popup)
+of your Home Assistant. One popup at a time: a new one replaces the one on the screen.
 
 With the [companion integration](#for-the-companion-integration) (v0.4.0 or later) this is
 the action `teams_ha_link.show_popup`: it takes the camera snapshot itself.
@@ -1048,6 +1048,84 @@ Popups have the same limits as rich notifications (in buckets of their own): abo
 to 5, and more than 10 at once (then more than one per second) are dropped without reading
 and without an answer. The picture travels over your broker, like that of a rich
 notification: see [Privacy](#13-privacy).
+
+### Buttons and pages in a camera popup
+
+A camera popup can have up to three buttons below the picture, and a click can open a page of
+your Home Assistant in the browser, for example the page with the live camera. This needs a
+companion integration that supports it (or your own MQTT message).
+
+**First set the address.** On the **Connection** page, under *Home Assistant pages*, type the
+**Home Assistant address** as you use it in the browser on this PC, for example
+`https://ha.example.com:8123`: only `http://` or `https://`, the name or IP address and the
+port, no page behind it. It is empty by default, and then nothing opens (a notification tells
+you so when you click). The address stays on this PC: it never goes to the broker, and Home
+Assistant cannot see or change it. A message can only name the page, such as `/lovelace/door`.
+
+- A click on the picture opens the page of the popup. Without a page it just closes the popup.
+- A button sends its `id` to Home Assistant, and opens its own page if it has one.
+- A button that asks for confirmation turns orange and says "Click again". Only a second click
+  within 5 seconds counts, and a double click is not enough. Otherwise it goes back.
+- Clicks in the first 0.7 seconds do not count, so you do not press a button by accident when
+  the popup appears where you are clicking.
+- The right mouse button closes the popup and opens nothing.
+
+```yaml
+alias: Doorbell popup with buttons
+mode: restart
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.front_door_doorbell
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # pick the PC in the editor
+      title: Front door
+      camera: camera.front_door
+      timeout: 30
+      width: 1000
+      path: /lovelace/door
+      buttons:
+        - title: Talk
+          id: talk
+          path: /lovelace/door
+        - title: Open the door
+          id: open
+          confirm: true
+    response_variable: popup
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'clicked' and popup.button == 'open' }}"
+    then:
+      - action: lock.unlock
+        target:
+          entity_id: lock.front_door
+```
+
+**When may a button open a lock?** The answer travels over your broker: whoever can read
+`popup/show` and write `popup/result` there can answer in your place. So use a button for a
+lock only when the broker has an active ACL that keeps everyone but Home Assistant and this PC
+off those topics, the button has `confirm: true`, and the automation acts on the answer of its
+own request with a short `timeout` (as above), not on any answer that comes in later. The
+companion integration explains the ACL under
+[Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
+Remember that anybody at your unlocked PC can click.
+
+In your own MQTT message these are the extra fields of `popup/show`:
+
+- `path` (optional): the page for a click on the picture. It starts with one `/`, has at most
+  256 characters, and holds only letters, digits and `- . _ ~ /`, and after a `?` or `#` also
+  `= & : , +`. An address, `//`, `..` and pages under `/auth`, `/api` and `/_my_redirect` are
+  refused.
+- `buttons` (optional): at most three of `{"id": "open", "title": "Open the door",
+  "confirm": true, "path": "/lovelace/door"}`. `id` is 1 to 32 of `a-z`, `0-9` and `_`, each
+  one once; `title` at most 40 characters; `confirm` and `path` are optional.
+
+One wrong field refuses the whole popup (`invalid`). The answer to a button is
+`{"id": "door-1", "button": "open", "reason": "clicked"}`; the other answers do not change. App
+0.4.0 and older refuse these fields: send them only when `popup_actions` is in `features`.
 
 ## 10. The window and the tray icon
 
@@ -1219,6 +1297,8 @@ Start-menu shortcut "Teams HA Link".
   anyone who may read `teamshalink/<device id>/popup/show` there can see it; protect your
   broker with TLS and an ACL. On the PC the picture stays in memory only: it is never written
   to disk or to the log, and it is gone once the popup closes.
+- The **Home Assistant address** for pages from a camera popup stays on this PC, in the app's
+  settings file. It never goes to the broker or into the log or the diagnostics.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.
