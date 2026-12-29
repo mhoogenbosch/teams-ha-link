@@ -9,6 +9,7 @@ use super::fields::{self, PasswordEdit};
 use super::theme::{self, CONTROL_WIDTH, Callout, Icon, Rows, SWITCH_WIDTH, UNIT};
 use super::views;
 use crate::core::engine::{HomeState, UiState, Warning, connection_warnings_for};
+use crate::core::hapage::MAX_HA_URL;
 use crate::core::i18n::{Lang, T, audio_output_text, presence_text, problem_text};
 use crate::core::idle::IdleState;
 use crate::core::netgate::{MAX_MAC_TEXT, normalize_mac};
@@ -656,6 +657,28 @@ pub fn connection_page(
             theme::callout(ui, kind, &text);
         }
     }
+
+    theme::group_title(ui, T::HaUrlSection.get(lang));
+    Rows::new().row(
+        ui,
+        T::HaUrlLabel.get(lang),
+        Some(T::HaUrlHelp.get(lang)),
+        CONTROL_WIDTH,
+        |ui, label| {
+            let w = ui.available_width();
+            let r = ui
+                .add(
+                    theme::single_line(&mut st.draft.ha_url)
+                        .hint_text("https://ha.example.com:8123")
+                        .char_limit(MAX_HA_URL)
+                        .desired_width(w),
+                )
+                .labelled_by(label);
+            let c = st.conn_field(&r, &mut out);
+            out.commit |= c;
+            st.field_errors(ui, Field::HaUrl, lang);
+        },
+    );
 
     theme::group_title(ui, T::HomeSection.get(lang));
     theme::help(ui, T::HomeHelp.get(lang));

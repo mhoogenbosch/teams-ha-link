@@ -403,6 +403,8 @@ pub const INFO_PROTOCOL: u32 = 1;
 /// * `meeting`: retained `meeting` (see [`super::meeting`]).
 /// * `popup_image` (#101): `popup/show` and `popup/result` (see [`super::popup`]). New
 ///   topics, not a new layout: like `update_install` it needs no new `protocol`.
+/// * `popup_actions`: `popup/show` also takes `path` and `buttons`, and `popup/result` can
+///   hold a `button`. An app without it refuses those fields.
 pub const CAPABILITIES: &[&str] = &[
     "stats_hourly",
     "toast_rich",
@@ -410,10 +412,13 @@ pub const CAPABILITIES: &[&str] = &[
     "ha_discovery_setting",
     "meeting",
     CAP_POPUP_IMAGE,
+    CAP_POPUP_ACTIONS,
 ];
 
 /// Protocol 2 capability (#101): camera popups, see [`super::popup`].
 pub const CAP_POPUP_IMAGE: &str = "popup_image";
+/// Buttons and pages in a camera popup, see [`super::popup`].
+pub const CAP_POPUP_ACTIONS: &str = "popup_actions";
 
 /// Protocol 2 capability (#94): `update/install` and `update/result` (see
 /// [`super::updaterequest`]). Listed after [`CAPABILITIES`], and only by a copy whose
@@ -650,6 +655,7 @@ mod tests {
         assert!(features.contains(&"system_mic_muted"));
         assert!(features.contains(&"toast"));
         assert!(features.contains(&CAP_POPUP_IMAGE));
+        assert!(features.contains(&CAP_POPUP_ACTIONS));
         assert!(!features.contains(&CAP_UPDATE_INSTALL));
     }
 

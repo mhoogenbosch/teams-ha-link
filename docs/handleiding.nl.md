@@ -485,7 +485,7 @@ teruggekomen.
 De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, en alleen bij de
+`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`, en alleen bij de
 geïnstalleerde kopie `update_install`). De camerapopup, de sensoren Audio output, Idle
 minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.2; de
 companion-integratie ondersteunt ze vanaf v0.4.0. Met gewone MQTT-discovery hebben de drie
@@ -936,8 +936,9 @@ klein. Een camerapopup is een eigen venster van de app met een titel en een grot
 rechtsonder op je hoofdscherm, net boven de taakbalk. Hij pakt nooit het toetsenbord af van
 het venster waarin je typt. Hij sluit vanzelf na zijn tijd, of als je erop klikt. Esc sluit
 hem niet: de popup krijgt het toetsenbord nooit (daarvoor zou een toetsenbordhook nodig zijn,
-en die gebruikt de app niet). Er zijn geen knoppen, en er wordt niets op de pc gestart of
-geopend. Eén popup tegelijk: een nieuwe vervangt de popup die op het scherm staat.
+en die gebruikt de app niet). Hij kan
+[knoppen hebben en een pagina openen](#knoppen-en-paginas-in-een-camerapopup) van je Home
+Assistant. Eén popup tegelijk: een nieuwe vervangt de popup die op het scherm staat.
 
 Met de [companion-integratie](#voor-de-companion-integratie) (v0.4.0 of later) is dit de
 actie `teams_ha_link.show_popup`: die maakt zelf de camerafoto.
@@ -1072,6 +1073,96 @@ Popups hebben dezelfde limieten als uitgebreide meldingen (met eigen emmers): on
 5, en meer dan 10 tegelijk (daarna meer dan één per seconde) worden zonder lezen en zonder
 antwoord weggegooid. De foto gaat over je broker, net als die van een uitgebreide melding:
 zie [Privacy](#13-privacy).
+
+### Knoppen en pagina's in een camerapopup
+
+Een camerapopup kan tot drie knoppen onder de foto hebben, en een klik kan een pagina van je
+Home Assistant openen in de browser, bijvoorbeeld de pagina met het livebeeld. Dit vraagt een
+companion-integratie die het ondersteunt (of je eigen MQTT-bericht).
+
+**Vul eerst het adres in.** Typ in het onderdeel **Verbinding**, onder *Pagina's van Home
+Assistant*, het **Adres van Home Assistant** zoals je het op deze pc in de browser gebruikt,
+bijvoorbeeld `https://ha.example.com:8123`: alleen `http://` of `https://`, de naam of het
+IP-adres en de poort, zonder pagina erachter. Het is standaard leeg, en dan opent er niets
+(een melding zegt dat als je klikt). Het adres blijft op deze pc: het gaat nooit naar de
+broker, en Home Assistant kan het niet zien of wijzigen. Een bericht kan alleen de pagina
+noemen, zoals `/lovelace/deur`.
+
+- Een klik op de foto opent de pagina van de popup. Zonder pagina sluit die klik alleen de
+  popup.
+- Een knop stuurt zijn `id` naar Home Assistant, en opent zijn eigen pagina als hij die heeft.
+- Een knop die om bevestiging vraagt wordt oranje met "Klik nogmaals". Alleen een tweede klik
+  binnen 5 seconden telt, en een dubbelklik is niet genoeg. Anders springt hij terug.
+- Klikken in de eerste 0,7 seconde tellen niet, zodat je niet per ongeluk een knop indrukt als
+  de popup verschijnt waar je net klikt. Doorklikken helpt niet: elke klik die te vroeg komt
+  laat die tijd opnieuw beginnen.
+- De rechtermuisknop sluit de popup en opent niets.
+
+```yaml
+alias: Deurbelpopup met knoppen
+mode: parallel  # twee keer bellen: elk een eigen popup en antwoord
+max: 3
+triggers:
+  - trigger: state
+    entity_id: binary_sensor.voordeur_deurbel
+    from: "off"
+    to: "on"
+actions:
+  - action: teams_ha_link.show_popup
+    data:
+      device_id: 0123456789abcdef0123456789abcdef  # de pc, gekozen in de editor
+      title: Voordeur
+      camera: camera.voordeur
+      timeout: 20
+      width: 1000
+      path: /lovelace/deur
+      buttons:
+        - title: Praten
+          id: praten
+          path: /lovelace/deur
+        - title: Deur openen
+          id: open
+          confirm: true
+    response_variable: popup
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'clicked' and popup.button == 'open' }}"
+    then:
+      - action: lock.unlock
+        target:
+          entity_id: lock.voordeur
+```
+
+Met `mode: parallel` wacht elke keer bellen op het antwoord van zijn eigen popup. De nieuwere
+popup vervangt de oudere, die `replaced` antwoordt, dus de oudere uitvoering doet niets. Gebruik
+hier geen `mode: restart`: een tweede keer bellen gooit dan het antwoord weg op de popup waar je
+net op klikt.
+
+**Wanneer mag een knop een slot openen?** Het antwoord gaat over je broker: wie daar
+`popup/show` mag lezen en `popup/result` mag schrijven, kan in jouw plaats antwoorden. Gebruik
+een knop dus alleen voor een slot als de broker een actieve ACL heeft die iedereen behalve Home
+Assistant en deze pc van die topics weghoudt, de knop `confirm: true` heeft, en de
+automatisering handelt op het antwoord van haar eigen verzoek met een korte `timeout` (hierboven
+20 seconden), niet op een antwoord dat later binnenkomt. Het MQTT-wachtwoord van deze pc mag dat
+antwoord schrijven, en is dan dus feitelijk een sleutel van de deur. De companion-integratie legt de ACL uit
+onder [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
+Bedenk dat iedereen achter je ontgrendelde pc kan klikken.
+
+In je eigen MQTT-bericht zijn dit de extra velden van `popup/show`:
+
+- `path` (optioneel): de pagina voor een klik op de foto. Begint met één `/`, hooguit 256
+  tekens, alleen letters, cijfers en `- . _ ~ /`, en na een `?` of `#` ook `= & : , +`. Een
+  adres, `//`, `..` en pagina's die toegang kunnen geven of een wijziging klaarzetten worden
+  geweigerd: die onder `/auth`, `/api`, `/config`, `/hassio`, `/developer-tools`, `/marketplace`
+  en `/hacs`, en `_my_redirect`-links.
+- `buttons` (optioneel): hooguit drie keer `{"id": "open", "title": "Deur openen",
+  "confirm": true, "path": "/lovelace/deur"}`. `id` is 1 tot 32 van `a-z`, `0-9` en `_`, elk
+  één keer; `title` hooguit 40 tekens; `confirm` en `path` zijn optioneel.
+
+Eén fout veld weigert de hele popup (`invalid`). Het antwoord op een knop is
+`{"id": "deur-1", "button": "open", "reason": "clicked"}`; de andere antwoorden veranderen
+niet. App 0.4.0 en ouder weigeren deze velden: stuur ze alleen als `popup_actions` in
+`features` staat.
 
 ## 10. Het venster en het pictogram
 
@@ -1249,6 +1340,8 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   dus wie daar `teamshalink/<apparaat-id>/popup/show` mag lezen, kan hem zien; bescherm je
   broker met TLS en een ACL. Op de pc blijft de foto alleen in het geheugen: hij wordt nooit
   naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
+- Het **Adres van Home Assistant** voor pagina's uit een camerapopup blijft op deze pc, in het
+  instellingenbestand van de app. Het gaat nooit naar de broker, het logboek of de diagnose.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

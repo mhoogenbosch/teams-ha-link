@@ -437,9 +437,33 @@ Rules for all signals:
     display's work area (above the taskbar), 12 px margin, title strip 32 px, DPI from
     `GetDpiForMonitor` (per-monitor v2); the picture gets `width` × DPI/96 px, at most 2× its
     own size, and the whole popup at most 90 % of the work area in each direction, aspect
-    kept (`popup::layout`). No buttons, nothing started or opened. The window thread closes
-    it by itself 10 s after its timeout should the engine's close not arrive; the answer is
-    always the engine's.
+    kept (`popup::layout`). The window is drawn in memory first, so a redraw does not flicker.
+    The window thread closes it by itself 10 s after its timeout should the engine's close not
+    arrive; the answer is always the engine's.
+  - `popup_actions` (`core/popup.rs`, `core/hapage.rs`): buttons and pages in the camera
+    popup. Two optional fields in `popup/show`, sent only when the capability is in `features`
+    (an older app refuses unknown fields); without them nothing changes. `path`: the Home
+    Assistant page a click on the picture opens; without it that click closes the popup, as
+    before. `buttons`: at most 3 of `{"id", "title", "confirm"?, "path"?}` (`id` and `title` as
+    in `toast/rich`; `confirm` a bool, default false). Anything invalid, also one bad path,
+    refuses the whole popup (`invalid`). The answer to a button is `{"id", "button", "reason":
+    "clicked"}`; every other answer keeps its two fields. **Clicks** (`popup::Clicks`, no
+    window needed to test it): clicks that begin in the first 700 ms do not count, and each one
+    starts those 700 ms again; the left button must go down and up on the same target, without
+    leaving the popup in between (`WM_MOUSELEAVE`); the gaps between buttons do nothing; the
+    other mouse buttons close the popup and open nothing. A button with `confirm` turns orange
+    with "Click again: <title>", needs a second click that begins at least 700 ms later (not a
+    double click; a click before that starts the 700 ms again, not the 5 s) and within 5 s, then
+    falls back. Only the popup on the screen counts, by its
+    serial, for the window and for the engine; there is one answer. **Pages**: the message has
+    a path only; the address is the local setting `ha_url` (Connection page), never over MQTT.
+    Rules for both, and the second check of the joined address, are in §7.3 and
+    `core/hapage.rs`. With an empty address nothing opens; the answer still goes out and a toast
+    says what to fill in. A wrong address (a settings file edited by hand) counts as empty: the
+    window marks the field, and MQTT goes on. Before the browser starts, the app passes its right
+    to set the foreground window on (`AllowSetForegroundWindow`), which it has from the click. **Layout**: the buttons are in a row below the picture, 40 logical px
+    high, or below each other when they would be narrower than 120 px; still within 90 % of the
+    work area. They are drawn by the popup itself, so nothing takes the focus.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
@@ -520,7 +544,8 @@ Rules for all signals:
     focus loss, Save or leaving the page; a save bar shows only while there is something to
     tell, under the page so Tab reaches the fields first; an invalid field also shows it on
     the other pages, with "Go to Connection"): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
-    home gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
+    the Home Assistant address for pages from a camera popup (empty: open nothing), home
+    gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
     text: encrypted but not verified) with the trusted fingerprint, optional CA file, MQTT
     version, device id, discovery prefix, MQTT discovery and remote settings. A changed
     certificate shows at the top with "Trust the new certificate" (only with TLS and
@@ -559,12 +584,21 @@ The app runs on managed company laptops. Treat every input as hostile.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or
-   URLs from MQTT are opened. Toast text is escaped. Pictures from MQTT (rich toasts,
+   URLs from MQTT are opened. A camera popup may name a *path* on the user's own Home
+   Assistant (`popup_actions`), which only a click by the user opens. `hapage::valid_path`:
+   begins with exactly one `/`, at most 256 bytes, letters, digits and `-._~/` (plus `=&:,+`
+   after one `?` and one `#`), no `//` anywhere, no `.`/`..` step, nothing below `/auth`,
+   `/api`, `/config`, `/hassio`, `/developer-tools`, `/marketplace` or `/hacs`, no
+   `_my_redirect` step, no `auth_callback` query (the companion has the same list). `hapage::page` joins it to the origin of the
+   setting `ha_url` (`http(s)://host[:port]`, no user name, path or query), parses the result
+   again and requires the same scheme, host and port. The address is never published, logged
+   or changed over MQTT. Toast text is escaped. Pictures from MQTT (rich toasts,
    camera popups) are bytes, never URLs, checked and decoded in Rust; a camera popup's
    picture stays in memory only. Command floods are dropped in the
    connection task before parsing (§4, #81).
 4. **No arbitrary execution**: the app never launches other programs except Explorer to open
-   its own log folder, the default browser for the fixed repository/manual URLs, and its own
+   its own log folder, the default browser for the fixed repository/manual URLs and, after a
+   click in a camera popup, for a checked page of the user's own Home Assistant (3), and its own
    installed exe after an install or a verified update (§2a).
 5. **Files**: all paths are fixed under `%LOCALAPPDATA%\TeamsHaLink`; settings and stats are
    written atomically (temp file + rename). Corrupt files are backed up and replaced by

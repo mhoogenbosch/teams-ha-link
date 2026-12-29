@@ -29,7 +29,26 @@ not to be.
   certificates. Then the first certificate is pinned and a different one is refused until
   the user trusts it. It never falls back to plain text by itself.
 - Everything that arrives over MQTT is treated as untrusted: strict size limits, exact
-  command matching, and nothing received over MQTT is ever executed or opened.
+  command matching, and nothing received over MQTT is ever executed. Nothing received over
+  MQTT opens anything by itself either, and an address in a message is never opened. There is
+  one deliberate exception for a *page*: when the user clicks a camera popup, the app can open
+  a page of the user's own Home Assistant (next point).
+- Pages of Home Assistant (capability `popup_actions`): a message may name a path such as
+  `/lovelace/door`, never an address. The address comes from the setting **Home Assistant
+  address** on this PC; it is empty by default (then nothing opens), cannot be read or changed
+  over MQTT, and never goes to the broker or into the log. The path must start with exactly one
+  `/`, is at most 256 bytes, and holds only letters, digits and `-._~/`, with `=&:,+` too after
+  one `?` or `#`: no second slash, backslash, scheme, `@`, `%`, quotes, spaces, control or
+  non-ASCII characters, and no `.` or `..` step. Refused as well, because a link there can hand
+  out access or prepare a change: everything under `/auth`, `/api`, `/config` (the settings,
+  with the developer tools), `/hassio`, `/developer-tools`, `/marketplace` and `/hacs`, any
+  `_my_redirect` step, an `auth_callback` in the query, and another address (`//`) in the query
+  or the fragment. This is a list of the pages of Home Assistant we know of: a custom panel or a
+  dashboard on your own system decides itself what its link does. The joined address is parsed again and its scheme, host and port must be those of
+  the setting. Only then, and only for a mouse click on a popup that is on the screen, it goes to the
+  default browser (`ShellExecuteW`, `http` or `https` only). So somebody who can write to the
+  broker can choose which of the other pages of the user's own Home Assistant a click opens, and
+  what the popup says.
 - It never stores or sends Teams log lines, message content or meeting titles.
 - It never records or sends sound. For the `audio_output` sensor it reads only the kind of
   the default communications playback device and its name; the name (cleaned, at most 64
@@ -64,12 +83,20 @@ not to be.
   1 MiB, 4096 px per side and 8.3 MP, decoded in Rust before any pixel is drawn; a picture
   that makes the decoder panic is refused, and the app goes on) and keeps it
   in memory only: it is never written to disk or to the log, and it is dropped when the
-  popup closes. The window never takes the focus, has no buttons, starts and opens nothing,
-  and asks Windows to leave it out of screen captures (or, on older Windows, to show it
+  popup closes. The window never takes the focus, opens nothing except the page above after a
+  click, and asks Windows to leave it out of screen captures (or, on older Windows, to show it
   black there). It is not shown while the screen is shared in Teams, as far as the app can
   see that (best effort, see above; never queued), while the session is locked, or while
   Windows wants quiet (a Focus session, a full-screen app, presentation mode); a manual Do
   not disturb without a Focus session has no public API and is not seen.
+- The buttons of a camera popup only send the id of the button to Home Assistant, once, and
+  only while the popup is on the screen; clicks in its first 0.7 seconds do not count, and a
+  click that comes too soon starts that time again. The
+  answer is as trustworthy as the broker: whoever can read `popup/show` and write
+  `popup/result` can answer in the user's place. Let a button open a door only with an active
+  broker ACL, with the second click (`confirm`) on, and only right after the request; see
+  "Broker security" of the companion integration. The PC's own MQTT password may write
+  `popup/result`, so with a button for a door that password is in effect a key to that door.
 - The window reads Segoe UI (`segoeui.ttf`, and `seguisb.ttf` or `segoeuib.ttf` for titles)
   read-only from the Windows Fonts folder that Windows reports (not from an environment
   variable), at most 32 MiB per file, and checks each file before egui gets it; on any

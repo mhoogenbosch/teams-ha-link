@@ -1,0 +1,10 @@
+type = "new"
+pr = 126
+
+[en]
+summary = "A camera popup can have up to three buttons, and a click can open a page of your Home Assistant in the browser."
+detail = "A button can ask for a second click, and Home Assistant gets the button you chose. Pages open only on the Home Assistant address you type on this PC (Connection page), which is empty by default and never goes to the broker."
+
+[nl]
+summary = "Een camerapopup kan tot drie knoppen hebben, en een klik kan een pagina van je Home Assistant openen in de browser."
+detail = "Een knop kan om een tweede klik vragen, en Home Assistant krijgt de knop die je koos. Pagina's openen alleen op het adres van Home Assistant dat je op deze pc invult (onderdeel Verbinding), dat standaard leeg is en nooit naar de broker gaat."

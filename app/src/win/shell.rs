@@ -1,9 +1,13 @@
 //! The only programs the app ever launches: Explorer for its own log folder and the default
-//! browser for the fixed repository/manual URLs (SPEC 7.4). Targets are never taken from MQTT.
+//! browser for the fixed repository/manual URLs and, after a click in a camera popup, for a
+//! page of the user's own Home Assistant (SPEC 7.4). An address is never taken from MQTT: a
+//! message can only name a path below the address the user set on this PC
+//! ([`teams_ha_link::core::hapage`]).
 
 use std::path::Path;
 
 use teams_ha_link::core::files::folder_target;
+use teams_ha_link::core::hapage::HaPage;
 use teams_ha_link::core::{MANUAL_URL_EN, MANUAL_URL_NL, REPO_URL};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -18,7 +22,8 @@ pub enum Link {
 }
 
 fn shell_execute(verb: &HSTRING, target: &HSTRING) {
-    // SAFETY: fixed verb on a fixed URL or our own folder; no parameters are passed.
+    // SAFETY: fixed verb on a fixed URL, a checked page of the user's Home Assistant or our
+    // own folder; no parameters are passed.
     unsafe {
         let _ = ShellExecuteW(None, verb, target, None, None, SW_SHOWNORMAL);
     }
@@ -35,6 +40,38 @@ pub fn open_link(l: Link) {
         Link::ManualNl => MANUAL_URL_NL,
     };
     open(&HSTRING::from(url));
+}
+
+/// Opens a page of the user's own Home Assistant in the default browser. A [`HaPage`] only
+/// exists after every check, and starts with `http://` or `https://`, so Windows always takes
+/// it as a web address. On a thread of its own: starting a browser can take seconds, and the
+/// engine must not wait for it.
+pub fn open_page(page: &HaPage) {
+    use windows::Win32::System::Com::{
+        COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    let url = HSTRING::from(page.as_str());
+    let spawned = std::thread::Builder::new()
+        .name("open-page".into())
+        .spawn(move || {
+            // SAFETY: COM for this thread only, as ShellExecuteW wants it; undone below when
+            // it was set up here.
+            let com =
+                unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            // The click gave this app the right to put a window in front (it received the
+            // last input); it passes that on, so a browser that already runs can use it.
+            // SAFETY: no pointers. Failing only means the browser may stay behind.
+            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+            open(&url);
+            if com.is_ok() {
+                // SAFETY: pairs with the successful CoInitializeEx above.
+                unsafe { CoUninitialize() };
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::warn!(error = %e, "could not start the browser");
+    }
 }
 
 /// Opens our own log folder in Explorer. The `explore` verb plus a trailing backslash make

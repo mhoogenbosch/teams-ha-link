@@ -8,6 +8,8 @@
 //!   `<prefix>/status` is still accepted.
 //! * A toast is plain text or JSON `{"title": "...", "message": "..."}`; it only ever becomes
 //!   escaped text in a toast. Nothing inbound can start a process or open a path or URL.
+//!   A camera popup can name a page of the user's own Home Assistant, which only a click
+//!   by the user opens ([`super::hapage`]).
 //! * A statistics request (#59) is exactly `{"since": "<whole UTC hour>"}` and at most
 //!   [`MAX_STATS_REQUEST`] bytes.
 //! * A rich toast (#59) on `toast/rich` may be up to
