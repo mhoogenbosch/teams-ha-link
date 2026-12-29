@@ -2,6 +2,7 @@
 //! and talks MQTT. Runs on its own thread with a single-threaded tokio runtime. All OS access
 //! goes through the [`Platform`] trait, so this module stays platform-independent.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use super::debounce::{DEBOUNCE, Debounced};
 use super::discovery::{self, Topics};
 use super::files;
 use super::hapage::{self, HaPage};
+use super::hardware::{DisplayHold, Displays};
 use super::i18n::{self, Lang, T};
 use super::idle::{self, IdleState};
 use super::loghealth::{self, LogHealth};
@@ -584,6 +586,10 @@ impl HeldToast {
     }
 }
 
+/// Docking switches displays off and on one by one, and the power can come and go over
+/// USB-C: wait until they settled (#6).
+const DOCK_DEBOUNCE: Duration = Duration::from_secs(5);
+
 /// Debounced published values.
 struct Published {
     teams_running: Debounced<Tri>,
@@ -596,6 +602,9 @@ struct Published {
     system_mic_muted: Debounced<Tri>,
     session_locked: Debounced<Tri>,
     audio_output: Debounced<AudioOutput>,
+    /// The count and `docked` as one value, so they change together (#6).
+    displays: Debounced<Displays>,
+    on_ac_power: Debounced<Tri>,
     screen_sharing: Debounced<Tri>,
 }
 
@@ -615,6 +624,8 @@ impl Published {
             // Lock state comes from OS events, which do not flap.
             session_locked: Debounced::new(Tri::Unknown, Duration::ZERO),
             audio_output: Debounced::new(AudioOutput::Unknown, DEBOUNCE),
+            displays: Debounced::new(Displays::default(), DOCK_DEBOUNCE),
+            on_ac_power: Debounced::new(Tri::Unknown, DOCK_DEBOUNCE),
             // Debounced like the other signals for Home Assistant; toasts do not wait for
             // it: they follow the latched reading at once ([`screenshare::Latch`]).
             screen_sharing: d(),
@@ -646,11 +657,22 @@ impl Published {
         );
         upd(&mut self.session_locked, d.session_locked, "session_locked");
         upd(&mut self.screen_sharing, d.screen_sharing, "screen_sharing");
+        upd(&mut self.on_ac_power, d.on_ac_power, "on_ac_power");
         if self.presence.update(d.presence, now) {
             changed.push("presence");
         }
         if self.audio_output.update(d.audio_output, now) {
             changed.push("audio_output");
+        }
+        let before = *self.displays.get();
+        if self.displays.update(d.displays, now) {
+            let after = self.displays.get();
+            if after.count != before.count {
+                changed.push("display_count");
+            }
+            if after.docked != before.docked {
+                changed.push("docked");
+            }
         }
         changed
     }
@@ -667,14 +689,17 @@ impl Published {
             system_mic_muted: *self.system_mic_muted.get(),
             session_locked: *self.session_locked.get(),
             audio_output: *self.audio_output.get(),
+            displays: *self.displays.get(),
+            on_ac_power: *self.on_ac_power.get(),
             screen_sharing: *self.screen_sharing.get(),
         }
     }
 }
 
 /// Payload of one signal key.
-fn signal_payload(d: &Derived, key: &str) -> Option<&'static str> {
-    Some(match key {
+fn signal_payload(d: &Derived, key: &str) -> Option<Cow<'static, str>> {
+    Some(Cow::Borrowed(match key {
+        "display_count" => return Some(Cow::Owned(d.displays.count_payload())),
         "teams_running" => d.teams_running.payload(),
         "in_meeting" => d.in_meeting.payload(),
         "teams_mic_muted" => d.teams_mic_muted.payload(),
@@ -686,11 +711,13 @@ fn signal_payload(d: &Derived, key: &str) -> Option<&'static str> {
         "presence" => d.presence.as_str(),
         "audio_output" => d.audio_output.as_str(),
         "screen_sharing" => d.screen_sharing.payload(),
+        "docked" => d.displays.docked.payload(),
+        "on_ac_power" => d.on_ac_power.payload(),
         _ => return None,
-    })
+    }))
 }
 
-const SIGNAL_KEYS: [&str; 11] = [
+const SIGNAL_KEYS: [&str; 14] = [
     "teams_running",
     "presence",
     "in_meeting",
@@ -702,6 +729,9 @@ const SIGNAL_KEYS: [&str; 11] = [
     "session_locked",
     "audio_output",
     "screen_sharing",
+    "display_count",
+    "docked",
+    "on_ac_power",
 ];
 
 /// Statistics as (key, payload).
@@ -945,6 +975,8 @@ pub struct Engine<P: Platform> {
     published: Published,
     raw: RawInputs,
     session_locked: Tri,
+    /// The displays of before the lock screen, while they cannot be read (#6).
+    display_hold: DisplayHold,
     /// The playback device's name from the last sample (#4), and as published: it follows
     /// the same debounce as the kind.
     audio_name_raw: Option<String>,
@@ -1152,6 +1184,7 @@ impl<P: Platform> Engine<P> {
             published: Published::new(),
             raw: RawInputs::default(),
             session_locked: Tri::Unknown,
+            display_hold: DisplayHold::default(),
             audio_name_raw: None,
             audio_name: Debounced::new(None, DEBOUNCE),
             audio_name_shown: (false, None),
@@ -1587,6 +1620,9 @@ impl<P: Platform> Engine<P> {
         if self.session_locked != Tri::Unknown {
             raw.session_locked = self.session_locked;
         }
+        raw.displays = self
+            .display_hold
+            .apply(raw.displays, raw.monitors, raw.session_locked, now);
         self.raw = raw;
         self.audio_name_raw = self.platform.audio_output_name();
         self.evaluate(now);
@@ -1634,7 +1670,7 @@ impl<P: Platform> Engine<P> {
         let snap = self.published.snapshot();
         for key in &changed {
             if let Some(p) = signal_payload(&snap, key) {
-                tracing::info!(signal = key, state = p, "state changed");
+                tracing::info!(signal = key, state = %p, "state changed");
             }
         }
         if changed.contains(&"teams_running") {
@@ -1666,7 +1702,7 @@ impl<P: Platform> Engine<P> {
         }
         for key in &changed {
             if let Some(p) = self.state_payload(&snap, key) {
-                self.publish_state(key, p);
+                self.publish_state(key, &p);
             }
         }
         if changed
@@ -3468,7 +3504,7 @@ impl<P: Platform> Engine<P> {
         self.publish_info();
         let snap = self.published.snapshot();
         if let Some(p) = self.state_payload(&snap, discovery::SCREEN_SHARING) {
-            self.publish_state(discovery::SCREEN_SHARING, p);
+            self.publish_state(discovery::SCREEN_SHARING, &p);
         }
         self.evaluate(Instant::now());
     }
@@ -4113,7 +4149,7 @@ impl<P: Platform> Engine<P> {
         let snap = self.published.snapshot();
         for key in SIGNAL_KEYS {
             if let Some(p) = self.state_payload(&snap, key) {
-                self.publish_state(key, p);
+                self.publish_state(key, &p);
             }
         }
     }
@@ -4121,9 +4157,9 @@ impl<P: Platform> Engine<P> {
     /// The retained state of a signal: its payload, or empty (cleared) for
     /// `screen_sharing` while the user has it off (#3). Republished with the others on
     /// every full evaluation, so a clear that did not go out is sent again.
-    fn state_payload(&self, snap: &Derived, key: &str) -> Option<&'static str> {
+    fn state_payload(&self, snap: &Derived, key: &str) -> Option<Cow<'static, str>> {
         if key == discovery::SCREEN_SHARING && !self.settings.screen_sharing {
-            return Some("");
+            return Some(Cow::Borrowed(""));
         }
         signal_payload(snap, key)
     }
@@ -4669,7 +4705,7 @@ mod tests {
             AudioOutput::Headset
         );
         assert_eq!(
-            signal_payload(&e.published.snapshot(), "audio_output"),
+            signal_payload(&e.published.snapshot(), "audio_output").as_deref(),
             Some("headset")
         );
         // By default only the kind: the attribute is `null`, once.
@@ -4722,7 +4758,7 @@ mod tests {
         e.sample(false, t0 + DEBOUNCE * 7);
         e.sample(false, t0 + DEBOUNCE * 8);
         assert_eq!(
-            signal_payload(&e.published.snapshot(), "audio_output"),
+            signal_payload(&e.published.snapshot(), "audio_output").as_deref(),
             Some("unknown")
         );
     }
@@ -4831,7 +4867,10 @@ mod tests {
         window_says(&mut e, Some(true), t0 + DEBOUNCE);
         let snap = e.published.snapshot();
         assert_eq!(snap.screen_sharing, Tri::On);
-        assert_eq!(e.state_payload(&snap, "screen_sharing"), Some("ON"));
+        assert_eq!(
+            e.state_payload(&snap, "screen_sharing").as_deref(),
+            Some("ON")
+        );
         assert_eq!(e.shared.snapshot().sharing, SharingState::Detected(Tri::On));
         // The end needs 5 s of "not sharing" (#3 review K5a), then the debounce.
         let s = Duration::from_secs;
@@ -4851,7 +4890,7 @@ mod tests {
         assert_eq!(e.platform.share_detection, Some(false));
         let snap = e.published.snapshot();
         assert_eq!(
-            e.state_payload(&snap, "screen_sharing"),
+            e.state_payload(&snap, "screen_sharing").as_deref(),
             Some(""),
             "cleared"
         );
@@ -6952,6 +6991,108 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    /// #6: the displays and the mains power are published together with the other signals,
+    /// a flapping dock is waited out, and what cannot be read is unknown, never 0 or off.
+    #[test]
+    fn displays_and_power() {
+        let mut e = engine();
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let payload = |e: &Engine<Fake>, key: &str| {
+            signal_payload(&e.published.snapshot(), key)
+                .unwrap()
+                .into_owned()
+        };
+        for key in ["display_count", "docked", "on_ac_power"] {
+            assert_eq!(payload(&e, key), "None", "{key}");
+        }
+        let set = |e: &mut Engine<Fake>, count, docked, power| {
+            e.platform.raw.displays = Displays { count, docked };
+            e.platform.raw.on_ac_power = power;
+        };
+        set(&mut e, Some(2), Tri::On, Tri::On);
+        e.sample(false, t0);
+        e.sample(false, t0 + s(5));
+        assert_eq!(payload(&e, "display_count"), "2");
+        assert_eq!(payload(&e, "docked"), "ON");
+        assert_eq!(payload(&e, "on_ac_power"), "ON");
+        // The dock drops both displays, and the power over USB-C, for a moment.
+        set(&mut e, Some(0), Tri::Off, Tri::Off);
+        e.sample(false, t0 + s(6));
+        e.sample(false, t0 + s(9));
+        set(&mut e, Some(2), Tri::On, Tri::On);
+        e.sample(false, t0 + s(10));
+        e.sample(false, t0 + s(20));
+        assert_eq!(payload(&e, "display_count"), "2");
+        assert_eq!(payload(&e, "on_ac_power"), "ON");
+        // Away from the desk.
+        set(&mut e, Some(1), Tri::Off, Tri::Off);
+        e.sample(false, t0 + s(21));
+        e.sample(false, t0 + s(26));
+        assert_eq!(payload(&e, "display_count"), "1");
+        assert_eq!(payload(&e, "docked"), "OFF");
+        assert_eq!(payload(&e, "on_ac_power"), "OFF");
+        // Remote Desktop: not readable.
+        set(&mut e, None, Tri::Unknown, Tri::Unknown);
+        e.sample(false, t0 + s(27));
+        e.sample(false, t0 + s(32));
+        for key in ["display_count", "docked", "on_ac_power"] {
+            assert_eq!(payload(&e, key), "None", "{key}");
+        }
+    }
+
+    /// #6: Windows may refuse to list the displays behind the lock screen. That does not make
+    /// them unknown; after unlocking, the reading itself counts again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn displays_stay_during_a_lock() {
+        let mut e = engine();
+        let (_tx, mut rx) = mqtt::channel();
+        let s = Duration::from_secs;
+        let t0 = Instant::now();
+        let payload = |e: &Engine<Fake>, key: &str| {
+            signal_payload(&e.published.snapshot(), key)
+                .unwrap()
+                .into_owned()
+        };
+        let set = |e: &mut Engine<Fake>, count, docked| {
+            e.platform.raw.displays = Displays { count, docked };
+        };
+        set(&mut e, Some(3), Tri::On);
+        e.sample(false, t0);
+        e.sample(false, t0 + s(5));
+        assert_eq!(payload(&e, "display_count"), "3");
+        // The reading fails just before the lock is known, and all the time after it.
+        set(&mut e, None, Tri::Unknown);
+        e.sample(false, t0 + s(6));
+        e.on_platform(PlatformEvent::SessionLocked(true), &mut rx)
+            .await;
+        for n in [8, 14, 36, 600] {
+            e.sample(false, t0 + s(n));
+            assert_eq!(payload(&e, "display_count"), "3", "{n}");
+            assert_eq!(payload(&e, "docked"), "ON", "{n}");
+        }
+        // Undocked behind the lock screen: no longer known, never still "docked".
+        e.platform.raw.monitors += 1;
+        e.sample(false, t0 + s(601));
+        e.sample(false, t0 + s(606));
+        assert_eq!(payload(&e, "display_count"), "None");
+        assert_eq!(payload(&e, "docked"), "None");
+        // Unlocked away from the desk.
+        e.on_platform(PlatformEvent::SessionLocked(false), &mut rx)
+            .await;
+        set(&mut e, Some(1), Tri::Off);
+        e.sample(false, t0 + s(608));
+        e.sample(false, t0 + s(613));
+        assert_eq!(payload(&e, "display_count"), "1");
+        assert_eq!(payload(&e, "docked"), "OFF");
+        // Still not readable without a lock: unknown.
+        set(&mut e, None, Tri::Unknown);
+        e.sample(false, t0 + s(614));
+        e.sample(false, t0 + s(619));
+        assert_eq!(payload(&e, "display_count"), "None");
+        assert_eq!(payload(&e, "docked"), "None");
     }
 
     #[test]

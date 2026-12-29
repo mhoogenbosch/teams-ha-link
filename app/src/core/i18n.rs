@@ -133,6 +133,13 @@ strings! {
     SystemMic => "System microphone", "Systeemmicrofoon";
     Locked => "Lock", "Vergrendeling";
     AudioOutput => "Audio output", "Audio-uitvoer";
+    Displays => "Displays", "Beeldschermen";
+    ExternalDisplay => "External display", "Extern beeldscherm";
+    DisplayConnected => "connected", "aangesloten";
+    DisplayNotConnected => "not connected", "niet aangesloten";
+    Power => "Power", "Voeding";
+    OnMains => "mains power", "netstroom";
+    OnBattery => "battery", "accu";
     Idle => "Idle minutes", "Inactieve minuten";
     ScreenSharing => "Screen sharing", "Scherm delen";
     HomeNetwork => "Home network", "Thuisnetwerk";

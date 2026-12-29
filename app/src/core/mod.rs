@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod engine;
 pub mod files;
 pub mod hapage;
+pub mod hardware;
 pub mod i18n;
 pub mod ico;
 pub mod idle;

@@ -66,6 +66,8 @@ windows = { version = "=0.101.0", features = [
   "UI_Shell",
   # Is a camera still plugged in (pre-release review M1).
   "Win32_Devices_DeviceAndDriverInstallation",
+  # QueryDisplayConfig: how many displays, and is one external (#6).
+  "Win32_Devices_Display",
   "Win32_Devices_Properties",
   "Win32_Foundation",
   "Win32_Globalization",

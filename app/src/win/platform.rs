@@ -11,6 +11,7 @@ use teams_ha_link::core::audiooutput::AudioOutput;
 use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::hapage::HaPage;
+use teams_ha_link::core::hardware::Displays;
 use teams_ha_link::core::popup::{PopupImage, PopupView};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
@@ -22,7 +23,7 @@ use super::audio::Audio;
 use super::camera::CameraMonitor;
 use super::popup::PopupHost;
 use super::uia::UiaProbe;
-use super::{consent, dpapi, network, process, toast};
+use super::{consent, dpapi, hardware, network, process, toast};
 use teams_ha_link::core::micbutton::MicMissNotice;
 use teams_ha_link::core::probe::ProbeStatus;
 
@@ -49,6 +50,9 @@ pub struct WinPlatform {
     /// The default communications playback device as last read (#4): read again on a
     /// device notification and on every full evaluation.
     output: (AudioOutput, Option<String>),
+    /// The displays as last read (#6) and the desktop's number of monitors at that moment:
+    /// read again on every full evaluation and when that number changes.
+    displays: (Displays, i32),
     limits: BTreeMap<u8, (Feature, LimitReason)>,
     /// For the outcome of rich toasts (#59).
     tx: UnboundedSender<PlatformEvent>,
@@ -85,6 +89,7 @@ impl WinPlatform {
             share_looks: 0,
             mic_miss: MicMissNotice::default(),
             output: (AudioOutput::Unknown, None),
+            displays: (Displays::default(), -1),
             limits: BTreeMap::new(),
             tx: tx.clone(),
             rich: HashMap::new(),
@@ -114,6 +119,25 @@ impl WinPlatform {
             tracing::warn!(feature = f.name(), error = %e, "feature limited");
         }
         self.limits.insert(slot(f), (f, e.reason()));
+    }
+
+    /// The displays and the mains power (#6). Not readable is unknown here; the engine keeps
+    /// the last displays while the session is locked (`DisplayHold`). A failed reading is
+    /// tried again at the next sample, so unlocking does not wait for the full round.
+    fn hardware(&mut self, full: bool) -> (Displays, Tri) {
+        let monitors = hardware::monitors();
+        if full || monitors != self.displays.1 || self.displays.0.count.is_none() {
+            let d = hardware::displays().unwrap_or_else(|e| {
+                tracing::debug!(error = %e, "could not read the displays");
+                Displays::default()
+            });
+            self.displays = (d, monitors);
+        }
+        let power = hardware::on_ac_power().unwrap_or_else(|e| {
+            tracing::debug!(error = %e, "could not read the power status");
+            Tri::Unknown
+        });
+        (self.displays.0, power)
     }
 
     pub fn ok(&mut self, f: Feature) {
@@ -216,6 +240,8 @@ impl Platform for WinPlatform {
             }
         }
         raw.audio_output = self.output.0;
+        (raw.displays, raw.on_ac_power) = self.hardware(full);
+        raw.monitors = self.displays.1;
         match audio_err {
             Some(e) => self.limit(Feature::AudioSessions, &e),
             None if self.audio.is_some() => self.ok(Feature::AudioSessions),
