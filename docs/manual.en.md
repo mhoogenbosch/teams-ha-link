@@ -479,7 +479,9 @@ app lists what it supports in `features` of its `info` message (here: `stats_hou
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`,
 `popup_refresh`, and `update_install` from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
 Screen sharing, and update requests from Home Assistant came in app 0.3.2; the companion
-integration supports them from v0.4.0. With plain MQTT discovery the three sensors need no
+integration supports them from v0.4.0. The buttons, the page and the refreshing picture of a
+camera popup, and the sensors Displays, External display and On AC power came in app 0.5.0; the
+companion integration supports them from v0.6.0. With plain MQTT discovery the sensors need no
 companion at all.
 
 | Topic | Direction | What it holds |
@@ -1057,7 +1059,7 @@ notification: see [Privacy](#13-privacy).
 
 A camera popup can have up to three buttons below the picture, and a click can open a page of
 your Home Assistant in the browser, for example the page with the live camera. This needs a
-companion integration that supports it (or your own MQTT message).
+companion integration v0.6.0 or later (or your own MQTT message).
 
 **First set the address.** On the **Connection** page, under *Home Assistant pages*, type the
 **Home Assistant address** as you use it in the browser on this PC, for example
@@ -1146,7 +1148,7 @@ One wrong field refuses the whole popup (`invalid`). The answer to a button is
 With `refresh: true` in `teams_ha_link.show_popup`, Home Assistant sends a new picture about
 every second for as long as the popup is open. It is a slow slide show, not video, and has no
 sound; let a click open a page with the camera to really watch or talk. It is off by default
-and needs a companion integration that supports it.
+and needs companion integration v0.6.0 or later.
 
 - Only the picture changes: the popup keeps its size and its timeout, and a button that waits
   for its second click keeps waiting. A picture of another shape gets bars beside it.
