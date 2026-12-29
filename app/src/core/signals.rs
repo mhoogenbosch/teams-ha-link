@@ -179,11 +179,11 @@ impl Deriver {
         };
 
         let video_on = match in_meeting {
-            // The button decides (#125): with a virtual camera, Windows may not report that
-            // Teams uses one. Without a recognised button the camera signal stays.
-            Tri::On => raw
-                .teams_ui_camera
-                .map_or(raw.teams_camera_in_use, Tri::from_bool),
+            // The button only adds an "on" (#125): with a virtual camera, Windows may not
+            // report that Teams uses one. Its "off" never overrules the camera signal: it can
+            // come from another window, such as a second meeting that is on hold.
+            Tri::On if raw.teams_ui_camera == Some(true) => Tri::On,
+            Tri::On => raw.teams_camera_in_use,
             Tri::Off => Tri::Off,
             Tri::Unknown => Tri::Unknown,
         };
@@ -328,9 +328,9 @@ mod tests {
         assert_eq!(out.camera_in_use, Tri::Unknown);
     }
 
-    /// #125: in a meeting the recognised camera button decides, otherwise the camera signal.
+    /// #125: in a meeting the camera button can add an "on"; the rest is the camera signal.
     #[test]
-    fn camera_button_decides_in_a_meeting() {
+    fn camera_button_only_adds_on() {
         let mut d = Deriver::default();
         let mut video = |signal: Tri, button: Option<bool>, meeting: bool| {
             let mut raw = running();
@@ -344,8 +344,14 @@ mod tests {
         };
         // A virtual camera: Windows does not see Teams use one.
         assert_eq!(video(Tri::Off, Some(true), true), Tri::On);
-        assert_eq!(video(Tri::Unknown, Some(false), true), Tri::Off);
-        assert_eq!(video(Tri::On, Some(false), true), Tri::Off);
+        assert_eq!(video(Tri::Unknown, Some(true), true), Tri::On);
+        assert_eq!(video(Tri::On, Some(true), true), Tri::On);
+        // The button of a second meeting that is on hold says "off" while the camera is on in
+        // the other one.
+        assert_eq!(video(Tri::On, Some(false), true), Tri::On);
+        // Off only when neither says on; with an unknown signal, unknown.
+        assert_eq!(video(Tri::Off, Some(false), true), Tri::Off);
+        assert_eq!(video(Tri::Unknown, Some(false), true), Tri::Unknown);
         for signal in [Tri::On, Tri::Off, Tri::Unknown] {
             assert_eq!(video(signal, None, true), signal);
         }

@@ -452,7 +452,7 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Presence | sensor | Je Teams-status: `available` (beschikbaar), `busy` (bezet), `do_not_disturb` (niet storen), `away` (afwezig), `be_right_back` (ben zo terug), `in_a_meeting`, `in_a_call`, `presenting`, `offline`, of onbekend |
 | In meeting | binaire sensor | Je zit in een Teams-vergadering of -gesprek |
 | Teams microphone muted | binaire sensor | Gedempt in de Teams-vergadering; onbekend buiten een vergadering |
-| Video on | binaire sensor | Je camera staat aan in de vergadering: dat zegt de cameraknop in het Teams-venster of, als de app die knop niet herkent, Teams zelf gebruikt de camera. Onbekend als de app het niet kan zien (zie hieronder) |
+| Video on | binaire sensor | Je camera staat aan in de vergadering: Teams zelf gebruikt de camera, of de cameraknop in het Teams-venster zegt dat hij aan staat. Onbekend als de app het niet kan zien (zie hieronder) |
 | Microphone in use | binaire sensor | Een app neemt op met een microfoon |
 | Camera in use | binaire sensor | Een app gebruikt een camera |
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
@@ -1274,11 +1274,14 @@ andere signalen werken gewoon door.
 
 **"Video on" blijft uit met een virtuele camera.**
 Met een virtuele camera (bijvoorbeeld NVIDIA Broadcast of OBS) gebruikt dat programma de echte
-camera, en ziet Windows misschien niet dat Teams er een gebruikt. De app vertrouwt dan op de
-cameraknop in het vergadervenster van Teams, en kent deze opschriften: **Camera inschakelen** /
-**Camera uitschakelen** en **Turn camera on** / **Turn camera off**. Bij een ander opschrift
-volgt de app wat Windows meldt, en staat er één keer per gesprek in het logboek dat de
-cameraknop niet herkend is. Het kan tot ongeveer 15 seconden duren voor een wijziging te zien is.
+camera, en ziet Windows misschien niet dat Teams er een gebruikt. De app zoekt daarom ook de
+cameraknop in het vergadervenster van Teams, met deze opschriften: **Camera inschakelen** /
+**Camera uitschakelen** en **Turn camera on** / **Turn camera off**. Microsoft beschrijft die
+opschriften voor Teams in de browser; in de desktop-app van Teams zijn ze niet gemeten, dus daar
+herkent de app de knop misschien niet. Dan volgt hij alleen wat Windows meldt, en staat er één
+keer per gesprek in het logboek dat de cameraknop niet herkend is. De knop kan *Video on* alleen
+aanzetten: zegt Windows dat Teams de camera gebruikt, dan telt dat. Met een virtuele camera kan
+het tot ongeveer 15 seconden duren voor een wijziging te zien is.
 
 **Er verschijnen geen meldingen.**
 Kijk in Windows bij **Instellingen → Systeem → Meldingen**: meldingen moeten aan staan, ook

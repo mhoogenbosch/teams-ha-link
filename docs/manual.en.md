@@ -441,7 +441,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Presence | sensor | Your Teams status: `available`, `busy`, `do_not_disturb`, `away`, `be_right_back`, `in_a_meeting`, `in_a_call`, `presenting`, `offline` (or unknown) |
 | In meeting | binary sensor | You are in a Teams meeting or call |
 | Teams microphone muted | binary sensor | Muted inside the Teams meeting; unknown outside a meeting |
-| Video on | binary sensor | Your camera is on in the meeting: the camera button in the Teams window says so or, when the app does not recognise that button, Teams itself uses the camera. Unknown when the app cannot tell (see below) |
+| Video on | binary sensor | Your camera is on in the meeting: Teams itself uses the camera, or the camera button in the Teams window says it is on. Unknown when the app cannot tell (see below) |
 | Microphone in use | binary sensor | Any app records from a microphone |
 | Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
@@ -1242,11 +1242,14 @@ working.
 
 **"Video on" stays off with a virtual camera.**
 With a virtual camera (for example NVIDIA Broadcast or OBS) that program uses the real camera,
-and Windows may not see that Teams uses one. The app then relies on the camera button in the
-Teams meeting window, and knows these labels: **Turn camera on** / **Turn camera off** and
-**Camera inschakelen** / **Camera uitschakelen**. With another label the app follows what
-Windows reports, and its log says once per call that the camera button was not recognised. It
-can take up to about 15 seconds before a change shows.
+and Windows may not see that Teams uses one. The app therefore also looks for the camera button
+in the Teams meeting window, with these labels: **Turn camera on** / **Turn camera off** and
+**Camera inschakelen** / **Camera uitschakelen**. Microsoft describes these labels for Teams in
+the browser; they have not been measured in the Teams desktop app, so the app may not recognise
+the button there. Then it only follows what Windows reports, and its log says once per call that
+the camera button was not recognised. The button can only turn *Video on* on: when Windows says
+that Teams uses the camera, that counts. With a virtual camera a change can take up to about
+15 seconds to show.
 
 **No notifications appear.**
 Check **Settings → System → Notifications** in Windows: notifications must be on, also for

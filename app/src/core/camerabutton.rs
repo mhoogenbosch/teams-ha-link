@@ -12,6 +12,9 @@
 //! English and in Dutch, for Teams *on the web* only; for the desktop app it names just the
 //! shortcut. A label that is not in the lists changes nothing: `video_on` then follows the
 //! camera signal, as before.
+//!
+//! The button only adds an "on" to that signal (`core/signals.rs`); its "off" never overrules
+//! a camera that Teams uses according to Windows.
 
 use super::micbutton::is_label;
 use super::signals::Tri;
@@ -51,7 +54,8 @@ impl CameraSeen {
     }
 
     /// `None` without a camera button, and when two windows contradict each other (a second
-    /// meeting that you are about to join, for example): never a guess.
+    /// meeting on hold or one you are about to join, for example): never a guess, the camera
+    /// signal then says it alone.
     pub fn state(self) -> Option<bool> {
         match (self.on, self.off) {
             (true, false) => Some(true),
@@ -164,6 +168,7 @@ mod tests {
         assert_eq!(seen(&["Mute", "Turn camera off"]), Some(true));
         // The meeting window and its small view.
         assert_eq!(seen(&["Turn camera on", "Turn camera on"]), Some(false));
+        // A second meeting on hold, or one that you are about to join.
         assert_eq!(seen(&["Turn camera on", "Turn camera off"]), None);
     }
 

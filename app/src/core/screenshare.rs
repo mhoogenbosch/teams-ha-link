@@ -95,12 +95,17 @@ pub fn is_stop_sharing_label(name: &str) -> bool {
 
 /// What one look at the Teams windows says: `Some(true)` the stop-sharing button is there;
 /// `Some(false)` it is not, while the meeting controls were found and understood (the
-/// mute button's label was read, so the window is in a language we know); `None` when
+/// mute button's label was read, so the window is in a language we know) and every window
+/// could be read (`all_read`: the button may be in the one that could not); `None` when
 /// that cannot be said.
-pub fn ui_sharing(stop_button_seen: bool, controls_understood: bool) -> Option<bool> {
+pub fn ui_sharing(
+    stop_button_seen: bool,
+    controls_understood: bool,
+    all_read: bool,
+) -> Option<bool> {
     if stop_button_seen {
         Some(true)
-    } else if controls_understood {
+    } else if controls_understood && all_read {
         Some(false)
     } else {
         None
@@ -349,10 +354,13 @@ mod tests {
 
     #[test]
     fn what_one_look_says() {
-        assert_eq!(ui_sharing(true, true), Some(true));
-        assert_eq!(ui_sharing(true, false), Some(true));
-        assert_eq!(ui_sharing(false, true), Some(false));
-        assert_eq!(ui_sharing(false, false), None);
+        assert_eq!(ui_sharing(true, true, true), Some(true));
+        assert_eq!(ui_sharing(true, false, true), Some(true));
+        assert_eq!(ui_sharing(false, true, true), Some(false));
+        assert_eq!(ui_sharing(false, false, true), None);
+        // A window that could not be read may hold the button: never a certain "not sharing".
+        assert_eq!(ui_sharing(false, true, false), None);
+        assert_eq!(ui_sharing(true, true, false), Some(true));
     }
 
     #[test]
