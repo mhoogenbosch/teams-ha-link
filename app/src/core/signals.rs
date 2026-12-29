@@ -59,6 +59,9 @@ pub struct RawInputs {
     pub camera_in_use: Tri,
     /// The webcam is in use by Teams specifically.
     pub teams_camera_in_use: Tri,
+    /// The camera button in the Teams meeting window (#125, `core/camerabutton.rs`):
+    /// `Some(true)` = the camera is on; `None` = no call, or no button recognised.
+    pub teams_ui_camera: Option<bool>,
     pub system_mic_muted: Tri,
     pub session_locked: Tri,
     /// The kind of the default communications playback device (#4).
@@ -176,7 +179,11 @@ impl Deriver {
         };
 
         let video_on = match in_meeting {
-            Tri::On => raw.teams_camera_in_use,
+            // The button decides (#125): with a virtual camera, Windows may not report that
+            // Teams uses one. Without a recognised button the camera signal stays.
+            Tri::On => raw
+                .teams_ui_camera
+                .map_or(raw.teams_camera_in_use, Tri::from_bool),
             Tri::Off => Tri::Off,
             Tri::Unknown => Tri::Unknown,
         };
@@ -319,6 +326,30 @@ mod tests {
         assert_eq!(out.in_meeting, Tri::On);
         assert_eq!(out.video_on, Tri::Unknown);
         assert_eq!(out.camera_in_use, Tri::Unknown);
+    }
+
+    /// #125: in a meeting the recognised camera button decides, otherwise the camera signal.
+    #[test]
+    fn camera_button_decides_in_a_meeting() {
+        let mut d = Deriver::default();
+        let mut video = |signal: Tri, button: Option<bool>, meeting: bool| {
+            let mut raw = running();
+            raw.teams_capture_active = Tri::from_bool(meeting);
+            raw.teams_camera_in_use = signal;
+            raw.teams_ui_camera = button;
+            let out = d.derive(&raw, &mut LogState::default(), Instant::now());
+            // The window says nothing about other apps.
+            assert_eq!(out.camera_in_use, Tri::Unknown);
+            out.video_on
+        };
+        // A virtual camera: Windows does not see Teams use one.
+        assert_eq!(video(Tri::Off, Some(true), true), Tri::On);
+        assert_eq!(video(Tri::Unknown, Some(false), true), Tri::Off);
+        assert_eq!(video(Tri::On, Some(false), true), Tri::Off);
+        for signal in [Tri::On, Tri::Off, Tri::Unknown] {
+            assert_eq!(video(signal, None, true), signal);
+        }
+        assert_eq!(video(Tri::On, Some(true), false), Tri::Off);
     }
 
     /// #3: sharing needs a call; in one, the Teams window decides.

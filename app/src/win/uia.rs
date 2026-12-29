@@ -11,6 +11,9 @@
 //! Teams' "Stop sharing" button (presenter toolbar), see
 //! [`teams_ha_link::core::screenshare`]. Only button labels are read, never the screen.
 //!
+//! It also reads the camera button (#125, [`teams_ha_link::core::camerabutton`]), for
+//! `video_on` with a virtual camera.
+//!
 //! UI Automation calls go into another process and can hang when Teams is busy, so the probe
 //! runs on its own worker thread ([`UiaProbe`]). The engine never waits for it; an answer
 //! that takes longer than [`UIA_TIMEOUT`] counts as unknown.
@@ -40,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, BSTR};
 
+use teams_ha_link::core::camerabutton::CameraSeen;
 use teams_ha_link::core::engine::PlatformError;
 use teams_ha_link::core::micbutton::muted_from_label;
 use teams_ha_link::core::probe::{ProbeSlot, ProbeStatus, UIA_KEEP_ON_TIMEOUT, UIA_TIMEOUT};
@@ -141,12 +145,14 @@ impl Uia {
     }
 
     /// Goes over the buttons of one window (at most 400): the mute state when `muted` is
-    /// still unknown, and whether the stop-sharing button is there when `share` (#3).
+    /// still unknown, the camera button (#125), and whether the stop-sharing button is there
+    /// when `share` (#3).
     /// Returns that, and how many buttons were looked at.
     fn scan_buttons(
         &self,
         root: &IUIAutomationElement,
         muted: &mut Option<bool>,
+        camera: &mut CameraSeen,
         share: bool,
     ) -> windows::core::Result<(bool, u32)> {
         let mut stop_seen = false;
@@ -172,21 +178,20 @@ impl Uia {
                 if muted.is_none() {
                     *muted = muted_from_label(&name);
                 }
+                camera.add(&name);
                 if share && screenshare::is_stop_sharing_label(&name) {
                     stop_seen = true;
-                }
-                if muted.is_some() && (stop_seen || !share) {
-                    break;
                 }
             }
         }
         Ok((stop_seen, seen))
     }
 
-    /// What the Teams windows show: the mute state, and with `share` whether you share
-    /// your screen (#3, [`screenshare::ui_sharing`]).
+    /// What the Teams windows show: the mute state, the camera button, and with `share`
+    /// whether you share your screen (#3, [`screenshare::ui_sharing`]).
     pub fn look(&self, pids: &HashSet<u32>, share: bool) -> Result<UiaReading, PlatformError> {
         let mut muted = None;
+        let mut camera = CameraSeen::default();
         let mut stop_seen = false;
         let mut n_windows = 0u32;
         let mut n_buttons = 0u32;
@@ -199,21 +204,17 @@ impl Uia {
             if muted.is_none() {
                 muted = self.muted_by_id(&root).map_err(|e| map_err(&e))?;
             }
-            // Without the sharing look, the buttons are only gone over to find the mute
-            // label, as before.
-            if share || muted.is_none() {
-                let (stop, seen) = self
-                    .scan_buttons(&root, &mut muted, share && !stop_seen)
-                    .map_err(|e| map_err(&e))?;
-                stop_seen |= stop;
-                n_buttons = n_buttons.saturating_add(seen);
-            }
-            if muted.is_some() && (!share || stop_seen) {
-                break;
-            }
+            // All windows, so two camera buttons that contradict each other are noticed
+            // (#125). It is one call into Teams per window.
+            let (stop, seen) = self
+                .scan_buttons(&root, &mut muted, &mut camera, share && !stop_seen)
+                .map_err(|e| map_err(&e))?;
+            stop_seen |= stop;
+            n_buttons = n_buttons.saturating_add(seen);
         }
         Ok(UiaReading {
             muted,
+            camera: camera.state(),
             windows: n_windows,
             buttons: n_buttons,
             sharing: if share {
@@ -230,6 +231,8 @@ impl Uia {
 pub struct UiaReading {
     /// `Some(true)` = muted; `None` = no microphone button understood.
     pub muted: Option<bool>,
+    /// `Some(true)` = the camera is on; `None` = no camera button understood (#125).
+    pub camera: Option<bool>,
     /// Visible Teams windows looked at, and buttons gone over in them: counts only, for
     /// the log line when the microphone button is not recognised (never labels or titles).
     pub windows: u32,
@@ -332,19 +335,22 @@ impl UiaProbe {
     }
 
     /// Asks the worker for a new answer, unless it is still busy with the previous one.
-    /// `share`: also look for the stop-sharing button (#3).
-    pub fn request(&self, pids: &HashSet<u32>, share: bool) {
+    /// `share`: also look for the stop-sharing button (#3). Returns whether a new look began.
+    pub fn request(&self, pids: &HashSet<u32>, share: bool) -> bool {
         let mut slot = self.slot();
         if !slot.begin(Instant::now()) {
-            return;
+            return false;
         }
         let req = Request {
             pids: pids.clone(),
             share,
         };
         match self.tx.try_send(req) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => slot.cancel(),
+            Ok(()) => true,
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                slot.cancel();
+                false
+            }
         }
     }
 

@@ -1,0 +1,10 @@
+type = "fixed"
+pr = 129
+
+[en]
+summary = "Video on can also see that your camera is on in Teams when you use a virtual camera."
+detail = "The app reads the label of the camera button in the Teams meeting window. When it does not recognise the button, the sensor works as before."
+
+[nl]
+summary = "Video on kan nu ook zien dat je camera in Teams aan staat als je een virtuele camera gebruikt."
+detail = "De app leest het opschrift van de cameraknop in het vergadervenster van Teams. Herkent hij de knop niet, dan werkt de sensor zoals voorheen."

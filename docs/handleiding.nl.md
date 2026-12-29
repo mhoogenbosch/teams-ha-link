@@ -58,7 +58,7 @@ Concreet:
 | Teams-status lezen | Leest de logbestanden van Teams in je eigen gebruikersmap, alleen lezen |
 | Microfoon/camera in gebruik | Vraagt Windows welke apps geluid opnemen (de gewone audio-interface) en welke apps een camera gebruiken (het camera-activiteitsrapport van Media Foundation). Alleen als dat niet lukt, leest de app je eigen privacy-instellingen in `HKCU` |
 | Windows-microfoon dempen | De gewone volumeregeling van je eigen audioapparaat, net als de volumeschuif |
-| Dempknop in Teams | UI Automation van Windows (de toegankelijkheidslaag die ook schermlezers gebruiken) op je eigen Teams-venster |
+| Demp- en cameraknop in Teams | UI Automation van Windows (de toegankelijkheidslaag die ook schermlezers gebruiken) op je eigen Teams-venster |
 | Meldingen | Gewone Windows-meldingen, via een snelkoppeling in je eigen Startmenu |
 | Starten met Windows | Een waarde in je eigen `HKCU\...\Run`, net als bij "Opstart-apps" |
 | Thuisnetwerk herkennen | Leest het adres van de router uit de netwerktabel; dat mag iedere gebruiker |
@@ -452,7 +452,7 @@ beginnen met `teamshalink_<apparaat-id>_`. Heet je pc `LAPTOP-1234`, dan krijg j
 | Presence | sensor | Je Teams-status: `available` (beschikbaar), `busy` (bezet), `do_not_disturb` (niet storen), `away` (afwezig), `be_right_back` (ben zo terug), `in_a_meeting`, `in_a_call`, `presenting`, `offline`, of onbekend |
 | In meeting | binaire sensor | Je zit in een Teams-vergadering of -gesprek |
 | Teams microphone muted | binaire sensor | Gedempt in de Teams-vergadering; onbekend buiten een vergadering |
-| Video on | binaire sensor | Je camera staat aan in de vergadering: Teams zelf gebruikt de camera. Onbekend als de app het niet kan zien (zie hieronder) |
+| Video on | binaire sensor | Je camera staat aan in de vergadering: dat zegt de cameraknop in het Teams-venster of, als de app die knop niet herkent, Teams zelf gebruikt de camera. Onbekend als de app het niet kan zien (zie hieronder) |
 | Microphone in use | binaire sensor | Een app neemt op met een microfoon |
 | Camera in use | binaire sensor | Een app gebruikt een camera |
 | Session locked | binaire sensor | Je Windows-scherm is vergrendeld |
@@ -1271,6 +1271,14 @@ of na een Teams-update), dan blijft de stand onbekend, en tijdens een gesprek oo
 sharing**. Het logboek van de app meldt dan één keer per gesprek dat de microfoonknop niet
 herkend is (met alleen het aantal vensters en knoppen dat hij bekeek). "In meeting" en de
 andere signalen werken gewoon door.
+
+**"Video on" blijft uit met een virtuele camera.**
+Met een virtuele camera (bijvoorbeeld NVIDIA Broadcast of OBS) gebruikt dat programma de echte
+camera, en ziet Windows misschien niet dat Teams er een gebruikt. De app vertrouwt dan op de
+cameraknop in het vergadervenster van Teams, en kent deze opschriften: **Camera inschakelen** /
+**Camera uitschakelen** en **Turn camera on** / **Turn camera off**. Bij een ander opschrift
+volgt de app wat Windows meldt, en staat er één keer per gesprek in het logboek dat de
+cameraknop niet herkend is. Het kan tot ongeveer 15 seconden duren voor een wijziging te zien is.
 
 **Er verschijnen geen meldingen.**
 Kijk in Windows bij **Instellingen → Systeem → Meldingen**: meldingen moeten aan staan, ook

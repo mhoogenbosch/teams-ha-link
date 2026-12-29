@@ -58,7 +58,7 @@ What that means in practice:
 | Reading the Teams state | Reads Teams' log files in your own user folder, read-only |
 | Microphone/camera in use | Asks Windows which apps record audio (the normal audio interface) and which apps use a camera (the Media Foundation camera activity report). Only when that does not work, it reads your own privacy settings in `HKCU` |
 | Muting the Windows microphone | The normal Windows volume control for your own audio device, just like the volume slider |
-| Teams mute button | Windows UI Automation (the accessibility interface screen readers use) on your own Teams window |
+| Teams mute and camera button | Windows UI Automation (the accessibility interface screen readers use) on your own Teams window |
 | Notifications | Normal Windows notifications, through a shortcut in your own Start menu |
 | Start with Windows | A value in your own `HKCU\...\Run` key, the same as the "Startup apps" setting |
 | Home network detection | Reads the router address from the network table, which any user may read |
@@ -441,7 +441,7 @@ with `teamshalink_<device id>_`. With a PC called `LAPTOP-1234`, for example:
 | Presence | sensor | Your Teams status: `available`, `busy`, `do_not_disturb`, `away`, `be_right_back`, `in_a_meeting`, `in_a_call`, `presenting`, `offline` (or unknown) |
 | In meeting | binary sensor | You are in a Teams meeting or call |
 | Teams microphone muted | binary sensor | Muted inside the Teams meeting; unknown outside a meeting |
-| Video on | binary sensor | Your camera is on in the meeting: Teams itself uses the camera. Unknown when the app cannot tell (see below) |
+| Video on | binary sensor | Your camera is on in the meeting: the camera button in the Teams window says so or, when the app does not recognise that button, Teams itself uses the camera. Unknown when the app cannot tell (see below) |
 | Microphone in use | binary sensor | Any app records from a microphone |
 | Camera in use | binary sensor | Any app uses a camera |
 | Session locked | binary sensor | Your Windows screen is locked |
@@ -1239,6 +1239,14 @@ a Teams update), the state stays unknown, and so does **Screen sharing** during 
 app's log then says once per call that the microphone button was not recognised (with only
 the number of windows and buttons it looked at). "In meeting" and the other signals keep
 working.
+
+**"Video on" stays off with a virtual camera.**
+With a virtual camera (for example NVIDIA Broadcast or OBS) that program uses the real camera,
+and Windows may not see that Teams uses one. The app then relies on the camera button in the
+Teams meeting window, and knows these labels: **Turn camera on** / **Turn camera off** and
+**Camera inschakelen** / **Camera uitschakelen**. With another label the app follows what
+Windows reports, and its log says once per call that the camera button was not recognised. It
+can take up to about 15 seconds before a change shows.
 
 **No notifications appear.**
 Check **Settings → System → Notifications** in Windows: notifications must be on, also for
