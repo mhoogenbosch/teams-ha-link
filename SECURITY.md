@@ -93,12 +93,15 @@ not to be.
   the screen on `popup/update`, about one per second. They pass the same checks with smaller
   caps (384 KiB, 1920 px per side, 2.8 MP), one at a time and rate limited, and stay in memory
   only. Such a message can change nothing but the picture, and only with the id of the popup
-  that is open now; a retained message is ignored. Who may read that topic sees the pictures.
+  that is open now; a retained message is ignored. Who may read that topic sees the pictures,
+  and who may write it (and read the id) can put another picture above the real buttons. So
+  with a button for a door, that topic needs the same protection as the other two (next point).
 - The buttons of a camera popup only send the id of the button to Home Assistant, once, and
   only while the popup is on the screen; clicks in its first 0.7 seconds do not count, and a
   click that comes too soon starts that time again. The
   answer is as trustworthy as the broker: whoever can read `popup/show` and write
-  `popup/result` can answer in the user's place. Let a button open a door only with an active
+  `popup/result` can answer in the user's place, and whoever can write `popup/show` or
+  `popup/update` chooses the picture the user decides on. Let a button open a door only with an active
   broker ACL, with the second click (`confirm`) on, and only right after the request; see
   "Broker security" of the companion integration. The PC's own MQTT password may write
   `popup/result`, so with a button for a door that password is in effect a key to that door.

@@ -1113,7 +1113,8 @@ the place of the older one, which answers `replaced`, so the older run does noth
 clicking.
 
 **When may a button open a lock?** The answer travels over your broker: whoever can read
-`popup/show` and write `popup/result` there can answer in your place. So use a button for a
+`popup/show` and write `popup/result` there can answer in your place, and whoever can write
+`popup/show` or `popup/update` can show you another picture above the real button. So use a button for a
 lock only when the broker has an active ACL that keeps everyone but Home Assistant and this PC
 off those topics, the button has `confirm: true`, and the automation acts on the answer of its
 own request with a short `timeout` (20 seconds above), not on any answer that comes in later.
@@ -1148,8 +1149,9 @@ and needs a companion integration that supports it.
   for its second click keeps waiting. A picture of another shape gets bars beside it.
 - A picture that arrives while the previous one is still being checked is skipped, and after a
   picture that cannot be used the last good one stays.
-- It costs more: a picture per second from your camera, over your broker and to this PC. Leave
-  it off for a battery camera.
+- It costs more: a picture per second from your camera, over your broker and to this PC. Every
+  PC with an open popup that refreshes gets its own, so two PCs ask the camera for two pictures
+  per second. Leave it off for a battery camera.
 
 In your own MQTT messages, send `{"id": "door-1", "image": "<base64 JPEG>"}` to
 `teamshalink/laptop_1234/popup/update`, not retained and at most twice per second, with the

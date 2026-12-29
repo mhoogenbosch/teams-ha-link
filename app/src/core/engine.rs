@@ -3135,7 +3135,8 @@ impl<P: Platform> Engine<P> {
         if self
             .popup_worker
             .as_ref()
-            .is_some_and(|w| w.updating.load(Ordering::Acquire))
+            // A thread that died left its mark behind; queueing then starts a new one.
+            .is_some_and(|w| w.updating.load(Ordering::Acquire) && w.alive.load(Ordering::Acquire))
         {
             tracing::debug!("popup update skipped: the previous picture is still being checked");
             return;
@@ -7867,6 +7868,31 @@ mod tests {
         assert_eq!(answers_for(&e, "a"), ["replaced"]);
         let b = e.platform.popups[1].0;
         assert!(e.platform.popup_updates[n..].iter().all(|u| u.0 != b));
+    }
+
+    /// A picture thread that died while it checked a picture does not stop the refresh: the
+    /// next picture starts a new thread.
+    #[test]
+    fn popup_updates_go_on_after_a_dead_thread() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        // Its receiver is gone and nobody clears `updating` any more.
+        let w = e.popup_worker.as_mut().unwrap();
+        w.jobs = std::sync::mpsc::channel().0;
+        w.updating.store(true, Ordering::Release);
+        w.alive = Arc::new(AtomicBool::new(false));
+        send_update(&mut e, "a", &png(4, 4));
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates.len(), 1);
+        assert!(
+            !e.popup_worker
+                .as_ref()
+                .unwrap()
+                .updating
+                .load(Ordering::Acquire)
+        );
     }
 
     #[test]

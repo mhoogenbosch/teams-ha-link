@@ -1141,7 +1141,8 @@ hier geen `mode: restart`: een tweede keer bellen gooit dan het antwoord weg op 
 net op klikt.
 
 **Wanneer mag een knop een slot openen?** Het antwoord gaat over je broker: wie daar
-`popup/show` mag lezen en `popup/result` mag schrijven, kan in jouw plaats antwoorden. Gebruik
+`popup/show` mag lezen en `popup/result` mag schrijven, kan in jouw plaats antwoorden, en wie
+`popup/show` of `popup/update` mag schrijven, kan je een andere foto tonen boven de echte knop. Gebruik
 een knop dus alleen voor een slot als de broker een actieve ACL heeft die iedereen behalve Home
 Assistant en deze pc van die topics weghoudt, de knop `confirm: true` heeft, en de
 automatisering handelt op het antwoord van haar eigen verzoek met een korte `timeout` (hierboven
@@ -1177,8 +1178,9 @@ staat standaard uit en vraagt een companion-integratie die het ondersteunt.
   tweede klik wacht, blijft wachten. Een foto met een andere vorm krijgt balken ernaast.
 - Een foto die binnenkomt terwijl de vorige nog wordt gecontroleerd, wordt overgeslagen, en na
   een onbruikbare foto blijft de laatste goede staan.
-- Het kost meer: elke seconde een foto van je camera, over je broker en naar deze pc. Laat het
-  uit voor een camera op een batterij.
+- Het kost meer: elke seconde een foto van je camera, over je broker en naar deze pc. Elke pc
+  met een open popup die ververst krijgt zijn eigen foto's, dus twee pc's vragen de camera om
+  twee foto's per seconde. Laat het uit voor een camera op een batterij.
 
 In je eigen MQTT-berichten stuur je `{"id": "deur-1", "image": "<base64 JPEG>"}` naar
 `teamshalink/laptop_1234/popup/update`, niet retained en hooguit twee keer per seconde, met de

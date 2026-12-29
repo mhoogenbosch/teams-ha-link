@@ -61,6 +61,10 @@ pub fn open_page(page: &HaPage) {
                 unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
             // The click gave this app the right to put a window in front (it received the
             // last input); it passes that on, so a browser that already runs can use it.
+            // Without it Windows may only let its taskbar button flash. `ASFW_ANY`, because
+            // the app does not know which process will show the page: the browser that starts
+            // here often hands the address to one that already runs. Windows takes the right
+            // back at the user's next input.
             // SAFETY: no pointers. Failing only means the browser may stay behind.
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
             open(&url);
