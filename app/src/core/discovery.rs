@@ -284,6 +284,11 @@ pub const ENTITIES: &[EntityDef] = &[
     bs("session_locked", "Session locked", "mdi:monitor-lock"),
     bs("screen_sharing", "Screen sharing", "mdi:monitor-share"),
     EntityDef {
+        device_class: Some("plug"),
+        ..bs("on_ac_power", "On AC power", "mdi:power-plug")
+    },
+    bs("docked", "External display", "mdi:monitor"),
+    EntityDef {
         key: "presence",
         component: Component::Sensor,
         name: "Presence",
@@ -336,6 +341,10 @@ pub const ENTITIES: &[EntityDef] = &[
     EntityDef {
         icon: "mdi:account-clock-outline",
         ..minutes("idle_minutes", "Idle minutes", MEASUREMENT)
+    },
+    EntityDef {
+        icon: "mdi:monitor-multiple",
+        ..count("display_count", "Displays", MEASUREMENT)
     },
     EntityDef {
         key: "teams_log_health",
@@ -805,6 +814,30 @@ mod tests {
         assert_eq!(v["state_topic"], "teamshalink/my_pc/audio_output/state");
         assert!(v.get("entity_category").is_none());
         assert!(info_payload(&t(), "PC", None, false, Optional::ALL).contains("\"audio_output\""));
+    }
+
+    /// #6: displays and mains power.
+    #[test]
+    fn hardware_sensors() {
+        let get = |k: &str| {
+            let e = ENTITIES.iter().find(|e| e.key == k).unwrap();
+            (e.component, config_payload(&t(), "PC", e))
+        };
+        let (c, v) = get("display_count");
+        assert_eq!(c, Component::Sensor);
+        assert_eq!(v["state_class"], "measurement");
+        assert!(v.get("unit_of_measurement").is_none());
+        assert!(v.get("device_class").is_none());
+        let (c, v) = get("on_ac_power");
+        assert_eq!(c, Component::BinarySensor);
+        assert_eq!(v["device_class"], "plug");
+        let (c, v) = get("docked");
+        assert_eq!(c, Component::BinarySensor);
+        assert!(v.get("device_class").is_none());
+        let info = info_payload(&t(), "PC", None, false, Optional::ALL);
+        for key in ["display_count", "on_ac_power", "docked"] {
+            assert!(info.contains(&format!("\"{key}\"")), "{key}");
+        }
     }
 
     #[test]

@@ -62,6 +62,10 @@ not to be.
   profile). The setting **Send the idle minutes to Home Assistant** turns it off: then
   nothing is read, the app removes its MQTT discovery entity and clears the retained state;
   with the companion integration the entity becomes unavailable.
+- For `display_count`, `docked` and `on_ac_power` (#6) it asks Windows only how many displays
+  are active, how they are attached and whether the PC runs on mains power, and sends a
+  number and on/off values: never a display's name, serial number or resolution. Their
+  history can show when a laptop was at a desk.
 - It never captures or reads the screen. For the `screen_sharing` sensor (#3) it reads,
   during a Teams call and with UI Automation, only the labels of the buttons in the Teams
   windows (the same read-only look as for the mute button), and checks for Teams' **Stop

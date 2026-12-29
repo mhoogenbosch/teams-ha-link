@@ -9,6 +9,7 @@ pub mod camera;
 pub mod consent;
 pub mod dpapi;
 pub mod gui;
+pub mod hardware;
 pub mod icons;
 pub mod idle;
 pub mod install;

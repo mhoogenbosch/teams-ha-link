@@ -296,6 +296,30 @@ pub fn sensors_page(
             T::AudioOutput,
             (audio_output_text(d.audio_output, lang).to_owned(), false),
         ),
+        // Displays and mains power (#6).
+        (
+            T::Displays,
+            (
+                d.displays
+                    .count
+                    .map_or_else(|| T::Unknown.get(lang).to_owned(), |n| n.to_string()),
+                false,
+            ),
+        ),
+        (
+            T::ExternalDisplay,
+            tri_value(
+                d.displays.docked,
+                T::DisplayConnected,
+                T::DisplayNotConnected,
+                false,
+                lang,
+            ),
+        ),
+        (
+            T::Power,
+            tri_value(d.on_ac_power, T::OnMains, T::OnBattery, false, lang),
+        ),
     ] {
         sensor(&mut rows, ui, label.get(lang), None, value, None, None);
     }

@@ -3,6 +3,7 @@
 use std::time::{Duration, Instant};
 
 use super::audiooutput::AudioOutput;
+use super::hardware::Displays;
 use super::logparse::LogState;
 use super::presence::Presence;
 use super::screenshare;
@@ -62,6 +63,13 @@ pub struct RawInputs {
     pub session_locked: Tri,
     /// The kind of the default communications playback device (#4).
     pub audio_output: AudioOutput,
+    /// The active displays (#6).
+    pub displays: Displays,
+    /// The desktop's own number of monitors (`SM_CMONITORS`): not published, only tells that
+    /// the displays changed while they cannot be read (`hardware::DisplayHold`).
+    pub monitors: i32,
+    /// The PC runs on mains power (#6).
+    pub on_ac_power: Tri,
     /// What the Teams window says about screen sharing (#3, [`screenshare::ui_sharing`]):
     /// `Some(true)` its stop-sharing button is there, `Some(false)` it is not, `None` not
     /// known (no call, detection off, or the window could not be read).
@@ -81,6 +89,8 @@ pub struct Derived {
     pub system_mic_muted: Tri,
     pub session_locked: Tri,
     pub audio_output: AudioOutput,
+    pub displays: Displays,
+    pub on_ac_power: Tri,
     /// You share your screen in Teams (#3).
     pub screen_sharing: Tri,
 }
@@ -98,6 +108,8 @@ impl Default for Derived {
             system_mic_muted: Tri::Unknown,
             session_locked: Tri::Unknown,
             audio_output: AudioOutput::Unknown,
+            displays: Displays::default(),
+            on_ac_power: Tri::Unknown,
             screen_sharing: Tri::Unknown,
         }
     }
@@ -186,6 +198,8 @@ impl Deriver {
             system_mic_muted: raw.system_mic_muted,
             session_locked: raw.session_locked,
             audio_output: raw.audio_output,
+            displays: raw.displays,
+            on_ac_power: raw.on_ac_power,
             screen_sharing: screenshare::derive(
                 raw.teams_running,
                 in_meeting,
