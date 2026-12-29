@@ -448,16 +448,20 @@ Rules for all signals:
     in `toast/rich`; `confirm` a bool, default false). Anything invalid, also one bad path,
     refuses the whole popup (`invalid`). The answer to a button is `{"id", "button", "reason":
     "clicked"}`; every other answer keeps its two fields. **Clicks** (`popup::Clicks`, no
-    window needed to test it): clicks that begin in the first 700 ms do not count; the left
-    button must go down and up on the same target; the gaps between buttons do nothing; the
+    window needed to test it): clicks that begin in the first 700 ms do not count, and each one
+    starts those 700 ms again; the left button must go down and up on the same target, without
+    leaving the popup in between (`WM_MOUSELEAVE`); the gaps between buttons do nothing; the
     other mouse buttons close the popup and open nothing. A button with `confirm` turns orange
-    with "Click again: <title>", needs a second click that begins at least 600 ms later (not a
-    double click) and within 5 s, then falls back. Only the popup on the screen counts, by its
+    with "Click again: <title>", needs a second click that begins at least 700 ms later (not a
+    double click; a click before that starts the 700 ms again, not the 5 s) and within 5 s, then
+    falls back. Only the popup on the screen counts, by its
     serial, for the window and for the engine; there is one answer. **Pages**: the message has
     a path only; the address is the local setting `ha_url` (Connection page), never over MQTT.
     Rules for both, and the second check of the joined address, are in §7.3 and
     `core/hapage.rs`. With an empty address nothing opens; the answer still goes out and a toast
-    says what to fill in. **Layout**: the buttons are in a row below the picture, 40 logical px
+    says what to fill in. A wrong address (a settings file edited by hand) counts as empty: the
+    window marks the field, and MQTT goes on. Before the browser starts, the app passes its right
+    to set the foreground window on (`AllowSetForegroundWindow`), which it has from the click. **Layout**: the buttons are in a row below the picture, 40 logical px
     high, or below each other when they would be narrower than 120 px; still within 90 % of the
     work area. They are drawn by the popup itself, so nothing takes the focus.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
@@ -583,8 +587,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    URLs from MQTT are opened. A camera popup may name a *path* on the user's own Home
    Assistant (`popup_actions`), which only a click by the user opens. `hapage::valid_path`:
    begins with exactly one `/`, at most 256 bytes, letters, digits and `-._~/` (plus `=&:,+`
-   after one `?` and one `#`), no `//`, no `.`/`..` step, nothing below `/auth`, `/api` or
-   `/_my_redirect`, no `auth_callback` query. `hapage::page` joins it to the origin of the
+   after one `?` and one `#`), no `//` anywhere, no `.`/`..` step, nothing below `/auth`,
+   `/api`, `/config`, `/hassio`, `/developer-tools`, `/marketplace` or `/hacs`, no
+   `_my_redirect` step, no `auth_callback` query (the companion has the same list). `hapage::page` joins it to the origin of the
    setting `ha_url` (`http(s)://host[:port]`, no user name, path or query), parses the result
    again and requires the same scheme, host and port. The address is never published, logged
    or changed over MQTT. Toast text is escaped. Pictures from MQTT (rich toasts,

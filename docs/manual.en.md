@@ -1067,12 +1067,14 @@ Assistant cannot see or change it. A message can only name the page, such as `/l
 - A button that asks for confirmation turns orange and says "Click again". Only a second click
   within 5 seconds counts, and a double click is not enough. Otherwise it goes back.
 - Clicks in the first 0.7 seconds do not count, so you do not press a button by accident when
-  the popup appears where you are clicking.
+  the popup appears where you are clicking. Clicking on and on does not help: every click that
+  comes too soon starts that time again.
 - The right mouse button closes the popup and opens nothing.
 
 ```yaml
 alias: Doorbell popup with buttons
-mode: restart
+mode: parallel  # a second ring gets its own popup and answer
+max: 3
 triggers:
   - trigger: state
     entity_id: binary_sensor.front_door_doorbell
@@ -1084,7 +1086,7 @@ actions:
       device_id: 0123456789abcdef0123456789abcdef  # pick the PC in the editor
       title: Front door
       camera: camera.front_door
-      timeout: 30
+      timeout: 20
       width: 1000
       path: /lovelace/door
       buttons:
@@ -1104,11 +1106,17 @@ actions:
           entity_id: lock.front_door
 ```
 
+With `mode: parallel` every ring waits for the answer of its own popup. The newer popup takes
+the place of the older one, which answers `replaced`, so the older run does nothing. Do not use
+`mode: restart` here: a second ring would throw away the answer to the popup you are just
+clicking.
+
 **When may a button open a lock?** The answer travels over your broker: whoever can read
 `popup/show` and write `popup/result` there can answer in your place. So use a button for a
 lock only when the broker has an active ACL that keeps everyone but Home Assistant and this PC
 off those topics, the button has `confirm: true`, and the automation acts on the answer of its
-own request with a short `timeout` (as above), not on any answer that comes in later. The
+own request with a short `timeout` (20 seconds above), not on any answer that comes in later.
+The MQTT password of this PC may write that answer, so it is in effect a key to the door. The
 companion integration explains the ACL under
 [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Remember that anybody at your unlocked PC can click.
@@ -1117,8 +1125,9 @@ In your own MQTT message these are the extra fields of `popup/show`:
 
 - `path` (optional): the page for a click on the picture. It starts with one `/`, has at most
   256 characters, and holds only letters, digits and `- . _ ~ /`, and after a `?` or `#` also
-  `= & : , +`. An address, `//`, `..` and pages under `/auth`, `/api` and `/_my_redirect` are
-  refused.
+  `= & : , +`. An address, `//`, `..` and pages that can hand out access or prepare a change are
+  refused: those under `/auth`, `/api`, `/config`, `/hassio`, `/developer-tools`, `/marketplace`
+  and `/hacs`, and `_my_redirect` links.
 - `buttons` (optional): at most three of `{"id": "open", "title": "Open the door",
   "confirm": true, "path": "/lovelace/door"}`. `id` is 1 to 32 of `a-z`, `0-9` and `_`, each
   one once; `title` at most 40 characters; `confirm` and `path` are optional.

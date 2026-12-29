@@ -499,18 +499,23 @@ fn on_hover(hwnd: HWND, over: Option<(i32, i32)>) {
         return;
     }
     if over.is_some() {
-        let mut t = TRACKMOUSEEVENT {
-            cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(24),
-            dwFlags: TME_LEAVE,
-            hwndTrack: hwnd,
-            dwHoverTime: 0,
-        };
-        // SAFETY: a valid structure for our own window; asks for one WM_MOUSELEAVE.
-        unsafe {
-            let _ = TrackMouseEvent(&mut t);
-        }
+        track_leave(hwnd);
     }
     redraw_buttons(hwnd);
+}
+
+/// Asks for one `WM_MOUSELEAVE` when the mouse leaves the popup.
+fn track_leave(hwnd: HWND) {
+    let mut t = TRACKMOUSEEVENT {
+        cbSize: u32::try_from(size_of::<TRACKMOUSEEVENT>()).unwrap_or(24),
+        dwFlags: TME_LEAVE,
+        hwndTrack: hwnd,
+        dwHoverTime: 0,
+    };
+    // SAFETY: a valid structure for our own window.
+    unsafe {
+        let _ = TrackMouseEvent(&mut t);
+    }
 }
 
 unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -522,6 +527,8 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             with_open(hwnd, |o| {
                 o.clicks.press(o.layout.target(x, y), Instant::now());
             });
+            // A press that is dragged out and let go outside ends when the mouse leaves.
+            track_leave(hwnd);
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
@@ -541,6 +548,7 @@ unsafe extern "system" fn popup_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
+            with_open(hwnd, |o| o.clicks.leave());
             on_hover(hwnd, None);
             return LRESULT(0);
         }
@@ -843,7 +851,10 @@ mod tests {
     use super::*;
     use teams_ha_link::core::popup::ButtonView;
     use tokio::sync::mpsc::UnboundedReceiver;
-    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetForegroundWindow, IsWindow};
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, GetForegroundWindow, IsWindow, SetCursorPos,
+    };
 
     fn view() -> PopupView {
         let (width, height) = (320, 180);
@@ -891,6 +902,15 @@ mod tests {
             i32::midpoint(r.top, r.bottom),
         );
         let at = LPARAM(isize::try_from(y << 16 | x).unwrap());
+        // The real mouse goes there too: a mouse elsewhere is reported as "left the popup",
+        // which ends a press.
+        let mut screen = POINT { x, y };
+        // SAFETY: a valid point and our own window; moves the mouse of the test desktop.
+        unsafe {
+            let _ = ClientToScreen(hwnd, &mut screen);
+            let _ = SetCursorPos(screen.x, screen.y);
+        }
+        std::thread::sleep(Duration::from_millis(50));
         for msg in [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP] {
             // SAFETY: messages without pointers to our own window.
             unsafe { PostMessageW(Some(hwnd), msg, WPARAM(0), at) }.unwrap();

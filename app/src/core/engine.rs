@@ -884,7 +884,6 @@ enum PopupStage {
 
 /// The one popup (#101). Whoever takes it out of [`Engine::popup`] answers it: so every
 /// request gets exactly one answer.
-#[derive(Debug)]
 struct CurrentPopup {
     serial: u64,
     id: String,
@@ -895,6 +894,21 @@ struct CurrentPopup {
     path: Option<String>,
     buttons: Vec<popup::PopupButton>,
     stage: PopupStage,
+}
+
+/// Never prints the title or the page (review N5).
+impl std::fmt::Debug for CurrentPopup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurrentPopup")
+            .field("serial", &self.serial)
+            .field("id", &self.id)
+            .field("width", &self.width)
+            .field("timeout", &self.timeout)
+            .field("opens", &self.path.is_some())
+            .field("buttons", &self.buttons)
+            .field("stage", &self.stage)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The engine state.
@@ -1713,7 +1727,7 @@ impl<P: Platform> Engine<P> {
         if !self.settings.is_configured() {
             return MqttStatus::NotConfigured;
         }
-        if !self.settings.blocking_errors().is_empty() {
+        if !self.settings.connection_errors().is_empty() {
             return MqttStatus::InvalidSettings;
         }
         if matches!(self.home, HomeState::Away | HomeState::Unknown) {
@@ -7154,6 +7168,35 @@ mod tests {
             assert_eq!(e.platform.pages.len(), 0);
             assert_eq!(e.platform.toasts.len(), n + 1);
         }
+    }
+
+    /// A wrong address in a settings file edited by hand does not stop MQTT (review N2);
+    /// another wrong field still does.
+    #[test]
+    fn a_wrong_home_assistant_address_does_not_stop_mqtt() {
+        let mut e = popup_engine();
+        e.settings.mqtt_enabled = true;
+        e.settings.broker_host = "broker.example.com".into();
+        e.home = HomeState::AnyNetwork;
+        e.settings.ha_url = "https://ha.example.com/lovelace".into();
+        assert_eq!(e.desired_status(), MqttStatus::Connecting);
+        e.settings.discovery_prefix = "no spaces".into();
+        assert_eq!(e.desired_status(), MqttStatus::InvalidSettings);
+    }
+
+    /// Titles and pages stay out of the log (review N5).
+    #[test]
+    fn popup_debug_output_holds_no_titles_or_pages() {
+        let mut e = popup_engine();
+        show_actions(&mut e, "a", Instant::now());
+        let p = e.popup.as_mut().unwrap();
+        p.title = Some("secret-title".into());
+        p.path = Some("/secret-page".into());
+        p.buttons[0].title = "secret-button".into();
+        p.buttons[0].path = Some("/secret-page".into());
+        let text = format!("{p:?}");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(text.contains("talk"), "{text}");
     }
 
     /// A click that crosses the end of the popup does nothing: no button in the answer, no

@@ -1094,12 +1094,14 @@ noemen, zoals `/lovelace/deur`.
 - Een knop die om bevestiging vraagt wordt oranje met "Klik nogmaals". Alleen een tweede klik
   binnen 5 seconden telt, en een dubbelklik is niet genoeg. Anders springt hij terug.
 - Klikken in de eerste 0,7 seconde tellen niet, zodat je niet per ongeluk een knop indrukt als
-  de popup verschijnt waar je net klikt.
+  de popup verschijnt waar je net klikt. Doorklikken helpt niet: elke klik die te vroeg komt
+  laat die tijd opnieuw beginnen.
 - De rechtermuisknop sluit de popup en opent niets.
 
 ```yaml
 alias: Deurbelpopup met knoppen
-mode: restart
+mode: parallel  # twee keer bellen: elk een eigen popup en antwoord
+max: 3
 triggers:
   - trigger: state
     entity_id: binary_sensor.voordeur_deurbel
@@ -1111,7 +1113,7 @@ actions:
       device_id: 0123456789abcdef0123456789abcdef  # de pc, gekozen in de editor
       title: Voordeur
       camera: camera.voordeur
-      timeout: 30
+      timeout: 20
       width: 1000
       path: /lovelace/deur
       buttons:
@@ -1131,12 +1133,18 @@ actions:
           entity_id: lock.voordeur
 ```
 
+Met `mode: parallel` wacht elke keer bellen op het antwoord van zijn eigen popup. De nieuwere
+popup vervangt de oudere, die `replaced` antwoordt, dus de oudere uitvoering doet niets. Gebruik
+hier geen `mode: restart`: een tweede keer bellen gooit dan het antwoord weg op de popup waar je
+net op klikt.
+
 **Wanneer mag een knop een slot openen?** Het antwoord gaat over je broker: wie daar
 `popup/show` mag lezen en `popup/result` mag schrijven, kan in jouw plaats antwoorden. Gebruik
 een knop dus alleen voor een slot als de broker een actieve ACL heeft die iedereen behalve Home
 Assistant en deze pc van die topics weghoudt, de knop `confirm: true` heeft, en de
-automatisering handelt op het antwoord van haar eigen verzoek met een korte `timeout` (zoals
-hierboven), niet op een antwoord dat later binnenkomt. De companion-integratie legt de ACL uit
+automatisering handelt op het antwoord van haar eigen verzoek met een korte `timeout` (hierboven
+20 seconden), niet op een antwoord dat later binnenkomt. Het MQTT-wachtwoord van deze pc mag dat
+antwoord schrijven, en is dan dus feitelijk een sleutel van de deur. De companion-integratie legt de ACL uit
 onder [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Bedenk dat iedereen achter je ontgrendelde pc kan klikken.
 
@@ -1144,7 +1152,9 @@ In je eigen MQTT-bericht zijn dit de extra velden van `popup/show`:
 
 - `path` (optioneel): de pagina voor een klik op de foto. Begint met één `/`, hooguit 256
   tekens, alleen letters, cijfers en `- . _ ~ /`, en na een `?` of `#` ook `= & : , +`. Een
-  adres, `//`, `..` en pagina's onder `/auth`, `/api` en `/_my_redirect` worden geweigerd.
+  adres, `//`, `..` en pagina's die toegang kunnen geven of een wijziging klaarzetten worden
+  geweigerd: die onder `/auth`, `/api`, `/config`, `/hassio`, `/developer-tools`, `/marketplace`
+  en `/hacs`, en `_my_redirect`-links.
 - `buttons` (optioneel): hooguit drie keer `{"id": "open", "title": "Deur openen",
   "confirm": true, "path": "/lovelace/deur"}`. `id` is 1 tot 32 van `a-z`, `0-9` en `_`, elk
   één keer; `title` hooguit 40 tekens; `confirm` en `path` zijn optioneel.

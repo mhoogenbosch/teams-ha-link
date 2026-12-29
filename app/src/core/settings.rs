@@ -503,6 +503,16 @@ impl Settings {
             .collect()
     }
 
+    /// Validation errors that keep the app from connecting. A wrong Home Assistant address
+    /// (possible in a file edited by hand) only means that no page opens
+    /// ([`hapage::page`]); it does not stop MQTT.
+    pub fn connection_errors(&self) -> Vec<FieldError> {
+        self.blocking_errors()
+            .into_iter()
+            .filter(|e| e.field != Field::HaUrl)
+            .collect()
+    }
+
     /// Normalises MAC addresses (lowercase, colon separated) and removes duplicates.
     pub fn normalize(&mut self) {
         let mut macs: Vec<String> = self
@@ -751,6 +761,8 @@ mod tests {
                 (e[0].field, &e[0].problem),
                 (Field::HaUrl, &Problem::HaUrlInvalid)
             );
+            // Shown in the window, but the app still connects (review N2).
+            assert_eq!(s.connection_errors(), []);
         }
     }
 

@@ -11,9 +11,10 @@
 //! enough for dashboards, views, `?more-info-entity-id=…` and `#pop-up` links, and nothing
 //! that a browser, Windows or a command line could read in another way (no `%`, `\`, quotes,
 //! spaces, `@`, control or non-ASCII characters, no second slash, no `.` or `..` step).
-//! Parts of Home Assistant that hand out access or start something from a link are refused as
-//! well ([`REFUSED_ROOTS`]), so a message on the broker cannot turn a click into a sign-in
-//! for somebody else.
+//! The parts of Home Assistant known to hand out access, or to prepare a change from a link
+//! (import a blueprint, add a repository or an integration), are refused as well
+//! ([`REFUSED_ROOTS`]), and so is another address inside the query or the fragment. That list
+//! follows Home Assistant as it is now; a custom panel can do anything with its link.
 
 use super::settings::valid_host;
 
@@ -22,10 +23,28 @@ pub const MAX_PAGE_PATH: usize = 256;
 /// Longest Home Assistant address: scheme, the longest host name, a port and a slash.
 pub const MAX_HA_URL: usize = 270;
 
-/// First path steps that are not dashboards: the OAuth pages (a link there can ask the user to
-/// give another site access), the API and webhooks, and the "My Home Assistant" redirects
-/// (add a repository, import a blueprint).
-const REFUSED_ROOTS: [&str; 3] = ["auth", "api", "_my_redirect"];
+/// First path steps that are not dashboards. The companion integration has the same list.
+/// * `auth`: the OAuth pages; a link there can ask the user to give another site access.
+/// * `api`: the API and webhooks.
+/// * `config`: the settings, with links that fill in a dialog (import a blueprint, add an
+///   integration, a repository of apps). Developer tools live here too, as `config/tools`.
+/// * `hassio` and `developer-tools`: where older versions of Home Assistant have those.
+/// * `marketplace` and `hacs`: links that add or install a repository.
+///
+/// The "My Home Assistant" links are refused by [`MY_REDIRECT`].
+const REFUSED_ROOTS: [&str; 7] = [
+    "auth",
+    "api",
+    "config",
+    "hassio",
+    "developer-tools",
+    "marketplace",
+    "hacs",
+];
+
+/// The step of "My Home Assistant" links, at the root or inside a panel
+/// (`/marketplace/_my_redirect/…`). Refused at every place.
+const MY_REDIRECT: &str = "_my_redirect";
 
 /// An address that may be opened. Only [`page`] makes one, so holding one means it passed
 /// every check here.
@@ -142,13 +161,19 @@ pub fn valid_path(path: &str) -> bool {
         return false;
     }
     let root = below_root.split('/').next().unwrap_or_default();
-    if REFUSED_ROOTS.iter().any(|r| root.eq_ignore_ascii_case(r)) {
+    if REFUSED_ROOTS.iter().any(|r| root.eq_ignore_ascii_case(r))
+        || steps
+            .split('/')
+            .any(|s| s.eq_ignore_ascii_case(MY_REDIRECT))
+    {
         return false;
     }
     let (query, fragment) = tail.split_once('#').unwrap_or((tail, ""));
     let query = query.strip_prefix('?').unwrap_or(query);
     let extra = |b: u8| plain(b) || matches!(b, b'=' | b'&' | b':' | b',' | b'+' | b'/');
     query.bytes().chain(fragment.bytes()).all(extra)
+        // No other address inside it (`next=https://…`, `next=//…`).
+        && !tail.contains("//")
         // The frontend finishes a sign-in with this.
         && !query.to_ascii_lowercase().contains("auth_callback")
 }
@@ -263,11 +288,12 @@ mod tests {
             "/lovelace/door?a=1&b=2#pop-up",
             "/lovelace/door#pop-up-door",
             "/authors/list",
-            "/config/dashboard",
+            "/configuration/door",
             "/history?entity_id=binary_sensor.door&start_date=2026-01-01T10:00:00",
             // The refused words further on are just words.
             "/lovelace/api",
             "/lovelace/auth",
+            "/lovelace/config",
         ] {
             assert!(valid_path(ok), "{ok}");
             assert_eq!(page(BASE, ok).unwrap().as_str(), format!("{BASE}{ok}"));
@@ -352,6 +378,22 @@ mod tests {
             "/api/webhook/abc",
             "/api",
             "/_my_redirect/blueprint_import",
+            "/lovelace/_my_redirect/x",
+            "/config",
+            "/Config/dashboard",
+            "/config/blueprint/dashboard/import?blueprint_url=https://other.example/x.yaml",
+            "/config/integrations/dashboard/add?domain=x",
+            "/config/apps/available?repository_url=x",
+            "/config/tools/action",
+            "/hassio/store?repository_url=https://other.example/x",
+            "/developer-tools/service",
+            "/marketplace/_my_redirect/marketplace_repository?owner=x&repository=y",
+            "/hacs/repository?owner=x&repository=y",
+            // Another address inside the query or the fragment.
+            "/lovelace?next=https://other.example",
+            "/lovelace?next=//other.example",
+            "/lovelace#https://other.example",
+            "/lovelace?a=1#x=other://y",
             "/?auth_callback=1&code=x&state=y",
             "/lovelace?AUTH_CALLBACK=1",
         ] {

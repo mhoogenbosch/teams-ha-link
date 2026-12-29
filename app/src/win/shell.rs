@@ -50,6 +50,7 @@ pub fn open_page(page: &HaPage) {
     use windows::Win32::System::Com::{
         COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
     };
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
     let url = HSTRING::from(page.as_str());
     let spawned = std::thread::Builder::new()
         .name("open-page".into())
@@ -58,6 +59,10 @@ pub fn open_page(page: &HaPage) {
             // it was set up here.
             let com =
                 unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            // The click gave this app the right to put a window in front (it received the
+            // last input); it passes that on, so a browser that already runs can use it.
+            // SAFETY: no pointers. Failing only means the browser may stay behind.
+            let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
             open(&url);
             if com.is_ok() {
                 // SAFETY: pairs with the successful CoInitializeEx above.

@@ -103,16 +103,19 @@ pub const MAX_UPSCALE: f64 = 2.0;
 pub const SCREEN_SHARE: f64 = 0.9;
 const MAX_TITLE_CHARS: usize = 120;
 /// A popup with buttons or a page ignores clicks that begin within this time after it
-/// appeared.
+/// appeared, or after an earlier click that came too soon.
 pub const CLICK_GUARD: Duration = Duration::from_millis(700);
 /// How long a button with `confirm` waits for its second click.
 pub const CONFIRM_TIME: Duration = Duration::from_secs(5);
 /// The second click may not be the second half of a double click (Windows' default
-/// double-click time is 500 ms).
-pub const CONFIRM_GUARD: Duration = Duration::from_millis(600);
+/// double-click time is 500 ms), nor one of a series: a click that comes too soon starts
+/// this time again.
+/// As long as [`CLICK_GUARD`], so a series of fast clicks that is held off when the popup
+/// appears cannot pass here either.
+pub const CONFIRM_GUARD: Duration = CLICK_GUARD;
 
 /// A button of a popup (`popup_actions`).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PopupButton {
     pub id: String,
     pub title: String,
@@ -120,6 +123,17 @@ pub struct PopupButton {
     pub confirm: bool,
     /// The Home Assistant page that opens with it, a checked path.
     pub path: Option<String>,
+}
+
+/// Never prints the title or the page.
+impl std::fmt::Debug for PopupButton {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PopupButton")
+            .field("id", &self.id)
+            .field("confirm", &self.confirm)
+            .field("opens", &self.path.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A validated popup request. The picture is still the received file.
@@ -339,9 +353,13 @@ pub struct Clicks {
     /// The popup has buttons or a page. Without them a click only closes it, and counts
     /// when the button is let go, as before `popup_actions`.
     guarded: bool,
-    shown_at: Instant,
+    /// Clicks count from here on; a click before it moves it further away.
+    ready_at: Instant,
     pressed: Option<Target>,
+    /// The button that asks, and since when.
     asking: Option<(usize, Instant)>,
+    /// From here on a click on that button is its second click; moves like `ready_at`.
+    confirm_at: Instant,
 }
 
 impl Clicks {
@@ -349,9 +367,10 @@ impl Clicks {
         Self {
             confirm: view.buttons.iter().map(|b| b.confirm.is_some()).collect(),
             guarded: view.opens || !view.buttons.is_empty(),
-            shown_at,
+            ready_at: shown_at + CLICK_GUARD,
             pressed: None,
             asking: None,
+            confirm_at: shown_at,
         }
     }
 
@@ -362,11 +381,22 @@ impl Clicks {
 
     /// The left button went down on `target`.
     pub fn press(&mut self, target: Target, now: Instant) {
-        let too_soon = now.saturating_duration_since(self.shown_at) < CLICK_GUARD
-            || self.asking.is_some_and(|(b, since)| {
-                target == Target::Button(b) && now.saturating_duration_since(since) < CONFIRM_GUARD
-            });
-        self.pressed = (!too_soon).then_some(target);
+        self.pressed = None;
+        if now < self.ready_at {
+            self.ready_at = now + CLICK_GUARD;
+        } else if self
+            .asking
+            .is_some_and(|(b, _)| target == Target::Button(b) && now < self.confirm_at)
+        {
+            self.confirm_at = now + CONFIRM_GUARD;
+        } else {
+            self.pressed = Some(target);
+        }
+    }
+
+    /// The mouse left the popup: letting go outside and coming back is no click.
+    pub fn leave(&mut self) {
+        self.pressed = None;
     }
 
     /// The left button came up on `target`: a click when it also went down there.
@@ -395,6 +425,7 @@ impl Clicks {
                 };
                 if confirm && self.asking() != Some(b) {
                     self.asking = Some((b, now));
+                    self.confirm_at = now + CONFIRM_GUARD;
                     return Click::Repaint;
                 }
                 u8::try_from(b).map_or(Click::Nothing, |b| Click::Done(Outcome::Button(b)))
@@ -472,7 +503,7 @@ pub fn prepare(bytes: &[u8]) -> Result<PopupImage, ImageError> {
 }
 
 /// What the window shows.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct PopupView {
     pub title: Option<String>,
     pub image: PopupImage,
@@ -484,12 +515,34 @@ pub struct PopupView {
     pub buttons: Vec<ButtonView>,
 }
 
+/// Never prints the title.
+impl std::fmt::Debug for PopupView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PopupView")
+            .field("image", &self.image)
+            .field("width", &self.width)
+            .field("timeout", &self.timeout)
+            .field("opens", &self.opens)
+            .field("buttons", &self.buttons)
+            .finish_non_exhaustive()
+    }
+}
+
 /// A button as the window draws it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ButtonView {
     pub title: String,
     /// Needs a second click; this text is on the button while it waits for that.
     pub confirm: Option<String>,
+}
+
+/// Never prints the texts.
+impl std::fmt::Debug for ButtonView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ButtonView")
+            .field("confirm", &self.confirm.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 /// A rectangle in physical pixels.
@@ -1280,11 +1333,11 @@ mod tests {
             c.press(Target::Picture, ms(600));
             assert_eq!(c.release(Target::Picture, ms(900)), Click::Nothing);
             // Dragged from one place to another.
-            c.press(Target::Picture, ms(1000));
-            assert_eq!(c.release(BUTTON0, ms(1100)), Click::Nothing);
-            assert_eq!(click(&mut c, Target::Gap, ms(1200)), Click::Nothing);
+            c.press(Target::Picture, ms(3000));
+            assert_eq!(c.release(BUTTON0, ms(3100)), Click::Nothing);
+            assert_eq!(click(&mut c, Target::Gap, ms(3200)), Click::Nothing);
             assert_eq!(
-                click(&mut c, Target::Picture, ms(1300)),
+                click(&mut c, Target::Picture, ms(3300)),
                 Click::Done(Outcome::Clicked)
             );
         }
@@ -1325,6 +1378,84 @@ mod tests {
         assert_eq!(click(&mut c, BUTTON1, ms(14_000)), Click::Repaint);
         assert_eq!(c.asking(), Some(1));
         assert_eq!(click(&mut c, BUTTON0, ms(15_000)), Click::Repaint);
+    }
+
+    /// Somebody clicks on and on, at any speed a hand (or a broken mouse button) has, while
+    /// the popup appears under the mouse: nothing is confirmed (review B2).
+    #[test]
+    fn a_series_of_fast_clicks_never_confirms() {
+        for step in (20..=690).step_by(10) {
+            for button in [BUTTON0, Target::Picture] {
+                let t0 = Instant::now();
+                let mut c = Clicks::new(&view(true, &[true, true]), t0);
+                let mut at = t0;
+                for _ in 0..400 {
+                    at += Duration::from_millis(step);
+                    assert_eq!(click(&mut c, button, at), Click::Nothing, "{step} ms");
+                }
+                // After a rest the clicks count again.
+                at += CLICK_GUARD;
+                assert_ne!(click(&mut c, button, at), Click::Nothing, "{step} ms");
+            }
+            // The same after a first click that counted: the button only asks.
+            let t0 = Instant::now();
+            let mut c = Clicks::new(&view(false, &[true]), t0);
+            let mut at = t0 + Duration::from_secs(2);
+            assert_eq!(click(&mut c, BUTTON0, at), Click::Repaint);
+            for _ in 0..400 {
+                at += Duration::from_millis(step);
+                let got = click(&mut c, BUTTON0, at);
+                assert!(
+                    matches!(got, Click::Nothing | Click::Repaint),
+                    "{step} ms: {got:?}"
+                );
+            }
+        }
+    }
+
+    /// Pressed, dragged out, let go outside, and back (review N1).
+    #[test]
+    fn a_press_ends_when_the_mouse_leaves() {
+        let t0 = Instant::now();
+        let mut c = Clicks::new(&view(true, &[false]), t0);
+        let at = t0 + Duration::from_secs(2);
+        c.press(BUTTON0, at);
+        c.leave();
+        assert_eq!(c.release(BUTTON0, at), Click::Nothing);
+        assert_eq!(click(&mut c, BUTTON0, at), Click::Done(Outcome::Button(0)));
+    }
+
+    /// Titles, questions and pages stay out of the log (review N5).
+    #[test]
+    fn debug_output_holds_no_titles_or_pages() {
+        let r = p(&format!(
+            r#"{{"id":"a","title":"secret-title","image":"{}","path":"/secret-page","buttons":[{{"id":"b","title":"secret-button","confirm":true,"path":"/secret-page"}}]}}"#,
+            img()
+        ))
+        .unwrap();
+        let v = PopupView {
+            title: r.title.clone(),
+            image: PopupImage {
+                width: 1,
+                height: 1,
+                bgrx: vec![0; 4],
+            },
+            width: 640,
+            timeout: Duration::from_secs(5),
+            opens: true,
+            buttons: vec![ButtonView {
+                title: "secret-button".into(),
+                confirm: Some("secret-question".into()),
+            }],
+        };
+        for text in [
+            format!("{r:?}"),
+            format!("{:?}", r.buttons),
+            format!("{v:?}"),
+            format!("{:?}", v.buttons),
+        ] {
+            assert!(!text.contains("secret"), "{text}");
+        }
     }
 
     #[test]
