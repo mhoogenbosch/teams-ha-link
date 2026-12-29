@@ -473,8 +473,8 @@ not count: the app only compares after its own message has come back.
 The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) uses a few
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`, and `update_install`
-from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
+`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`,
+`popup_refresh`, and `update_install` from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
 Screen sharing, and update requests from Home Assistant came in app 0.3.2; the companion
 integration supports them from v0.4.0. With plain MQTT discovery the three sensors need no
 companion at all.
@@ -486,6 +486,7 @@ companion at all.
 | `toast/rich` | Home Assistant → app | A notification with a picture and up to three buttons (see [A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)) |
 | `toast/result` | app → Home Assistant | The outcome: which button, or why it ended |
 | `popup/show` | Home Assistant → app | A camera popup: a window with a large picture (see [A camera popup with a large picture](#a-camera-popup-with-a-large-picture)) |
+| `popup/update` | Home Assistant → app | A newer picture for the open popup (see [A picture that refreshes](#a-picture-that-refreshes)) |
 | `popup/result` | app → Home Assistant | Why the popup ended, or why it was not shown |
 | `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
 | `settings/set` | Home Assistant → app | A change of those settings |
@@ -1136,6 +1137,27 @@ One wrong field refuses the whole popup (`invalid`). The answer to a button is
 `{"id": "door-1", "button": "open", "reason": "clicked"}`; the other answers do not change. App
 0.4.0 and older refuse these fields: send them only when `popup_actions` is in `features`.
 
+### A picture that refreshes
+
+With `refresh: true` in `teams_ha_link.show_popup`, Home Assistant sends a new picture about
+every second for as long as the popup is open. It is a slow slide show, not video, and has no
+sound; let a click open a page with the camera to really watch or talk. It is off by default
+and needs a companion integration that supports it.
+
+- Only the picture changes: the popup keeps its size and its timeout, and a button that waits
+  for its second click keeps waiting. A picture of another shape gets bars beside it.
+- A picture that arrives while the previous one is still being checked is skipped, and after a
+  picture that cannot be used the last good one stays.
+- It costs more: a picture per second from your camera, over your broker and to this PC. Leave
+  it off for a battery camera.
+
+In your own MQTT messages, send `{"id": "door-1", "image": "<base64 JPEG>"}` to
+`teamshalink/laptop_1234/popup/update`, not retained and at most twice per second, with the
+`id` of the popup that is open. The picture is at most 384 KiB and 1920 pixels per side (the
+message at most 528 KiB). There is no answer: the app ignores a message for another popup, or
+one that comes too late. Stop when `popup/result` has the answer of that popup. App 0.4.0 and
+older do not know this topic: look for `popup_refresh` in `features`.
+
 ## 10. The window and the tray icon
 
 The tray icon shows the state at a glance:
@@ -1303,7 +1325,7 @@ Start-menu shortcut "Teams HA Link".
   sharing** is among them. It never captures or sees the screen; only on, off or unknown
   goes to your broker. **Detect screen sharing in Teams** turns it off.
 - A camera popup's picture travels over your broker (like that of a rich notification), so
-  anyone who may read `teamshalink/<device id>/popup/show` there can see it; protect your
+  anyone who may read `teamshalink/<device id>/popup/show` and `popup/update` there can see it; protect your
   broker with TLS and an ACL. On the PC the picture stays in memory only: it is never written
   to disk or to the log, and it is gone once the popup closes.
 - The **Home Assistant address** for pages from a camera popup stays on this PC, in the app's

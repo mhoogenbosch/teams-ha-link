@@ -485,7 +485,8 @@ teruggekomen.
 De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebruikt een paar
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
-`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`, en alleen bij de
+`managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`,
+`popup_refresh`, en alleen bij de
 geïnstalleerde kopie `update_install`). De camerapopup, de sensoren Audio output, Idle
 minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.2; de
 companion-integratie ondersteunt ze vanaf v0.4.0. Met gewone MQTT-discovery hebben de drie
@@ -498,6 +499,7 @@ sensoren helemaal geen companion nodig.
 | `toast/rich` | Home Assistant → app | Een melding met een afbeelding en hooguit drie knoppen (zie [Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)) |
 | `toast/result` | app → Home Assistant | De afloop: welke knop, of waarom hij eindigde |
 | `popup/show` | Home Assistant → app | Een camerapopup: een venster met een grote foto (zie [Een camerapopup met een grote foto](#een-camerapopup-met-een-grote-foto)) |
+| `popup/update` | Home Assistant → app | Een nieuwere foto voor de open popup (zie [Een foto die ververst](#een-foto-die-ververst)) |
 | `popup/result` | app → Home Assistant | Waarom de popup eindigde, of waarom hij niet verscheen |
 | `settings/state` | app → Home Assistant, retained | De instellingen die Home Assistant mag wijzigen (zie [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)) |
 | `settings/set` | Home Assistant → app | Een wijziging van die instellingen |
@@ -1164,6 +1166,27 @@ Eén fout veld weigert de hele popup (`invalid`). Het antwoord op een knop is
 niet. App 0.4.0 en ouder weigeren deze velden: stuur ze alleen als `popup_actions` in
 `features` staat.
 
+### Een foto die ververst
+
+Met `refresh: true` in `teams_ha_link.show_popup` stuurt Home Assistant ongeveer elke seconde
+een nieuwe foto zolang de popup open is. Het is een trage diavoorstelling, geen video, en er is
+geen geluid; laat een klik een pagina met de camera openen om echt te kijken of te praten. Het
+staat standaard uit en vraagt een companion-integratie die het ondersteunt.
+
+- Alleen de foto verandert: de popup houdt zijn grootte en zijn tijd, en een knop die op zijn
+  tweede klik wacht, blijft wachten. Een foto met een andere vorm krijgt balken ernaast.
+- Een foto die binnenkomt terwijl de vorige nog wordt gecontroleerd, wordt overgeslagen, en na
+  een onbruikbare foto blijft de laatste goede staan.
+- Het kost meer: elke seconde een foto van je camera, over je broker en naar deze pc. Laat het
+  uit voor een camera op een batterij.
+
+In je eigen MQTT-berichten stuur je `{"id": "deur-1", "image": "<base64 JPEG>"}` naar
+`teamshalink/laptop_1234/popup/update`, niet retained en hooguit twee keer per seconde, met de
+`id` van de popup die open is. De foto is hooguit 384 KiB en 1920 pixels per zijde (het bericht
+hooguit 528 KiB). Er komt geen antwoord: de app negeert een bericht voor een andere popup, of
+een dat te laat komt. Stop als `popup/result` het antwoord van die popup heeft. App 0.4.0 en
+ouder kennen dit topic niet: kijk of `popup_refresh` in `features` staat.
+
 ## 10. Het venster en het pictogram
 
 Aan het pictogram zie je in één oogopslag hoe het ervoor staat:
@@ -1337,7 +1360,7 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   erbij staat. Hij maakt of ziet nooit een schermbeeld; alleen aan, uit of onbekend gaat naar
   je broker. **Scherm delen in Teams herkennen** zet het uit.
 - De foto van een camerapopup gaat over je broker (net als die van een uitgebreide melding),
-  dus wie daar `teamshalink/<apparaat-id>/popup/show` mag lezen, kan hem zien; bescherm je
+  dus wie daar `teamshalink/<apparaat-id>/popup/show` en `popup/update` mag lezen, kan hem zien; bescherm je
   broker met TLS en een ACL. Op de pc blijft de foto alleen in het geheugen: hij wordt nooit
   naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
 - Het **Adres van Home Assistant** voor pagina's uit een camerapopup blijft op deze pc, in het

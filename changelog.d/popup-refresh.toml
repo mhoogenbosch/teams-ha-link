@@ -1,0 +1,10 @@
+type = "new"
+pr = 128
+
+[en]
+summary = "The picture of a camera popup can refresh about every second while the popup is open."
+detail = "Off by default; you turn it on in the action in Home Assistant. It is a slow slide show, not video, and changes nothing else about the popup."
+
+[nl]
+summary = "De foto van een camerapopup kan ongeveer elke seconde verversen zolang de popup open is."
+detail = "Staat standaard uit; je zet het aan in de actie in Home Assistant. Het is een trage diavoorstelling, geen video, en verandert verder niets aan de popup."

@@ -89,6 +89,11 @@ not to be.
   see that (best effort, see above; never queued), while the session is locked, or while
   Windows wants quiet (a Focus session, a full-screen app, presentation mode); a manual Do
   not disturb without a Focus session has no public API and is not seen.
+- With the capability `popup_refresh`, Home Assistant can send newer pictures for the popup on
+  the screen on `popup/update`, about one per second. They pass the same checks with smaller
+  caps (384 KiB, 1920 px per side, 2.8 MP), one at a time and rate limited, and stay in memory
+  only. Such a message can change nothing but the picture, and only with the id of the popup
+  that is open now; a retained message is ignored. Who may read that topic sees the pictures.
 - The buttons of a camera popup only send the id of the button to Home Assistant, once, and
   only while the popup is on the screen; clicks in its first 0.7 seconds do not count, and a
   click that comes too soon starts that time again. The

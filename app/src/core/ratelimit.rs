@@ -70,6 +70,18 @@ impl TokenBucket {
         Self::new(10, Duration::from_secs(1))
     }
 
+    /// Pictures for the open popup (`popup/update`): two per second, bursts of up to 3. The
+    /// companion sends about one per second. More are dropped without an answer.
+    pub const fn popup_updates() -> Self {
+        Self::new(3, Duration::from_millis(500))
+    }
+
+    /// Pre-limit in the connection task for `popup/update`: twice as loose as
+    /// [`TokenBucket::popup_updates`].
+    pub const fn pre_popup_updates() -> Self {
+        Self::new(6, Duration::from_millis(250))
+    }
+
     /// Pre-limit in the connection task for `settings/set` (#81): bursts of up to 6, then one
     /// per 5 s. Twice as loose as [`TokenBucket::settings_requests`].
     pub const fn pre_settings() -> Self {

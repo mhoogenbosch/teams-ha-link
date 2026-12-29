@@ -63,6 +63,23 @@
 //! fields ignores clicks in its first [`CLICK_GUARD`]: somebody who was just clicking there
 //! must not open a door ([`Clicks`]).
 
+//!
+//! ## A refreshing picture (capability `popup_refresh`)
+//!
+//! Inbound on `teamshalink/<device_id>/popup/update` (live only, at most
+//! [`MAX_UPDATE_PAYLOAD`] bytes, about once a second):
+//!
+//! ```json
+//! {"id": "3f2b…", "image": "<base64 PNG or JPEG>"}
+//! ```
+//!
+//! A newer picture for the popup that is on the screen now, found by its `id`. It goes
+//! through the same checks as the first one, with smaller caps ([`UPDATE_LIMITS`]), and stays
+//! in memory only. For any other `id`, or while the previous picture is still being checked,
+//! it is dropped; a picture that fails its checks leaves the last good one. There is no
+//! answer, and nothing else about the popup changes: not its time, a button that waits for
+//! its second click, or its size ([`fit`]).
+
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -87,6 +104,17 @@ pub const LIMITS: Limits = Limits {
 /// Maximum `popup/show` payload: the base64 picture (4/3 of [`MAX_IMAGE_BYTES`]) plus its
 /// JSON, with room to spare.
 pub const MAX_POPUP_PAYLOAD: usize = 1536 * 1024;
+/// Largest decoded picture of a `popup/update`: 1280 × 720 JPEG is 60–200 KiB.
+pub const MAX_UPDATE_IMAGE_BYTES: usize = 384 * 1024;
+/// The caps on a `popup/update` picture: at most Full HD on its long side, so a check takes
+/// tens of milliseconds and never holds up a new popup for long.
+pub const UPDATE_LIMITS: Limits = Limits {
+    max_bytes: MAX_UPDATE_IMAGE_BYTES,
+    max_dimension: 1920,
+    max_pixels: 1920 * 1440,
+};
+/// Maximum `popup/update` payload: the base64 picture (512 KiB) plus its JSON.
+pub const MAX_UPDATE_PAYLOAD: usize = 528 * 1024;
 pub const MIN_TIMEOUT_SECS: u64 = 5;
 pub const MAX_TIMEOUT_SECS: u64 = 120;
 pub const DEFAULT_TIMEOUT_SECS: u64 = 15;
@@ -271,6 +299,43 @@ pub fn parse(
         path: j.path,
         buttons,
     })
+}
+
+/// A newer picture for the open popup (`popup_refresh`), still the received file.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PopupUpdate {
+    pub id: String,
+    pub image: Vec<u8>,
+}
+
+/// Never prints the picture.
+impl std::fmt::Debug for PopupUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PopupUpdate")
+            .field("id", &self.id)
+            .field("image_bytes", &self.image.len())
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateJson {
+    id: String,
+    image: String,
+}
+
+/// Parses a `popup/update` payload; `None` for anything that is not one.
+pub fn parse_update(payload: &[u8]) -> Option<PopupUpdate> {
+    if payload.len() > MAX_UPDATE_PAYLOAD {
+        return None;
+    }
+    let j: UpdateJson = serde_json::from_slice(payload).ok()?;
+    if !valid_id(&j.id) {
+        return None;
+    }
+    let image = toastimage::decode_base64_max(&j.image, MAX_UPDATE_IMAGE_BYTES).ok()?;
+    Some(PopupUpdate { id: j.id, image })
 }
 
 /// Why a popup ended, or was not shown.
@@ -497,7 +562,16 @@ pub const MAX_KEPT_SIDE: usize = 1920;
 /// Checks and decodes a received picture for the popup (on the popup image thread), and
 /// scales it down to [`MAX_KEPT_SIDE`] when larger.
 pub fn prepare(bytes: &[u8]) -> Result<PopupImage, ImageError> {
-    toastimage::decode(bytes, LIMITS)
+    prepare_within(bytes, LIMITS)
+}
+
+/// [`prepare`] for a `popup/update`, with its smaller caps.
+pub fn prepare_update(bytes: &[u8]) -> Result<PopupImage, ImageError> {
+    prepare_within(bytes, UPDATE_LIMITS)
+}
+
+fn prepare_within(bytes: &[u8], limits: Limits) -> Result<PopupImage, ImageError> {
+    toastimage::decode(bytes, limits)
         .map(|img| toastimage::shrink_to(img, MAX_KEPT_SIDE))
         .map(PopupImage::from_rgba)
 }
@@ -707,6 +781,32 @@ fn layout_rows(
         image,
         buttons,
         font_px: px(15.0, scale),
+    }
+}
+
+/// Where a picture of `w` × `h` goes in the picture area `r`: all of it when the shape is the
+/// same (within rounding), otherwise as large as fits, in the middle. The popup keeps its
+/// size when a newer picture has another shape.
+pub fn fit(w: usize, h: usize, r: Rect) -> Rect {
+    let (rw, rh) = (r.width(), r.height());
+    if w == 0 || h == 0 || rw <= 0 || rh <= 0 {
+        return r;
+    }
+    let scale = (f64::from(rw) / w as f64).min(f64::from(rh) / h as f64);
+    let (fw, fh) = (
+        ((w as f64 * scale).round() as i32).clamp(1, rw),
+        ((h as f64 * scale).round() as i32).clamp(1, rh),
+    );
+    if rw - fw <= 2 && rh - fh <= 2 {
+        return r;
+    }
+    let left = r.left + (rw - fw) / 2;
+    let top = r.top + (rh - fh) / 2;
+    Rect {
+        left,
+        top,
+        right: left + fw,
+        bottom: top + fh,
     }
 }
 
@@ -1456,6 +1556,66 @@ mod tests {
         ] {
             assert!(!text.contains("secret"), "{text}");
         }
+    }
+
+    #[test]
+    fn updates() {
+        let u = |id: &str, image: &str| {
+            parse_update(format!(r#"{{"id":"{id}","image":"{image}"}}"#).as_bytes())
+        };
+        let got = u("door-1", &img()).unwrap();
+        assert_eq!(got.id, "door-1");
+        assert_eq!(
+            format!("{got:?}"),
+            format!(
+                "PopupUpdate {{ id: \"door-1\", image_bytes: {} }}",
+                got.image.len()
+            )
+        );
+        assert!(prepare_update(&got.image).is_ok());
+        assert_eq!(u("a b", &img()), None);
+        assert_eq!(u("", &img()), None);
+        assert_eq!(u("a", "https://other.example/x.jpg"), None);
+        assert_eq!(parse_update(b"{}"), None);
+        assert_eq!(parse_update(b"[1]"), None);
+        // Nothing else can be changed with it.
+        assert_eq!(
+            parse_update(format!(r#"{{"id":"a","image":"{}","timeout":120}}"#, img()).as_bytes()),
+            None
+        );
+        // Its own, smaller caps.
+        assert_eq!(u("a", &b64(&vec![0; MAX_UPDATE_IMAGE_BYTES + 1])), None);
+        let wide = png_of(1921, 1, png::ColorType::Grayscale);
+        assert!(prepare(&wide).is_ok());
+        assert!(prepare_update(&wide).is_err());
+        assert!(MAX_UPDATE_IMAGE_BYTES.div_ceil(3) * 4 + 200 <= MAX_UPDATE_PAYLOAD);
+    }
+
+    #[test]
+    fn a_picture_of_another_shape_keeps_its_own() {
+        let r = Rect {
+            left: 10,
+            top: 40,
+            right: 650,
+            bottom: 400,
+        };
+        assert_eq!(fit(1920, 1080, r), r);
+        assert_eq!(fit(1279, 720, r), r);
+        // 4:3 in 16:9: bars at the sides.
+        assert_eq!(
+            fit(640, 480, r),
+            Rect {
+                left: 90,
+                top: 40,
+                right: 570,
+                bottom: 400
+            }
+        );
+        // Very wide: bars above and below.
+        let w = fit(1280, 360, r);
+        assert_eq!((w.left, w.right, w.height()), (10, 650, 180));
+        assert_eq!(fit(0, 5, r), r);
+        assert!(fit(1920, 1, r).height() >= 1);
     }
 
     #[test]
