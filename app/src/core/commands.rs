@@ -30,7 +30,7 @@ use serde::Deserialize;
 
 use super::discovery::Topics;
 use super::managed;
-use super::popup::{self, MAX_POPUP_PAYLOAD, PopupRequest};
+use super::popup::{self, MAX_POPUP_PAYLOAD, MAX_UPDATE_PAYLOAD, PopupRequest, PopupUpdate};
 use super::ratelimit::TokenBucket;
 use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
@@ -78,6 +78,8 @@ pub enum Inbound {
     },
     /// A camera popup (#101).
     Popup(Box<PopupRequest>),
+    /// A newer picture for the open popup (`popup_refresh`).
+    PopupUpdate(PopupUpdate),
     /// A refused popup with a valid id: answered with `invalid` (#101).
     PopupRefused {
         id: String,
@@ -167,6 +169,7 @@ pub fn payload_limits(topics: &Topics) -> Vec<(String, usize)> {
         (topics.toast_rich(), MAX_RICH_TOAST_PAYLOAD),
         (topics.settings_set(), managed::MAX_SETTINGS_SET),
         (topics.popup_show(), MAX_POPUP_PAYLOAD),
+        (topics.popup_update(), MAX_UPDATE_PAYLOAD),
     ]
 }
 
@@ -178,6 +181,7 @@ pub fn pre_limits(topics: &Topics) -> Vec<(String, TokenBucket)> {
         (topics.toast_command(), TokenBucket::pre_toasts()),
         (topics.settings_set(), TokenBucket::pre_settings()),
         (topics.popup_show(), TokenBucket::pre_toasts()),
+        (topics.popup_update(), TokenBucket::pre_popup_updates()),
     ]
 }
 
@@ -203,7 +207,8 @@ pub fn parse_message(
             || topic == topics.toast_rich()
             || topic == topics.settings_set()
             || topic == topics.update_install()
-            || topic == topics.popup_show())
+            || topic == topics.popup_show()
+            || topic == topics.popup_update())
     {
         return Err(Reject::Retained);
     }
@@ -228,6 +233,11 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
             Err(popup::Refused { id: Some(id) }) => Ok(Inbound::PopupRefused { id }),
             Err(popup::Refused { id: None }) => Err(Reject::BadPayload),
         };
+    }
+    if topic == topics.popup_update() {
+        return popup::parse_update(payload)
+            .map(Inbound::PopupUpdate)
+            .ok_or(Reject::BadPayload);
     }
     if topic == topics.settings_set() {
         return match managed::parse(payload) {
@@ -571,6 +581,37 @@ mod tests {
     }
 
     /// #94: an update request is live only and exact; nothing in it is a URL or a file.
+    #[test]
+    fn popup_update_topic() {
+        let t = t();
+        let topic = t.popup_update();
+        assert_eq!(topic, "teamshalink/pc/popup/update");
+        let png = crate::core::toastimage::tests::png_of(2, 2, png::ColorType::Rgb);
+        let ok = format!(
+            r#"{{"id":"a","image":"{}"}}"#,
+            crate::core::toastimage::tests::b64(&png)
+        );
+        assert!(matches!(
+            parse_message(&t, &topic, ok.as_bytes(), false),
+            Ok(Inbound::PopupUpdate(u)) if u.id == "a" && u.image == png
+        ));
+        // A picture that waited on the broker is never shown.
+        assert_eq!(
+            parse_message(&t, &topic, ok.as_bytes(), true),
+            Err(Reject::Retained)
+        );
+        assert_eq!(
+            parse_message(&t, &topic, b"{}", false),
+            Err(Reject::BadPayload)
+        );
+        assert_eq!(
+            parse_message(&t, &topic, &vec![b' '; MAX_UPDATE_PAYLOAD + 1], false),
+            Err(Reject::TooLarge)
+        );
+        assert!(pre_limits(&t).iter().any(|(x, _)| *x == topic));
+        assert!(t.subscriptions().contains(&topic));
+    }
+
     #[test]
     fn popup_show_topic() {
         let t = t();

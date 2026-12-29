@@ -464,6 +464,18 @@ Rules for all signals:
     to set the foreground window on (`AllowSetForegroundWindow`), which it has from the click. **Layout**: the buttons are in a row below the picture, 40 logical px
     high, or below each other when they would be narrower than 120 px; still within 90 % of the
     work area. They are drawn by the popup itself, so nothing takes the focus.
+  - `popup_refresh` (`core/popup.rs`): newer pictures for the popup on the screen, a slow
+    slide show, no video. Inbound `popup/update` `{"id", "image"}` (`deny_unknown_fields`),
+    at most 528 KiB, retained ignored, pre-limit 6 then one per 250 ms, engine limit 3 then
+    one per 500 ms. Its own topic, so `popup/show` does not change and an older app never
+    gets it (it does not subscribe). Only for the popup that is on the screen, by its `id`: a
+    late one, another `id`, or a popup still being checked is dropped. The checks of
+    `popup/show` with smaller caps (`popup::UPDATE_LIMITS`: 384 KiB decoded, 1920 px per side,
+    2.8 MP), on the same thread; one at a time, and what arrives while the previous one is
+    being checked is skipped, so they never pile up or hold up a new popup. A refused picture
+    leaves the last good one. No answer. It changes the picture only: not the timeout, the
+    size (another shape is fitted in the same area, `popup::fit`), the privacy gate or a
+    waiting second click; only the picture's area is redrawn. Memory only, like the first one.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no

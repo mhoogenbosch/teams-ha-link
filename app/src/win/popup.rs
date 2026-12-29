@@ -55,6 +55,8 @@ use windows::core::{PCWSTR, w};
 /// A command for the popup thread.
 enum Cmd {
     Show(u64, Box<PopupView>),
+    /// A newer picture for this popup.
+    Update(u64, popup::PopupImage),
     Hide(u64),
 }
 
@@ -149,6 +151,11 @@ impl PopupHost {
         self.send(Cmd::Show(serial, Box::new(view)))
     }
 
+    /// Puts a newer picture in popup `serial` if it is still open.
+    pub fn update(&self, serial: u64, image: popup::PopupImage) {
+        let _ = self.send(Cmd::Update(serial, image));
+    }
+
     /// Closes popup `serial` if it is still open.
     pub fn hide(&self, serial: u64) {
         let _ = self.send(Cmd::Hide(serial));
@@ -222,6 +229,7 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     close_open(None);
                     open(serial, view);
                 }
+                Some(Cmd::Update(serial, image)) => update(serial, image),
                 Some(Cmd::Hide(serial)) => close_open(Some(serial)),
                 None => break,
             }
@@ -252,6 +260,26 @@ fn close_open(serial: Option<u64>) {
     }
     // The picture goes with `open`.
     drop(open);
+}
+
+/// Replaces the picture of popup `serial`, when it is the open one, and has only the picture
+/// drawn again. The clicks, the timers and the size stay as they are.
+fn update(serial: u64, image: popup::PopupImage) {
+    let Some((hwnd, area)) = STATE.with(|s| {
+        let mut st = s.try_borrow_mut().ok()?;
+        let o = st.as_mut()?.open.as_mut()?;
+        (o.serial == serial).then(|| {
+            o.view.image = image;
+            (o.hwnd, o.layout.image)
+        })
+    }) else {
+        return;
+    };
+    // SAFETY: our own window and a valid rectangle; only marks an area for WM_PAINT, and
+    // without erasing it first.
+    unsafe {
+        let _ = InvalidateRect(Some(hwnd), Some(&native(area)), false);
+    }
 }
 
 fn report(serial: u64, outcome: Outcome) {
@@ -693,7 +721,8 @@ fn draw(hdc: HDC, hwnd: HWND, client: &RECT, area: &RECT) {
             text(hdc, o.font, &title, inner, DT_CENTER);
         }
         if area.top < o.layout.image.bottom {
-            draw_picture(hdc, &o.view.image, o.layout.image);
+            let img = &o.view.image;
+            draw_picture(hdc, img, popup::fit(img.width, img.height, o.layout.image));
         }
     });
     frame(hdc, client, BORDER);
@@ -947,6 +976,16 @@ mod tests {
         // The button with a question: the first click only asks.
         click(first, l.buttons[1]);
         assert_eq!(outcome(&mut rx), None);
+        // Newer pictures, also one of another shape or for another popup, change nothing
+        // about the question or the buttons.
+        let picture = |width: usize, height: usize| popup::PopupImage {
+            width,
+            height,
+            bgrx: vec![0x80; width * height * 4],
+        };
+        host.update(1, picture(320, 180));
+        host.update(7, picture(2, 2));
+        host.update(1, picture(100, 100));
         std::thread::sleep(popup::CONFIRM_GUARD);
         click(first, l.buttons[1]);
         assert_eq!(outcome(&mut rx), Some((1, Outcome::Button(1))));

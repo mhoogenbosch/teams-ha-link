@@ -11,7 +11,7 @@ use teams_ha_link::core::audiooutput::AudioOutput;
 use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::hapage::HaPage;
-use teams_ha_link::core::popup::PopupView;
+use teams_ha_link::core::popup::{PopupImage, PopupView};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
 use tokio::sync::mpsc::UnboundedSender;
@@ -430,6 +430,12 @@ impl Platform for WinPlatform {
             super::popup::log_shown();
         }
         r
+    }
+
+    fn update_popup(&mut self, serial: u64, image: PopupImage) {
+        if let Some(host) = self.popup.as_ref() {
+            host.update(serial, image);
+        }
     }
 
     fn hide_popup(&mut self, serial: u64) {

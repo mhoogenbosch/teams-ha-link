@@ -254,6 +254,10 @@ pub trait Platform {
             "no popup window on this platform".into(),
         ))
     }
+    /// Puts a newer picture in popup `serial` if it is still on the screen (`popup_refresh`).
+    /// Everything else about it stays.
+    fn update_popup(&mut self, _serial: u64, _image: PopupImage) {}
+
     /// Closes popup `serial` if it is still on the screen, and lets go of its picture.
     fn hide_popup(&mut self, _serial: u64) {}
     /// Opens a page of the user's own Home Assistant in the default browser. Called only for
@@ -845,7 +849,19 @@ fn decode_popup_guarded(
 
 /// A popup picture checked on the popup image thread (#101): the popup's serial and the
 /// picture, ready to draw.
-type PopupDecoded = (u64, Result<PopupImage, toastimage::ImageError>);
+struct PopupDecoded {
+    serial: u64,
+    /// A newer picture for the popup on the screen (`popup_refresh`), not its first.
+    update: bool,
+    image: Result<PopupImage, toastimage::ImageError>,
+}
+
+/// A picture for the popup image thread.
+struct PopupJob {
+    serial: u64,
+    update: bool,
+    bytes: Vec<u8>,
+}
 
 /// The function that checks and decodes a popup picture ([`popup::prepare`]; the tests put
 /// a stand-in here).
@@ -859,7 +875,10 @@ const POPUP_DECODE_TIMEOUT: Duration = Duration::from_secs(10);
 /// The popup image thread (#101): one picture at a time. A picture whose popup was
 /// replaced before its turn is skipped (`latest`).
 struct PopupWorker {
-    jobs: std::sync::mpsc::Sender<(u64, Vec<u8>)>,
+    jobs: std::sync::mpsc::Sender<PopupJob>,
+    /// A `popup/update` picture waits or is being checked: the next one is skipped, so they
+    /// never pile up. Cleared by the thread when it is done with the picture.
+    updating: Arc<AtomicBool>,
     /// The serial of the popup whose picture is wanted; 0 for none.
     latest: Arc<std::sync::atomic::AtomicU64>,
     /// Cleared by the thread itself when it ends.
@@ -1037,6 +1056,7 @@ pub struct Engine<P: Platform> {
     popup_serial: u64,
     /// Popup requests (#101), like rich toasts.
     popup_limit: TokenBucket,
+    popup_update_limit: TokenBucket,
     /// Answers on `popup/result` without a popup (#101), like rich toasts.
     popup_answer_limit: TokenBucket,
     popup_worker: Option<PopupWorker>,
@@ -1183,6 +1203,7 @@ impl<P: Platform> Engine<P> {
             popup_prev: None,
             popup_serial: 0,
             popup_limit: TokenBucket::toasts(),
+            popup_update_limit: TokenBucket::popup_updates(),
             popup_answer_limit: TokenBucket::toast_answers(),
             popup_worker: None,
             popup_abandoned: None,
@@ -1288,9 +1309,7 @@ impl<P: Platform> Engine<P> {
                 Some((serial, image)) = prepared_rx.recv() => {
                     self.on_image_ready(serial, image, Instant::now());
                 }
-                Some((serial, image)) = popup_rx.recv() => {
-                    self.on_popup_image(serial, image, Instant::now());
-                }
+                Some(d) = popup_rx.recv() => self.on_popup_decoded(d, Instant::now()),
                 Some((g, ev)) = mqtt_rx.recv() => self.on_mqtt(g, ev),
             }
         }
@@ -2230,6 +2249,7 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::Info { installation }) => self.on_peer_info(installation.as_deref()),
             Ok(Inbound::UpdateInstall { id }) => self.on_update_install(id, now),
             Ok(Inbound::Popup(r)) => self.on_popup_request(*r, now),
+            Ok(Inbound::PopupUpdate(u)) => self.on_popup_update(u, now),
             Ok(Inbound::PopupRefused { id }) => {
                 self.log_ignored(now, "popup refused");
                 let reason = if self.popup_open_with(&id) {
@@ -2977,7 +2997,7 @@ impl<P: Platform> Engine<P> {
             timeout_s = timeout.as_secs(),
             "camera popup requested"
         );
-        if !self.queue_popup_image(serial, image) {
+        if !self.queue_popup_image(serial, false, image) {
             self.answer_popup_refusal(&id, popup::Reason::Suppressed, now);
             self.popup = self.popup_prev.take();
             return;
@@ -2998,8 +3018,12 @@ impl<P: Platform> Engine<P> {
 
     /// Hands a popup picture to the popup image thread; starts it when needed (once more
     /// when it is gone). `false` when no thread can take it.
-    fn queue_popup_image(&mut self, serial: u64, image: Vec<u8>) -> bool {
-        let mut job = (serial, image);
+    fn queue_popup_image(&mut self, serial: u64, update: bool, bytes: Vec<u8>) -> bool {
+        let mut job = PopupJob {
+            serial,
+            update,
+            bytes,
+        };
         for _ in 0..2 {
             if self.popup_worker.is_none() && !self.start_popup_worker() {
                 return false;
@@ -3008,6 +3032,9 @@ impl<P: Platform> Engine<P> {
                 return false;
             };
             w.latest.store(serial, Ordering::Release);
+            if update {
+                w.updating.store(true, Ordering::Release);
+            }
             match w.jobs.send(job) {
                 Ok(()) => return true,
                 Err(std::sync::mpsc::SendError(back)) => {
@@ -3028,9 +3055,11 @@ impl<P: Platform> Engine<P> {
             }
             self.popup_abandoned = None;
         }
-        let (jobs, rx) = std::sync::mpsc::channel::<(u64, Vec<u8>)>();
+        let (jobs, rx) = std::sync::mpsc::channel::<PopupJob>();
         let latest = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let alive = Arc::new(AtomicBool::new(true));
+        let updating = Arc::new(AtomicBool::new(false));
+        let busy = updating.clone();
         let (want, guard) = (latest.clone(), AliveGuard(alive.clone()));
         let tx = self.popup_tx.clone();
         let decode = self.popup_decode;
@@ -3038,14 +3067,33 @@ impl<P: Platform> Engine<P> {
             .name("popup-images".into())
             .spawn(move || {
                 let _guard = guard;
-                for (serial, bytes) in rx {
+                for PopupJob {
+                    serial,
+                    update,
+                    bytes,
+                } in rx
+                {
                     // Replaced before its turn: not worth the work.
-                    if want.load(Ordering::Acquire) != serial {
-                        continue;
+                    let wanted = want.load(Ordering::Acquire) == serial;
+                    let gone = wanted && {
+                        let check = if update {
+                            popup::prepare_update
+                        } else {
+                            decode
+                        };
+                        let image = decode_popup_guarded(check, &bytes);
+                        drop(bytes);
+                        tx.send(PopupDecoded {
+                            serial,
+                            update,
+                            image,
+                        })
+                        .is_err()
+                    };
+                    if update {
+                        busy.store(false, Ordering::Release);
                     }
-                    let result = decode_popup_guarded(decode, &bytes);
-                    drop(bytes);
-                    if tx.send((serial, result)).is_err() {
+                    if gone {
                         break;
                     }
                 }
@@ -3054,6 +3102,7 @@ impl<P: Platform> Engine<P> {
             Ok(_) => {
                 self.popup_worker = Some(PopupWorker {
                     jobs,
+                    updating,
                     latest,
                     alive,
                 });
@@ -3062,6 +3111,57 @@ impl<P: Platform> Engine<P> {
             Err(e) => {
                 tracing::warn!(error = %e, "could not start the popup image thread");
                 false
+            }
+        }
+    }
+
+    /// A newer picture from Home Assistant (`popup_refresh`), only for the popup that is on
+    /// the screen now: a late one, one for another popup or one while a newer popup is being
+    /// prepared is dropped. There is no answer.
+    fn on_popup_update(&mut self, u: popup::PopupUpdate, now: Instant) {
+        let Some(serial) = self
+            .popup
+            .as_ref()
+            .filter(|p| p.id == u.id && matches!(p.stage, PopupStage::Shown { .. }))
+            .map(|p| p.serial)
+        else {
+            tracing::debug!("popup update ignored: not for the popup on the screen");
+            return;
+        };
+        if !self.popup_update_limit.try_take(now) {
+            tracing::debug!("popup update skipped: too many");
+            return;
+        }
+        if self
+            .popup_worker
+            .as_ref()
+            // A thread that died left its mark behind; queueing then starts a new one.
+            .is_some_and(|w| w.updating.load(Ordering::Acquire) && w.alive.load(Ordering::Acquire))
+        {
+            tracing::debug!("popup update skipped: the previous picture is still being checked");
+            return;
+        }
+        self.queue_popup_image(serial, true, u.image);
+    }
+
+    /// A picture came back from the popup image thread.
+    fn on_popup_decoded(&mut self, d: PopupDecoded, now: Instant) {
+        if !d.update {
+            self.on_popup_image(d.serial, d.image, now);
+            return;
+        }
+        let shown = self
+            .popup
+            .as_ref()
+            .is_some_and(|p| p.serial == d.serial && matches!(p.stage, PopupStage::Shown { .. }));
+        match d.image {
+            Ok(image) if shown => self.platform.update_popup(d.serial, image),
+            // Ended or replaced meanwhile.
+            Ok(_) => {}
+            // The last good picture stays.
+            Err(e) => {
+                self.log_ignored(now, "popup update: picture refused");
+                tracing::debug!(reason = ?e, "popup update refused");
             }
         }
     }
@@ -4423,6 +4523,8 @@ mod tests {
         /// Camera popups shown (#101), their closes, and what `popup_quiet` says.
         popups: Vec<(u64, PopupView)>,
         popups_hidden: Vec<u64>,
+        /// Newer pictures for a popup: its serial and their size.
+        popup_updates: Vec<(u64, usize, usize)>,
         /// Home Assistant pages opened by a click.
         pages: Vec<String>,
         popup_fails: bool,
@@ -4501,6 +4603,9 @@ mod tests {
             }
             self.popups.push((serial, view));
             Ok(())
+        }
+        fn update_popup(&mut self, serial: u64, image: PopupImage) {
+            self.popup_updates.push((serial, image.width, image.height));
         }
         fn hide_popup(&mut self, serial: u64) {
             self.popups_hidden.push(serial);
@@ -6987,7 +7092,7 @@ mod tests {
             );
             let got = e.popup_rx.as_mut().unwrap().try_recv();
             match got {
-                Ok((serial, image)) => e.on_popup_image(serial, image, now),
+                Ok(d) => e.on_popup_decoded(d, now),
                 Err(_) => std::thread::sleep(Duration::from_millis(5)),
             }
         }
@@ -7635,6 +7740,164 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(files.len(), 0, "{files:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn send_update(e: &mut Engine<Fake>, id: &str, png: &[u8]) {
+        let t = e.topics();
+        let p = format!(
+            r#"{{"id":"{id}","image":"{}"}}"#,
+            toastimage::tests::b64(png)
+        );
+        e.on_message(&t.popup_update(), p.as_bytes(), false);
+    }
+
+    /// Hands over what the image thread has checked, once it is done with the update.
+    fn pump_update(e: &mut Engine<Fake>, now: Instant) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while e
+            .popup_worker
+            .as_ref()
+            .is_some_and(|w| w.updating.load(Ordering::Acquire))
+        {
+            assert!(Instant::now() < deadline, "the update is still checked");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while let Ok(d) = e.popup_rx.as_mut().unwrap().try_recv() {
+            e.on_popup_decoded(d, now);
+        }
+    }
+
+    fn png(w: u32, h: u32) -> Vec<u8> {
+        toastimage::tests::png_of(w, h, png::ColorType::Rgb)
+    }
+
+    /// A newer picture goes to the open popup; its time and its one answer do not change
+    /// (`popup_refresh`).
+    #[test]
+    fn popup_update_changes_only_the_picture() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", r#","timeout":20"#);
+        // Before it is on the screen: dropped.
+        send_update(&mut e, "a", &png(8, 8));
+        pump_popups(&mut e, t0);
+        pump_update(&mut e, t0);
+        let serial = e.platform.popups[0].0;
+        assert_eq!(e.platform.popup_updates, []);
+        send_update(&mut e, "a", &png(16, 9));
+        pump_update(&mut e, t0 + Duration::from_secs(19));
+        assert_eq!(e.platform.popup_updates, [(serial, 16, 9)]);
+        assert_eq!(e.platform.popups.len(), 1, "not shown again");
+        assert_eq!(popup_answers(&e).len(), 0);
+        // The timeout is still the first one.
+        e.popup_tick(t0 + Duration::from_secs(20));
+        assert_eq!(answers_for(&e, "a"), ["timeout"]);
+        // Late: nothing, also no answer.
+        send_update(&mut e, "a", &png(16, 9));
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates.len(), 1);
+        assert_eq!(popup_answers(&e).len(), 1);
+    }
+
+    /// Another id, a retained message and a bad picture change nothing; the good picture
+    /// stays and the next good one still comes through.
+    #[test]
+    fn popup_update_refuses_what_does_not_belong() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        send_update(&mut e, "b", &png(4, 4));
+        let t = e.topics().popup_update();
+        let good = format!(
+            r#"{{"id":"a","image":"{}"}}"#,
+            toastimage::tests::b64(&png(4, 4))
+        );
+        e.on_message(&t, good.as_bytes(), true);
+        e.on_message(&t, b"nonsense", false);
+        let mut broken = png(4, 4);
+        broken.truncate(broken.len() / 2);
+        send_update(&mut e, "a", &broken);
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates, []);
+        assert!(e.popup.is_some());
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        assert_eq!(popup_answers(&e).len(), 0);
+        send_update(&mut e, "a", &png(4, 4));
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates.len(), 1);
+    }
+
+    /// Pictures never pile up: while one is being checked the next are skipped, and there is
+    /// a rate limit besides. A new popup does not wait for them.
+    #[test]
+    fn popup_updates_do_not_pile_up() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        e.popup_worker
+            .as_ref()
+            .unwrap()
+            .updating
+            .store(true, Ordering::Release);
+        send_update(&mut e, "a", &png(4, 4));
+        e.popup_worker
+            .as_ref()
+            .unwrap()
+            .updating
+            .store(false, Ordering::Release);
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates, []);
+        for _ in 0..10 {
+            send_update(&mut e, "a", &png(4, 4));
+            pump_update(&mut e, t0);
+        }
+        assert!(
+            (2..=4).contains(&e.platform.popup_updates.len()),
+            "{}",
+            e.platform.popup_updates.len()
+        );
+        // Checked, but the popup was replaced before the result came in.
+        let n = e.platform.popup_updates.len();
+        e.popup_update_limit = TokenBucket::popup_updates();
+        send_update(&mut e, "a", &png(4, 4));
+        send_popup(&mut e, "b", "");
+        pump_popups(&mut e, t0);
+        pump_update(&mut e, t0);
+        assert_eq!(answers_for(&e, "a"), ["replaced"]);
+        let b = e.platform.popups[1].0;
+        assert!(e.platform.popup_updates[n..].iter().all(|u| u.0 != b));
+    }
+
+    /// A picture thread that died while it checked a picture does not stop the refresh: the
+    /// next picture starts a new thread.
+    #[test]
+    fn popup_updates_go_on_after_a_dead_thread() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        send_popup(&mut e, "a", "");
+        pump_popups(&mut e, t0);
+        // Its receiver is gone and nobody clears `updating` any more.
+        let w = e.popup_worker.as_mut().unwrap();
+        w.jobs = std::sync::mpsc::channel().0;
+        w.updating.store(true, Ordering::Release);
+        w.alive = Arc::new(AtomicBool::new(false));
+        send_update(&mut e, "a", &png(4, 4));
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates.len(), 1);
+        assert!(
+            !e.popup_worker
+                .as_ref()
+                .unwrap()
+                .updating
+                .load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn popup_refresh_is_a_capability() {
+        assert!(discovery::CAPABILITIES.contains(&discovery::CAP_POPUP_REFRESH));
     }
 
     /// #101: `popup_image` is announced in `features`, without a new `protocol`.

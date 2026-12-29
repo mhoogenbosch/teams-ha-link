@@ -99,6 +99,11 @@ impl Topics {
         format!("{}/popup/show", self.base())
     }
 
+    /// A newer picture for the open popup (`popup_refresh`), live only.
+    pub fn popup_update(&self) -> String {
+        format!("{}/popup/update", self.base())
+    }
+
     /// The one answer to a `popup/show` (#101), not retained.
     pub fn popup_result(&self) -> String {
         format!("{}/popup/result", self.base())
@@ -173,6 +178,7 @@ impl Topics {
             self.settings_set(),
             self.update_install(),
             self.popup_show(),
+            self.popup_update(),
         ]
     }
 }
@@ -405,6 +411,7 @@ pub const INFO_PROTOCOL: u32 = 1;
 ///   topics, not a new layout: like `update_install` it needs no new `protocol`.
 /// * `popup_actions`: `popup/show` also takes `path` and `buttons`, and `popup/result` can
 ///   hold a `button`. An app without it refuses those fields.
+/// * `popup_refresh`: `popup/update`, newer pictures for the open popup.
 pub const CAPABILITIES: &[&str] = &[
     "stats_hourly",
     "toast_rich",
@@ -413,12 +420,15 @@ pub const CAPABILITIES: &[&str] = &[
     "meeting",
     CAP_POPUP_IMAGE,
     CAP_POPUP_ACTIONS,
+    CAP_POPUP_REFRESH,
 ];
 
 /// Protocol 2 capability (#101): camera popups, see [`super::popup`].
 pub const CAP_POPUP_IMAGE: &str = "popup_image";
 /// Buttons and pages in a camera popup, see [`super::popup`].
 pub const CAP_POPUP_ACTIONS: &str = "popup_actions";
+/// Newer pictures for the open camera popup, see [`super::popup`].
+pub const CAP_POPUP_REFRESH: &str = "popup_refresh";
 
 /// Protocol 2 capability (#94): `update/install` and `update/result` (see
 /// [`super::updaterequest`]). Listed after [`CAPABILITIES`], and only by a copy whose
@@ -735,7 +745,7 @@ mod tests {
         assert_eq!(t.update_result(), "teamshalink/my_pc/update/result");
         assert_eq!(t.popup_show(), "teamshalink/my_pc/popup/show");
         assert_eq!(t.popup_result(), "teamshalink/my_pc/popup/result");
-        assert_eq!(t.subscriptions().len(), 9);
+        assert_eq!(t.subscriptions().len(), 10);
         // Everything the app subscribes to or publishes stays in its own namespace (the
         // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
         let published = [
