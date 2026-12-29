@@ -8,7 +8,7 @@ It reads Teams' own local log files plus a few Windows signals and publishes the
 state to **your own MQTT broker**. Home Assistant picks it up from there: presence, in a
 meeting, Teams microphone muted, camera on, microphone and camera in use, session locked,
 where the sound of calls goes (headset or speakers), minutes since your last keyboard,
-mouse, touch or pen input, whether you share your screen in Teams, and meeting statistics. You can also mute the Windows microphone, send a notification
+mouse, touch or pen input, whether you share your screen in Teams, how many displays are active, whether the PC runs on mains power, and meeting statistics. You can also mute the Windows microphone, send a notification
 to the PC, and show a camera popup with a large picture (for example the doorbell) from Home Assistant.
 
 **How it fits together:** Teams HA Link on the PC → your MQTT broker (for example
@@ -25,7 +25,9 @@ transport between the app and the broker.
   and a click can open a page of your Home Assistant; the picture can refresh about every second).
   The camera popup, the sensors Audio output,
   Idle minutes and Screen sharing, and the **Install** button of the update entity need app
-  0.3.2 or newer and integration 0.4.0 or newer. Moving an existing PC over keeps every
+  0.3.2 or newer and integration 0.4.0 or newer. The buttons, the page and the refreshing
+  picture of a camera popup, and the sensors Displays, External display and On AC power need
+  app 0.5.0 or newer and integration 0.6.0 or newer. Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
   [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
 - **Without the integration** the app still works on its own: with **Create the entities
@@ -84,7 +86,8 @@ naar Home Assistant stuurt. De app leest de eigen logbestanden van Teams en een 
 Windows-signalen, en publiceert de status naar **je eigen MQTT-broker**. Home Assistant
 haalt hem daar op: aanwezigheid, in een vergadering, microfoon gedempt in Teams, camera aan,
 waar het geluid van gesprekken uit komt (headset of speakers), minuten sinds je laatste
-invoer (toetsenbord, muis, aanraking of pen), of je je scherm deelt in Teams, en
+invoer (toetsenbord, muis, aanraking of pen), of je je scherm deelt in Teams, hoeveel
+beeldschermen actief zijn, of de pc op netstroom draait, en
 statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de
 Windows-microfoon dempen, een melding op de pc laten verschijnen en een camerapopup met een
 grote foto tonen (bijvoorbeeld de deurbel).
@@ -102,7 +105,9 @@ via MQTT.
   terwijl je je scherm deelt, als de pc vergrendeld is, of tijdens een focussessie of een app op volledig scherm; met tot drie knoppen, en een klik kan een pagina van je Home
   Assistant openen; de foto kan ongeveer elke seconde verversen). De camerapopup,
   de sensoren Audio output, Idle minutes en Screen sharing, en de knop **Installeren** van de
-  update-entiteit vragen app 0.3.2 of nieuwer en integratie 0.4.0 of nieuwer.
+  update-entiteit vragen app 0.3.2 of nieuwer en integratie 0.4.0 of nieuwer. De knoppen, de pagina en de
+  verversende foto van een camerapopup, en de sensoren Displays, External display en On AC
+  power vragen app 0.5.0 of nieuwer en integratie 0.6.0 of nieuwer.
   Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
   langetermijnstatistiek behouden.
 - **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**

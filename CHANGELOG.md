@@ -4,6 +4,16 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.5.0 — 2026-12-29
+
+**In short:** A camera popup can now have buttons, open a page of your Home Assistant and refresh its picture, and there are new sensors for your displays and mains power. If you use the Teams HA Link integration, update it to version 0.6.0 first: it needs that version for the new popup functions and the new sensors. To open pages, type the address of your Home Assistant on the Connection page; it is empty by default, and then nothing opens. Your settings and everything that already worked stay as they are.
+
+### ✨ New
+
+- A camera popup can have up to three buttons, and a click can open a page of your Home Assistant in the browser. A button can ask for a second click, and Home Assistant gets the button you chose. Pages open only on the Home Assistant address you type on this PC (Connection page), which is empty by default and never goes to the broker. (#126)
+- New sensors: how many displays are active, whether an external display is connected, and mains power or battery. What Windows does not tell is unknown; over Remote Desktop that can happen. Only a number and on or off go to your broker, never the name of a display. (#127)
+- The picture of a camera popup can refresh about every second while the popup is open. Off by default; you turn it on in the action in Home Assistant. It is a slow slide show, not video, and changes nothing else about the popup. (#128)
+
 ## v0.4.0 — 2026-12-28
 
 **In short:** The window has a new layout with a menu; your settings stay as they are and nothing changes in Home Assistant.

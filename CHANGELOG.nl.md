@@ -4,6 +4,16 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.5.0 — 2026-12-29
+
+**In het kort:** Een camerapopup kan nu knoppen hebben, een pagina van je Home Assistant openen en zijn foto verversen, en er zijn nieuwe sensoren voor je beeldschermen en netstroom. Gebruik je de integratie Teams HA Link, werk die dan eerst bij naar versie 0.6.0: die versie is nodig voor de nieuwe popupfuncties en de nieuwe sensoren. Om pagina's te openen vul je bij Verbinding het adres van je Home Assistant in; standaard is het leeg en dan opent er niets. Je instellingen en alles wat al werkte blijven zoals ze zijn.
+
+### ✨ Nieuw
+
+- Een camerapopup kan tot drie knoppen hebben, en een klik kan een pagina van je Home Assistant openen in de browser. Een knop kan om een tweede klik vragen, en Home Assistant krijgt de knop die je koos. Pagina's openen alleen op het adres van Home Assistant dat je op deze pc invult (onderdeel Verbinding), dat standaard leeg is en nooit naar de broker gaat. (#126)
+- Nieuwe sensoren: hoeveel beeldschermen actief zijn, of er een extern beeldscherm is aangesloten, en netstroom of accu. Wat Windows niet zegt is onbekend; via Extern bureaublad kan dat gebeuren. Alleen een getal en aan of uit gaan naar je broker, nooit de naam van een beeldscherm. (#127)
+- De foto van een camerapopup kan ongeveer elke seconde verversen zolang de popup open is. Staat standaard uit; je zet het aan in de actie in Home Assistant. Het is een trage diavoorstelling, geen video, en verandert verder niets aan de popup. (#128)
+
 ## v0.4.0 — 2026-12-28
 
 **In het kort:** Het venster heeft een nieuwe indeling met een menu; je instellingen blijven zoals ze zijn en in Home Assistant verandert er niets.

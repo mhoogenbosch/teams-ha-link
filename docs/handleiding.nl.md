@@ -492,7 +492,9 @@ In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_
 `popup_refresh`, en alleen bij de
 geïnstalleerde kopie `update_install`). De camerapopup, de sensoren Audio output, Idle
 minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.2; de
-companion-integratie ondersteunt ze vanaf v0.4.0. Met gewone MQTT-discovery hebben de drie
+companion-integratie ondersteunt ze vanaf v0.4.0. De knoppen, de pagina en de verversende foto
+van een camerapopup, en de sensoren Displays, External display en On AC power kwamen in app
+0.5.0; de companion-integratie ondersteunt ze vanaf v0.6.0. Met gewone MQTT-discovery hebben de
 sensoren helemaal geen companion nodig.
 
 | Topic | Richting | Inhoud |
@@ -1083,7 +1085,7 @@ zie [Privacy](#13-privacy).
 
 Een camerapopup kan tot drie knoppen onder de foto hebben, en een klik kan een pagina van je
 Home Assistant openen in de browser, bijvoorbeeld de pagina met het livebeeld. Dit vraagt een
-companion-integratie die het ondersteunt (of je eigen MQTT-bericht).
+companion-integratie v0.6.0 of later (of je eigen MQTT-bericht).
 
 **Vul eerst het adres in.** Typ in het onderdeel **Verbinding**, onder *Pagina's van Home
 Assistant*, het **Adres van Home Assistant** zoals je het op deze pc in de browser gebruikt,
@@ -1175,7 +1177,7 @@ niet. App 0.4.0 en ouder weigeren deze velden: stuur ze alleen als `popup_action
 Met `refresh: true` in `teams_ha_link.show_popup` stuurt Home Assistant ongeveer elke seconde
 een nieuwe foto zolang de popup open is. Het is een trage diavoorstelling, geen video, en er is
 geen geluid; laat een klik een pagina met de camera openen om echt te kijken of te praten. Het
-staat standaard uit en vraagt een companion-integratie die het ondersteunt.
+staat standaard uit en vraagt companion-integratie v0.6.0 of later.
 
 - Alleen de foto verandert: de popup houdt zijn grootte en zijn tijd, en een knop die op zijn
   tweede klik wacht, blijft wachten. Een foto met een andere vorm krijgt balken ernaast.
