@@ -15,8 +15,8 @@ to the PC, and show a camera popup with a large picture (for example the doorbel
 Mosquitto) → the [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. MQTT is always the
 transport between the app and the broker.
 
-- **Recommended: the companion integration** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), installed through
-  HACS (as a custom repository). It finds each PC by itself and, with app 0.2.0 or newer
+- **Recommended: the companion integration** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), installed from
+  the Marketplace (as a custom repository). It finds each PC by itself and, with app 0.2.0 or newer
   and integration 0.2.0 or newer, owns that PC's entities: one device per PC, with update
   check, repairs, automation triggers, a person-level "in a meeting on any device" sensor,
   toasts with a camera picture and buttons, and camera popups (a window with a large
@@ -29,7 +29,7 @@ transport between the app and the broker.
   picture of a camera popup, and the sensors Displays, External display and On AC power need
   app 0.5.0 or newer and integration 0.6.0 or newer. Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
-  [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
+  [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation).
 - **Without the integration** the app still works on its own: with **Create the entities
   with MQTT discovery** on (setting `ha_discovery`, on by default) it announces its
   entities through MQTT Discovery, and they appear under the MQTT integration. The
@@ -96,7 +96,7 @@ grote foto tonen (bijvoorbeeld de deurbel).
 de [integratie Teams HA Link](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. Tussen app en broker gaat het altijd
 via MQTT.
 
-- **Aanbevolen: de companion-integratie** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), te installeren via HACS
+- **Aanbevolen: de companion-integratie** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), te installeren via de Marketplace
   (als custom repository). Die vindt elke pc vanzelf en beheert, met app 0.2.0 of nieuwer
   en integratie 0.2.0 of nieuwer, de entiteiten van die pc: één apparaat per pc, met
   updatecontrole, reparatiemeldingen, triggers voor automatiseringen, een sensor "in een

@@ -296,8 +296,8 @@ The app sends its state to your MQTT broker. In Home Assistant, the
   device", and toasts with a camera picture and buttons
   ([A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)).
 
-Install it through HACS as a custom repository; the steps are in
-[its README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository). MQTT stays the connection between
+Install it from the Marketplace as a custom repository; the steps are in
+[its README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation). MQTT stays the connection between
 the app and the broker either way.
 
 **Without the integration** the app works on its own through MQTT Discovery: with
