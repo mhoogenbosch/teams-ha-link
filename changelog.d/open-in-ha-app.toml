@@ -1,5 +1,5 @@
 type = "new"
-pr = 132
+pr = 133
 
 [en]
 summary = "Pages from a camera popup can open in Home Assistant installed as an app in Microsoft Edge, instead of in a browser tab."
