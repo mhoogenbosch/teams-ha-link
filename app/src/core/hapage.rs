@@ -55,6 +55,14 @@ impl HaPage {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether the address `url` has the origin (scheme, host and port) of this page, which
+    /// is that of the setting `ha_url`.
+    pub fn same_origin(&self, url: &str) -> bool {
+        split_origin(&self.0)
+            .zip(split_origin(url))
+            .is_some_and(|((own, _), (other, _))| own == other)
+    }
 }
 
 /// Never prints the address (it must not end up in the log).

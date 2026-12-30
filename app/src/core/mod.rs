@@ -8,6 +8,7 @@ pub mod capture;
 pub mod commands;
 pub mod debounce;
 pub mod discovery;
+pub mod edgeapp;
 pub mod engine;
 pub mod files;
 pub mod hapage;

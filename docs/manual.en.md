@@ -1068,6 +1068,24 @@ port, no page behind it. It is empty by default, and then nothing opens (a notif
 you so when you click). The address stays on this PC: it never goes to the broker, and Home
 Assistant cannot see or change it. A message can only name the page, such as `/lovelace/door`.
 
+**In the Home Assistant app instead of the browser?** If you installed Home Assistant as an app
+in Microsoft Edge on this PC (in Edge, open Home Assistant and choose to install the site as an
+app), you can turn on **Open pages in the Home Assistant app**, below the address. It is off by
+default.
+
+- Every click opens a new window of the app; it does not reuse one that is already open.
+- Teams HA Link looks for the app at every click, and only takes one that was installed from
+  exactly the address you typed (the same `http` or `https`, name and port). If it does not find
+  one, finds it in more than one Edge profile, or cannot start Edge, the page opens in your
+  browser, and the log says why.
+- Only the normal Edge works, not Beta, Dev or Canary, and not another browser.
+- Microsoft does not document this way to open a page in an installed app, as far as we know. It
+  works with Edge 159 on Windows 11; a later Edge can change it. If that happens, turn the
+  setting off.
+- The setting is only on this PC: Home Assistant cannot see or change it.
+
+What a click does:
+
 - A click on the picture opens the page of the popup. Without a page it just closes the popup.
 - A button sends its `id` to Home Assistant, and opens its own page if it has one.
 - A button that asks for confirmation turns orange and says "Click again". Only a second click
@@ -1340,7 +1358,9 @@ Start-menu shortcut "Teams HA Link".
   broker with TLS and an ACL. On the PC the picture stays in memory only: it is never written
   to disk or to the log, and it is gone once the popup closes.
 - The **Home Assistant address** for pages from a camera popup stays on this PC, in the app's
-  settings file. It never goes to the broker or into the log or the diagnostics.
+  settings file. It never goes to the broker or into the log or the diagnostics. With **Open
+  pages in the Home Assistant app** on, a click asks Windows which web apps Edge installed for
+  you; the answer is only compared with that address, and not stored, sent or logged.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

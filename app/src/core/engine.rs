@@ -262,9 +262,10 @@ pub trait Platform {
 
     /// Closes popup `serial` if it is still on the screen, and lets go of its picture.
     fn hide_popup(&mut self, _serial: u64) {}
-    /// Opens a page of the user's own Home Assistant in the default browser. Called only for
-    /// a click in a camera popup (SPEC 7.4); must not wait for the browser.
-    fn open_page(&mut self, _page: &HaPage) {}
+    /// Opens a page of the user's own Home Assistant in the default browser, or with `in_app`
+    /// in Home Assistant installed as an app in Edge when there is one. Called only for a
+    /// click in a camera popup (SPEC 7.4); must not wait for the browser.
+    fn open_page(&mut self, _page: &HaPage, _in_app: bool) {}
     /// Whether Windows wants quiet now (#101): Do not disturb through a Focus session, a
     /// full-screen app, presentation mode or the screen saver. `None` when it cannot say.
     /// Read when a popup arrives and on every tick while one is on the screen, so it must
@@ -3416,7 +3417,7 @@ impl<P: Platform> Engine<P> {
     fn open_ha_page(&mut self, path: &str) {
         if let Some(page) = hapage::page(&self.settings.ha_url, path) {
             tracing::info!("opening a Home Assistant page after a click in the popup");
-            self.platform.open_page(&page);
+            self.platform.open_page(&page, self.settings.ha_open_in_app);
             return;
         }
         tracing::warn!("no page opened: the Home Assistant address is empty or not valid");
@@ -4563,6 +4564,7 @@ mod tests {
         popup_updates: Vec<(u64, usize, usize)>,
         /// Home Assistant pages opened by a click.
         pages: Vec<String>,
+        pages_in_app: Vec<bool>,
         popup_fails: bool,
         quiet: Option<bool>,
         /// How often `popup_quiet` was asked (#107 point 10).
@@ -4646,8 +4648,9 @@ mod tests {
         fn hide_popup(&mut self, serial: u64) {
             self.popups_hidden.push(serial);
         }
-        fn open_page(&mut self, page: &HaPage) {
+        fn open_page(&mut self, page: &HaPage, in_app: bool) {
             self.pages.push(page.as_str().to_owned());
+            self.pages_in_app.push(in_app);
         }
         fn popup_quiet(&mut self) -> Option<bool> {
             self.quiet_reads += 1;
@@ -7414,6 +7417,25 @@ mod tests {
             assert_eq!(e.platform.pages.len(), 0);
             assert_eq!(e.platform.toasts.len(), n + 1);
         }
+    }
+
+    /// `ha_open_in_app` decides where a page opens, not which one.
+    #[test]
+    fn popup_page_opens_in_the_app_only_when_chosen() {
+        let mut e = popup_engine();
+        e.settings.ha_url = "https://ha.example.com".into();
+        let t0 = Instant::now();
+        for (id, on) in [("a", false), ("b", true)] {
+            e.settings.ha_open_in_app = on;
+            let s = show_actions(&mut e, id, t0);
+            e.on_popup_outcome(s, popup::Outcome::Clicked);
+        }
+        assert_eq!(
+            e.platform.pages,
+            ["https://ha.example.com/lovelace/door"; 2]
+        );
+        assert_eq!(e.platform.pages_in_app, [false, true]);
+        assert!(!managed::state_payload(&e.settings).contains("in_app"));
     }
 
     /// A wrong address in a settings file edited by hand does not stop MQTT (review N2);

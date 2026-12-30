@@ -1095,6 +1095,25 @@ IP-adres en de poort, zonder pagina erachter. Het is standaard leeg, en dan open
 broker, en Home Assistant kan het niet zien of wijzigen. Een bericht kan alleen de pagina
 noemen, zoals `/lovelace/deur`.
 
+**In de Home Assistant-app in plaats van de browser?** Heb je Home Assistant op deze pc als app
+geïnstalleerd in Microsoft Edge (open Home Assistant in Edge en kies ervoor de site als app te
+installeren), dan kun je onder het adres **Open pagina's in de Home Assistant-app** aanzetten.
+Dit staat standaard uit.
+
+- Elke klik opent een nieuw venster van de app; een venster dat al open is, wordt niet
+  hergebruikt.
+- Teams HA Link zoekt de app bij elke klik, en neemt alleen een app die is geïnstalleerd vanaf
+  precies het adres dat je invulde (dezelfde `http` of `https`, naam en poort). Vindt hij er
+  geen, staat de app in meer dan één Edge-profiel, of start Edge niet, dan opent de pagina in je
+  browser, en staat de reden in het logboek.
+- Alleen de gewone Edge werkt, niet Beta, Dev of Canary, en geen andere browser.
+- Voor zover wij weten beschrijft Microsoft deze manier om een pagina in een geïnstalleerde app
+  te openen nergens. Het werkt met Edge 159 op Windows 11; een latere Edge kan dit veranderen.
+  Zet de instelling dan uit.
+- De instelling staat alleen op deze pc: Home Assistant kan haar niet zien of wijzigen.
+
+Wat een klik doet:
+
 - Een klik op de foto opent de pagina van de popup. Zonder pagina sluit die klik alleen de
   popup.
 - Een knop stuurt zijn `id` naar Home Assistant, en opent zijn eigen pagina als hij die heeft.
@@ -1375,7 +1394,10 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   broker met TLS en een ACL. Op de pc blijft de foto alleen in het geheugen: hij wordt nooit
   naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
 - Het **Adres van Home Assistant** voor pagina's uit een camerapopup blijft op deze pc, in het
-  instellingenbestand van de app. Het gaat nooit naar de broker, het logboek of de diagnose.
+  instellingenbestand van de app. Het gaat nooit naar de broker, het logboek of de diagnose. Met **Open pagina's in de Home
+  Assistant-app** aan vraagt een klik aan Windows welke webapps Edge voor jou heeft
+  geïnstalleerd; dat antwoord wordt alleen met dat adres vergeleken, en niet bewaard, verstuurd
+  of gelogd.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

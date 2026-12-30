@@ -7,8 +7,8 @@ use windows::Win32::System::SystemInformation::{
     ComputerNamePhysicalDnsHostname, GetComputerNameExW,
 };
 use windows::Win32::UI::Shell::{
-    FOLDERID_Fonts, FOLDERID_LocalAppData, FOLDERID_Programs, KNOWN_FOLDER_FLAG,
-    SHGetKnownFolderPath,
+    FOLDERID_Fonts, FOLDERID_LocalAppData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86,
+    FOLDERID_Programs, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath,
 };
 use windows::core::{GUID, PWSTR};
 
@@ -53,6 +53,15 @@ pub fn teams_log_dir() -> Option<PathBuf> {
 /// environment variable.
 pub fn fonts_dir() -> Option<PathBuf> {
     known_folder(&FOLDERID_Fonts)
+}
+
+/// The Program Files folders (32-bit first: Edge is there), from Windows itself rather than
+/// from an environment variable.
+pub fn program_files() -> Vec<PathBuf> {
+    [FOLDERID_ProgramFilesX86, FOLDERID_ProgramFiles]
+        .iter()
+        .filter_map(known_folder)
+        .collect()
 }
 
 /// The per-user Start-menu "Programs" folder.
