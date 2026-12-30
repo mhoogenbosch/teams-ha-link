@@ -12,11 +12,13 @@ use windows::ApplicationModel::AppExtensions::AppExtensionCatalog;
 use windows::core::HSTRING;
 use windows_future::AsyncOperationCompletedHandler;
 
-/// How long Windows may take to list the web apps (measured: a few dozen ms).
+/// How long to wait for Windows to complete the list of web apps (measured: a few dozen ms
+/// in all). It covers only that wait: the calls that open the catalog, start the search and
+/// read the answer have no limit.
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Opens `page` in the app; on an error nothing was started. Asks Windows anew every time.
-/// Takes up to [`LOOKUP_TIMEOUT`], so never on the engine or window thread.
+/// Can take [`LOOKUP_TIMEOUT`] or longer, so never on the engine or window thread.
 pub fn open(page: &HaPage) -> Result<(), NotOpened> {
     edgeapp::open(page, descriptions, edge, |exe, args| {
         command(exe, args).spawn().map(|_| ())
@@ -37,7 +39,11 @@ fn descriptions() -> Option<Vec<String>> {
             Ok(())
         }))
         .ok()?;
-    rx.recv_timeout(LOOKUP_TIMEOUT).ok()?;
+    if rx.recv_timeout(LOOKUP_TIMEOUT).is_err() {
+        // Nobody reads the answer any more.
+        let _ = search.Cancel();
+        return None;
+    }
     let apps = search.GetResults().ok()?;
     let texts = apps.into_iter().filter_map(|app| app.Description().ok());
     Some(texts.map(|d| d.to_string_lossy()).collect())

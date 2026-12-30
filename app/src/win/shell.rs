@@ -66,11 +66,12 @@ pub fn open_page(page: &HaPage, in_app: bool) {
             // SAFETY: no pointers. Failing only means the browser may stay behind.
             let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
             // Before the COM set-up below: the lookup waits, which does not belong on a
-            // single-threaded apartment.
+            // single-threaded apartment. After a slow lookup the right to come to the front may
+            // be gone (the user clicked or typed meanwhile); the page then opens behind.
             if in_app {
                 match super::edgeapp::open(&page) {
                     Ok(()) => {
-                        tracing::info!("started the Home Assistant app in Edge");
+                        tracing::info!("started Edge for the Home Assistant app");
                         return;
                     }
                     Err(why) => {

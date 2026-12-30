@@ -1076,8 +1076,11 @@ default.
 - Every click opens a new window of the app; it does not reuse one that is already open.
 - Teams HA Link looks for the app at every click, and only takes one that was installed from
   exactly the address you typed (the same `http` or `https`, name and port). If it does not find
-  one, finds it in more than one Edge profile, or cannot start Edge, the page opens in your
-  browser, and the log says why.
+  one, if Windows reports more than one that fits, or if Edge cannot be started, the page opens
+  in your browser, and the log says why.
+- Is the app installed in more than one Edge profile? Windows may still report only one of them
+  (that is what we saw with Edge 159), and then the page opens in that profile. You cannot
+  choose the profile in Teams HA Link.
 - Only the normal Edge works, not Beta, Dev or Canary, and not another browser.
 - Microsoft does not document this way to open a page in an installed app, as far as we know. It
   works with Edge 159 on Windows 11; a later Edge can change it. If that happens, turn the

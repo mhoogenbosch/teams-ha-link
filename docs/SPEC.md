@@ -622,13 +622,19 @@ The app runs on managed company laptops. Treat every input as hostile.
    MQTT) that page goes to Microsoft Edge instead, in Home Assistant installed there as an app
    (`core/edgeapp.rs`, `win/edgeapp.rs`):
    - **Which app**: at every click, on the thread that opens the page, `AppExtensionCatalog`
-     lists the app extensions `com.ms.webapp.internals.4` of this user (at most 3 s). Edge puts
+     lists the app extensions `com.ms.webapp.internals.4` of this user (the wait for the answer is at most 3 s). Edge puts
      one in the package of each web app; its description holds
      `parameters?--app-id=<id> --ip-edge-aumid=<Edge>;profile-directory?<profile>;start-url?<address>`.
      The catalog answers with just those texts, without a list of all packages and without
      reading manifests; nothing is cached. Accepted only when every part is there exactly once,
      the start address has the scheme, host and port of `ha_url`, the app id is 32 letters
-     `a`-`p`, the profile is `Default` or `Profile <number>`, and the app belongs to stable Edge.
+     `a`-`p`, the profile is `Default` or `Profile <number>`, and the text names stable Edge.
+     The sender is not proven: any installed package (MSIX, Store), also a sandboxed one, can
+     declare this extension with its own description. If it knows the origin of `ha_url` it can
+     choose the Edge profile and the app id, or force the browser as a second candidate; never
+     another program, extra arguments or another address. What Edge does with an unknown or
+     foreign app id was not measured. There is no signature check, because the real package
+     has `SignatureKind` `None` (measured) and would be refused.
    - **Start**: `msedge.exe` from `Microsoft\Edge\Application` in the Program Files folders that
      Windows names (never PATH, an environment variable or the current folder), directly without
      a shell, with exactly three arguments: `--profile-directory=`, `--app-id=` and
@@ -636,8 +642,12 @@ The app runs on managed company laptops. Treat every input as hostile.
      so it cannot become another argument. Nothing from MQTT chooses the program, the profile or
      the app id. Each start opens a new window.
    - **Otherwise the browser**, as with the setting off, with one warning in the log that gives
-     only the reason: no app, more than one that fits (for example in two profiles), no Edge, no
-     answer from Windows, or a failed start. What Edge does after it started is not seen.
+     only the reason: no app, more than one that fits, no Edge, no answer from Windows, or a
+     failed start. What Edge does after it started is not seen; the log then says only that
+     Edge was started.
+   - **Two profiles**: with the app installed in two Edge profiles, Windows listed one package
+     (measured with Edge 159), that of one of the profiles, so that one opens. Only when Windows
+     lists more than one that fits does the browser open. There is no choice of profile.
    - Neither the description nor this command line is documented by Microsoft as far as we know:
      measured with Edge 159 on Windows 11 (2026-12-30). An ordinary `https` link opens a tab,
      also when the app is set to open supported links.

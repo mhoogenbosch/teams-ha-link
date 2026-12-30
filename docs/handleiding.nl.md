@@ -1104,8 +1104,11 @@ Dit staat standaard uit.
   hergebruikt.
 - Teams HA Link zoekt de app bij elke klik, en neemt alleen een app die is geïnstalleerd vanaf
   precies het adres dat je invulde (dezelfde `http` of `https`, naam en poort). Vindt hij er
-  geen, staat de app in meer dan één Edge-profiel, of start Edge niet, dan opent de pagina in je
+  geen, meldt Windows meer dan één passende app, of start Edge niet, dan opent de pagina in je
   browser, en staat de reden in het logboek.
+- Staat de app in meer dan één Edge-profiel? Dan kan Windows er toch maar één melden (dat zagen
+  wij met Edge 159), en opent de pagina in dat profiel. Je kunt het profiel niet kiezen in
+  Teams HA Link.
 - Alleen de gewone Edge werkt, niet Beta, Dev of Canary, en geen andere browser.
 - Voor zover wij weten beschrijft Microsoft deze manier om een pagina in een geïnstalleerde app
   te openen nergens. Het werkt met Edge 159 op Windows 11; een latere Edge kan dit veranderen.

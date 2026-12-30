@@ -13,6 +13,13 @@
 //! Nothing from MQTT chooses the program, the profile or the app: those come from Windows,
 //! and only for a web app whose start address has the origin (scheme, host and port) of the
 //! address the user set on this PC. The page is a [`HaPage`], checked before it gets here.
+//!
+//! The description does not prove who wrote it: any installed package, also a sandboxed one,
+//! can declare the same extension, and naming Edge in it is just text. A package that knows
+//! the user's address can choose the Edge profile and the app id, or be the second candidate
+//! that sends the page to the browser. It cannot choose another program, more arguments or
+//! another address. There is no check of the signature: the package Edge made on the measured
+//! PC has `SignatureKind` `None`, so the real app would be refused.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -33,7 +40,8 @@ const EDGE: &str = "--ip-edge-aumid=";
 const PROFILE: &str = ";profile-directory?";
 const START_URL: &str = ";start-url?";
 
-/// Edge itself, not Beta, Dev or Canary: those are other programs with other profiles.
+/// What the description of an app of Edge itself says. Not Beta, Dev or Canary: those are
+/// other programs with other profiles.
 const EDGE_STABLE: &str = "Microsoft.MicrosoftEdge.Stable_8wekyb3d8bbwe!MSEDGE";
 
 /// A web app in one profile of Edge. Only [`find`] makes one, after every check. No `Debug`:
@@ -85,8 +93,8 @@ fn valid_profile(name: &str) -> bool {
         })
 }
 
-/// Reads one description; `None` unless it is a web app of Edge with the page's origin and
-/// everything in it passes.
+/// Reads one description; `None` unless it describes a web app of Edge with the page's
+/// origin and everything in it passes.
 fn parse(description: &str, page: &HaPage) -> Option<WebApp> {
     if description.len() > MAX_DESCRIPTION
         || [PARAMETERS, APP_ID, EDGE, PROFILE, START_URL]
@@ -110,8 +118,9 @@ fn parse(description: &str, page: &HaPage) -> Option<WebApp> {
     })
 }
 
-/// The one web app for `page`. The same app in two profiles cannot be told apart: the user
-/// has to choose, so neither is started.
+/// The one web app for `page`. When Windows lists more than one that fits, they cannot be told
+/// apart, so none is started. (An app installed in two profiles may be listed once, for one
+/// of them: measured with Edge 159.)
 fn find(page: &HaPage, descriptions: &[String]) -> Result<WebApp, NotOpened> {
     let mut found: Option<WebApp> = None;
     for app in descriptions.iter().filter_map(|d| parse(d, page)) {
