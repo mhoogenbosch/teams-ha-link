@@ -1098,7 +1098,8 @@ noemen, zoals `/lovelace/deur`.
 **In de Home Assistant-app in plaats van de browser?** Heb je Home Assistant op deze pc als app
 geïnstalleerd in Microsoft Edge (open Home Assistant in Edge en kies ervoor de site als app te
 installeren), dan kun je onder het adres **Open pagina's in de Home Assistant-app** aanzetten.
-Dit staat standaard uit.
+Dit staat standaard uit. Het vraagt app 0.6.0 of nieuwer; de companion-integratie hoeft er niet
+voor te worden bijgewerkt.
 
 - Elke klik opent een nieuw venster van de app; een venster dat al open is, wordt niet
   hergebruikt.

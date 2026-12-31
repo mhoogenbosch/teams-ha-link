@@ -1071,7 +1071,7 @@ Assistant cannot see or change it. A message can only name the page, such as `/l
 **In the Home Assistant app instead of the browser?** If you installed Home Assistant as an app
 in Microsoft Edge on this PC (in Edge, open Home Assistant and choose to install the site as an
 app), you can turn on **Open pages in the Home Assistant app**, below the address. It is off by
-default.
+default. This needs app 0.6.0 or newer; the companion integration does not need an update for it.
 
 - Every click opens a new window of the app; it does not reuse one that is already open.
 - Teams HA Link looks for the app at every click, and only takes one that was installed from
