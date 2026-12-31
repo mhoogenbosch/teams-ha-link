@@ -1,0 +1,72 @@
+name: TEMP graphics loss stress
+on:
+  push:
+    branches: [fix/graphics-driver-restart]
+permissions:
+  contents: read
+jobs:
+  stress:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        kind: [open, other-app, hidden]
+        copy: [1, 2]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: x86_64-pc-windows-msvc
+          save-if: false
+      - run: cargo build --locked -p teams-ha-link --features graphics-loss-test --target x86_64-pc-windows-msvc
+      - name: Stress
+        shell: pwsh
+        run: |
+          $exe = (Resolve-Path target/x86_64-pc-windows-msvc/debug/teams-ha-link.exe).Path
+          $logs = Join-Path $env:LOCALAPPDATA 'TeamsHaLink\logs'
+          $dumps = "$env:RUNNER_TEMP\dumps"; New-Item -ItemType Directory -Force $dumps | Out-Null
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\teams-ha-link.exe'
+          New-Item -Force $k | Out-Null
+          Set-ItemProperty $k DumpFolder $dumps; Set-ItemProperty $k DumpType 2 -Type DWord
+          if ('${{ matrix.kind }}' -eq 'other-app') {
+            $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.WindowState = ''Maximized''; [void]$f.ShowDialog()'
+            $null = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-Command', "`"$form`"" -PassThru
+            Start-Sleep 5
+          }
+          $env:THL_TEST_GRAPHICS_LOSS = '5'; $env:THL_TEST_GRAPHICS_LOSS_AFTER = '1'
+          $total = 0; $bad = 0
+          $end = (Get-Date).AddMinutes(14)
+          while ((Get-Date) -lt $end) {
+            if (Test-Path $logs) { Remove-Item "$logs\*" -Force -ErrorAction SilentlyContinue }
+            $s = @{ FilePath = $exe; PassThru = $true }
+            if ('${{ matrix.kind }}' -eq 'hidden') { $s.ArgumentList = '--autostart' }
+            $app = Start-Process @s; $null = $app.Handle
+            $limit = (Get-Date).AddSeconds(60); $n = 0
+            while (-not $app.HasExited -and $n -lt 5 -and (Get-Date) -lt $limit) {
+              Start-Sleep -Milliseconds 300
+              $log = (Get-ChildItem $logs -File -ErrorAction SilentlyContinue | Get-Content -Raw) -join "`n"
+              $n = ([regex]::Matches($log, 'built again after')).Count
+            }
+            $total += $n
+            if ($n -lt 5) {
+              $bad++
+              $log = (Get-ChildItem $logs -File | Get-Content -Raw) -join "`n"
+              if ($app.HasExited) { Write-Output ('!!! exited, code 0x{0:X8}' -f $app.ExitCode) } else { Write-Output '!!! hangs' }
+              ($log -split "`n" | Select-Object -Last 6) | Write-Output
+            }
+            if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
+          }
+          Write-Output "TOTAL rebuilt $total, bad processes $bad"
+          Start-Sleep 5
+          Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000 } -MaxEvents 5 -ErrorAction SilentlyContinue | ForEach-Object { $_.Message }
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Write-Output "cdb: $(Test-Path $cdb); dumps: $((Get-ChildItem $dumps).Count)"
+          $env:_NT_SYMBOL_PATH = "$(Split-Path $exe);srv*C:\sym*https://msdl.microsoft.com/download/symbols"
+          Get-ChildItem $dumps | Select-Object -First 2 | ForEach-Object {
+            if (Test-Path $cdb) { & $cdb -z $_.FullName -c '.ecxr; kn 60; !analyze -v; ~*kn 30; q' }
+          }
+          exit 0
