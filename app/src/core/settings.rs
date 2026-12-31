@@ -511,6 +511,13 @@ impl Settings {
             .collect()
     }
 
+    /// Whether a save accepts these settings: no blocking errors once normalised.
+    pub fn can_be_saved(&self) -> bool {
+        let mut s = self.clone();
+        s.normalize();
+        s.blocking_errors().is_empty()
+    }
+
     /// Validation errors that keep the app from connecting. A wrong Home Assistant address
     /// (possible in a file edited by hand) only means that no page opens
     /// ([`hapage::page`]); it does not stop MQTT.

@@ -299,8 +299,6 @@ impl FormState {
         }
         if matches!(case, Case::PinDamaged | Case::PinDamagedConnected) {
             draft.cert_pin = DAMAGED_PIN.into();
-            // Opens Advanced, where the help on the fingerprint is.
-            draft.device_id = "Not Valid!".into();
         }
         if case == Case::Blocked {
             draft.broker_host = "mqtt example".into();
@@ -1163,21 +1161,43 @@ fn a_damaged_fingerprint_is_explained() {
     }
 }
 
-/// A damaged fingerprint can be cleared only while connected with nothing refused, by a
-/// click on a button whose text tells what that means. Without the click it stays.
+/// A damaged fingerprint can be cleared only while connected with nothing refused and
+/// every field valid (or the save would be refused), by a click on a button whose text tells
+/// what that means. Without the click it stays.
 #[test]
 fn a_damaged_fingerprint_is_cleared_only_by_a_click() {
+    type Change = fn(&mut Settings);
+    let ok: (&str, Change) = ("nothing", |_| ());
+    let invalid: [(&str, Change); 5] = [
+        ("host", |s| s.broker_host = "mqtt example".into()),
+        ("port", |s| s.broker_port = 0),
+        ("CA file", |s| s.ca_file = r"C:\certs\ca.exe".into()),
+        ("device id", |s| s.device_id = "Not Valid!".into()),
+        // Not on this page.
+        ("HA address", |s| s.ha_url = "not an address".into()),
+    ];
+    let mut cases = vec![
+        (MqttStatus::Connected, false, true, ok, true),
+        // A save trims spaces, so they refuse nothing.
+        (
+            MqttStatus::Connected,
+            false,
+            true,
+            ("spaces", |s| s.device_id = " my_pc ".into()),
+            true,
+        ),
+        (MqttStatus::Connected, false, false, ok, false),
+        (MqttStatus::Connected, true, true, ok, false),
+        (MqttStatus::Connecting, false, true, ok, false),
+        (MqttStatus::Away, false, true, ok, false),
+        (MqttStatus::Disconnected("x".into()), false, true, ok, false),
+        (MqttStatus::Disconnected("x".into()), true, true, ok, false),
+    ];
+    cases.extend(invalid.map(|i| (MqttStatus::Connected, false, true, i, false)));
     for lang in [Lang::En, Lang::Nl] {
-        for (mqtt, refused, damaged, offered) in [
-            (MqttStatus::Connected, false, true, true),
-            (MqttStatus::Connected, false, false, false),
-            (MqttStatus::Connected, true, true, false),
-            (MqttStatus::Connecting, false, true, false),
-            (MqttStatus::Away, false, true, false),
-            (MqttStatus::Disconnected("x".into()), false, true, false),
-            (MqttStatus::Disconnected("x".into()), true, true, false),
-        ] {
-            let what = format!("{lang:?} {mqtt:?} refused={refused} damaged={damaged}");
+        for (mqtt, refused, damaged, (field, change), offered) in cases.clone() {
+            let what =
+                format!("{lang:?} {mqtt:?} refused={refused} damaged={damaged} edited={field}");
             let mut u = state(Case::PinDamagedConnected);
             u.mqtt = mqtt;
             if refused {
@@ -1187,6 +1207,11 @@ fn a_damaged_fingerprint_is_cleared_only_by_a_click() {
             if !damaged {
                 st.draft.cert_pin = "ab".repeat(32);
             }
+            change(&mut st.draft);
+            assert_eq!(
+                st.draft.can_be_saved(),
+                !invalid.iter().any(|i| i.0 == field)
+            );
             let before = st.draft.cert_pin.clone();
             let ctx = Context::default();
             theme::install(&ctx);
