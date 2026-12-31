@@ -11,6 +11,7 @@ pub mod discovery;
 pub mod edgeapp;
 pub mod engine;
 pub mod files;
+pub mod graphics;
 pub mod hapage;
 pub mod hardware;
 pub mod i18n;
