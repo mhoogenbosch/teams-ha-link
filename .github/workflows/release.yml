@@ -140,6 +140,9 @@ jobs:
             throw "DependentLoadFlags is not 0x800 (LOAD_LIBRARY_SEARCH_SYSTEM32)"
           }
           Write-Output "DependentLoadFlags: 0x800"
+      - name: The release exe can recover from a lost graphics device, and has no test code for it
+        shell: pwsh
+        run: ./scripts/ci/Test-GraphicsLossExe.ps1 -Exe target/${{ matrix.target }}/release/teams-ha-link.exe
       - name: Name
         shell: pwsh
         run: |

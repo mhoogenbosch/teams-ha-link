@@ -25,7 +25,7 @@ path = "src/main.rs"
 local-update-test = []
 # Test builds only, never in a release: the window loses its graphics device as many times as
 # THL_TEST_GRAPHICS_LOSS says, to test that it comes back (#131).
-graphics-loss-test = ["dep:windows-of-wgpu"]
+graphics-loss-test = []
 
 [lints]
 workspace = true
@@ -126,11 +126,8 @@ windows = { version = "=0.101.0", features = [
 windows-core = "=0.101.0"
 # The handler of a WinRT answer, to wait for it with a time limit. Already in the tree via windows.
 windows-future = "=0.101.0"
-# Only for `graphics-loss-test`: the windows version wgpu uses, for its DX12 device type.
-# Already in the tree via wgpu.
-windows-of-wgpu = { package = "windows", version = "=0.62.2", default-features = false, features = ["Win32_Graphics_Direct3D12"], optional = true }
-
-[target.'cfg(windows)'.dev-dependencies]
+# The windows version wgpu uses, for its DX12 device type: asks Windows whether and why the
+# graphics device was removed (#139). Already in the tree via wgpu.
 windows-of-wgpu = { package = "windows", version = "=0.62.2", default-features = false, features = ["Win32_Graphics_Direct3D12"] }
 
 [dev-dependencies]

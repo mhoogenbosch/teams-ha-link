@@ -1316,9 +1316,13 @@ bovenaan. Voelt het venster daarna trager, dan tekent Windows het misschien zond
 videokaart (in het logbestand staat dan "drawn without the graphics card"); start de app
 opnieuw om de videokaart weer te gebruiken. Blijft het stuurprogramma uitvallen (meer dan 5
 keer in 10 minuten, of het venster lukt niet meer), dan meldt de app dat in een melding en
-stopt hij, en staat de pc in Home Assistant op niet beschikbaar. In het logbestand (Over → **Logmap
-openen**, of `%LOCALAPPDATA%\TeamsHaLink\logs`) staat dan "the app stops" met de reden. Start
-de app weer zodra het stuurprogramma werkt.
+stopt hij, en staat de pc in Home Assistant op niet beschikbaar. In het logbestand (Over →
+**Logmap openen**, of `%LOCALAPPDATA%\TeamsHaLink\logs`) staat dan "the app stops" met de
+reden. Start de app weer zodra het stuurprogramma werkt.
+
+Eén geval kan de app niet opvangen: crasht het grafische stuurprogramma zelf binnen de app, dan
+sluit Windows de app meteen af, zonder melding of regel in het logbestand. Start de app dan
+opnieuw; gebeurt het vaker, werk dan het grafische stuurprogramma bij.
 
 **Er verschijnen geen meldingen.**
 Kijk in Windows bij **Instellingen → Systeem → Meldingen**: meldingen moeten aan staan, ook

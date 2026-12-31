@@ -150,9 +150,13 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
     $ok = $false
     try {
         if ($Prepare) {
-            Wait-Until { [AppWindows]::Count($app.Id, $title)[1] -eq 1 } 'the first window did not open'
+            $hidden = $Arguments -contains '--autostart'
+            Wait-Until -Message 'the first window did not open' -Condition {
+                $count = [AppWindows]::Count($app.Id, $title)
+                $count[0] -eq 1 -and ($hidden -or $count[1] -eq 1) -and (Read-AppLog) -match $ready
+            }
             & $Prepare $app
-            if ((Read-AppLog) -match 'the graphics device is lost') { throw 'the device was lost before the test was ready; raise LossAfter' }
+            if ($LossAt -ne 'show' -and (Read-AppLog) -match 'the graphics device is lost') { throw 'the device was lost before the test was ready; raise LossAfter' }
         }
         Wait-Until -LimitSeconds $WaitSeconds -Message "no '$ready' for every window in $WaitSeconds s" -Condition {
             $log = Read-AppLog
@@ -174,6 +178,7 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
 
 # The Windows error code behind the loss is in the log, and errors do not flood it.
 function Assert-Reason([string]$Log) {
+    if ($Log -notmatch 'the graphics device is lost.*reason=.*0x887A0005') { throw 'the log does not say why Windows removed the device' }
     if ($Log -notmatch 'window: graphics error.*0x887A0005') { throw 'the log does not have the Windows error code of the loss' }
     $lines = Measure-Text $Log 'window: graphics error'
     if ($lines -gt 40) { throw "$lines graphics errors in the log" }
@@ -214,12 +219,13 @@ Invoke-Scenario 'the window is open' 2 @() -WaitSeconds 90 -Check {
     Assert-Survived $App 2
 }
 
-# The first call that fails is then the one that gives the window its new size, before wgpu
-# has noticed the loss (#139).
+# The call that gives the window its new size then fails before wgpu has noticed the loss, with
+# an ordinary error (#139).
 Invoke-Scenario 'the device is lost while the window changes size' 2 @() -WaitSeconds 90 -LossAt 'resize' -Check {
     param($App)
     Assert-Window $App 1 'the window did not come back'
     Assert-Survived $App 2
+    if ((Measure-Text (Read-AppLog) 'ResizeBuffers failed') -lt 1) { throw 'the loss did not come while the window got its new size' }
 }
 
 Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 90 -Check {
@@ -237,6 +243,16 @@ $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Win
 $other = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-Command', "`"$form`"" -PassThru
 try {
     Wait-Until { [AppWindows]::Find($other.Id, 'THL other program') -ne [IntPtr]::Zero } 'the other program did not start'
+    # The loss shows in the very frame that should bring the window up (#139).
+    Invoke-Scenario 'the user opens the window from the tray while the device is lost' 1 @('--autostart') -WaitSeconds 90 -LossAfter 0 -LossAt 'show' -Prepare {
+        Enter-OtherApp
+        Invoke-SecondLaunch
+    } -Check {
+        param($App)
+        Assert-Window $App 1 'the window did not come up'
+        Assert-Survived $App 1
+        if ([AppWindows]::ForegroundPid() -ne $App.Id) { throw 'the window the user opened does not have the focus' }
+    }
     foreach ($maximized in $false, $true) {
         $kind = if ($maximized) { 'maximised' } else { 'moved' }
         Invoke-Scenario "the user works in another program ($kind window)" 1 @() -WaitSeconds 90 -LossAfter 15 -Prepare {
@@ -267,7 +283,11 @@ finally {
     if (-not $other.HasExited) { $other.Kill() }
 }
 
-Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 120 -Check {
+# As the first start after an update, with every window lost at once: the start is confirmed
+# to the update watch before the app gives up, so the update is not undone (#139).
+$token = '0123456789abcdef'
+$confirmed = New-Object System.Threading.EventWaitHandle $false, ManualReset, "Local\TeamsHaLink-start-$token"
+Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart', '--confirm-start', $token) -WaitSeconds 120 -LossAfter 0 -Check {
     param($App)
     if (-not $App.HasExited) { throw 'the app keeps trying for ever' }
     if ($App.ExitCode -ne 2) { throw "exit code $($App.ExitCode), expected 2" }
@@ -275,6 +295,7 @@ Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 
     $built = Measure-Text $log $rebuilt
     if ($built -ne 5) { throw "the window was built again $built times, expected 5" }
     if ($log -notmatch 'the app stops: the graphics device was lost too often') { throw 'the log does not say why the app stopped' }
+    if (-not $confirmed.WaitOne(0)) { throw 'the app stopped before it confirmed its start to the update watch' }
     # Whether Windows shows it depends on the runner; the app must have tried, and not hang on it.
     if ($log -notmatch 'told the user with a notification|the stop notification') { throw 'the app did not try to tell the user' }
     Assert-Reason $log

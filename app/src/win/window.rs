@@ -26,6 +26,7 @@ use teams_ha_link::core::graphics::{self, ErrorLog, Next, Recovery};
 use teams_ha_link::core::panicguard;
 use teams_ha_link::core::popup::Rect;
 use teams_ha_link::ui::theme;
+use windows_of_wgpu::Win32::Graphics::Direct3D12::ID3D12Device;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -204,9 +205,8 @@ fn options(shown: bool, again: bool, work_area: Option<egui::Vec2>) -> eframe::N
     }
 }
 
-/// wgpu tells when the device is lost, always before egui-wgpu panics over it. The device
-/// that is dropped with a window reports `Destroyed`, which is not a loss. `had_gpu` is
-/// whether the window before this one had a real graphics adapter.
+/// Watches the device of a new window. `had_gpu` is whether the window before this one had a
+/// real graphics adapter.
 fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell<bool>) {
     let Some(rs) = &cc.wgpu_render_state else {
         return;
@@ -221,18 +221,54 @@ fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell
     }
     // First, so a loss from here on is not wiped out.
     graphics::note_restored();
-    rs.device
-        .set_device_lost_callback(|reason, message| note_device_lost(reason, &message));
+    watch_loss(&rs.device);
     #[cfg(feature = "graphics-loss-test")]
     loss_test::schedule(wake);
     #[cfg(not(feature = "graphics-loss-test"))]
     let _ = wake;
 }
 
-fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
-    if reason == wgpu::DeviceLostReason::Unknown {
+/// Notes the loss of `device`, which wgpu tells in two ways. Mostly it reports the loss. But
+/// a call that fails without wgpu seeing why (giving the window another size, #139) comes
+/// back as an ordinary error, on which wgpu panics by default; so ask Windows then. After a
+/// loss nothing has to stop here: the next frame fails, and that ends only the window.
+fn watch_loss(device: &wgpu::Device) {
+    // Windows' own device, taken once: asking wgpu for it takes locks of wgpu, and a handle
+    // to wgpu's device would keep that alive for ever. This one goes away with it.
+    // SAFETY: only used to ask why the device was removed.
+    let raw = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.map(|d| d.raw_device().clone());
+    let of_loss = raw.clone();
+    device.set_device_lost_callback(move |why, message| {
+        // `Destroyed`: dropped together with its window, which is not a loss.
+        if why == wgpu::DeviceLostReason::Unknown {
+            note_device_lost(removed_reason(of_loss.as_ref()).as_deref(), &message);
+        }
+    });
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        let reason = removed_reason(raw.as_ref());
+        if reason.is_some() || graphics::is_lost() {
+            note_device_lost(reason.as_deref(), &error.to_string());
+        } else {
+            // The device works, so this is a bug: stop, as wgpu does by default.
+            panic!("wgpu error: {error}");
+        }
+    }));
+}
+
+/// Why Windows removed the device, with the error code; `None` while it works.
+fn removed_reason(device: Option<&ID3D12Device>) -> Option<String> {
+    // SAFETY: a query on a device that this reference keeps alive, allowed on any thread.
+    let reason = unsafe { device?.GetDeviceRemovedReason() };
+    reason.err().map(|e| e.to_string())
+}
+
+fn note_device_lost(reason: Option<&str>, message: &str) {
+    // Later errors of the same device say nothing new.
+    if !graphics::is_lost() {
         graphics::note_lost();
-        tracing::warn!(message, "window: the graphics device is lost");
+        // Without a reason of Windows wgpu gave the device up, e.g. out of graphics memory.
+        let reason = reason.unwrap_or("none from Windows");
+        tracing::warn!(reason, message, "window: the graphics device is lost");
     }
 }
 
@@ -630,9 +666,8 @@ mod tests {
     use super::*;
     use eframe::egui_wgpu;
 
-    /// One frame through egui-wgpu on a real DX12 device (a software one is enough), after
-    /// `lose` did something to it.
-    fn draw_after(lose: impl FnOnce(&wgpu::Device)) {
+    /// A real DX12 device (a software one is enough), watched like the window's.
+    fn watched_device() -> (wgpu::Device, wgpu::Queue) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
@@ -649,7 +684,23 @@ mod tests {
                 .await
                 .expect("a DX12 device")
         });
-        device.set_device_lost_callback(|reason, message| note_device_lost(reason, &message));
+        watch_loss(&device);
+        (device, queue)
+    }
+
+    /// A call that wgpu refuses with an ordinary error, whatever state the device is in.
+    fn cause_error(device: &wgpu::Device) {
+        let _ = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: false,
+        });
+    }
+
+    /// One frame through egui-wgpu, after `lose` did something to its device.
+    fn draw_after(lose: impl FnOnce(&wgpu::Device)) {
+        let (device, queue) = watched_device();
         let mut renderer = egui_wgpu::Renderer::new(
             &device,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -689,6 +740,21 @@ mod tests {
                 graphics::note_restored();
                 let r = panicguard::run_window(|| draw_after(|_| {}));
                 println!("THL next device draws: {}", r.is_some());
+            }
+            // The first call that fails gives an error instead of the news of the loss (#139).
+            "error-of-a-removed-device" => {
+                let r = panicguard::run_window(|| {
+                    let (device, _queue) = watched_device();
+                    remove_device(&device);
+                    assert!(!graphics::is_lost());
+                    cause_error(&device);
+                    cause_error(&device);
+                });
+                println!("THL caught: {}, lost: {}", r.is_none(), graphics::is_lost());
+            }
+            "error-of-a-working-device" => {
+                let _ = panicguard::run_window(|| cause_error(&watched_device().0));
+                println!("THL not reached");
             }
             // The same loss without the guard: what happened before #131 was fixed.
             "unguarded" => {
@@ -733,7 +799,10 @@ mod tests {
         assert_eq!(code, Some(0), "{text}");
         assert!(text.contains("THL caught: true, lost: true"), "{text}");
         assert!(text.contains("THL next device draws: true"), "{text}");
-        for scenario in ["unguarded", "own-panic"] {
+        let (code, text) = run("error-of-a-removed-device");
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("THL caught: false, lost: true"), "{text}");
+        for scenario in ["error-of-a-working-device", "unguarded", "own-panic"] {
             let (code, text) = run(scenario);
             assert_eq!(
                 code,

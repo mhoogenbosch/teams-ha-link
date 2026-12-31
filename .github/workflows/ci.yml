@@ -96,12 +96,9 @@ jobs:
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: cargo test --locked --target ${{ matrix.target }}
       - run: cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }}
-      - name: The release exe has no test code for a lost graphics device
+      - name: The release exe can recover from a lost graphics device, and has no test code for it
         shell: pwsh
-        run: |
-          # #131. The feature graphics-loss-test is for test builds only.
-          $exe = (Resolve-Path target/${{ matrix.target }}/release/teams-ha-link.exe).Path
-          if ([IO.File]::ReadAllText($exe, [Text.Encoding]::Latin1).Contains('THL_TEST_GRAPHICS_LOSS')) { throw 'the release exe contains test code' }
+        run: ./scripts/ci/Test-GraphicsLossExe.ps1 -Exe target/${{ matrix.target }}/release/teams-ha-link.exe
       - name: Three launches of the built exe keep one copy (single instance)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: pwsh

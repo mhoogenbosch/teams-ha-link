@@ -1281,8 +1281,13 @@ what you were typing stays. The page starts at the top again. If the window feel
 afterwards, Windows may be drawing it without the graphics card (the log then says "drawn
 without the graphics card"); restart the app to use the card again. If the driver keeps
 failing (more than 5 times in 10 minutes, or the window cannot be built again), the app tells
-you so in a notification and stops, and Home Assistant shows the PC as unavailable. The log (About → **Open log folder**, or `%LOCALAPPDATA%\TeamsHaLink\logs`) then
-says "the app stops" with the reason. Start the app again once the driver works.
+you so in a notification and stops, and Home Assistant shows the PC as unavailable. The log
+(About → **Open log folder**, or `%LOCALAPPDATA%\TeamsHaLink\logs`) then says "the app stops"
+with the reason. Start the app again once the driver works.
+
+One case the app cannot handle: if the graphics driver itself crashes inside the app, Windows
+ends the app at once, without a notification or a line in the log. Start the app again; if it
+happens more often, update the graphics driver.
 
 **No notifications appear.**
 Check **Settings → System → Notifications** in Windows: notifications must be on, also for
