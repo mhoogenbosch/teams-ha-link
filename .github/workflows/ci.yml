@@ -131,6 +131,14 @@ jobs:
             if (-not $first.HasExited) { $first.Kill() }
             if (-not $ok) { Write-Output '--- app log ---'; & $readLogs }
           }
+      - name: The app survives a lost graphics device (test build)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: |
+          # #131. A debug build with a test-only feature, next to the release exe above.
+          cargo build --locked -p teams-ha-link --features graphics-loss-test --target ${{ matrix.target }}
+          if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
+          ./scripts/ci/Test-GraphicsLoss.ps1 -Exe target/${{ matrix.target }}/debug/teams-ha-link.exe
       - name: No static import of optional Windows DLLs (Media Foundation is missing on Windows N)
         shell: pwsh
         run: |
