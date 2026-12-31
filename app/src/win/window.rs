@@ -278,6 +278,10 @@ impl ApplicationHandler<UserEvent> for Shell<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(feature = "graphics-loss-test")]
+        if matches!(event, WindowEvent::Resized(_)) {
+            loss_test::run_at_resize();
+        }
         self.pass(event_loop, |e| e.window_event(event_loop, id, event));
     }
 
@@ -488,7 +492,8 @@ fn remove_device(device: &wgpu::Device) {
 
 /// Test builds only (`--features graphics-loss-test`, never a release): the first
 /// `THL_TEST_GRAPHICS_LOSS` windows lose their device `THL_TEST_GRAPHICS_LOSS_AFTER` seconds
-/// (3 without it) after they are built.
+/// (3 without it) after they are built. With `THL_TEST_GRAPHICS_LOSS_AT=resize` the window
+/// then changes its size and loses its device just before the graphics crates handle that.
 #[cfg(feature = "graphics-loss-test")]
 mod loss_test {
     use std::cell::Cell;
@@ -499,6 +504,7 @@ mod loss_test {
     thread_local! {
         static WINDOWS: Cell<usize> = const { Cell::new(0) };
         static DUE: Cell<Option<Instant>> = const { Cell::new(None) };
+        static AT_RESIZE: Cell<Option<(wgpu::Device, wgpu::Queue)>> = const { Cell::new(None) };
     }
 
     fn number(name: &str) -> Option<usize> {
@@ -521,10 +527,7 @@ mod loss_test {
         });
     }
 
-    /// Before a frame. Removing a device tells wgpu that all its work is done, so wgpu frees
-    /// the memory of a frame that is still being drawn. A real graphics card has stopped by
-    /// then, but the software renderer of a CI runner draws on with threads of this process
-    /// and crashes. So here, on the thread that draws, and after the last frame is done.
+    /// Before a frame.
     pub fn run_if_due(ctx: &egui::Context, frame: &eframe::Frame) {
         if DUE.get().is_none_or(|t| Instant::now() < t) {
             return;
@@ -533,14 +536,35 @@ mod loss_test {
         let Some(rs) = frame.wgpu_render_state() else {
             return;
         };
-        // An empty submission comes after the last frame was presented.
-        rs.queue.submit([]);
-        if let Err(e) = rs.device.poll(wgpu::PollType::wait_indefinitely()) {
-            tracing::warn!(error = %e, "TEST: the last frame did not finish");
+        if std::env::var("THL_TEST_GRAPHICS_LOSS_AT").is_ok_and(|v| v == "resize") {
+            AT_RESIZE.set(Some((rs.device.clone(), rs.queue.clone())));
+            let size = ctx.input(|i| i.content_rect().size()) + egui::vec2(24.0, 16.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            return;
         }
-        super::remove_device(&rs.device);
+        remove(&rs.device, &rs.queue);
         // A frame, also when nothing changes: the loss shows only then.
         ctx.request_repaint();
+    }
+
+    /// Before eframe hears that the window has another size.
+    pub fn run_at_resize() {
+        if let Some((device, queue)) = AT_RESIZE.take() {
+            remove(&device, &queue);
+        }
+    }
+
+    /// Removing a device tells wgpu that all its work is done, so wgpu frees
+    /// the memory of a frame that is still being drawn. A real graphics card has stopped by
+    /// then, but the software renderer of a CI runner draws on with threads of this process
+    /// and crashes. So here, on the thread that draws, and after the last frame is done.
+    fn remove(device: &wgpu::Device, queue: &wgpu::Queue) {
+        // An empty submission comes after the last frame was presented.
+        queue.submit([]);
+        if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
+            tracing::warn!(error = %e, "TEST: the last frame did not finish");
+        }
+        super::remove_device(device);
     }
 }
 

@@ -137,11 +137,12 @@ function Measure-Text([string]$Text, [string]$Pattern) {
 
 # Starts the app with so many losses, waits until every window has its device (or the app ends),
 # and runs the check. $Prepare runs when the first window is there, before its loss.
-function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scriptblock]$Check, [int]$WaitSeconds, [int]$LossAfter = 3, [scriptblock]$Prepare) {
+function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scriptblock]$Check, [int]$WaitSeconds, [int]$LossAfter = 3, [string]$LossAt, [scriptblock]$Prepare) {
     Write-Output "=== $Name"
     if (Test-Path $logs) { Remove-Item (Join-Path $logs '*') -Force }
     $env:THL_TEST_GRAPHICS_LOSS = "$Losses"
     $env:THL_TEST_GRAPHICS_LOSS_AFTER = "$LossAfter"
+    $env:THL_TEST_GRAPHICS_LOSS_AT = $LossAt
     $start = @{ FilePath = $exePath; PassThru = $true }
     if ($Arguments) { $start.ArgumentList = $Arguments }
     $app = Start-Process @start
@@ -167,7 +168,7 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
         if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
         if (-not $ok) { Write-Output '--- app log ---' }
         Read-AppLog
-        Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER -ErrorAction SilentlyContinue
+        Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER, Env:THL_TEST_GRAPHICS_LOSS_AT -ErrorAction SilentlyContinue
     }
 }
 
@@ -208,6 +209,14 @@ Invoke-Scenario 'hidden, no loss (what the checks compare with)' 0 @('--autostar
 }
 
 Invoke-Scenario 'the window is open' 2 @() -WaitSeconds 90 -Check {
+    param($App)
+    Assert-Window $App 1 'the window did not come back'
+    Assert-Survived $App 2
+}
+
+# The first call that fails is then the one that gives the window its new size, before wgpu
+# has noticed the loss (#139).
+Invoke-Scenario 'the device is lost while the window changes size' 2 @() -WaitSeconds 90 -LossAt 'resize' -Check {
     param($App)
     Assert-Window $App 1 'the window did not come back'
     Assert-Survived $App 2
