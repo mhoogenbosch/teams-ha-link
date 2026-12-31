@@ -60,7 +60,7 @@ zeroize = "=1.9.2"
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu_no_default_features"] }
 # The window's event loop is ours, so the app survives a lost graphics device (#131). Same
 # version eframe uses.
-winit = { version = "=0.30.13", default-features = false }
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
 # eframe reports why a window could not be created only through `log`. Already in the tree.
 log = { version = "=0.4.35", default-features = false }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "std", "wgsl"] }

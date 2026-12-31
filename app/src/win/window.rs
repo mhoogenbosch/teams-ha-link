@@ -11,14 +11,26 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
+use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MonitorFromPoint, MonitorFromRect,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowPlacement, GetWindowRect, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+};
+
 use eframe::{EframeWinitApplication, UserEvent, egui, wgpu};
-use teams_ha_link::core::graphics::{self, Next, Recovery};
+use teams_ha_link::core::graphics::{self, ErrorLog, Next, Recovery};
 use teams_ha_link::core::panicguard;
+use teams_ha_link::core::popup::Rect;
 use teams_ha_link::ui::theme;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
+use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
 use winit::window::WindowId;
 
 use super::gui::{GuiApp, GuiInit};
@@ -47,15 +59,109 @@ impl GuiWake {
     }
 }
 
-/// How the window looked, to build it again in the same state.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct WindowState {
-    /// Open, not hidden in the tray.
-    pub shown: bool,
-    pub focused: bool,
-    pub maximized: bool,
-    /// The content size in points; `None` until known.
-    pub size: Option<egui::Vec2>,
+/// Where the window is on the screens, in physical pixels.
+#[derive(Clone, Copy, Debug)]
+struct Place {
+    /// The outer rectangle; for a maximised window the one it goes back to.
+    rect: Rect,
+    maximized: bool,
+}
+
+fn from_win(r: RECT) -> Rect {
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// The app's own window. Only used on the window thread, while that window exists.
+fn hwnd_of(cc: &eframe::CreationContext<'_>) -> Option<HWND> {
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(HWND(h.hwnd.get() as *mut _)),
+        _ => None,
+    }
+}
+
+fn read_place(hwnd: HWND) -> Option<Place> {
+    let mut p = WINDOWPLACEMENT {
+        length: u32::try_from(size_of::<WINDOWPLACEMENT>()).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: writes one structure of the length given in it; a stale handle gives an error.
+    unsafe { GetWindowPlacement(hwnd, &raw mut p) }.ok()?;
+    let command = i32::try_from(p.showCmd).ok()?;
+    let maximized = command == SW_SHOWMAXIMIZED.0
+        || (command == SW_SHOWMINIMIZED.0 && p.flags.contains(WPF_RESTORETOMAXIMIZED));
+    let rect = if maximized || command == SW_SHOWMINIMIZED.0 {
+        // Relative to the work area, so off by a taskbar at the top or left; close enough.
+        p.rcNormalPosition
+    } else {
+        // Unlike the placement this is also right for a window snapped to a side.
+        let mut r = RECT::default();
+        // SAFETY: writes one RECT; a stale handle gives an error.
+        unsafe { GetWindowRect(hwnd, &raw mut r) }.ok()?;
+        r
+    };
+    Some(Place {
+        rect: from_win(rect),
+        maximized,
+    })
+}
+
+fn work_area_of(monitor: HMONITOR) -> Option<Rect> {
+    let mut info = MONITORINFO {
+        cbSize: u32::try_from(size_of::<MONITORINFO>()).ok()?,
+        ..Default::default()
+    };
+    // SAFETY: writes one structure of the size given in it; no monitor gives `false`.
+    unsafe { GetMonitorInfoW(monitor, &raw mut info) }
+        .as_bool()
+        .then(|| from_win(info.rcWork))
+}
+
+/// Puts the new, still hidden window where the lost one was, also on a second screen; in the
+/// middle of the primary screen when that place is gone.
+fn restore_place(hwnd: HWND, old: Rect) {
+    let strip = graphics::title_strip(old);
+    let strip = RECT {
+        left: strip.left,
+        top: strip.top,
+        right: strip.right,
+        bottom: strip.bottom,
+    };
+    // SAFETY: plain queries.
+    let (nearest, primary) = unsafe {
+        (
+            MonitorFromRect(&raw const strip, MONITOR_DEFAULTTONULL),
+            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+        )
+    };
+    let Some(primary) = work_area_of(primary) else {
+        return;
+    };
+    let to = graphics::window_place(old, work_area_of(nearest), primary);
+    // Twice: when the first call takes the window to a screen with another scale, winit
+    // answers with a size for that scale, and the second call sets the wanted one.
+    for _ in 0..2 {
+        // SAFETY: the app's own window, on its own thread.
+        let moved = unsafe {
+            SetWindowPos(
+                hwnd,
+                None,
+                to.left,
+                to.top,
+                to.width(),
+                to.height(),
+                SWP_NOZORDER | SWP_NOACTIVATE,
+            )
+        };
+        if let Err(e) = moved {
+            tracing::warn!(error = %e, "window: its old place could not be set");
+            return;
+        }
+    }
 }
 
 /// The app behind the current window. Kept outside eframe, which drops its own app together
@@ -72,24 +178,17 @@ impl eframe::App for Hosted {
     }
 }
 
-fn options(state: WindowState, work_area: Option<egui::Vec2>) -> eframe::NativeOptions {
-    let normal = theme::initial_window_size(work_area);
-    let size = match state.size {
-        Some(s) if !state.maximized => work_area
-            .map_or(s, |a| s.min(a))
-            .max(theme::WINDOW_MIN_SIZE),
-        _ => normal,
-    };
+/// `again`: this window replaces a lost one.
+fn options(shown: bool, again: bool, work_area: Option<egui::Vec2>) -> eframe::NativeOptions {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Teams HA Link")
         // Logical points (scaled by Windows DPI): room for the label column plus inputs,
         // shrunk to fit small screens such as 1280x800 (#34).
-        .with_inner_size(size)
+        .with_inner_size(theme::initial_window_size(work_area))
         .with_min_inner_size(theme::WINDOW_MIN_SIZE)
-        .with_maximized(state.maximized)
-        // A window that comes back must not take the focus from what the user is doing.
-        .with_active(state.focused)
-        .with_visible(state.shown);
+        // A window that comes back must never take the focus from what the user is doing.
+        .with_active(!again)
+        .with_visible(shown);
     if let Ok(i) = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256) {
         viewport = viewport.with_icon(Arc::new(i));
     }
@@ -102,13 +201,20 @@ fn options(state: WindowState, work_area: Option<egui::Vec2>) -> eframe::NativeO
 }
 
 /// wgpu tells when the device is lost, always before egui-wgpu panics over it. The device
-/// that is dropped with a window reports `Destroyed`, which is not a loss.
-fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake) {
+/// that is dropped with a window reports `Destroyed`, which is not a loss. `had_gpu` is
+/// whether the window before this one had a real graphics adapter.
+fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell<bool>) {
     let Some(rs) = &cc.wgpu_render_state else {
         return;
     };
     let info = rs.adapter.get_info();
     tracing::info!(adapter = %info.name, kind = ?info.device_type, "window: graphics device ready");
+    let gpu = info.device_type != wgpu::DeviceType::Cpu;
+    if had_gpu.replace(gpu) && !gpu {
+        tracing::warn!(
+            "window: now drawn without the graphics card, which was not available; restart the app to use it again"
+        );
+    }
     // First, so a loss from here on is not wiped out.
     graphics::note_restored();
     rs.device
@@ -132,6 +238,9 @@ fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
 /// meanwhile, after which the next window would miss events.
 struct Shell<'a> {
     eframe: Option<EframeWinitApplication<'a>>,
+    hwnd: &'a Cell<Option<HWND>>,
+    /// Where the window was when its device turned out to be lost.
+    place: Option<Place>,
 }
 
 impl<'a> Shell<'a> {
@@ -144,6 +253,8 @@ impl<'a> Shell<'a> {
             return;
         };
         if panicguard::run_window(AssertUnwindSafe(|| handle(eframe))).is_none() {
+            // The window itself still exists.
+            self.place = self.hwnd.take().and_then(read_place);
             let broken = self.eframe.take();
             let _ = panicguard::run_window(AssertUnwindSafe(|| drop(broken)));
             event_loop.exit();
@@ -207,18 +318,36 @@ impl ApplicationHandler<UserEvent> for Pause {
     }
 }
 
-/// eframe says why it ends the event loop (no graphics adapter, no window) only through the
-/// `log` crate. Only its errors go to the app's log.
-struct EframeErrors;
+/// eframe and wgpu say why something failed (no graphics adapter, no window, the Windows
+/// error code behind a lost device) only through the `log` crate. Their errors go to the
+/// app's log, limited by [`ErrorLog`]. They hold names of Windows and graphics calls, error
+/// codes and at most the adapter's properties; no text of the user, paths or messages.
+struct GraphicsErrors(Mutex<ErrorLog>);
 
-impl log::Log for EframeErrors {
+static GRAPHICS_ERRORS: GraphicsErrors = GraphicsErrors(Mutex::new(ErrorLog::new()));
+
+impl log::Log for GraphicsErrors {
     fn enabled(&self, m: &log::Metadata<'_>) -> bool {
-        m.level() == log::Level::Error && m.target().starts_with("eframe")
+        m.level() == log::Level::Error && graphics::is_graphics_log(m.target())
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            tracing::error!(message = %record.args(), "window");
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let text = record.args().to_string();
+        let admitted = self
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .admit(Instant::now(), &text);
+        if let Some((error, skipped)) = admitted {
+            tracing::error!(
+                source = record.target(),
+                error,
+                skipped,
+                "window: graphics error"
+            );
         }
     }
 
@@ -229,10 +358,10 @@ impl log::Log for EframeErrors {
 pub fn run(
     init: GuiInit,
     wake: &GuiWake,
-    work_area: impl Fn() -> Option<egui::Vec2>,
+    work_area: Option<egui::Vec2>,
     first: impl FnOnce(),
 ) -> ExitCode {
-    if log::set_logger(&EframeErrors).is_ok() {
+    if log::set_logger(&GRAPHICS_ERRORS).is_ok() {
         log::set_max_level(log::LevelFilter::Error);
     }
     let mut event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
@@ -242,27 +371,30 @@ pub fn run(
             return ExitCode::FAILURE;
         }
     };
-    let mut state = WindowState {
-        shown: !init.start_hidden,
-        focused: true,
-        maximized: false,
-        size: None,
-    };
+    let mut shown = !init.start_hidden;
+    let mut place: Option<Place> = None;
+    let had_gpu = Cell::new(false);
     let mut start = Some((init, first));
     let mut app: Option<Rc<RefCell<GuiApp>>> = None;
     let mut recovery = Recovery::default();
     loop {
         // Whether this round got a working window; else it was a failed attempt.
         let built = Cell::new(false);
+        let hwnd = Cell::new(None);
         let mut shell = Shell {
             eframe: Some(eframe::create_native(
                 "Teams HA Link",
-                options(state, work_area()),
+                options(shown, app.is_some(), work_area),
                 Box::new(|cc| {
-                    watch_device(cc, wake);
+                    watch_device(cc, wake, &had_gpu);
+                    hwnd.set(hwnd_of(cc));
                     wake.set(&cc.egui_ctx);
                     let hosted = if let Some(app) = &app {
-                        app.borrow_mut().attach(cc, state.shown);
+                        let maximized = place.is_some_and(|p| p.maximized);
+                        app.borrow_mut().attach(cc, shown, maximized);
+                        if let (Some(hwnd), Some(p)) = (hwnd.get(), place) {
+                            restore_place(hwnd, p.rect);
+                        }
                         tracing::info!("window: built again after the lost graphics device");
                         app.clone()
                     } else {
@@ -278,10 +410,13 @@ pub fn run(
                 }),
                 &event_loop,
             )),
+            hwnd: &hwnd,
+            place: None,
         };
         if let Err(e) = event_loop.run_app_on_demand(&mut shell) {
             tracing::error!(error = %e, "the event loop of the window stopped");
         }
+        let lost_place = shell.place;
         drop(shell);
         // Without an app this was the first window: nothing to go back to.
         let Some(app) = &app else {
@@ -291,7 +426,11 @@ pub fn run(
         let next = if !built.get() {
             recovery.failed()
         } else if graphics::is_lost() {
-            state = app.borrow().window_state();
+            shown = app.borrow().is_shown();
+            if let Some(mut p) = lost_place {
+                p.maximized |= app.borrow().is_maximize_waiting();
+                place = Some(p);
+            }
             recovery.lost(Instant::now())
         } else {
             // Quit ends the process itself, so this is an error eframe has just reported.
@@ -302,7 +441,7 @@ pub fn run(
             Next::Rebuild(wait) => {
                 tracing::warn!(
                     wait_s = wait.as_secs(),
-                    shown = state.shown,
+                    shown,
                     "window: building it again; Teams and MQTT keep running"
                 );
                 let mut pause = Pause(Instant::now() + wait);
@@ -346,7 +485,8 @@ fn remove_device(device: &wgpu::Device) {
 }
 
 /// Test builds only (`--features graphics-loss-test`, never a release): the first
-/// `THL_TEST_GRAPHICS_LOSS` windows lose their device a few seconds after they are built.
+/// `THL_TEST_GRAPHICS_LOSS` windows lose their device `THL_TEST_GRAPHICS_LOSS_AFTER` seconds
+/// (3 without it) after they are built.
 #[cfg(feature = "graphics-loss-test")]
 mod loss_test {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -354,17 +494,19 @@ mod loss_test {
 
     static DONE: AtomicUsize = AtomicUsize::new(0);
 
+    fn number(name: &str) -> Option<usize> {
+        std::env::var(name).ok()?.parse().ok()
+    }
+
     pub fn schedule(device: &eframe::wgpu::Device, wake: &super::GuiWake) {
-        let wanted = std::env::var("THL_TEST_GRAPHICS_LOSS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        let wanted = number("THL_TEST_GRAPHICS_LOSS").unwrap_or(0);
         if DONE.fetch_add(1, Ordering::Relaxed) >= wanted {
             return;
         }
+        let after = number("THL_TEST_GRAPHICS_LOSS_AFTER").unwrap_or(3);
         let (device, wake) = (device.clone(), wake.clone());
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_secs(after as u64));
             super::remove_device(&device);
             // A frame, also when nothing changes: the loss shows only then.
             wake.wake();

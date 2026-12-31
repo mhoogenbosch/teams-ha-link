@@ -1266,9 +1266,11 @@ working.
 **The window disappears for a moment and comes back by itself.**
 Windows restarted the graphics driver, for example during a driver update. The app builds its
 window again after a few seconds; Teams and the connection to Home Assistant carry on, and
-what you were typing stays. If the driver keeps failing (more than 5 times in 10 minutes, or
-the window cannot be built again), the app stops and Home Assistant shows the PC as
-unavailable. The log (About → **Open log folder**, or `%LOCALAPPDATA%\TeamsHaLink\logs`) then
+what you were typing stays. The page starts at the top again. If the window feels slower
+afterwards, Windows may be drawing it without the graphics card (the log then says "drawn
+without the graphics card"); restart the app to use the card again. If the driver keeps
+failing (more than 5 times in 10 minutes, or the window cannot be built again), the app tells
+you so in a notification and stops, and Home Assistant shows the PC as unavailable. The log (About → **Open log folder**, or `%LOCALAPPDATA%\TeamsHaLink\logs`) then
 says "the app stops" with the reason. Start the app again once the driver works.
 
 **No notifications appear.**

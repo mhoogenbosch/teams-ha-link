@@ -476,7 +476,7 @@ pub fn main() -> ExitCode {
         updates,
         wake: wake.clone(),
     };
-    window::run(init, &wake, work_area_points, || {
+    window::run(init, &wake, work_area_points(), || {
         // The event loop runs: enough for an update's start report, which must not wait
         // for a painted frame (a locked session may paint none).
         super::update::note_gui_running();

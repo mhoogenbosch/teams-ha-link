@@ -6,10 +6,13 @@
 //! ([`crate::core::panicguard::run_window`]) and builds the window again.
 //!
 //! This module holds what does not need Windows: whether the device is lost, which panics
-//! belong to it, and how often the window may be built again.
+//! belong to it, how often the window may be built again and where, and which errors of the
+//! graphics crates go to the app's log.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use super::popup::Rect;
 
 /// The device of the window is lost and no new one exists yet.
 static LOST: AtomicBool = AtomicBool::new(false);
@@ -96,9 +99,193 @@ impl Recovery {
     }
 }
 
+/// Whether an error with this `log` target goes to the app's log: the window library and the
+/// graphics crates under it. They name the failed call with its Windows error code, which is
+/// the only trace of why a device was lost.
+pub fn is_graphics_log(target: &str) -> bool {
+    let krate = target.split("::").next().unwrap_or_default();
+    ["eframe", "egui_wgpu", "wgpu_core", "wgpu_hal"].contains(&krate)
+}
+
+/// So many different errors are logged per [`ERROR_LOG_PERIOD`].
+pub const ERROR_LOG_LINES: usize = 10;
+/// See [`ERROR_LOG_LINES`].
+pub const ERROR_LOG_PERIOD: Duration = Duration::from_secs(60);
+/// The longest error text that is logged, in characters.
+pub const ERROR_LOG_CHARS: usize = 300;
+
+/// Keeps errors that return every frame from filling the log: each text once per period, and
+/// no more than [`ERROR_LOG_LINES`] texts.
+#[derive(Debug, Default)]
+pub struct ErrorLog {
+    since: Option<Instant>,
+    seen: Vec<String>,
+    skipped: usize,
+}
+
+impl ErrorLog {
+    pub const fn new() -> Self {
+        Self {
+            since: None,
+            seen: Vec::new(),
+            skipped: 0,
+        }
+    }
+
+    /// The text to log and how many errors were skipped in the period before, or `None` to
+    /// skip this one.
+    pub fn admit(&mut self, now: Instant, text: &str) -> Option<(String, usize)> {
+        let text: String = text.chars().take(ERROR_LOG_CHARS).collect();
+        let mut skipped = 0;
+        if self
+            .since
+            .is_none_or(|s| now.saturating_duration_since(s) >= ERROR_LOG_PERIOD)
+        {
+            self.since = Some(now);
+            self.seen.clear();
+            skipped = std::mem::take(&mut self.skipped);
+        }
+        if self.seen.len() >= ERROR_LOG_LINES || self.seen.contains(&text) {
+            self.skipped += 1;
+            return None;
+        }
+        self.seen.push(text.clone());
+        Some((text, skipped))
+    }
+}
+
+/// So much of the title bar must be on a screen to call a window reachable, in pixels.
+const GRIP: (i32, i32) = (100, 16);
+/// The part of the window looked at for that: about the height of a title bar.
+const TITLE_STRIP: i32 = 32;
+
+/// The strip along the top of a window by which the user can move it.
+pub fn title_strip(window: Rect) -> Rect {
+    Rect {
+        bottom: window.top + TITLE_STRIP,
+        ..window
+    }
+}
+
+/// Where a window that was at `old` goes: the same place, or the middle of the `primary` work
+/// area when its title bar is no longer on a screen. `nearest` is the work area of the screen
+/// that shows most of its [`title_strip`], `None` when no screen does.
+pub fn window_place(old: Rect, nearest: Option<Rect>, primary: Rect) -> Rect {
+    let strip = title_strip(old);
+    let reachable = nearest.is_some_and(|a| {
+        strip.right.min(a.right) - strip.left.max(a.left) >= GRIP.0
+            && strip.bottom.min(a.bottom) - strip.top.max(a.top) >= GRIP.1
+    });
+    if reachable {
+        return old;
+    }
+    let (w, h) = (
+        old.width().min(primary.width()),
+        old.height().min(primary.height()),
+    );
+    let left = primary.left + (primary.width() - w) / 2;
+    let top = primary.top + (primary.height() - h) / 2;
+    Rect {
+        left,
+        top,
+        right: left + w,
+        bottom: top + h,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+        Rect {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    #[test]
+    fn a_window_returns_to_its_place_while_that_is_on_a_screen() {
+        let primary = rect(0, 0, 1920, 1040);
+        // A second screen on the left, and one above.
+        let left = rect(-2560, -200, 0, 1200);
+        for (old, screen) in [
+            (rect(100, 80, 820, 760), primary),
+            (rect(-2000, 100, -1000, 900), left),
+            // Snapped: the invisible border sticks out.
+            (rect(-7, 0, 967, 1047), primary),
+            // Mostly off the screen, with enough of the title bar left.
+            (rect(1800, 900, 2520, 1580), primary),
+        ] {
+            assert_eq!(window_place(old, Some(screen), primary), old);
+        }
+    }
+
+    #[test]
+    fn a_window_out_of_reach_goes_to_the_middle_of_the_primary_screen() {
+        let primary = rect(0, 0, 1920, 1040);
+        let centred = rect(600, 180, 1320, 860);
+        // The second screen is gone.
+        assert_eq!(
+            window_place(rect(-2000, 100, -1280, 780), None, primary),
+            centred
+        );
+        // Only a corner, or only the part below the title bar, is on the screen.
+        for old in [rect(1850, 500, 2570, 1180), rect(300, -40, 1020, 640)] {
+            assert_eq!(window_place(old, Some(primary), primary), centred);
+        }
+        // Larger than the primary screen.
+        assert_eq!(
+            window_place(rect(-3000, 0, -500, 1400), None, primary),
+            primary
+        );
+        // A work area that does not start at 0.
+        assert_eq!(
+            window_place(rect(5000, 0, 5720, 680), None, rect(0, 40, 1920, 1080)),
+            rect(600, 220, 1320, 900)
+        );
+    }
+
+    #[test]
+    fn only_errors_of_the_window_and_graphics_crates_are_logged() {
+        for t in [
+            "wgpu_hal::auxil::dxgi::result",
+            "wgpu_core::present",
+            "egui_wgpu::winit",
+            "eframe::native::run",
+            "eframe",
+        ] {
+            assert!(is_graphics_log(t), "{t}");
+        }
+        for t in ["", "wgpu_hal_other", "rustls::client", "app::wgpu_hal"] {
+            assert!(!is_graphics_log(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn repeated_errors_do_not_fill_the_log() {
+        let t0 = Instant::now();
+        let mut log = ErrorLog::new();
+        assert_eq!(log.admit(t0, "a"), Some(("a".into(), 0)));
+        for _ in 0..1000 {
+            assert_eq!(log.admit(t0, "a"), None);
+        }
+        // Texts that differ each time are limited too.
+        let written = (0..1000)
+            .filter(|n| log.admit(t0, &format!("error {n}")).is_some())
+            .count();
+        assert_eq!(written, ERROR_LOG_LINES - 1);
+        let skipped = 1000 + 1000 - written;
+        let next = t0 + ERROR_LOG_PERIOD;
+        assert_eq!(log.admit(next, "a"), Some(("a".into(), skipped)));
+        assert_eq!(log.admit(next, "b"), Some(("b".into(), 0)));
+        // Long texts are cut, on a character.
+        let long = "é".repeat(ERROR_LOG_CHARS + 5);
+        let (text, _) = log.admit(next, &long).unwrap();
+        assert_eq!(text.chars().count(), ERROR_LOG_CHARS);
+    }
 
     #[test]
     fn only_the_graphics_crates_count() {

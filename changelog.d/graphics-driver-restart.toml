@@ -3,8 +3,8 @@ pr = 135
 
 [en]
 summary = "The app keeps running when Windows restarts the graphics driver, for example during a driver update."
-detail = "Before, the app stopped and Home Assistant saw the PC offline until you started it again. Now only the window is built again, in the state it was in, while Teams and the connection to Home Assistant carry on."
+detail = "Before, the app stopped and Home Assistant saw the PC offline until you started it again. Now only the window is built again, in the same place, while Teams and the connection to Home Assistant carry on."
 
 [nl]
 summary = "De app blijft draaien als Windows het grafische stuurprogramma herstart, bijvoorbeeld tijdens een update daarvan."
-detail = "Voorheen stopte de app en zag Home Assistant de pc offline tot je hem weer startte. Nu wordt alleen het venster opnieuw opgebouwd, zoals het was, en lopen Teams en de verbinding met Home Assistant door."
+detail = "Voorheen stopte de app en zag Home Assistant de pc offline tot je hem weer startte. Nu wordt alleen het venster opnieuw opgebouwd, op dezelfde plek, en lopen Teams en de verbinding met Home Assistant door."

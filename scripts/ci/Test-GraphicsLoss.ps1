@@ -6,12 +6,21 @@
   The exe must be built with the Cargo feature graphics-loss-test. It removes its own DX12
   device (ID3D12Device5::RemoveDevice) THL_TEST_GRAPHICS_LOSS times, 3 s after each window is
   built, which is what the app sees when Windows restarts the graphics driver. Works with the
-  software renderer of a CI runner. Uses the app's real data folder, so not for a PC in use.
+  software renderer of a CI runner.
+
+  Clears the logs in the app's real data folder and moves the focus around, so it refuses to
+  run outside CI. -Force overrides that, for a test PC.
 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$Exe)
+param(
+    [Parameter(Mandatory)][string]$Exe,
+    [switch]$Force
+)
 
 $ErrorActionPreference = 'Stop'
+if (-not $env:CI -and -not $Force) {
+    throw 'This test deletes the logs of the Teams HA Link of this user. It runs in CI only; use -Force on a test PC.'
+}
 $exePath = (Resolve-Path $Exe).Path
 $logs = Join-Path $env:LOCALAPPDATA 'TeamsHaLink\logs'
 
@@ -26,6 +35,46 @@ public static class AppWindows {
     [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
+    [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    private struct Rect { public int Left, Top, Right, Bottom; }
+
+    public static IntPtr Find(uint pid, string title) {
+        IntPtr found = IntPtr.Zero;
+        EnumWindows((hwnd, param) => {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            var text = new StringBuilder(256);
+            GetWindowText(hwnd, text, text.Capacity);
+            if (owner == pid && text.ToString() == title) { found = hwnd; return false; }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+    public static uint ForegroundPid() {
+        uint pid;
+        GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        return pid;
+    }
+    // Windows lets a process take the foreground only after input; an Alt press counts.
+    public static void Activate(IntPtr hwnd) {
+        keybd_event(0x12, 0, 0, UIntPtr.Zero);
+        keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        SetForegroundWindow(hwnd);
+    }
+    public static string Place(IntPtr hwnd) {
+        Rect r;
+        return GetWindowRect(hwnd, out r) ? r.Left + "," + r.Top + "," + r.Right + "," + r.Bottom : "none";
+    }
+    public static void Move(IntPtr hwnd, int x, int y, int w, int h) { SetWindowPos(hwnd, IntPtr.Zero, x, y, w, h, 0x14); }
+    public static void Maximize(IntPtr hwnd) { ShowWindow(hwnd, 3); }
+    public static bool Maximized(IntPtr hwnd) { return IsZoomed(hwnd); }
+
     // Windows of the process with exactly this title: how many exist, and how many are visible.
     public static int[] Count(uint pid, string title) {
         int all = 0, visible = 0;
@@ -45,10 +94,35 @@ public static class AppWindows {
 }
 '@
 
-# One window of the app exists (a lost one is really gone), and it is visible or not.
+$title = 'Teams HA Link'
+$ready = 'graphics device ready'
+$rebuilt = 'built again after the lost graphics device'
+
+# Waits until $Condition holds without a break for $HoldSeconds; throws $Message after the limit.
+function Wait-Until([scriptblock]$Condition, [string]$Message, [int]$HoldSeconds = 0, [int]$LimitSeconds = 30) {
+    $deadline = (Get-Date).AddSeconds($LimitSeconds)
+    $since = $null
+    while ($true) {
+        if (& $Condition) {
+            if (-not $since) { $since = Get-Date }
+            if (((Get-Date) - $since).TotalSeconds -ge $HoldSeconds) { return }
+        }
+        else { $since = $null }
+        if ((Get-Date) -ge $deadline) { throw $Message }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
+# Exactly one window of the app exists (a lost one is really gone), and it stays visible or hidden.
 function Assert-Window($App, [int]$Visible, [string]$Message) {
-    $count = [AppWindows]::Count($App.Id, 'Teams HA Link')
-    if ($count[0] -ne 1 -or $count[1] -ne $Visible) {
+    try {
+        Wait-Until -HoldSeconds 2 -Message $Message -Condition {
+            $count = [AppWindows]::Count($App.Id, $title)
+            $count[0] -eq 1 -and $count[1] -eq $Visible
+        }
+    }
+    catch {
+        $count = [AppWindows]::Count($App.Id, $title)
         throw "$Message (windows: $($count[0]), visible: $($count[1]))"
     }
 }
@@ -61,26 +135,29 @@ function Measure-Text([string]$Text, [string]$Pattern) {
     ([regex]::Matches($Text, [regex]::Escape($Pattern))).Count
 }
 
-# Starts the app with so many losses, waits until $Until matches $Times more often than before
-# (or the app ends), and returns the new part of the log.
-function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scriptblock]$Check, [int]$WaitSeconds) {
+# Starts the app with so many losses, waits until every window has its device (or the app ends),
+# and runs the check. $Prepare runs when the first window is there, before its loss.
+function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scriptblock]$Check, [int]$WaitSeconds, [int]$LossAfter = 3, [scriptblock]$Prepare) {
     Write-Output "=== $Name"
     if (Test-Path $logs) { Remove-Item (Join-Path $logs '*') -Force }
     $env:THL_TEST_GRAPHICS_LOSS = "$Losses"
+    $env:THL_TEST_GRAPHICS_LOSS_AFTER = "$LossAfter"
     $start = @{ FilePath = $exePath; PassThru = $true }
     if ($Arguments) { $start.ArgumentList = $Arguments }
     $app = Start-Process @start
     $null = $app.Handle # keeps the exit code readable
     $ok = $false
     try {
-        $deadline = (Get-Date).AddSeconds($WaitSeconds)
-        while ((Get-Date) -lt $deadline -and -not $app.HasExited -and
-            (Measure-Text (Read-AppLog) 'built again after the lost graphics device') -lt $Losses) {
-            Start-Sleep -Milliseconds 500
+        if ($Prepare) {
+            Wait-Until { [AppWindows]::Count($app.Id, $title)[1] -eq 1 } 'the first window did not open'
+            & $Prepare $app
+            if ((Read-AppLog) -match 'the graphics device is lost') { throw 'the device was lost before the test was ready; raise LossAfter' }
         }
-        Start-Sleep -Seconds 5
-        $app.Refresh()
-        & $Check $app (Read-AppLog)
+        Wait-Until -LimitSeconds $WaitSeconds -Message "no '$ready' for every window in $WaitSeconds s" -Condition {
+            $log = Read-AppLog
+            $app.HasExited -or ((Measure-Text $log $ready) -gt $Losses -and (Measure-Text $log $rebuilt) -ge $Losses)
+        }
+        & $Check $app
         $ok = $true
         Write-Output "ok: $Name"
     }
@@ -88,48 +165,106 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
         if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
         if (-not $ok) { Write-Output '--- app log ---' }
         Read-AppLog
-        Remove-Item Env:THL_TEST_GRAPHICS_LOSS -ErrorAction SilentlyContinue
+        Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER -ErrorAction SilentlyContinue
     }
 }
 
-function Assert-Survived($App, [string]$Log, [int]$Losses) {
+# The Windows error code behind the loss is in the log, and errors do not flood it.
+function Assert-Reason([string]$Log) {
+    if ($Log -notmatch 'window: graphics error.*0x887A0005') { throw 'the log does not have the Windows error code of the loss' }
+    $lines = Measure-Text $Log 'window: graphics error'
+    if ($lines -gt 40) { throw "$lines graphics errors in the log" }
+}
+
+function Assert-Survived($App, [int]$Losses) {
     if ($App.HasExited) { throw "the app exited with code $($App.ExitCode)" }
-    $built = Measure-Text $Log 'built again after the lost graphics device'
+    $log = Read-AppLog
+    $built = Measure-Text $log $rebuilt
     if ($built -ne $Losses) { throw "the window was built again $built times, expected $Losses" }
-    if ((Measure-Text $Log 'Failed to create staging buffer') -ne $Losses) { throw 'the log does not show the panic of #131 once per loss' }
-    if ((Measure-Text $Log 'Teams HA Link starting') -ne 1) { throw 'the app started more than once' }
+    if ((Measure-Text $log 'Failed to create staging buffer') -ne $Losses) { throw 'the log does not show the panic of #131 once per loss' }
+    if ((Measure-Text $log 'Teams HA Link starting') -ne 1) { throw 'the app started more than once' }
+    if ($Losses -gt 0) { Assert-Reason $log }
+}
+
+function Invoke-SecondLaunch {
+    $second = Start-Process -FilePath $exePath -PassThru
+    if (-not $second.WaitForExit(20000)) { $second.Kill(); throw 'the second launch kept running' }
+}
+
+# Gives the window of another program the focus, as when the user works there.
+function Enter-OtherApp {
+    Wait-Until -Message 'the other program did not get the focus' -Condition {
+        [AppWindows]::Activate([AppWindows]::Find($other.Id, 'THL other program'))
+        [AppWindows]::ForegroundPid() -eq $other.Id
+    }
 }
 
 Invoke-Scenario 'hidden, no loss (what the checks compare with)' 0 @('--autostart') -WaitSeconds 60 -Check {
-    param($App, $Log)
-    Assert-Survived $App $Log 0
+    param($App)
     Assert-Window $App 0 'the window is not hidden after a start in the tray'
+    Assert-Survived $App 0
 }
 
-Invoke-Scenario 'the window is open' 2 @() -WaitSeconds 60 -Check {
-    param($App, $Log)
-    Assert-Survived $App $Log 2
+Invoke-Scenario 'the window is open' 2 @() -WaitSeconds 90 -Check {
+    param($App)
     Assert-Window $App 1 'the window did not come back'
+    Assert-Survived $App 2
 }
 
-Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 60 -Check {
-    param($App, $Log)
-    Assert-Survived $App $Log 2
+Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 90 -Check {
+    param($App)
     Assert-Window $App 0 'the hidden window came up by itself'
+    Assert-Survived $App 2
     # The new window works: a second launch brings it up.
-    $second = Start-Process -FilePath $exePath -PassThru
-    if (-not $second.WaitForExit(20000)) { $second.Kill(); throw 'the second launch kept running' }
-    Start-Sleep -Seconds 3
-    $App.Refresh()
-    if ($App.HasExited) { throw 'the app exited when its window was opened' }
+    Invoke-SecondLaunch
     Assert-Window $App 1 'the window does not open any more'
+    if ($App.HasExited) { throw 'the app exited when its window was opened' }
 }
 
-Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 90 -Check {
-    param($App, $Log)
+# A window of another program, for the focus.
+$form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = ''THL other program''; [void]$f.ShowDialog()'
+$other = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-Command', "`"$form`"" -PassThru
+try {
+    Wait-Until { [AppWindows]::Find($other.Id, 'THL other program') -ne [IntPtr]::Zero } 'the other program did not start'
+    foreach ($maximized in $false, $true) {
+        $kind = if ($maximized) { 'maximised' } else { 'moved' }
+        Invoke-Scenario "the user works in another program ($kind window)" 1 @() -WaitSeconds 90 -LossAfter 15 -Prepare {
+            param($App)
+            $hwnd = [AppWindows]::Find($App.Id, $title)
+            [AppWindows]::Move($hwnd, 130, 40, 640, 560)
+            $script:place = [AppWindows]::Place($hwnd)
+            Write-Output "place before the loss: $script:place"
+            if ($maximized) { [AppWindows]::Maximize($hwnd) }
+            Enter-OtherApp
+        } -Check {
+            param($App)
+            Assert-Window $App 1 'the window did not come back'
+            Assert-Survived $App 1
+            $hwnd = [AppWindows]::Find($App.Id, $title)
+            $now = [AppWindows]::Place($hwnd)
+            if ($now -ne $script:place) { throw "the window is at $now, expected $script:place" }
+            if ([AppWindows]::ForegroundPid() -ne $other.Id) { throw 'the window took the focus' }
+            if ($maximized) {
+                # Going to the window maximises it again.
+                Invoke-SecondLaunch
+                Wait-Until { [AppWindows]::Maximized($hwnd) } 'the window is not maximised again once it has the focus'
+            }
+        }
+    }
+}
+finally {
+    if (-not $other.HasExited) { $other.Kill() }
+}
+
+Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 120 -Check {
+    param($App)
     if (-not $App.HasExited) { throw 'the app keeps trying for ever' }
     if ($App.ExitCode -ne 2) { throw "exit code $($App.ExitCode), expected 2" }
-    $built = Measure-Text $Log 'built again after the lost graphics device'
+    $log = Read-AppLog
+    $built = Measure-Text $log $rebuilt
     if ($built -ne 5) { throw "the window was built again $built times, expected 5" }
-    if ($Log -notmatch 'the app stops: the graphics device was lost too often') { throw 'the log does not say why the app stopped' }
+    if ($log -notmatch 'the app stops: the graphics device was lost too often') { throw 'the log does not say why the app stopped' }
+    # Whether Windows shows it depends on the runner; the app must have tried, and not hang on it.
+    if ($log -notmatch 'told the user with a notification|the stop notification') { throw 'the app did not try to tell the user' }
+    Assert-Reason $log
 }

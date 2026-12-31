@@ -359,6 +359,7 @@ strings! {
     TrayInstallUpdate => "Install update {} now", "Update {} nu installeren";
     UpdateInstall => "Install", "Installeren";
     UpdateLater => "Later", "Later";
+    StoppedGraphics => "Teams HA Link has stopped because of a graphics problem. Start the app again.", "Teams HA Link is gestopt door een grafisch probleem. Start de app opnieuw.";
     UpdateInstalled => "Teams HA Link was updated to version {}.", "Teams HA Link is bijgewerkt naar versie {}.";
     ReplaceNewer => "The installed version ({}) is newer than this one ({}). Replace it with the older version?", "De geïnstalleerde versie ({}) is nieuwer dan deze ({}). Vervangen door de oudere versie?";
     ReplaceUnknown => "The version of the installed copy could not be read. Replace it with this version ({})?", "De versie van de geïnstalleerde kopie is niet te lezen. Vervangen door deze versie ({})?";

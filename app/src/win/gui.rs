@@ -8,6 +8,7 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::engine::{EngineCmd, SHUTDOWN_GUI_WAIT, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
 use teams_ha_link::core::i18n::{Lang, T};
@@ -17,6 +18,7 @@ use teams_ha_link::core::install::{
 };
 use teams_ha_link::core::panicguard::CRASH_EXIT_CODE;
 use teams_ha_link::core::settings::{ManagedEdits, Settings, Theme, to_hex};
+use teams_ha_link::core::toast::ToastContent;
 use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
@@ -32,7 +34,7 @@ use super::icons::APP_PNG_256;
 use super::shell::{self, Link};
 use super::tray::{Tray, TrayAction};
 use super::update::{UpdateCmd, UpdateHandle, UpdateStatus};
-use super::window::{GuiWake, WindowState};
+use super::window::GuiWake;
 use super::{autostart, dpapi, install, shortcut};
 
 /// Messages from the tray/single-instance threads to the GUI.
@@ -61,6 +63,9 @@ enum Confirm {
 /// id, ...). Connection fields (host, port, path, user, password, CA file) are applied only
 /// on Enter, when the field loses focus, or with Save, never halfway through typing (#28).
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
+
+/// How long a stop waits for Windows to take the notification about it.
+const STOP_TOAST_WAIT: Duration = Duration::from_secs(2);
 
 /// How long the save bar keeps saying "Saved".
 const SAVED_SHOWN: Duration = Duration::from_secs(3);
@@ -120,8 +125,9 @@ pub struct GuiApp {
     wake: GuiWake,
     /// The window is open, not hidden in the tray.
     shown: bool,
-    /// The window's focus, size and maximised state in the last frame.
-    last_window: WindowState,
+    /// The window was maximised before it was built again (#131). Maximising also activates
+    /// a window, so it waits until the user goes to the window.
+    maximize_on_focus: bool,
     /// Question text for [`Confirm::ReplaceInstalled`] and [`Confirm::RemoveDataLeftovers`].
     replace_text: String,
     /// Older copies in the install folder, offered for removal after installing (#44).
@@ -167,6 +173,27 @@ fn dress(ctx: &egui::Context) -> Option<egui::TextureHandle> {
             );
             ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
         })
+}
+
+/// Tells the user with a Windows notification that the app stops over a graphics problem
+/// (#131). On a thread of its own, so a Windows that does not answer cannot hold up the stop.
+fn notify_stopped(lang: Lang) {
+    let content = ToastContent {
+        title: None,
+        message: T::StoppedGraphics.get(lang).to_owned(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("stop-toast".into())
+        .spawn(move || {
+            let _ = tx.send(super::toast::show(&content, random_u64()).map(drop));
+        });
+    match spawned.map(|_| rx.recv_timeout(STOP_TOAST_WAIT)) {
+        Ok(Ok(Ok(()))) => tracing::info!("told the user with a notification that the app stops"),
+        Ok(Ok(Err(e))) => tracing::warn!(error = %e, "could not show the stop notification"),
+        Ok(Err(_)) => tracing::warn!("Windows did not take the stop notification in time"),
+        Err(e) => tracing::warn!(error = %e, "could not show the stop notification"),
+    }
 }
 
 /// A question or message followed by a list of files (#44).
@@ -249,12 +276,7 @@ impl GuiApp {
             ctx: cc.egui_ctx.clone(),
             wake: init.wake,
             shown: !init.start_hidden,
-            last_window: WindowState {
-                shown: !init.start_hidden,
-                focused: true,
-                maximized: false,
-                size: None,
-            },
+            maximize_on_focus: false,
             replace_text: String::new(),
             leftovers,
             leftovers_failed: Vec::new(),
@@ -268,36 +290,36 @@ impl GuiApp {
 
     /// Moves the app to a new window, after the previous one lost its graphics device
     /// (#131). Everything else stays: the tray icon, the page and what was typed.
-    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>, shown: bool) {
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>, shown: bool, maximized: bool) {
         self.logo = dress(&cc.egui_ctx);
         self.applied_theme = None;
         self.ctx = cc.egui_ctx.clone();
         self.start_hidden = !shown;
         self.shown = shown;
+        self.maximize_on_focus = maximized;
         self.first_frame = true;
     }
 
-    /// How the window is now, to build it again in the same state.
-    pub fn window_state(&self) -> WindowState {
-        WindowState {
-            shown: self.shown,
-            // A hidden window has no focus to give back.
-            focused: self.shown && self.last_window.focused,
-            ..self.last_window
-        }
+    /// Whether the window is open, not hidden in the tray.
+    pub fn is_shown(&self) -> bool {
+        self.shown
     }
 
-    /// Stops the app because its window cannot be built any more (#131): saves, publishes
-    /// offline and exits with the code of a crash.
+    /// Whether the window still has to be maximised, see [`Self::attach`].
+    pub fn is_maximize_waiting(&self) -> bool {
+        self.maximize_on_focus
+    }
+
+    /// Stops the app because its window cannot be built any more (#131): saves, tells the
+    /// user, publishes offline and exits with the code of a crash.
     pub fn stop_without_window(&mut self) -> ! {
         self.flush_pending();
+        notify_stopped(self.lang());
         self.quit_with(true, CRASH_EXIT_CODE);
     }
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.shown = true;
-        // If this very frame finds the graphics device lost, the new window gets the focus.
-        self.last_window.focused = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1180,17 +1202,10 @@ impl eframe::App for GuiApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
         }
-        ctx.input(|i| {
-            let v = i.viewport();
-            // A minimised window has no size of its own; keep the last one.
-            if v.minimized != Some(true) {
-                self.last_window.focused = v.focused == Some(true);
-                self.last_window.maximized = v.maximized == Some(true);
-                if let Some(r) = v.inner_rect {
-                    self.last_window.size = Some(r.size());
-                }
-            }
-        });
+        if self.maximize_on_focus && ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.maximize_on_focus = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 GuiMsg::Show | GuiMsg::TrayLeftClick => self.show_window(ctx),

@@ -593,12 +593,20 @@ Rules for all signals:
     gpu-allocator. The log keeps the panic with its location and message. Every other panic
     ends the app (§7.8).
   - The loss shows at the next frame, so a hidden window is built again when something
-    changes or when the user opens it. After 2 s a new window is built: hidden if it was
-    hidden, else at the same size, in the middle of the screen, and it takes the focus only
-    if the old one had it. What the user picks in the tray menu meanwhile waits for the new
-    window. If building fails: again after 2, 5, 10, 10 and 10 s.
+    changes or when the user opens it. A minimised window is not drawn and notices the loss
+    only when it is restored. After 2 s a new window is built: hidden if it was hidden, else
+    at the same place and size, or in the middle of the primary screen when its title bar
+    would be off every screen. It never takes the focus; a window that was maximised is
+    maximised again when the user goes to it, because maximising activates it. Scroll and
+    cursor positions are lost. What the user picks in the tray menu meanwhile waits for the
+    new window. If building fails: again after 2, 5, 10, 10 and 10 s.
+  - Errors of eframe, egui-wgpu, wgpu-core and wgpu-hal go to the log, so it has the Windows
+    error code of the loss: each text once a minute, at most 10 texts, 300 characters each.
+    A new window that is drawn in software while the one before used a graphics adapter is
+    logged as a warning; the app does not look for the adapter again until it is restarted.
   - Limit: 5 losses in 10 minutes. At the next one, or when no attempt is left, the app
-    saves, publishes `offline`, logs why and ends with exit code 2. The app never starts
+    saves, shows a Windows notification that it stopped (waits at most 2 s for it),
+    publishes `offline`, logs why and ends with exit code 2. The app never starts
     itself again, so no count has to survive a restart, and no second copy can appear.
   - Test builds only: the Cargo feature `graphics-loss-test` (never enabled by the release
     workflow) removes the DX12 device of the first `THL_TEST_GRAPHICS_LOSS` windows. CI runs
