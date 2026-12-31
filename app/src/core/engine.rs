@@ -260,6 +260,10 @@ pub trait Platform {
     /// Everything else about it stays.
     fn update_popup(&mut self, _serial: u64, _image: PopupImage) {}
 
+    /// Shows on button `button` of popup `serial` what came of its click
+    /// (`popup_keep_open`), if the popup is still on the screen.
+    fn set_popup_button(&mut self, _serial: u64, _button: u8, _status: popup::ButtonStatus) {}
+
     /// Closes popup `serial` if it is still on the screen, and lets go of its picture.
     fn hide_popup(&mut self, _serial: u64) {}
     /// Opens a page of the user's own Home Assistant in the default browser, or with `in_app`
@@ -983,6 +987,17 @@ enum PopupStage {
     Shown { deadline: Instant },
 }
 
+/// A clicked button that left the popup open (`popup_keep_open`).
+#[derive(Debug)]
+struct KeptButton {
+    button: u8,
+    /// From then on it says that Home Assistant did not answer; `None` once it said so, or
+    /// once there was feedback.
+    wait_until: Option<Instant>,
+    /// Home Assistant's feedback came: only the first one counts.
+    answered: bool,
+}
+
 /// The one popup (#101). Whoever takes it out of [`Engine::popup`] answers it: so every
 /// request gets exactly one answer.
 struct CurrentPopup {
@@ -994,6 +1009,9 @@ struct CurrentPopup {
     /// The Home Assistant page a click on the picture opens (`popup_actions`).
     path: Option<String>,
     buttons: Vec<popup::PopupButton>,
+    keep_open_time: Duration,
+    /// The buttons that were clicked while the popup stayed.
+    kept: Vec<KeptButton>,
     stage: PopupStage,
 }
 
@@ -2338,6 +2356,7 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::UpdateInstall { id }) => self.on_update_install(id, now),
             Ok(Inbound::Popup(r)) => self.on_popup_request(*r, now),
             Ok(Inbound::PopupUpdate(u)) => self.on_popup_update(u, now),
+            Ok(Inbound::PopupFeedback(f)) => self.on_popup_feedback(&f, now),
             Ok(Inbound::PopupRefused { id }) => {
                 self.log_ignored(now, "popup refused");
                 let reason = if self.popup_open_with(&id) {
@@ -3077,6 +3096,7 @@ impl<P: Platform> Engine<P> {
             width,
             path,
             buttons,
+            keep_open_time,
         } = r;
         tracing::info!(
             bytes = image.len(),
@@ -3098,6 +3118,8 @@ impl<P: Platform> Engine<P> {
             timeout,
             path,
             buttons,
+            keep_open_time,
+            kept: Vec::new(),
             stage: PopupStage::Decoding {
                 deadline: now + POPUP_DECODE_TIMEOUT,
             },
@@ -3287,8 +3309,10 @@ impl<P: Platform> Engine<P> {
                         .map(|b| popup::ButtonView {
                             title: b.title.clone(),
                             confirm: b.confirm.then(|| i18n::click_again(&b.title, lang)),
+                            busy: b.keep_open.then(|| T::PopupBusy.get(lang).to_owned()),
                         })
                         .collect(),
+                    keep_open_time: p.keep_open_time,
                 };
                 self.popup_check_then_show(view, now);
             }
@@ -3364,6 +3388,7 @@ impl<P: Platform> Engine<P> {
     /// The conditions are read at most once per tick, also with an old and a new popup in
     /// flight, so Windows' quiet state is asked (and logged) once (#107 point 10).
     fn popup_tick(&mut self, now: Instant) {
+        self.popup_no_feedback(now);
         let mut read: Option<popup::Conditions> = None;
         let mut conditions = |e: &mut Self| *read.get_or_insert_with(|| e.popup_conditions(now));
         if let Some(PopupStage::Shown { deadline }) = self.popup_prev.as_ref().map(|p| &p.stage) {
@@ -3431,6 +3456,11 @@ impl<P: Platform> Engine<P> {
     /// for the engine too. A click that crosses the timeout, a lock or a share comes too late
     /// and does nothing.
     fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+        if let popup::Outcome::Button(b) = outcome
+            && self.keep_popup_open(serial, b, Instant::now())
+        {
+            return;
+        }
         let shown =
             |p: &&CurrentPopup| p.serial == serial && matches!(p.stage, PopupStage::Shown { .. });
         let (p, behind) = match (
@@ -3459,6 +3489,113 @@ impl<P: Platform> Engine<P> {
         }
         if let Some(path) = path {
             self.open_ha_page(&path);
+        }
+    }
+
+    /// A click on a button with `keep_open` (`popup_keep_open`): the answer goes out at once,
+    /// and the popup stays for its own time from now, whatever was left of its timeout.
+    /// Returns whether the click was for such a button; a second one does nothing.
+    fn keep_popup_open(&mut self, serial: u64, button: u8, now: Instant) -> bool {
+        let Some(p) = [self.popup_prev.as_mut(), self.popup.as_mut()]
+            .into_iter()
+            .flatten()
+            .find(|p| p.serial == serial)
+        else {
+            return false;
+        };
+        let PopupStage::Shown { deadline } = &mut p.stage else {
+            return false;
+        };
+        let Some(b) = p.buttons.get(usize::from(button)).filter(|b| b.keep_open) else {
+            return false;
+        };
+        if p.kept.iter().any(|k| k.button == button) {
+            tracing::debug!("a second click on a popup button that stayed open is ignored");
+            return true;
+        }
+        let until = now + p.keep_open_time;
+        *deadline = until;
+        p.kept.push(KeptButton {
+            button,
+            wait_until: Some(now + popup::feedback_wait(p.keep_open_time)),
+            answered: false,
+        });
+        let payload = popup::kept_open_payload(&p.id, &b.id);
+        let path = b.path.clone();
+        tracing::info!(button, "camera popup button clicked; the popup stays open");
+        self.publish_popup_result(&payload);
+        self.on_screen_until(until);
+        if let Some(path) = path {
+            self.open_ha_page(&path);
+        }
+        true
+    }
+
+    /// What Home Assistant says came of a button that left the popup open. Only for the popup
+    /// on the screen with this id and a button that was clicked in it, and only the first
+    /// time: a late, repeated or made-up message changes nothing. It only changes the text.
+    fn on_popup_feedback(&mut self, f: &popup::Feedback, now: Instant) {
+        let lang = self.lang();
+        let found = [self.popup_prev.as_mut(), self.popup.as_mut()]
+            .into_iter()
+            .flatten()
+            .find(|p| p.id == f.id)
+            .and_then(|p| {
+                let PopupStage::Shown { deadline } = &mut p.stage else {
+                    return None;
+                };
+                let i = p.buttons.iter().position(|b| b.id == f.button)?;
+                let k = p
+                    .kept
+                    .iter_mut()
+                    .find(|k| usize::from(k.button) == i && !k.answered)?;
+                k.answered = true;
+                k.wait_until = None;
+                *deadline = (*deadline).max(now + popup::FEEDBACK_SHOWN);
+                let status = i18n::button_status(
+                    &p.buttons.get(i)?.title,
+                    Some((f.ok, f.text.as_deref())),
+                    lang,
+                );
+                Some((p.serial, k.button, status, *deadline))
+            });
+        let Some((serial, button, status, until)) = found else {
+            self.log_ignored(now, "popup feedback: not for a button that waits for it");
+            return;
+        };
+        tracing::info!(button, ok = f.ok, "feedback for a camera popup button");
+        self.on_screen_until(until);
+        self.platform.set_popup_button(serial, button, status);
+    }
+
+    /// Clicked buttons that waited long enough say that there was no answer. The app does not
+    /// know what happened, so it says nothing else.
+    fn popup_no_feedback(&mut self, now: Instant) {
+        let lang = self.lang();
+        let mut late = Vec::new();
+        for p in [self.popup_prev.as_mut(), self.popup.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            for k in &mut p.kept {
+                if k.wait_until.is_some_and(|t| now >= t)
+                    && let Some(b) = p.buttons.get(usize::from(k.button))
+                {
+                    k.wait_until = None;
+                    late.push((
+                        p.serial,
+                        k.button,
+                        i18n::button_status(&b.title, None, lang),
+                    ));
+                }
+            }
+        }
+        for (serial, button, status) in late {
+            tracing::warn!(
+                button,
+                "no feedback from Home Assistant for a camera popup button"
+            );
+            self.platform.set_popup_button(serial, button, status);
         }
     }
 
@@ -4624,6 +4761,8 @@ mod tests {
         popups_hidden: Vec<u64>,
         /// Newer pictures for a popup: its serial and their size.
         popup_updates: Vec<(u64, usize, usize)>,
+        /// What the buttons that left the popup open were told to show.
+        popup_buttons: Vec<(u64, u8, popup::ButtonStatus)>,
         /// Home Assistant pages opened by a click.
         pages: Vec<String>,
         pages_in_app: Vec<bool>,
@@ -4706,6 +4845,9 @@ mod tests {
         }
         fn update_popup(&mut self, serial: u64, image: PopupImage) {
             self.popup_updates.push((serial, image.width, image.height));
+        }
+        fn set_popup_button(&mut self, serial: u64, button: u8, status: popup::ButtonStatus) {
+            self.popup_buttons.push((serial, button, status));
         }
         fn hide_popup(&mut self, serial: u64) {
             self.popups_hidden.push(serial);
@@ -8195,6 +8337,192 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(files.len(), 0, "{files:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const DOOR: &str = r#","timeout":60,"buttons":[
+        {"id":"open","title":"Open door","confirm":true,"keep_open":true},
+        {"id":"light","title":"Light","keep_open":true},
+        {"id":"talk","title":"Talk","path":"/lovelace/talk"}]"#;
+
+    fn show_door(e: &mut Engine<Fake>, id: &str, now: Instant) -> u64 {
+        send_popup(e, id, DOOR);
+        pump_popups(e, now);
+        e.platform.popups.last().unwrap().0
+    }
+
+    fn feedback(e: &mut Engine<Fake>, id: &str, button: &str, ok: bool, retained: bool) {
+        let topic = e.topics().popup_feedback();
+        let p =
+            serde_json::json!({"id": id, "button": button, "ok": ok, "text": "Opened"}).to_string();
+        e.on_message(&topic, p.as_bytes(), retained);
+    }
+
+    fn labels(e: &Engine<Fake>) -> Vec<(u64, u8, &str)> {
+        e.platform
+            .popup_buttons
+            .iter()
+            .map(|(s, b, st)| (*s, *b, st.label.as_str()))
+            .collect()
+    }
+
+    /// `popup_keep_open`: the answer goes out at once and only once, the popup stays and
+    /// takes pictures, shows the feedback, and says when it closes.
+    #[test]
+    fn a_kept_open_popup_answers_at_once_and_stays() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        let view = &e.platform.popups[0].1;
+        assert_eq!(view.buttons[0].busy.as_deref(), Some("Busy…"));
+        assert_eq!(view.buttons[2].busy, None);
+        assert!(e.keep_popup_open(s, 0, t0));
+        let clicked =
+            serde_json::json!({"id": "a", "button": "open", "open": true, "reason": "clicked"});
+        assert_eq!(popup_results(&e), [clicked]);
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        // Not again, however it comes in.
+        for _ in 0..5 {
+            e.on_popup_outcome(s, popup::Outcome::Button(0));
+        }
+        assert_eq!(popup_results(&e).len(), 1);
+        // The app says nothing about the door by itself.
+        assert_eq!(labels(&e), []);
+        send_update(
+            &mut e,
+            "a",
+            &toastimage::tests::png_of(16, 9, png::ColorType::Rgb),
+        );
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates, [(s, 16, 9)]);
+        feedback(&mut e, "a", "open", true, false);
+        assert_eq!(labels(&e), [(s, 0, "✓ Opened")]);
+        assert_eq!(
+            e.platform.popup_buttons[0].2.spoken,
+            "Open door: Done. Opened"
+        );
+        // Only the first feedback counts, and there is no "no answer" after it.
+        feedback(&mut e, "a", "open", false, false);
+        e.popup_tick(t0 + Duration::from_secs(19));
+        assert_eq!(labels(&e).len(), 1);
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        // 20 s after the click, not at its timeout of 60 s.
+        e.popup_tick(t0 + Duration::from_secs(20));
+        assert_eq!(e.platform.popups_hidden, [s]);
+        assert_eq!(
+            popup_results(&e)[1],
+            serde_json::json!({"id": "a", "reason": "timeout"})
+        );
+        // Too late: nothing happens.
+        feedback(&mut e, "a", "open", false, false);
+        e.on_popup_outcome(s, popup::Outcome::Button(1));
+        assert_eq!((labels(&e).len(), popup_results(&e).len()), (1, 2));
+    }
+
+    /// Without feedback the button says so after 15 s; feedback after that is still true.
+    #[test]
+    fn a_kept_open_popup_without_feedback_says_so() {
+        let s = Duration::from_secs;
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        // Just before its timeout would be over: it stays 20 s from the click.
+        let serial = show_door(&mut e, "a", t0);
+        let click = t0 + s(59);
+        assert!(e.keep_popup_open(serial, 0, click));
+        e.popup_tick(click + s(14));
+        assert_eq!(labels(&e), []);
+        e.popup_tick(click + s(15));
+        e.popup_tick(click + s(16));
+        assert_eq!(labels(&e), [(serial, 0, "No answer from Home Assistant")]);
+        let f = popup::Feedback {
+            id: "a".into(),
+            button: "open".into(),
+            ok: false,
+            text: None,
+        };
+        // It comes at the last moment, and can still be read.
+        e.on_popup_feedback(&f, click + s(19));
+        assert_eq!(labels(&e)[1], (serial, 0, "✕ Failed"));
+        e.popup_tick(click + s(23));
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        e.popup_tick(click + s(24));
+        assert_eq!(e.platform.popups_hidden, [serial]);
+    }
+
+    /// Feedback reaches only a clicked button of the popup on the screen, and never clicks.
+    #[test]
+    fn popup_feedback_that_does_not_belong_is_dropped() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        feedback(&mut e, "a", "open", true, false);
+        assert_eq!(labels(&e), [], "not clicked");
+        assert!(e.keep_popup_open(s, 0, t0));
+        feedback(&mut e, "a", "open", true, true);
+        feedback(&mut e, "b", "open", true, false);
+        feedback(&mut e, "a", "light", true, false);
+        feedback(&mut e, "a", "talk", true, false);
+        feedback(&mut e, "a", "other", true, false);
+        assert_eq!(labels(&e), []);
+        assert_eq!(popup_results(&e).len(), 1);
+        assert_eq!(e.platform.pages, [] as [String; 0]);
+        feedback(&mut e, "a", "open", true, false);
+        assert_eq!(labels(&e).len(), 1);
+    }
+
+    /// The other buttons go on: one that also stays, and one that closes the popup.
+    #[test]
+    fn the_other_buttons_of_a_kept_open_popup_go_on() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        assert!(e.keep_popup_open(s, 0, t0));
+        assert!(e.keep_popup_open(s, 1, t0 + Duration::from_secs(1)));
+        feedback(&mut e, "a", "light", true, false);
+        assert_eq!(labels(&e), [(s, 1, "✓ Opened")]);
+        e.on_popup_outcome(s, popup::Outcome::Button(2));
+        assert_eq!(e.platform.popups_hidden, [s]);
+        let r = popup_results(&e);
+        assert_eq!(r.len(), 3);
+        assert_eq!(
+            (&r[1]["button"], &r[1]["open"]),
+            (&serde_json::json!("light"), &serde_json::json!(true))
+        );
+        assert_eq!(
+            r[2],
+            serde_json::json!({"id": "a", "button": "talk", "reason": "clicked"})
+        );
+    }
+
+    /// The privacy gate and a second ring end it like any popup, each with one last message.
+    #[test]
+    fn a_kept_open_popup_still_goes_at_once() {
+        let t0 = Instant::now();
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        window_says(&mut e, Some(false), t0);
+        let s = show_door(&mut e, "s", t0);
+        assert!(e.keep_popup_open(s, 0, t0));
+        window_says(&mut e, Some(true), t0 + Duration::from_secs(1));
+        assert_eq!(e.platform.popups_hidden, [s]);
+        assert_eq!(
+            popup_results(&e)[1..],
+            [serde_json::json!({"id": "s", "reason": "suppressed"})]
+        );
+        let mut e = popup_engine();
+        let a = show_door(&mut e, "a", t0);
+        // Clicked while the next popup is still being checked.
+        send_popup(&mut e, "b", DOOR);
+        assert!(e.keep_popup_open(a, 0, t0));
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups_hidden, [a]);
+        assert_eq!(
+            popup_results(&e)[1..],
+            [serde_json::json!({"id": "a", "reason": "replaced"})]
+        );
+        // The result of the first door does not show on the new popup.
+        feedback(&mut e, "a", "open", true, false);
+        e.popup_tick(t0 + Duration::from_secs(16));
+        assert_eq!(labels(&e), []);
     }
 
     fn send_update(e: &mut Engine<Fake>, id: &str, png: &[u8]) {

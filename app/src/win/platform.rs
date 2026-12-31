@@ -12,7 +12,7 @@ use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::hapage::HaPage;
 use teams_ha_link::core::hardware::Displays;
-use teams_ha_link::core::popup::{PopupImage, PopupView};
+use teams_ha_link::core::popup::{ButtonStatus, PopupImage, PopupView};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
 use tokio::sync::mpsc::UnboundedSender;
@@ -461,6 +461,12 @@ impl Platform for WinPlatform {
     fn update_popup(&mut self, serial: u64, image: PopupImage) {
         if let Some(host) = self.popup.as_ref() {
             host.update(serial, image);
+        }
+    }
+
+    fn set_popup_button(&mut self, serial: u64, button: u8, status: ButtonStatus) {
+        if let Some(host) = self.popup.as_ref() {
+            host.set_button(serial, button, status);
         }
     }
 

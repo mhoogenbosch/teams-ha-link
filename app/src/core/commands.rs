@@ -30,7 +30,10 @@ use serde::Deserialize;
 
 use super::discovery::Topics;
 use super::managed;
-use super::popup::{self, MAX_POPUP_PAYLOAD, MAX_UPDATE_PAYLOAD, PopupRequest, PopupUpdate};
+use super::popup::{
+    self, Feedback, MAX_FEEDBACK_PAYLOAD, MAX_POPUP_PAYLOAD, MAX_UPDATE_PAYLOAD, PopupRequest,
+    PopupUpdate,
+};
 use super::ratelimit::TokenBucket;
 use super::richtoast::{self, MAX_RICH_TOAST_PAYLOAD, RichToast};
 use super::toast::ToastContent;
@@ -80,6 +83,8 @@ pub enum Inbound {
     Popup(Box<PopupRequest>),
     /// A newer picture for the open popup (`popup_refresh`).
     PopupUpdate(PopupUpdate),
+    /// What came of a button that left the popup open (`popup_keep_open`).
+    PopupFeedback(Feedback),
     /// A refused popup with a valid id: answered with `invalid` (#101).
     PopupRefused {
         id: String,
@@ -170,6 +175,7 @@ pub fn payload_limits(topics: &Topics) -> Vec<(String, usize)> {
         (topics.settings_set(), managed::MAX_SETTINGS_SET),
         (topics.popup_show(), MAX_POPUP_PAYLOAD),
         (topics.popup_update(), MAX_UPDATE_PAYLOAD),
+        (topics.popup_feedback(), MAX_FEEDBACK_PAYLOAD),
     ]
 }
 
@@ -182,6 +188,7 @@ pub fn pre_limits(topics: &Topics) -> Vec<(String, TokenBucket)> {
         (topics.settings_set(), TokenBucket::pre_settings()),
         (topics.popup_show(), TokenBucket::pre_toasts()),
         (topics.popup_update(), TokenBucket::pre_popup_updates()),
+        (topics.popup_feedback(), TokenBucket::pre_popup_feedback()),
     ]
 }
 
@@ -208,7 +215,8 @@ pub fn parse_message(
             || topic == topics.settings_set()
             || topic == topics.update_install()
             || topic == topics.popup_show()
-            || topic == topics.popup_update())
+            || topic == topics.popup_update()
+            || topic == topics.popup_feedback())
     {
         return Err(Reject::Retained);
     }
@@ -237,6 +245,11 @@ pub fn parse(topics: &Topics, topic: &str, payload: &[u8]) -> Result<Inbound, Re
     if topic == topics.popup_update() {
         return popup::parse_update(payload)
             .map(Inbound::PopupUpdate)
+            .ok_or(Reject::BadPayload);
+    }
+    if topic == topics.popup_feedback() {
+        return popup::parse_feedback(payload, clean)
+            .map(Inbound::PopupFeedback)
             .ok_or(Reject::BadPayload);
     }
     if topic == topics.settings_set() {
@@ -581,6 +594,25 @@ mod tests {
     }
 
     /// #94: an update request is live only and exact; nothing in it is a URL or a file.
+    #[test]
+    fn popup_feedback_topic() {
+        let t = t();
+        let topic = t.popup_feedback();
+        let ok = br#"{"id":"a","button":"open","ok":true,"text":"Opened"}"#;
+        assert!(matches!(
+            parse_message(&t, &topic, ok, false),
+            Ok(Inbound::PopupFeedback(f)) if f.id == "a" && f.button == "open" && f.ok
+        ));
+        // A message that waited on the broker never says that a door opened.
+        assert_eq!(parse_message(&t, &topic, ok, true), Err(Reject::Retained));
+        assert_eq!(
+            parse_message(&t, &topic, &[b' '; MAX_FEEDBACK_PAYLOAD + 1], false),
+            Err(Reject::TooLarge)
+        );
+        assert!(pre_limits(&t).iter().any(|(x, _)| *x == topic));
+        assert!(t.subscriptions().contains(&topic));
+    }
+
     #[test]
     fn popup_update_topic() {
         let t = t();

@@ -1,6 +1,7 @@
 //! UI strings in English and Dutch.
 
 use super::audiooutput::AudioOutput;
+use super::popup::{ButtonState, ButtonStatus};
 use super::presence::Presence;
 use super::settings::{LanguagePref, Problem};
 
@@ -273,6 +274,10 @@ strings! {
     AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
     IdleMinutesSetting => "Send the idle minutes to Home Assistant", "Inactieve minuten naar Home Assistant sturen";
     ScreenSharingSetting => "Detect screen sharing in Teams", "Scherm delen in Teams herkennen";
+    PopupBusy => "Busy…", "Bezig…";
+    PopupDone => "Done", "Gelukt";
+    PopupFailed => "Failed", "Mislukt";
+    PopupNoAnswer => "No answer from Home Assistant", "Geen antwoord van Home Assistant";
     PopupInMeeting => "Show camera popups", "Camerapopups tonen";
     PopupInMeetingHelp => "A large picture in the bottom-right corner, for example from the doorbell. Never on a locked PC, during Focus or with a full-screen app.", "Een grote foto rechtsonder, bijvoorbeeld van de deurbel. Nooit bij een vergrendelde pc, een focussessie of een app op volledig scherm.";
     SharingToasts => "Notifications", "Meldingen";
@@ -428,6 +433,35 @@ strings! {
 /// it stays readable when a long title does not fit.
 pub fn click_again(title: &str, lang: Lang) -> String {
     format!("{} {title}", T::ClickAgain.get(lang))
+}
+
+/// What a popup button that stayed open says after Home Assistant's feedback, or without any
+/// (`None`): on the button, and for a screen reader, which reads it without its place.
+pub fn button_status(
+    title: &str,
+    feedback: Option<(bool, Option<&str>)>,
+    lang: Lang,
+) -> ButtonStatus {
+    let (state, word, text) = match feedback {
+        Some((true, text)) => (ButtonState::Done, T::PopupDone, text),
+        Some((false, text)) => (ButtonState::Failed, T::PopupFailed, text),
+        None => (ButtonState::NoAnswer, T::PopupNoAnswer, None),
+    };
+    let word = word.get(lang);
+    let label = match state {
+        ButtonState::Done => format!("✓ {}", text.unwrap_or(word)),
+        ButtonState::Failed => format!("✕ {}", text.unwrap_or(word)),
+        ButtonState::NoAnswer => word.to_owned(),
+    };
+    let spoken = match text {
+        Some(text) => format!("{title}: {word}. {text}"),
+        None => format!("{title}: {word}"),
+    };
+    ButtonStatus {
+        state,
+        label,
+        spoken,
+    }
 }
 
 /// Text for a validation problem.
