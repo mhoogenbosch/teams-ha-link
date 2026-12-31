@@ -4,6 +4,24 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.6.1 — 2026-12-31
+
+**In short:** This version fixes a few problems and adds no new functions: when Windows restarts the graphics driver, the app now normally builds its window again instead of stopping, and the bar at the bottom shows a button only when it does something. If you use Allow self-signed certificate, the app is stricter in two rare cases in which it could trust a new certificate without asking. Your settings stay as they are, and the Teams HA Link integration does not need an update.
+
+### 👍 Improved
+
+- The bar at the bottom of the window shows a button only when it does something, so Save no longer shows after everything is already saved. If saving fails, the bar now says so and the button is called Try again. If a field under Connection needs fixing, the bar on the other pages only has Go to Connection. (#136)
+
+### 🐛 Fixed
+
+- The app now normally keeps running when Windows restarts the graphics driver, for example during a driver update. Before, the app stopped and Home Assistant saw the PC offline until you started it again. Now only the window is built again, in the same place, while Teams and the connection to Home Assistant carry on; in rare cases, or when the driver keeps failing, the app can still stop. (#135)
+- A wrong CA certificate path no longer blocks saving when the connection does not use TLS and the field is hidden. The path is kept. Back on TLS or WSS, the field shows again with its error, and the switch to TLS is only saved once the path is right or empty. (#136)
+
+### 🔒 Security
+
+- With Allow self-signed certificate on, a damaged saved fingerprint no longer makes the app trust the first certificate it sees after you change a setting. The app keeps refusing, says that the saved fingerprint is damaged and shows the broker's one, so you can compare it and trust it yourself; if the broker's certificate passes the normal check, the app connects and a button under Advanced clears the damaged fingerprint. This could only happen when the settings file was damaged or edited by hand. (#137)
+- With Allow self-signed certificate on, changing a setting or quitting at the very moment the app first trusts the broker's certificate no longer makes it trust the first certificate a second time. The app now keeps the fingerprint it just learned. Another broker or turning the option off and on still forgets it. (#138)
+
 ## v0.6.0 — 2026-12-31
 
 **In short:** A page from a camera popup can now open in Home Assistant installed as an app in Microsoft Edge, if you turn that on under Connection. As far as we know Microsoft does not document this way to open an app, so a later version of Edge may change it; if pages no longer open well, turn the setting off. If you leave it off, nothing changes, and the Teams HA Link integration does not need an update.

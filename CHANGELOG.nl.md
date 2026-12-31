@@ -4,6 +4,24 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.6.1 — 2026-12-31
+
+**In het kort:** Deze versie lost een paar problemen op en heeft geen nieuwe functies: als Windows het grafische stuurprogramma herstart, bouwt de app nu normaal gesproken zijn venster opnieuw op in plaats van te stoppen, en de balk onderaan toont alleen nog een knop als die iets doet. Gebruik je Zelfondertekend certificaat toestaan, dan is de app strenger in twee zeldzame gevallen waarin hij zonder vraag een nieuw certificaat kon vertrouwen. Je instellingen blijven zoals ze zijn, en de integratie Teams HA Link hoeft niet te worden bijgewerkt.
+
+### 👍 Verbeterd
+
+- De balk onderaan het venster toont alleen nog een knop als die iets doet, dus Opslaan staat er niet meer als alles al is opgeslagen. Mislukt het opslaan, dan zegt de balk dat nu en heet de knop Opnieuw proberen. Moet een veld bij Verbinding verbeterd worden, dan staat op de andere onderdelen alleen Naar Verbinding in de balk. (#136)
+
+### 🐛 Opgelost
+
+- De app blijft nu normaal gesproken draaien als Windows het grafische stuurprogramma herstart, bijvoorbeeld tijdens een update daarvan. Voorheen stopte de app en zag Home Assistant de pc offline tot je hem weer startte. Nu wordt alleen het venster opnieuw opgebouwd, op dezelfde plek, en lopen Teams en de verbinding met Home Assistant door; in zeldzame gevallen, of als het stuurprogramma blijft uitvallen, kan de app nog steeds stoppen. (#135)
+- Een verkeerd pad bij CA-certificaat houdt het opslaan niet meer tegen als de verbinding geen TLS gebruikt en het veld verborgen is. Het pad blijft bewaard. Terug op TLS of WSS staat het veld er weer met de fout, en de overstap naar TLS wordt pas opgeslagen als het klopt of leeg is. (#136)
+
+### 🔒 Beveiliging
+
+- Met Zelfondertekend certificaat toestaan aan zorgt een beschadigde bewaarde vingerafdruk er niet meer voor dat de app na het wijzigen van een instelling het eerste certificaat vertrouwt dat hij ziet. De app blijft weigeren, zegt dat de bewaarde vingerafdruk beschadigd is en toont die van de broker, zodat je hem kunt vergelijken en zelf vertrouwen; doorstaat het certificaat van de broker de gewone controle, dan verbindt de app en wis je de beschadigde vingerafdruk met een knop bij Geavanceerd. Dit kon alleen als het instellingenbestand beschadigd was of met de hand was aangepast. (#137)
+- Met Zelfondertekend certificaat toestaan aan zorgt een instelling wijzigen of afsluiten op het moment dat de app het certificaat van de broker voor het eerst vertrouwt, er niet meer voor dat hij nog een keer het eerste certificaat vertrouwt. De app houdt de net geleerde vingerafdruk nu vast. Een andere broker, of de optie uit- en weer aanzetten, vergeet hem nog steeds. (#138)
+
 ## v0.6.0 — 2026-12-31
 
 **In het kort:** Een pagina uit een camerapopup kan nu openen in Home Assistant als geïnstalleerde app in Microsoft Edge, als je dat aanzet bij Verbinding. Voor zover wij weten beschrijft Microsoft deze manier om een app te openen nergens, dus een latere versie van Edge kan dit veranderen; openen pagina's niet goed meer, zet de instelling dan uit. Laat je de instelling uit, dan verandert er niets, en de integratie Teams HA Link hoeft niet te worden bijgewerkt.
