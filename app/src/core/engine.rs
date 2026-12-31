@@ -6613,6 +6613,25 @@ mod tests {
         assert_eq!(e.platform.toasts.len(), 0);
     }
 
+    /// A wrong CA file that was kept while the transport did not use it: with TLS the app
+    /// does not connect at all, so it never goes on without the file the user chose.
+    #[test]
+    fn a_wrong_ca_file_only_stops_tls() {
+        use crate::core::settings::Transport;
+        for transport in Transport::ALL {
+            let mut e = engine();
+            e.settings.broker_host = "ha.local".into();
+            e.settings.ca_file = r"C:\certs\ca.exe".into();
+            e.settings.transport = transport;
+            let want = if transport.uses_tls() {
+                MqttStatus::InvalidSettings
+            } else {
+                MqttStatus::Connecting
+            };
+            assert_eq!(e.desired_status(), want, "{transport:?}");
+        }
+    }
+
     #[test]
     fn desired_status_rules() {
         let mut e = engine();

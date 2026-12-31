@@ -35,6 +35,7 @@ pub enum SaveState {
     Pending,
     Saved,
     Invalid,
+    /// Saving failed: what Windows said.
     Error(String),
 }
 
@@ -1061,8 +1062,43 @@ pub fn commits_on_leaving(before: views::Section, now: views::Section) -> bool {
     before == views::Section::Connection && now != views::Section::Connection
 }
 
-/// The save bar: save state on the left, the primary Save on the right. Every field that
-/// can block saving is on Connection; elsewhere the bar says so and leads there.
+/// The button in the save bar and its text: only one that does something now. Saving with a
+/// field that needs fixing is refused, so on Connection there is none (fixing the field
+/// saves by itself). Only a field that shows on Connection can block saving (one hidden by
+/// the transport is not checked), so elsewhere the button leads there.
+pub fn bar_button(state: &SaveState, on_connection: bool) -> Option<(BarAction, T)> {
+    match state {
+        SaveState::Pending => Some((BarAction::Save, T::Save)),
+        SaveState::Error(_) => Some((BarAction::Save, T::TryAgain)),
+        SaveState::Invalid if !on_connection => Some((BarAction::ToConnection, T::OvToConnection)),
+        SaveState::Idle | SaveState::Saved | SaveState::Invalid => None,
+    }
+}
+
+/// The text in the save bar: at most two lines, the height the bar keeps free for it. Of a
+/// longer one (an error from Windows) the rest shows on hover and with the keyboard focus,
+/// which only such a text takes; a screen reader always gets all of it.
+fn bar_text(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        color,
+        ui.available_width(),
+    );
+    job.wrap.max_rows = 2;
+    let elided = ui.fonts_mut(|f| f.layout_job(job.clone())).elided;
+    let mut label = egui::Label::new(job).wrap();
+    if elided {
+        label = label.sense(egui::Sense::focusable_noninteractive());
+    }
+    // On hover the label shows the whole text by itself.
+    let r = ui.add(label);
+    if elided && r.has_focus() && !r.hovered() {
+        r.show_tooltip_text(text);
+    }
+}
+
+/// The save bar: save state on the left, [`bar_button`] on the right.
 pub fn action_bar(
     ui: &mut egui::Ui,
     state: &SaveState,
@@ -1072,38 +1108,46 @@ pub fn action_bar(
     let p = theme::palette(ui);
     let mut action = None;
     let elsewhere = *state == SaveState::Invalid && !on_connection;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::primary_button(ui, T::Save.get(lang)).clicked() {
-                action = Some(BarAction::Save);
+    let row = egui::vec2(ui.available_width(), theme::save_bar_row_height(ui));
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_height(row.y);
+        if let Some((a, text)) = bar_button(state, on_connection) {
+            let text = text.get(lang);
+            let r = match a {
+                BarAction::Save => theme::primary_button(ui, text),
+                BarAction::ToConnection => theme::secondary_button(ui, text),
+            };
+            if r.clicked() {
+                action = Some(a);
             }
-            if elsewhere && theme::secondary_button(ui, T::OvToConnection.get(lang)).clicked() {
-                action = Some(BarAction::ToConnection);
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let (icon, text, color) = match state {
-                    SaveState::Idle => (None, String::new(), p.weak),
-                    SaveState::Pending => (
-                        Some(Icon::Info),
-                        T::PendingApply.get(lang).to_owned(),
-                        p.warn,
-                    ),
-                    SaveState::Saved => (Some(Icon::Ok), T::Saved.get(lang).to_owned(), p.ok),
-                    SaveState::Invalid if elsewhere => (
-                        Some(Icon::Error),
-                        T::NotSavedConnection.get(lang).to_owned(),
-                        p.error,
-                    ),
-                    SaveState::Invalid => {
-                        (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
-                    }
-                    SaveState::Error(e) => (Some(Icon::Error), e.clone(), p.error),
-                };
-                if let Some(i) = icon {
-                    theme::icon(ui, i, color);
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let (icon, text, color) = match state {
+                SaveState::Idle => (None, String::new(), p.weak),
+                SaveState::Pending => (
+                    Some(Icon::Info),
+                    T::PendingApply.get(lang).to_owned(),
+                    p.warn,
+                ),
+                SaveState::Saved => (Some(Icon::Ok), T::Saved.get(lang).to_owned(), p.ok),
+                SaveState::Invalid if elsewhere => (
+                    Some(Icon::Error),
+                    T::NotSavedConnection.get(lang).to_owned(),
+                    p.error,
+                ),
+                SaveState::Invalid => {
+                    (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
                 }
-                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
-            });
+                SaveState::Error(e) => (
+                    Some(Icon::Error),
+                    T::SaveFailed.get(lang).replace("{}", e),
+                    p.error,
+                ),
+            };
+            if let Some(i) = icon {
+                theme::icon(ui, i, color);
+            }
+            bar_text(ui, &text, color);
         });
     });
     action
@@ -1331,6 +1375,23 @@ mod tests {
         assert!(s(SaveState::Saved, Some(1)));
         assert!(!s(SaveState::Saved, Some(3)));
         assert!(!s(SaveState::Saved, None));
+    }
+
+    #[test]
+    fn the_save_bar_has_only_a_button_that_does_something() {
+        let failed = SaveState::Error("disk full".into());
+        for on_connection in [true, false] {
+            let b = |state: &SaveState| bar_button(state, on_connection);
+            assert_eq!(b(&SaveState::Idle), None);
+            assert_eq!(b(&SaveState::Saved), None);
+            assert_eq!(b(&SaveState::Pending), Some((BarAction::Save, T::Save)));
+            assert_eq!(b(&failed), Some((BarAction::Save, T::TryAgain)));
+        }
+        assert_eq!(bar_button(&SaveState::Invalid, true), None);
+        assert_eq!(
+            bar_button(&SaveState::Invalid, false),
+            Some((BarAction::ToConnection, T::OvToConnection))
+        );
     }
 
     #[test]

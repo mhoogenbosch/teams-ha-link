@@ -332,9 +332,11 @@ dan biedt ze aan ze over te nemen zonder dat er iets verloren gaat.
 3. Verbindingsvelden (host, poort, gebruikersnaam, wachtwoord enzovoort) gaan in als je op
    **Enter** drukt, het veld verlaat of op **Opslaan** klikt in de balk die dan onderaan
    verschijnt; naar een ander onderdeel gaan past ze ook toe. De andere instellingen
-   worden vanzelf opgeslagen. Klopt een veld niet, dan wordt het rood en staat erbij wat er
-   mis is. Zolang zo'n veld het opslaan tegenhoudt, staat de balk ook op de andere
-   onderdelen, met een knop **Naar Verbinding**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
+   worden vanzelf opgeslagen; de balk zegt dan even "Opgeslagen.", zonder knop. Klopt een
+   veld niet, dan wordt het rood en staat erbij wat er mis is; heb je het verbeterd, dan
+   slaat de app het op zoals hierboven. Zolang zo'n veld het opslaan tegenhoudt, staat de
+   balk ook op de andere onderdelen, met een knop **Naar Verbinding**. Mislukt het opslaan
+   zelf, dan staat er "Opslaan mislukt:" met de fout van Windows, en een knop **Opnieuw proberen**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
    alle velden kloppen.
 4. Onder het menu springt de verbindingsstatus op "Verbonden". In Home Assistant verschijnt bij
    de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)". Heb je de
@@ -355,7 +357,9 @@ Over veiligheid:
   Windows-account. Het komt nooit in een logbestand of in de diagnose.
 - Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
   certificaten die Windows vertrouwt. Heeft je broker een eigen certificaatautoriteit?
-  Kies dan het CA-bestand bij **Geavanceerd → CA-certificaat**.
+  Kies dan het CA-bestand bij **Geavanceerd → CA-certificaat**. Zonder TLS is dat veld
+  verborgen en telt het niet mee; de app bewaart wat er stond, en met TLS of WSS controleert
+  hij het weer.
 - **Zelfondertekend certificaat toestaan** (onder **Geavanceerd**) versleutelt de verbinding zonder
   certificaatautoriteit. De app vertrouwt het eerste certificaat dat de broker laat zien en
   toont de SHA-256-vingerafdruk onder de schakelaar; vergelijk die één keer met
