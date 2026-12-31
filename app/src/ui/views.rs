@@ -198,15 +198,24 @@ pub fn fingerprint_text(hex: &str) -> String {
 /// Title and text for a refused certificate: why, and its fingerprint. `None` for other
 /// warnings.
 pub fn refused_cert(w: &Warning, lang: Lang) -> Option<(T, String)> {
-    let (title, why) = match w {
-        Warning::CertChanged(_) => (T::PrCertChanged, T::CertChangedWarning),
-        Warning::CertPinDamaged(_) => (T::PrCertPinDamaged, T::CertPinDamagedWarning),
+    let (title, why, label) = match w {
+        Warning::CertChanged(_) => (
+            T::PrCertChanged,
+            T::CertChangedWarning,
+            T::CertNewFingerprint,
+        ),
+        // Nothing to compare with, so it may well be the same certificate as before.
+        Warning::CertPinDamaged(_) => (
+            T::PrCertPinDamaged,
+            T::CertPinDamagedWarning,
+            T::CertBrokerFingerprint,
+        ),
         _ => return None,
     };
     let text = format!(
         "{}\n{} {}",
         why.get(lang),
-        T::CertNewFingerprint.get(lang),
+        label.get(lang),
         fingerprint_text(w.refused_certificate()?)
     );
     Some((title, text))
@@ -646,6 +655,7 @@ mod tests {
             .find(|i| i.title == T::PrCertChanged.get(Lang::Nl))
             .unwrap();
         assert!(cert.text.contains("AB:AB"));
+        assert!(cert.text.contains(T::CertNewFingerprint.get(Lang::Nl)));
         assert_eq!(cert.button.unwrap().1, Section::Connection);
         // A damaged saved fingerprint has its own explanation, with the broker's one.
         u.warnings.pop();
@@ -657,6 +667,8 @@ mod tests {
             .find(|i| i.title == T::PrCertPinDamaged.get(Lang::Nl))
             .unwrap();
         assert!(cert.text.contains("beschadigd") && cert.text.contains("CD:CD"));
+        assert!(cert.text.contains(T::CertBrokerFingerprint.get(Lang::Nl)));
+        assert!(!cert.text.contains(T::CertNewFingerprint.get(Lang::Nl)));
         assert_eq!(cert.button.unwrap().1, Section::Connection);
         u.mqtt = MqttStatus::InvalidSettings;
         u.warnings.clear();

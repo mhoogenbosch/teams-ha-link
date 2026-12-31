@@ -120,6 +120,8 @@ enum Case {
     Blocked,
     /// The saved fingerprint of the trusted certificate cannot be read.
     PinDamaged,
+    /// The same, but connected: the certificate passes the normal check.
+    PinDamagedConnected,
     /// Just saved: the save bar for a moment.
     Saved,
     /// Writing the settings failed.
@@ -139,6 +141,7 @@ impl Case {
             Case::Installing => "-installing",
             Case::Blocked => "-blocked",
             Case::PinDamaged => "-pindamaged",
+            Case::PinDamagedConnected => "-pindamagedconnected",
             Case::Saved => "-saved",
             Case::SaveFailed => "-savefailed",
             Case::SaveFailedLong => "-savefailedlong",
@@ -163,6 +166,7 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::Connection, Case::Blocked),
         (Section::Overview, Case::PinDamaged),
         (Section::Connection, Case::PinDamaged),
+        (Section::Connection, Case::PinDamagedConnected),
         (Section::Connection, Case::Saved),
         (Section::General, Case::Saved),
         (Section::Connection, Case::SaveFailed),
@@ -293,7 +297,7 @@ impl FormState {
             draft.device_id = "Not Valid!".into();
             draft.audio_device_name = true;
         }
-        if case == Case::PinDamaged {
+        if matches!(case, Case::PinDamaged | Case::PinDamagedConnected) {
             draft.cert_pin = DAMAGED_PIN.into();
             // Opens Advanced, where the help on the fingerprint is.
             draft.device_id = "Not Valid!".into();
@@ -1151,6 +1155,99 @@ fn a_damaged_fingerprint_is_explained() {
             let on_connection = section == Section::Connection;
             assert_eq!(has(T::CertTrustNew.get(lang)), on_connection);
             assert_eq!(has(T::CertPinUnreadable.get(lang)), on_connection);
+            assert!(has(T::CertBrokerFingerprint.get(lang)), "{texts:?}");
+            assert!(!has(T::CertNewFingerprint.get(lang)), "{texts:?}");
+            // A refused certificate: trust it, never clear.
+            assert!(!has(T::CertPinForgetButton.get(lang)), "{texts:?}");
+        }
+    }
+}
+
+/// A damaged fingerprint can be cleared only while connected with nothing refused, by a
+/// click on a button whose text tells what that means. Without the click it stays.
+#[test]
+fn a_damaged_fingerprint_is_cleared_only_by_a_click() {
+    for lang in [Lang::En, Lang::Nl] {
+        for (mqtt, refused, damaged, offered) in [
+            (MqttStatus::Connected, false, true, true),
+            (MqttStatus::Connected, false, false, false),
+            (MqttStatus::Connected, true, true, false),
+            (MqttStatus::Connecting, false, true, false),
+            (MqttStatus::Away, false, true, false),
+            (MqttStatus::Disconnected("x".into()), false, true, false),
+            (MqttStatus::Disconnected("x".into()), true, true, false),
+        ] {
+            let what = format!("{lang:?} {mqtt:?} refused={refused} damaged={damaged}");
+            let mut u = state(Case::PinDamagedConnected);
+            u.mqtt = mqtt;
+            if refused {
+                u.warnings = vec![Warning::CertPinDamaged("cd".repeat(32))];
+            }
+            let mut st = FormState::for_case(Case::PinDamagedConnected);
+            if !damaged {
+                st.draft.cert_pin = "ab".repeat(32);
+            }
+            let before = st.draft.cert_pin.clone();
+            let ctx = Context::default();
+            theme::install(&ctx);
+            let mut button: Option<Rect> = None;
+            let mut explained = false;
+            let mut commits = 0;
+            for pass in 0..8 {
+                let mut events = Vec::new();
+                if let (5 | 6, Some(at)) = (pass, button) {
+                    assert_eq!(st.draft.cert_pin, before, "{what}: before the click");
+                    events.push(egui::Event::PointerMoved(at.center()));
+                    events.push(egui::Event::PointerButton {
+                        pos: at.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: pass == 5,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, START_TALL.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    let mut form = forms::SettingsForm {
+                        draft: &mut st.draft,
+                        password_stored: st.password_stored,
+                        password: &mut st.password,
+                        password_edit: &mut st.password_edit,
+                        port_text: &mut st.port_text,
+                        mac_input: &mut st.mac_input,
+                        conn_pending: &mut st.conn_pending,
+                        autostart: true,
+                        autostart_err: None,
+                        machine_name: "DESKTOP-EXAMPLE01",
+                        installing: false,
+                        save_blocked: false,
+                    };
+                    let out = forms::connection_page(ui, &mut form, &u, lang);
+                    commits += u32::from(out.commit);
+                });
+                o.textures_delta.clear();
+                let text_at = |text: &str| {
+                    o.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                };
+                if pass < 5 {
+                    button = text_at(T::CertPinForgetButton.get(lang));
+                    explained = text_at(T::CertPinForgetHelp.get(lang)).is_some();
+                }
+            }
+            assert_eq!(button.is_some(), offered, "{what}");
+            assert_eq!(explained, offered, "{what}");
+            assert_eq!(commits, u32::from(offered), "{what}");
+            let after = if offered { "" } else { before.as_str() };
+            assert_eq!(st.draft.cert_pin, after, "{what}");
         }
     }
 }

@@ -371,7 +371,10 @@ Over veiligheid:
   Is de bewaarde vingerafdruk zelf beschadigd (het instellingenbestand is gewijzigd of
   beschadigd), dan vertrouwt de app ook geen enkel zelfondertekend certificaat en zegt hij
   dat op dezelfde plek: vergelijk de vingerafdruk die hij toont en vertrouw hem op dezelfde
-  manier. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
+  manier. Doorstaat het certificaat van de broker de gewone controle, dan verbindt de app wel
+  en kun je de beschadigde weghalen met **Vingerafdruk wissen** bij **Geavanceerd**. Daarna
+  wordt het eerstvolgende certificaat dat de broker laat zien zonder vraag vertrouwd, net als
+  bij het eerste gebruik. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
   de app het vertrouwde certificaat.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
   je ook een waarschuwing. Gebruik in dat geval TLS.

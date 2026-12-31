@@ -608,7 +608,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    With it, the broker certificate is pinned by SHA-256 on first use; a changed certificate
    is refused until the user trusts it (#15). A stored fingerprint that cannot be read is
    kept, matches nothing and is never taken for "none yet": the app says so and trusts a
-   self-signed certificate only after the user does.
+   self-signed certificate only after the user does. While connected with a certificate that
+   passes the normal check (so nothing to trust), the user can clear the damaged fingerprint
+   under Advanced; the text there says that this is first use again.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or
