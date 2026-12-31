@@ -4,17 +4,22 @@
 //! live outside the window, so they stay. Which panic counts and how often this may happen
 //! is decided in `core::panicguard` and `core::graphics`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
-use eframe::{egui, wgpu};
+use eframe::{EframeWinitApplication, UserEvent, egui, wgpu};
 use teams_ha_link::core::graphics::{self, Next, Recovery};
 use teams_ha_link::core::panicguard;
 use teams_ha_link::ui::theme;
+use winit::application::ApplicationHandler;
+use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::platform::run_on_demand::EventLoopExtRunOnDemand as _;
+use winit::window::WindowId;
 
 use super::gui::{GuiApp, GuiInit};
 
@@ -121,14 +126,103 @@ fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
     }
 }
 
-/// Puts an empty message in this thread's queue, so winit's loop goes round and passes on a
-/// panic it caught outside a window message (a hidden window is painted there).
-fn nudge_event_loop() {
-    use windows::Win32::Foundation::{LPARAM, WPARAM};
-    use windows::Win32::System::Threading::GetCurrentThreadId;
-    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
-    // SAFETY: posts a message without pointers to the calling thread itself.
-    let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0)) };
+/// eframe's window. Passes every event on to it, and ends the event loop in the normal way
+/// when the graphics device turns out to be lost. The panic is caught here and never reaches
+/// winit: winit holds a panic back until its next window message and drops a message
+/// meanwhile, after which the next window would miss events.
+struct Shell<'a> {
+    eframe: Option<EframeWinitApplication<'a>>,
+}
+
+impl<'a> Shell<'a> {
+    fn pass(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        handle: impl FnOnce(&mut EframeWinitApplication<'a>),
+    ) {
+        let Some(eframe) = &mut self.eframe else {
+            return;
+        };
+        if panicguard::run_window(AssertUnwindSafe(|| handle(eframe))).is_none() {
+            let broken = self.eframe.take();
+            let _ = panicguard::run_window(AssertUnwindSafe(|| drop(broken)));
+            event_loop.exit();
+        }
+    }
+}
+
+impl ApplicationHandler<UserEvent> for Shell<'_> {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        self.pass(event_loop, |e| e.new_events(event_loop, cause));
+    }
+
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.pass(event_loop, |e| e.resumed(event_loop));
+    }
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        self.pass(event_loop, |e| e.user_event(event_loop, event));
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        self.pass(event_loop, |e| e.window_event(event_loop, id, event));
+    }
+
+    fn device_event(&mut self, event_loop: &ActiveEventLoop, id: DeviceId, event: DeviceEvent) {
+        self.pass(event_loop, |e| e.device_event(event_loop, id, event));
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        self.pass(event_loop, |e| e.about_to_wait(event_loop));
+    }
+
+    fn suspended(&mut self, event_loop: &ActiveEventLoop) {
+        self.pass(event_loop, |e| e.suspended(event_loop));
+    }
+
+    fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        self.pass(event_loop, |e| e.exiting(event_loop));
+    }
+
+    fn memory_warning(&mut self, event_loop: &ActiveEventLoop) {
+        self.pass(event_loop, |e| e.memory_warning(event_loop));
+    }
+}
+
+/// The event loop without a window until a moment: Windows can remove the lost window, and
+/// the tray icon keeps answering (what the user picks there waits for the new window).
+struct Pause(Instant);
+
+impl ApplicationHandler<UserEvent> for Pause {
+    fn resumed(&mut self, _: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if Instant::now() >= self.0 {
+            event_loop.exit();
+        } else {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.0));
+        }
+    }
+}
+
+/// eframe says why it ends the event loop (no graphics adapter, no window) only through the
+/// `log` crate. Only its errors go to the app's log.
+struct EframeErrors;
+
+impl log::Log for EframeErrors {
+    fn enabled(&self, m: &log::Metadata<'_>) -> bool {
+        m.level() == log::Level::Error && m.target().starts_with("eframe")
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            tracing::error!(message = %record.args(), "window");
+        }
+    }
+
+    fn flush(&self) {}
 }
 
 /// Runs the window until the app ends. `first` runs once, when the first window exists.
@@ -138,6 +232,16 @@ pub fn run(
     work_area: impl Fn() -> Option<egui::Vec2>,
     first: impl FnOnce(),
 ) -> ExitCode {
+    if log::set_logger(&EframeErrors).is_ok() {
+        log::set_max_level(log::LevelFilter::Error);
+    }
+    let mut event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = %e, "window could not be created");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut state = WindowState {
         shown: !init.start_hidden,
         focused: true,
@@ -149,49 +253,50 @@ pub fn run(
     let mut recovery = Recovery::default();
     loop {
         // Whether this round got a working window; else it was a failed attempt.
-        let mut built = false;
-        let ended = panicguard::run_window(
-            nudge_event_loop,
-            AssertUnwindSafe(|| {
-                eframe::run_native(
-                    "Teams HA Link",
-                    options(state, work_area()),
-                    Box::new(|cc| {
-                        watch_device(cc, wake);
-                        wake.set(&cc.egui_ctx);
-                        let hosted = if let Some(app) = &app {
-                            app.borrow_mut().attach(cc, state.shown);
-                            tracing::info!("window: built again after the lost graphics device");
-                            app.clone()
-                        } else {
-                            let (init, first) = start.take().ok_or("the window has no app")?;
-                            first();
-                            let new = Rc::new(RefCell::new(GuiApp::new(cc, init)));
-                            app = Some(new.clone());
-                            new
-                        };
-                        built = true;
-                        cc.egui_ctx.request_repaint();
-                        Ok(Box::new(Hosted(hosted)))
-                    }),
-                )
-            }),
-        );
-        match ended {
-            Some(Ok(())) => return ExitCode::SUCCESS,
-            Some(Err(e)) => tracing::error!(error = %e, "window could not be created"),
-            // The panic hook has logged the panic.
-            None => {}
+        let built = Cell::new(false);
+        let mut shell = Shell {
+            eframe: Some(eframe::create_native(
+                "Teams HA Link",
+                options(state, work_area()),
+                Box::new(|cc| {
+                    watch_device(cc, wake);
+                    wake.set(&cc.egui_ctx);
+                    let hosted = if let Some(app) = &app {
+                        app.borrow_mut().attach(cc, state.shown);
+                        tracing::info!("window: built again after the lost graphics device");
+                        app.clone()
+                    } else {
+                        let (init, first) = start.take().ok_or("the window has no app")?;
+                        first();
+                        let new = Rc::new(RefCell::new(GuiApp::new(cc, init)));
+                        app = Some(new.clone());
+                        new
+                    };
+                    built.set(true);
+                    cc.egui_ctx.request_repaint();
+                    Ok(Box::new(Hosted(hosted)))
+                }),
+                &event_loop,
+            )),
+        };
+        if let Err(e) = event_loop.run_app_on_demand(&mut shell) {
+            tracing::error!(error = %e, "the event loop of the window stopped");
         }
+        drop(shell);
         // Without an app this was the first window: nothing to go back to.
         let Some(app) = &app else {
+            tracing::error!("window could not be created");
             return ExitCode::FAILURE;
         };
-        let next = if built {
+        let next = if !built.get() {
+            recovery.failed()
+        } else if graphics::is_lost() {
             state = app.borrow().window_state();
             recovery.lost(Instant::now())
         } else {
-            recovery.failed()
+            // Quit ends the process itself, so this is an error eframe has just reported.
+            tracing::error!("the window ended by itself; the app stops");
+            return ExitCode::FAILURE;
         };
         match next {
             Next::Rebuild(wait) => {
@@ -200,7 +305,10 @@ pub fn run(
                     shown = state.shown,
                     "window: building it again; Teams and MQTT keep running"
                 );
-                std::thread::sleep(wait);
+                let mut pause = Pause(Instant::now() + wait);
+                if let Err(e) = event_loop.run_app_on_demand(&mut pause) {
+                    tracing::warn!(error = %e, "window: the pause ended early");
+                }
             }
             Next::TooManyLosses => {
                 tracing::error!(
@@ -323,10 +431,10 @@ mod tests {
         panicguard::install_hook();
         match scenario.as_str() {
             "removed" => {
-                let r = panicguard::run_window(|| {}, || draw_after(remove_device));
+                let r = panicguard::run_window(|| draw_after(remove_device));
                 println!("THL caught: {}, lost: {}", r.is_none(), graphics::is_lost());
                 graphics::note_restored();
-                let r = panicguard::run_window(|| {}, || draw_after(|_| {}));
+                let r = panicguard::run_window(|| draw_after(|_| {}));
                 println!("THL next device draws: {}", r.is_some());
             }
             // The same loss without the guard: what happened before #131 was fixed.
@@ -335,13 +443,10 @@ mod tests {
                 println!("THL not reached");
             }
             "own-panic" => {
-                let _ = panicguard::run_window(
-                    || {},
-                    || {
-                        graphics::note_lost();
-                        panic!("test: our own bug while the device is lost");
-                    },
-                );
+                let _ = panicguard::run_window(|| {
+                    graphics::note_lost();
+                    panic!("test: our own bug while the device is lost");
+                });
                 println!("THL not reached");
             }
             other => panic!("unknown scenario {other}"),

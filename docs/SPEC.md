@@ -595,8 +595,8 @@ Rules for all signals:
   - The loss shows at the next frame, so a hidden window is built again when something
     changes or when the user opens it. After 2 s a new window is built: hidden if it was
     hidden, else at the same size, in the middle of the screen, and it takes the focus only
-    if the old one had it. The tray menu waits meanwhile. If building fails: again after 2,
-    5, 10, 10 and 10 s.
+    if the old one had it. What the user picks in the tray menu meanwhile waits for the new
+    window. If building fails: again after 2, 5, 10, 10 and 10 s.
   - Limit: 5 losses in 10 minutes. At the next one, or when no attempt is left, the app
     saves, publishes `offline`, logs why and ends with exit code 2. The app never starts
     itself again, so no count has to survive a restart, and no second copy can appear.
@@ -690,7 +690,7 @@ The app runs on managed company laptops. Treat every input as hostile.
    `unwrap()`/`expect()` on runtime data (panics only for programmer errors).
    A panic hook writes a crash note to the log and ends the app with exit code 2 (LWT
    marks it offline; the update watch reads 2 as a crash). There are two exceptions. The
-   window's panic over a lost graphics device unwinds to the window thread (§6). And checking a
+   window's panic over a lost graphics device unwinds to the window's event handler (§6). And checking a
    received picture (rich toast, camera popup): `core/panicguard.rs` marks the thread,
    the hook lets that one panic unwind to the check, which refuses the picture (`invalid`)
    and logs a warning with only the code location. A second panic while it unwinds, or any

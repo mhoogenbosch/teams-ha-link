@@ -68,8 +68,6 @@ fn verdict(state: State, graphics_lost: bool, file: &str) -> Verdict {
 
 thread_local! {
     static STATE: Cell<State> = const { Cell::new(State::Off) };
-    /// What the hook calls after it let a panic of [`run_window`] through.
-    static NUDGE: Cell<Option<fn()>> = const { Cell::new(None) };
 }
 
 /// Runs `f` with this thread in `state`, and catches the panic the hook lets through.
@@ -92,17 +90,11 @@ pub fn refuse_panics<T>(check: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
     guarded(State::Armed, check)
 }
 
-/// Runs the window's event loop. `None` when it ended with a panic of the graphics crates
-/// while the graphics device was lost ([`graphics::is_lost`]); the hook has logged that
-/// panic. Any other panic in `run` ends the app, as everywhere.
-///
-/// The hook calls `nudge` on this thread when it lets the panic through: winit holds a panic
-/// back until its next window message, which may be long in coming for a hidden window.
-pub fn run_window<T>(nudge: fn(), run: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
-    NUDGE.set(Some(nudge));
-    let result = guarded(State::Window, run);
-    NUDGE.set(None);
-    result
+/// Handles one event of the window. `None` when that ended with a panic of the graphics
+/// crates while the graphics device was lost ([`graphics::is_lost`]); the hook has logged
+/// that panic. Any other panic in `handle` ends the app, as everywhere.
+pub fn run_window<T>(handle: impl FnOnce() -> T + UnwindSafe) -> Option<T> {
+    guarded(State::Window, handle)
 }
 
 /// Decides about a panic at `file` on this thread, and marks a panic that may unwind.
@@ -143,9 +135,6 @@ pub fn install_hook() {
             .unwrap_or_default();
         if verdict == Verdict::GraphicsLost {
             tracing::error!(location = %loc, message = %msg, "the window stopped: its graphics device was lost (Windows probably restarted the graphics driver)");
-            if let Ok(Some(nudge)) = NUDGE.try_with(Cell::get) {
-                nudge();
-            }
             return;
         }
         tracing::error!(location = %loc, message = %msg, "crash: the app stops (Home Assistant marks it offline via the Last Will)");

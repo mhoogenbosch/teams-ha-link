@@ -3105,6 +3105,7 @@ dependencies = [
  "egui",
  "embed-resource",
  "jiff",
+ "log",
  "png",
  "ring",
  "rumqttc",
@@ -3123,6 +3124,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.101.0",
  "windows-future 0.101.0",
+ "winit",
  "zeroize",
  "zune-jpeg",
 ]
