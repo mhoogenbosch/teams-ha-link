@@ -333,19 +333,10 @@ impl GuiApp {
         let Some(lp) = &u.learned_pin else {
             return;
         };
-        let s = &self.settings;
-        if !s.allow_self_signed
-            || !s.cert_pin.is_empty()
-            || lp.broker_host != s.broker_host
-            || lp.broker_port != s.broker_port
-            || lp.transport != s.transport
-        {
-            return;
+        if lp.store_in(&mut self.settings, &mut self.draft) {
+            tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
+            self.write_settings();
         }
-        tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
-        self.settings.cert_pin.clone_from(&lp.fingerprint);
-        self.draft.cert_pin.clone_from(&lp.fingerprint);
-        self.write_settings();
     }
 
     /// Stores the managed settings with the revision the engine gave them (#59 part 3): a
@@ -385,6 +376,9 @@ impl GuiApp {
     fn try_save(&mut self) {
         self.edited_at = None;
         self.conn_pending = false;
+        // A pin learned since the last frame goes along instead of an empty one.
+        let u = self.shared.snapshot();
+        self.adopt_learned_pin(&u);
         let mut draft = self.draft.clone();
         draft.normalize();
         draft.drop_pin_if_broker_changed(&self.settings);
@@ -422,6 +416,11 @@ impl GuiApp {
             self.saved_at = Some(Instant::now());
             self.ctx.request_repaint_after(SAVED_SHOWN);
         }
+        if self.settings.cert_pin.is_empty() {
+            // Forgotten here, or none yet. If the engine learned one for this broker just
+            // now, it offers it again when it gets these settings.
+            self.shared.forget_learned_pin();
+        }
         let _ = self.cmd.send(EngineCmd::ApplySettings {
             settings: Box::new(self.settings.clone()),
             edits,
@@ -441,6 +440,9 @@ impl GuiApp {
         // A change the engine made last (Home Assistant) is stored before the app ends.
         let u = self.shared.snapshot();
         self.adopt_managed_change(&u);
+        // So is the certificate it trusted on first use, or the next start would trust the
+        // first one again.
+        self.adopt_learned_pin(&u);
         if self.conn_pending || self.edited_at.is_some() {
             self.try_save();
         }

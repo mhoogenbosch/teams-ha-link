@@ -528,6 +528,21 @@ impl Settings {
         !self.cert_pin.is_empty() && super::tls::parse_fingerprint(&self.cert_pin).is_none()
     }
 
+    /// Whether an empty pin in `new` is only out of date: these settings hold a readable one
+    /// for the same broker, and self-signed certificates are allowed in both. Every way to
+    /// forget a certificate on purpose changes one of those, or clears a damaged pin.
+    pub fn keeps_pin_over(&self, new: &Settings) -> bool {
+        new.cert_pin.is_empty()
+            && !self.cert_pin.is_empty()
+            && !self.cert_pin_damaged()
+            && self.allow_self_signed
+            && new.allow_self_signed
+            && self.transport.uses_tls()
+            && self.transport == new.transport
+            && self.broker_host == new.broker_host
+            && self.broker_port == new.broker_port
+    }
+
     /// Normalises the settings: spaces around texts, the form of the certificate
     /// fingerprint, and MAC addresses (lowercase, colon separated, no duplicates).
     pub fn normalize(&mut self) {
