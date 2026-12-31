@@ -173,6 +173,8 @@ impl eframe::App for Hosted {
         #[cfg(feature = "graphics-loss-test")]
         loss_test::run_if_due(ctx, frame);
         self.0.borrow_mut().logic(ctx, frame);
+        #[cfg(feature = "graphics-loss-test")]
+        loss_test::run_if_opened(frame, self.0.borrow().is_shown());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -493,13 +495,17 @@ fn remove_device(device: &wgpu::Device) {
 /// Test builds only (`--features graphics-loss-test`, never a release): the first
 /// `THL_TEST_GRAPHICS_LOSS` windows lose their device `THL_TEST_GRAPHICS_LOSS_AFTER` seconds
 /// (3 without it) after they are built. With `THL_TEST_GRAPHICS_LOSS_AT=resize` the window
-/// then changes its size and loses its device just before the graphics crates handle that.
+/// then changes its size and loses its device while the graphics crates handle that; with
+/// `show` it loses it in the frame in which the user opens the window from the tray.
 #[cfg(feature = "graphics-loss-test")]
 mod loss_test {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
     use eframe::{egui, wgpu};
+    use windows_of_wgpu::Win32::Graphics::Direct3D12::{
+        D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+    };
 
     thread_local! {
         static WINDOWS: Cell<usize> = const { Cell::new(0) };
@@ -509,6 +515,10 @@ mod loss_test {
 
     fn number(name: &str) -> Option<usize> {
         std::env::var(name).ok()?.parse().ok()
+    }
+
+    fn is_at(moment: &str) -> bool {
+        std::env::var("THL_TEST_GRAPHICS_LOSS_AT").is_ok_and(|v| v == moment)
     }
 
     /// For every new window.
@@ -529,14 +539,14 @@ mod loss_test {
 
     /// Before a frame.
     pub fn run_if_due(ctx: &egui::Context, frame: &eframe::Frame) {
-        if DUE.get().is_none_or(|t| Instant::now() < t) {
+        if is_at("show") || DUE.get().is_none_or(|t| Instant::now() < t) {
             return;
         }
         DUE.set(None);
         let Some(rs) = frame.wgpu_render_state() else {
             return;
         };
-        if std::env::var("THL_TEST_GRAPHICS_LOSS_AT").is_ok_and(|v| v == "resize") {
+        if is_at("resize") {
             AT_RESIZE.set(Some((rs.device.clone(), rs.queue.clone())));
             let size = ctx.input(|i| i.content_rect().size()) + egui::vec2(24.0, 16.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
@@ -547,24 +557,71 @@ mod loss_test {
         ctx.request_repaint();
     }
 
-    /// Before eframe hears that the window has another size.
-    pub fn run_at_resize() {
-        if let Some((device, queue)) = AT_RESIZE.take() {
-            remove(&device, &queue);
+    /// In a frame, after the app handled what the user asked for and before it is drawn.
+    pub fn run_if_opened(frame: &eframe::Frame, shown: bool) {
+        if is_at("show")
+            && shown
+            && DUE.take().is_some()
+            && let Some(rs) = frame.wgpu_render_state()
+        {
+            remove(&rs.device, &rs.queue);
         }
     }
 
-    /// Removing a device tells wgpu that all its work is done, so wgpu frees
-    /// the memory of a frame that is still being drawn. A real graphics card has stopped by
-    /// then, but the software renderer of a CI runner draws on with threads of this process
-    /// and crashes. So here, on the thread that draws, and after the last frame is done.
+    /// Before eframe hears that the window has another size. wgpu then checks the device,
+    /// waits until its queue is empty and gives the surface its new size. The loss must come
+    /// during that wait, so the queue is held up until the device is removed.
+    pub fn run_at_resize() {
+        let Some((device, queue)) = AT_RESIZE.take() else {
+            return;
+        };
+        finish_frame(&device, &queue);
+        // SAFETY: the device is not destroyed by hand. The fence lives until the device is
+        // removed, which ends the wait for it.
+        let fence = unsafe {
+            device
+                .as_hal::<wgpu::hal::api::Dx12>()
+                .and_then(|d| hold_up(d.raw_device(), d.raw_queue()).ok())
+        };
+        tracing::warn!(done = fence.is_some(), "TEST: graphics queue held up");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            super::remove_device(&device);
+            drop(fence);
+        });
+    }
+
+    /// Makes `queue` wait for a fence that nobody signals.
+    ///
+    /// # Safety
+    /// The fence must be kept until the device is removed.
+    unsafe fn hold_up(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+    ) -> windows_of_wgpu::core::Result<ID3D12Fence> {
+        // SAFETY: plain calls on a device and its own queue.
+        unsafe {
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            queue.Wait(&fence, 1)?;
+            Ok(fence)
+        }
+    }
+
+    /// Removing a device tells wgpu that all its work is done, so wgpu frees the memory of a
+    /// frame that is still being drawn. A real graphics card has stopped by then, but the
+    /// software renderer of a CI runner draws on with threads of this process and crashes.
+    /// So only on the thread that draws, and after the last frame is done.
     fn remove(device: &wgpu::Device, queue: &wgpu::Queue) {
+        finish_frame(device, queue);
+        super::remove_device(device);
+    }
+
+    fn finish_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
         // An empty submission comes after the last frame was presented.
         queue.submit([]);
         if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
             tracing::warn!(error = %e, "TEST: the last frame did not finish");
         }
-        super::remove_device(device);
     }
 }
 
