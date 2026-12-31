@@ -248,6 +248,7 @@ strings! {
     LangSystem => "Like Windows", "Zoals Windows";
     Saved => "Saved.", "Opgeslagen.";
     Save => "Save", "Opslaan";
+    TryAgain => "Try again", "Opnieuw proberen";
     YesLower => "yes", "ja";
     NoLower => "no", "nee";
     PasswordSavedHint => "saved, type to replace", "opgeslagen, typ om te vervangen";

@@ -332,9 +332,11 @@ dan biedt ze aan ze over te nemen zonder dat er iets verloren gaat.
 3. Verbindingsvelden (host, poort, gebruikersnaam, wachtwoord enzovoort) gaan in als je op
    **Enter** drukt, het veld verlaat of op **Opslaan** klikt in de balk die dan onderaan
    verschijnt; naar een ander onderdeel gaan past ze ook toe. De andere instellingen
-   worden vanzelf opgeslagen. Klopt een veld niet, dan wordt het rood en staat erbij wat er
-   mis is. Zolang zo'n veld het opslaan tegenhoudt, staat de balk ook op de andere
-   onderdelen, met een knop **Naar Verbinding**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
+   worden vanzelf opgeslagen; de balk zegt dan even "Opgeslagen.", zonder knop. Klopt een
+   veld niet, dan wordt het rood en staat erbij wat er mis is; heb je het verbeterd, dan
+   slaat de app het op zoals hierboven. Zolang zo'n veld het opslaan tegenhoudt, staat de
+   balk ook op de andere onderdelen, met een knop **Naar Verbinding**. Mislukt het opslaan
+   zelf, dan staat de fout in de balk, met een knop **Opnieuw proberen**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
    alle velden kloppen.
 4. Onder het menu springt de verbindingsstatus op "Verbonden". In Home Assistant verschijnt bij
    de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)". Heb je de

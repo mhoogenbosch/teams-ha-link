@@ -324,8 +324,11 @@ it offers to take them over without losing anything.
 3. Connection fields (host, port, username, password and so on) take effect when you press
    **Enter**, leave the field, or click **Save** in the bar that appears at the bottom; going
    to another page applies them too. The other settings
-   are saved automatically. Fields with a problem turn red with an explanation. While one
-   blocks saving, the bar also shows on the other pages, with a button **Go to Connection**. **Quit** and
+   are saved automatically; the bar then says "Saved." for a moment, without a button.
+   Fields with a problem turn red with an explanation; once you fix one, the app saves it as
+   above. While one blocks saving, the bar also shows on the other pages, with a button
+   **Go to Connection**. If saving itself fails, the bar shows the error with a button
+   **Try again**. **Quit** and
    signing out of Windows also save a pending edit, as long as all fields are valid.
 4. Under the menu, the connection state turns to "Connected". In Home Assistant, a new
    device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration. With the

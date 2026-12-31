@@ -249,6 +249,15 @@ fn apply(style: &mut egui::Style, dark: bool) {
     v.widgets.open.bg_stroke = Stroke::new(1.0, p.accent);
 }
 
+/// Vertical margin inside the save bar.
+const BAR_MARGIN_Y: i8 = 10;
+
+/// Height of the save bar's row: a button or two lines of text, whichever is more. The same
+/// with and without a button, so the page does not move when the save state changes.
+pub fn save_bar_row_height(ui: &egui::Ui) -> f32 {
+    (2.0 * ui.text_style_height(&TextStyle::Body)).max(UNIT * 4.0)
+}
+
 /// The page area: the page itself, scrolling, with the save bar under it when `bar` is
 /// given. The bar is built after the page, so Tab reaches the fields before Save (#121
 /// review N6); its height is taken from the previous frame.
@@ -261,7 +270,8 @@ pub fn page_area<R>(
     let id = ui.make_persistent_id("save-bar-height");
     let full = ui.available_rect_before_wrap();
     let bar_h = if bar.is_some() {
-        ui.data(|d| d.get_temp::<f32>(id)).unwrap_or(UNIT * 6.5)
+        ui.data(|d| d.get_temp::<f32>(id))
+            .unwrap_or_else(|| save_bar_row_height(ui) + 2.0 * f32::from(BAR_MARGIN_Y))
     } else {
         0.0
     };
@@ -294,7 +304,7 @@ pub fn page_area<R>(
         .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
             let r = egui::Frame::new()
                 .fill(p.card)
-                .inner_margin(Margin::symmetric(16, 10))
+                .inner_margin(Margin::symmetric(16, BAR_MARGIN_Y))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     bar(ui)

@@ -115,6 +115,10 @@ enum Case {
     /// was turned off (not applied yet) and the broker certificate changed with
     /// self-signed off (no trust button).
     Blocked,
+    /// Just saved: the save bar for a moment.
+    Saved,
+    /// Writing the settings failed.
+    SaveFailed,
 }
 
 impl Case {
@@ -127,6 +131,8 @@ impl Case {
             Case::Unsaved => "-unsaved",
             Case::Installing => "-installing",
             Case::Blocked => "-blocked",
+            Case::Saved => "-saved",
+            Case::SaveFailed => "-savefailed",
         }
     }
 }
@@ -146,6 +152,10 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::About, Case::Installing),
         (Section::Sensors, Case::Blocked),
         (Section::Connection, Case::Blocked),
+        (Section::Connection, Case::Saved),
+        (Section::General, Case::Saved),
+        (Section::Connection, Case::SaveFailed),
+        (Section::General, Case::SaveFailed),
     ]);
     v
 }
@@ -325,9 +335,15 @@ fn window(
     let bar_state = match case {
         Case::Unsaved => SaveState::Pending,
         Case::Blocked => SaveState::Invalid,
+        Case::Saved => SaveState::Saved,
+        Case::SaveFailed => SaveState::Error("Access is denied. (os error 5)".into()),
         _ => SaveState::Idle,
     };
-    let shown = forms::save_bar_shown(&bar_state, None, std::time::Duration::ZERO);
+    let shown = forms::save_bar_shown(
+        &bar_state,
+        Some(std::time::Duration::ZERO),
+        std::time::Duration::from_secs(3),
+    );
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.panel))
         .show(ui, |ui| {
@@ -362,7 +378,7 @@ fn page(
         autostart_err: (case == Case::Trouble).then_some("Access is denied. (0x80070005)"),
         machine_name: "DESKTOP-EXAMPLE01",
         installing: case == Case::Installing,
-        save_blocked: case == Case::Blocked,
+        save_blocked: matches!(case, Case::Blocked | Case::SaveFailed),
     };
     match section {
         Section::Overview => {
@@ -774,6 +790,188 @@ fn menu_moves_on_top_in_a_narrow_window() {
             "{}",
             screen.name
         );
+    }
+}
+
+/// Per save state the text and the buttons in the save bar: a button only when it does
+/// something. The bar has the same height in every state, so the page stays in place.
+#[test]
+fn the_save_bar_per_state() {
+    const BUTTONS: [T; 3] = [T::Save, T::TryAgain, T::OvToConnection];
+    for screen in [START, MIN, MIN_200] {
+        for lang in [Lang::En, Lang::Nl] {
+            let mut heights = Vec::new();
+            for (section, case, text, button) in [
+                (
+                    Section::Connection,
+                    Case::Unsaved,
+                    T::PendingApply.get(lang),
+                    Some(T::Save),
+                ),
+                (Section::Connection, Case::Saved, T::Saved.get(lang), None),
+                (Section::General, Case::Saved, T::Saved.get(lang), None),
+                (
+                    Section::Connection,
+                    Case::Blocked,
+                    T::NotSaved.get(lang),
+                    None,
+                ),
+                (
+                    Section::Sensors,
+                    Case::Blocked,
+                    T::NotSavedConnection.get(lang),
+                    Some(T::OvToConnection),
+                ),
+                (
+                    Section::Connection,
+                    Case::SaveFailed,
+                    "Access is denied. (os error 5)",
+                    Some(T::TryAgain),
+                ),
+                (
+                    Section::General,
+                    Case::SaveFailed,
+                    "Access is denied. (os error 5)",
+                    Some(T::TryAgain),
+                ),
+            ] {
+                let what = format!("{} {section:?} {case:?} {lang:?}", screen.name);
+                let r = render(screen, false, section, case, lang);
+                // The bar: the filled rect along the whole bottom of the page.
+                let bar = r
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(b)
+                            if b.fill.a() > 0
+                                && (b.rect.max.y - screen.points.y).abs() < 1.0
+                                && b.rect.min.y > screen.points.y / 2.0
+                                && b.rect.width() > screen.points.x / 2.0 =>
+                        {
+                            Some(b.rect)
+                        }
+                        _ => None,
+                    })
+                    .reduce(egui::Rect::union)
+                    .unwrap_or_else(|| panic!("{what}: no save bar"));
+                let in_bar: Vec<String> = r
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => {
+                            let rect = t.galley.rect.translate(t.pos.to_vec2());
+                            (bar.contains_rect(rect) && s.clip_rect.intersects(bar))
+                                .then(|| t.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(in_bar.iter().any(|t| t == text), "{what}: {in_bar:?}");
+                for b in BUTTONS {
+                    assert_eq!(
+                        in_bar.iter().any(|t| t == b.get(lang)),
+                        button == Some(b),
+                        "{what}: {b:?} in {in_bar:?}"
+                    );
+                }
+                assert_eq!(
+                    in_bar.len(),
+                    1 + usize::from(button.is_some()),
+                    "{what}: {in_bar:?}"
+                );
+                heights.push((what, bar.height()));
+            }
+            for (what, h) in &heights {
+                assert!((h - heights[0].1).abs() < 0.5, "{what}: {heights:?}");
+            }
+        }
+    }
+}
+
+/// Keyboard use of the save bar: Tab reaches the field and then the button. After a save the
+/// button is gone; Tab then goes on where it would have gone after the button (the start)
+/// and Shift+Tab to the last field. After a failed save the focus is on Try again.
+#[test]
+fn focus_when_the_save_button_disappears() {
+    fn frame(ctx: &Context, state: &SaveState, keys: &[(egui::Key, bool)]) -> Frame {
+        let mut events = Vec::new();
+        for (key, shift) in keys {
+            for pressed in [true, false] {
+                events.push(egui::Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: if *shift {
+                        egui::Modifiers::SHIFT
+                    } else {
+                        egui::Modifiers::NONE
+                    },
+                });
+            }
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MIN.points)),
+            events,
+            ..RawInput::default()
+        };
+        let mut seen = Frame::default();
+        let mut o = ctx.run_ui(input, |ui| {
+            seen.action = theme::page_area(
+                ui,
+                |ui| {
+                    seen.first = theme::secondary_button(ui, "first").has_focus();
+                    seen.last = theme::secondary_button(ui, "last").has_focus();
+                },
+                Some(|ui: &mut egui::Ui| forms::action_bar(ui, state, true, Lang::En)),
+            )
+            .flatten();
+        });
+        o.textures_delta.clear();
+        seen.any = ctx.memory(egui::Memory::focused).is_some();
+        seen
+    }
+    #[derive(Debug, Default)]
+    struct Frame {
+        first: bool,
+        last: bool,
+        any: bool,
+        action: Option<forms::BarAction>,
+    }
+    use egui::Key::{Enter, Tab};
+
+    let failed = SaveState::Error("disk full".into());
+    for (next, shift) in [
+        (SaveState::Saved, false),
+        (SaveState::Saved, true),
+        (failed.clone(), false),
+    ] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        frame(&ctx, &SaveState::Pending, &[]);
+        assert!(frame(&ctx, &SaveState::Pending, &[(Tab, false)]).first);
+        frame(&ctx, &SaveState::Pending, &[(Tab, false)]);
+        assert!(frame(&ctx, &SaveState::Pending, &[]).last);
+        frame(&ctx, &SaveState::Pending, &[(Tab, false)]);
+        let f = frame(&ctx, &SaveState::Pending, &[]);
+        assert!(f.any && !f.first && !f.last, "focus on Save: {f:?}");
+        let f = frame(&ctx, &SaveState::Pending, &[(Enter, false)]);
+        assert_eq!(f.action, Some(forms::BarAction::Save));
+
+        // What the save led to.
+        frame(&ctx, &next, &[]);
+        let f = frame(&ctx, &next, &[]);
+        assert!(!f.first && !f.last, "{next:?}: the focus jumped: {f:?}");
+        assert_eq!(f.action, None, "{next:?}");
+        if next == failed {
+            let f = frame(&ctx, &next, &[(Enter, false)]);
+            assert_eq!(f.action, Some(forms::BarAction::Save), "Try again");
+        } else {
+            assert!(!f.any, "no focus on a button that is gone");
+            frame(&ctx, &next, &[(Tab, shift)]);
+            let f = frame(&ctx, &next, &[]);
+            assert_eq!((f.first, f.last), (!shift, shift), "{f:?}");
+        }
     }
 }
 

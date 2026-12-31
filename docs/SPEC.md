@@ -560,7 +560,10 @@ Rules for all signals:
   - **Connection** (validated, with clear inline errors; connection fields apply on Enter,
     focus loss, Save or leaving the page; a save bar shows only while there is something to
     tell, under the page so Tab reaches the fields first; an invalid field also shows it on
-    the other pages, with "Go to Connection"): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
+    the other pages; its only button is one that does something: Save while edits wait, "Go to
+    Connection" for an invalid field seen from another page, "Try again" after a failed save,
+    none for "Saved" or on Connection for an invalid field, where fixing the field saves; the
+    bar keeps its height between states): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
     the Home Assistant address for pages from a camera popup (empty: open nothing) and whether
     those open in the Home Assistant app in Edge (off by default, §7.4), home
     gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
