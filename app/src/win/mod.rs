@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod camera;
 pub mod consent;
 pub mod dpapi;
+pub mod edgeapp;
 pub mod gui;
 pub mod hardware;
 pub mod icons;

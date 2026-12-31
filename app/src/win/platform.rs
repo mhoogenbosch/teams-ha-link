@@ -470,8 +470,8 @@ impl Platform for WinPlatform {
         }
     }
 
-    fn open_page(&mut self, page: &HaPage) {
-        super::shell::open_page(page);
+    fn open_page(&mut self, page: &HaPage, in_app: bool) {
+        super::shell::open_page(page, in_app);
     }
 
     fn popup_quiet(&mut self) -> Option<bool> {

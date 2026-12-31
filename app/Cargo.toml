@@ -58,6 +58,8 @@ eframe = { version = "=0.38.1", default-features = false, features = ["accesskit
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "std", "wgsl"] }
 tray-icon = { version = "=0.29.0", default-features = false }
 windows = { version = "=0.101.0", features = [
+  # Home Assistant installed as an app in Edge: AppExtensionCatalog lists the web apps.
+  "ApplicationModel_AppExtensions",
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
@@ -114,6 +116,8 @@ windows = { version = "=0.101.0", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "=0.101.0"
+# The handler of a WinRT answer, to wait for it with a time limit. Already in the tree via windows.
+windows-future = "=0.101.0"
 
 [dev-dependencies]
 # Test-only: a local TLS broker for the end-to-end connect tests. Same versions as already

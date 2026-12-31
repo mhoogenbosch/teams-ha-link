@@ -228,6 +228,8 @@ strings! {
     HaUrlSection => "Home Assistant pages", "Pagina's van Home Assistant";
     HaUrlLabel => "Home Assistant address", "Adres van Home Assistant";
     HaUrlHelp => "For camera popups: a click can open a page of this address in your browser. Leave empty to open nothing. The address stays on this PC; Home Assistant cannot see or change it.", "Voor camerapopups: een klik kan een pagina op dit adres openen in je browser. Laat leeg om niets te openen. Het adres blijft op deze pc; Home Assistant kan het niet zien of wijzigen.";
+    HaOpenInApp => "Open pages in the Home Assistant app", "Open pagina's in de Home Assistant-app";
+    HaOpenInAppHelp => "Needs Home Assistant installed as an app in Microsoft Edge. Every click opens a new window. If the app is not found, the page opens in your browser.", "Hiervoor moet Home Assistant als app zijn geïnstalleerd in Microsoft Edge. Elke klik opent een nieuw venster. Wordt de app niet gevonden, dan opent de pagina in je browser.";
     PageNotOpened => "Page not opened", "Pagina niet geopend";
     PageNotOpenedHelp => "Enter the address of your Home Assistant in Teams HA Link, on the Connection page.", "Vul in Teams HA Link bij Verbinding het adres van je Home Assistant in.";
     ClickAgain => "Click again:", "Klik nogmaals:";

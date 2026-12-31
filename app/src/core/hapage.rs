@@ -55,6 +55,14 @@ impl HaPage {
     pub fn as_str(&self) -> &str {
         &self.0
     }
+
+    /// Whether the address `url` has the origin (scheme, host and port) of this page, which
+    /// is that of the setting `ha_url`.
+    pub fn same_origin(&self, url: &str) -> bool {
+        split_origin(&self.0)
+            .zip(split_origin(url))
+            .is_some_and(|((own, _), (other, _))| own.same(&other))
+    }
 }
 
 /// Never prints the address (it must not end up in the log).
@@ -76,6 +84,17 @@ struct Origin {
 impl Origin {
     fn default_port(https: bool) -> u16 {
         if https { 443 } else { 80 }
+    }
+
+    /// Whether both are the same site, also when an IPv6 address is written in another way.
+    fn same(&self, other: &Self) -> bool {
+        let ipv6 = |o: &Self| {
+            let inner = o.host.strip_prefix('[')?.strip_suffix(']')?;
+            inner.parse::<std::net::Ipv6Addr>().ok()
+        };
+        let same_host =
+            self.host == other.host || ipv6(self).is_some_and(|ip| ipv6(other) == Some(ip));
+        self.https == other.https && self.port == other.port && same_host
     }
 
     /// The origin as text, without a slash at the end.
@@ -218,6 +237,25 @@ mod tests {
         ] {
             assert!(valid_base(typed), "{typed}");
             assert_eq!(page(typed, "/x").unwrap().as_str(), opened, "{typed}");
+        }
+    }
+
+    #[test]
+    fn one_ipv6_address_in_two_spellings() {
+        for typed in ["http://[2001:db8::1]:8123", "http://[2001:DB8:0:0::1]:8123"] {
+            let p = page(typed, "/x").unwrap();
+            // The page keeps the address as it was typed (in lowercase).
+            assert_eq!(p.as_str(), format!("{}/x", typed.to_lowercase()));
+            assert!(p.same_origin("http://[2001:db8::1]:8123/"), "{typed}");
+            assert!(p.same_origin("http://[2001:DB8:0:0::1]:8123"), "{typed}");
+            for other in [
+                "http://[2001:db8::2]:8123/",
+                "http://[2001:db8::1]/",
+                "https://[2001:db8::1]:8123/",
+                "http://ha.example.com:8123/",
+            ] {
+                assert!(!p.same_origin(other), "{typed} {other}");
+            }
         }
     }
 
