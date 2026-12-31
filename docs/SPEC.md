@@ -590,6 +590,34 @@ Rules for all signals:
     font otherwise. A page keeps a lane free on its right for the scroll bar, so the bar
     never covers content and content does not move when it appears; a button whose text
     does not fit wraps its text and grows in height.
+- Lost graphics device (#131): when Windows restarts the graphics driver, wgpu reports the
+  device as lost and egui-wgpu 0.38 panics at the next frame, also while the window is
+  hidden (eframe paints it then too). Only the window is built again, in the same process
+  (`win/window.rs`, `core/graphics.rs`); the engine, MQTT, the tray icon, the open page and
+  edits that are not saved yet stay.
+  - Only this panic: on the window thread, while wgpu has reported the device lost (a driver
+    restart, or no graphics memory left), and from the source of egui-wgpu, wgpu or
+    gpu-allocator. The log keeps the panic with its location and message. Every other panic
+    ends the app (§7.8).
+  - The loss shows at the next frame, so a hidden window is built again when something
+    changes or when the user opens it. A minimised window is not drawn and notices the loss
+    only when it is restored. After 2 s a new window is built: hidden if it was hidden, else
+    at the same place and size, or in the middle of the primary screen when its title bar
+    would be off every screen. It never takes the focus; a window that was maximised is
+    maximised again when the user goes to it, because maximising activates it. Scroll and
+    cursor positions are lost. What the user picks in the tray menu meanwhile waits for the
+    new window. If building fails: again after 2, 5, 10, 10 and 10 s.
+  - Errors of eframe, egui-wgpu, wgpu-core and wgpu-hal go to the log, so it has the Windows
+    error code of the loss: each text once a minute, at most 10 texts, 300 characters each.
+    A new window that is drawn in software while the one before used a graphics adapter is
+    logged as a warning; the app does not look for the adapter again until it is restarted.
+  - Limit: 5 losses in 10 minutes. At the next one, or when no attempt is left, the app
+    saves, shows a Windows notification that it stopped (waits at most 2 s for it),
+    publishes `offline`, logs why and ends with exit code 2. The app never starts
+    itself again, so no count has to survive a restart, and no second copy can appear.
+  - Test builds only: the Cargo feature `graphics-loss-test` (never enabled by the release
+    workflow) removes the DX12 device of the first `THL_TEST_GRAPHICS_LOSS` windows. CI runs
+    the app with it on Windows (`scripts/ci/Test-GraphicsLoss.ps1`).
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable with a visible focus, names for screen readers on the
   menu items and switches, meaning never by colour alone, readable at 100–200% scaling.
@@ -676,8 +704,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    `#![deny(unsafe_op_in_unsafe_fn)]`, clippy pedantic-clean where reasonable, no
    `unwrap()`/`expect()` on runtime data (panics only for programmer errors).
    A panic hook writes a crash note to the log and ends the app with exit code 2 (LWT
-   marks it offline; the update watch reads 2 as a crash). The one exception is checking a
-   received picture (rich toast, camera popup): there `core/panicguard.rs` marks the thread,
+   marks it offline; the update watch reads 2 as a crash). There are two exceptions. The
+   window's panic over a lost graphics device unwinds to the window's event handler (§6). And checking a
+   received picture (rich toast, camera popup): `core/panicguard.rs` marks the thread,
    the hook lets that one panic unwind to the check, which refuses the picture (`invalid`)
    and logs a warning with only the code location. A second panic while it unwinds, or any
    panic after the check on the same thread, still ends the app with code 2.
