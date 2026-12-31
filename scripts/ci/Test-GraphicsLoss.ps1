@@ -157,6 +157,8 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
             $log = Read-AppLog
             $app.HasExited -or ((Measure-Text $log $ready) -gt $Losses -and (Measure-Text $log $rebuilt) -ge $Losses)
         }
+        # A crash in native code leaves nothing in the app's log.
+        if ($app.HasExited) { Write-Output ('the app exited with code 0x{0:X8}' -f $app.ExitCode) }
         & $Check $app
         $ok = $true
         Write-Output "ok: $Name"

@@ -170,6 +170,8 @@ struct Hosted(Rc<RefCell<GuiApp>>);
 
 impl eframe::App for Hosted {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        #[cfg(feature = "graphics-loss-test")]
+        loss_test::run_if_due(ctx, frame);
         self.0.borrow_mut().logic(ctx, frame);
     }
 
@@ -220,7 +222,7 @@ fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell
     rs.device
         .set_device_lost_callback(|reason, message| note_device_lost(reason, &message));
     #[cfg(feature = "graphics-loss-test")]
-    loss_test::schedule(&rs.device, wake);
+    loss_test::schedule(wake);
     #[cfg(not(feature = "graphics-loss-test"))]
     let _ = wake;
 }
@@ -489,28 +491,56 @@ fn remove_device(device: &wgpu::Device) {
 /// (3 without it) after they are built.
 #[cfg(feature = "graphics-loss-test")]
 mod loss_test {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Duration;
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
 
-    static DONE: AtomicUsize = AtomicUsize::new(0);
+    use eframe::{egui, wgpu};
+
+    thread_local! {
+        static WINDOWS: Cell<usize> = const { Cell::new(0) };
+        static DUE: Cell<Option<Instant>> = const { Cell::new(None) };
+    }
 
     fn number(name: &str) -> Option<usize> {
         std::env::var(name).ok()?.parse().ok()
     }
 
-    pub fn schedule(device: &eframe::wgpu::Device, wake: &super::GuiWake) {
+    /// For every new window.
+    pub fn schedule(wake: &super::GuiWake) {
         let wanted = number("THL_TEST_GRAPHICS_LOSS").unwrap_or(0);
-        if DONE.fetch_add(1, Ordering::Relaxed) >= wanted {
+        if WINDOWS.replace(WINDOWS.get() + 1) >= wanted {
             return;
         }
         let after = number("THL_TEST_GRAPHICS_LOSS_AFTER").unwrap_or(3);
-        let (device, wake) = (device.clone(), wake.clone());
+        let after = Duration::from_secs(after as u64);
+        DUE.set(Some(Instant::now() + after));
+        let wake = wake.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(after as u64));
-            super::remove_device(&device);
-            // A frame, also when nothing changes: the loss shows only then.
+            std::thread::sleep(after);
             wake.wake();
         });
+    }
+
+    /// Before a frame. Removing a device tells wgpu that all its work is done, so wgpu frees
+    /// the memory of a frame that is still being drawn. A real graphics card has stopped by
+    /// then, but the software renderer of a CI runner draws on with threads of this process
+    /// and crashes. So here, on the thread that draws, and after the last frame is done.
+    pub fn run_if_due(ctx: &egui::Context, frame: &eframe::Frame) {
+        if DUE.get().is_none_or(|t| Instant::now() < t) {
+            return;
+        }
+        DUE.set(None);
+        let Some(rs) = frame.wgpu_render_state() else {
+            return;
+        };
+        // An empty submission comes after the last frame was presented.
+        rs.queue.submit([]);
+        if let Err(e) = rs.device.poll(wgpu::PollType::wait_indefinitely()) {
+            tracing::warn!(error = %e, "TEST: the last frame did not finish");
+        }
+        super::remove_device(&rs.device);
+        // A frame, also when nothing changes: the loss shows only then.
+        ctx.request_repaint();
     }
 }
 

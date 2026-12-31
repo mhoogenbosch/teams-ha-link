@@ -11,17 +11,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        kind: [open, other-app, hidden]
-        copy: [1, 2]
+        kind: [open, hidden]
+        ref: [6b5d321a2d660f9774d8d86518a2ad9927a42fff, new]
+        copy: [1, 2, 3]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ matrix.ref == 'new' && github.sha || matrix.ref }}
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: x86_64-pc-windows-msvc
           save-if: false
+      - name: Draw all the time
+        shell: bash
+        run: |
+          sed -i '0,/fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {/s//&\n        ctx.request_repaint();/' app/src/win/window.rs
+          git diff --stat && git diff | grep '^+ .*request_repaint'
       - run: cargo build --locked -p teams-ha-link --features graphics-loss-test --target x86_64-pc-windows-msvc
       - name: Stress
         shell: pwsh
