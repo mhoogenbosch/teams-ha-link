@@ -3,8 +3,8 @@ pr = 136
 
 [en]
 summary = "The bar at the bottom of the window shows a button only when it does something, so Save no longer shows after everything is already saved."
-detail = "If saving fails, the button is now called Try again. If a field under Connection needs fixing, the bar on the other pages only has Go to Connection."
+detail = "If saving fails, the bar now says so and the button is called Try again. If a field under Connection needs fixing, the bar on the other pages only has Go to Connection."
 
 [nl]
 summary = "De balk onderaan het venster toont alleen nog een knop als die iets doet, dus Opslaan staat er niet meer als alles al is opgeslagen."
-detail = "Mislukt het opslaan, dan heet de knop nu Opnieuw proberen. Moet een veld bij Verbinding verbeterd worden, dan staat op de andere onderdelen alleen Naar Verbinding in de balk."
+detail = "Mislukt het opslaan, dan zegt de balk dat nu en heet de knop Opnieuw proberen. Moet een veld bij Verbinding verbeterd worden, dan staat op de andere onderdelen alleen Naar Verbinding in de balk."

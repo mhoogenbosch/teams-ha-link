@@ -35,6 +35,7 @@ pub enum SaveState {
     Pending,
     Saved,
     Invalid,
+    /// Saving failed: what Windows said.
     Error(String),
 }
 
@@ -1063,14 +1064,37 @@ pub fn commits_on_leaving(before: views::Section, now: views::Section) -> bool {
 
 /// The button in the save bar and its text: only one that does something now. Saving with a
 /// field that needs fixing is refused, so on Connection there is none (fixing the field
-/// saves by itself); every field that can block saving is there, so elsewhere the button
-/// leads to it.
+/// saves by itself). Only a field that shows on Connection can block saving (one hidden by
+/// the transport is not checked), so elsewhere the button leads there.
 pub fn bar_button(state: &SaveState, on_connection: bool) -> Option<(BarAction, T)> {
     match state {
         SaveState::Pending => Some((BarAction::Save, T::Save)),
         SaveState::Error(_) => Some((BarAction::Save, T::TryAgain)),
         SaveState::Invalid if !on_connection => Some((BarAction::ToConnection, T::OvToConnection)),
         SaveState::Idle | SaveState::Saved | SaveState::Invalid => None,
+    }
+}
+
+/// The text in the save bar: at most two lines, the height the bar keeps free for it. Of a
+/// longer one (an error from Windows) the rest shows on hover and with the keyboard focus,
+/// which only such a text takes; a screen reader always gets all of it.
+fn bar_text(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        color,
+        ui.available_width(),
+    );
+    job.wrap.max_rows = 2;
+    let elided = ui.fonts_mut(|f| f.layout_job(job.clone())).elided;
+    let mut label = egui::Label::new(job).wrap();
+    if elided {
+        label = label.sense(egui::Sense::focusable_noninteractive());
+    }
+    // On hover the label shows the whole text by itself.
+    let r = ui.add(label);
+    if elided && r.has_focus() && !r.hovered() {
+        r.show_tooltip_text(text);
     }
 }
 
@@ -1114,12 +1138,16 @@ pub fn action_bar(
                 SaveState::Invalid => {
                     (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
                 }
-                SaveState::Error(e) => (Some(Icon::Error), e.clone(), p.error),
+                SaveState::Error(e) => (
+                    Some(Icon::Error),
+                    T::SaveFailed.get(lang).replace("{}", e),
+                    p.error,
+                ),
             };
             if let Some(i) = icon {
                 theme::icon(ui, i, color);
             }
-            ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
+            bar_text(ui, &text, color);
         });
     });
     action

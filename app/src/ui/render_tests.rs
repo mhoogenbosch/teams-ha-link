@@ -95,6 +95,9 @@ fn start_size_fits_the_work_area() {
     assert_eq!(theme::initial_window_size(None), theme::WINDOW_SIZE);
 }
 
+/// A long message from Windows (error 32, in Dutch).
+const LONG_ERROR: &str = "Het proces heeft geen toegang tot het bestand omdat het door een ander proces wordt gebruikt. (os error 32)";
+
 /// The state a page is drawn in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -119,6 +122,8 @@ enum Case {
     Saved,
     /// Writing the settings failed.
     SaveFailed,
+    /// The same with a long message.
+    SaveFailedLong,
 }
 
 impl Case {
@@ -133,6 +138,7 @@ impl Case {
             Case::Blocked => "-blocked",
             Case::Saved => "-saved",
             Case::SaveFailed => "-savefailed",
+            Case::SaveFailedLong => "-savefailedlong",
         }
     }
 }
@@ -156,6 +162,7 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::General, Case::Saved),
         (Section::Connection, Case::SaveFailed),
         (Section::General, Case::SaveFailed),
+        (Section::General, Case::SaveFailedLong),
     ]);
     v
 }
@@ -337,6 +344,7 @@ fn window(
         Case::Blocked => SaveState::Invalid,
         Case::Saved => SaveState::Saved,
         Case::SaveFailed => SaveState::Error("Access is denied. (os error 5)".into()),
+        Case::SaveFailedLong => SaveState::Error(LONG_ERROR.into()),
         _ => SaveState::Idle,
     };
     let shown = forms::save_bar_shown(
@@ -378,7 +386,10 @@ fn page(
         autostart_err: (case == Case::Trouble).then_some("Access is denied. (0x80070005)"),
         machine_name: "DESKTOP-EXAMPLE01",
         installing: case == Case::Installing,
-        save_blocked: matches!(case, Case::Blocked | Case::SaveFailed),
+        save_blocked: matches!(
+            case,
+            Case::Blocked | Case::SaveFailed | Case::SaveFailedLong
+        ),
     };
     match section {
         Section::Overview => {
@@ -801,6 +812,10 @@ fn the_save_bar_per_state() {
     for screen in [START, MIN, MIN_200] {
         for lang in [Lang::En, Lang::Nl] {
             let mut heights = Vec::new();
+            let failed = T::SaveFailed
+                .get(lang)
+                .replace("{}", "Access is denied. (os error 5)");
+            let failed_long = T::SaveFailed.get(lang).replace("{}", LONG_ERROR);
             for (section, case, text, button) in [
                 (
                     Section::Connection,
@@ -825,13 +840,19 @@ fn the_save_bar_per_state() {
                 (
                     Section::Connection,
                     Case::SaveFailed,
-                    "Access is denied. (os error 5)",
+                    &failed,
                     Some(T::TryAgain),
                 ),
                 (
                     Section::General,
                     Case::SaveFailed,
-                    "Access is denied. (os error 5)",
+                    &failed,
+                    Some(T::TryAgain),
+                ),
+                (
+                    Section::General,
+                    Case::SaveFailedLong,
+                    &failed_long,
                     Some(T::TryAgain),
                 ),
             ] {
@@ -884,6 +905,126 @@ fn the_save_bar_per_state() {
             for (what, h) in &heights {
                 assert!((h - heights[0].1).abs() < 0.5, "{what}: {heights:?}");
             }
+        }
+    }
+}
+
+/// A wrong CA file path shows its error only while its field shows: with TLS, also under a
+/// closed Advanced. Without TLS there is no field, no error and nothing that blocks saving;
+/// the path itself stays.
+#[test]
+fn a_wrong_ca_file_shows_only_with_tls() {
+    let u = state(Case::Normal);
+    for lang in [Lang::En, Lang::Nl] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut st = FormState::for_case(Case::Normal);
+        st.draft.ca_file = r"C:\certs\ca.exe".into();
+        for transport in [
+            Transport::Tcp,
+            Transport::Tls,
+            Transport::Ws,
+            Transport::Wss,
+        ] {
+            st.draft.transport = transport;
+            let mut texts = Vec::new();
+            // Several passes: Advanced opens with an animation.
+            for pass in 0..40 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, START_TALL.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    window(ui, Section::Connection, Case::Normal, &u, lang, &mut st);
+                });
+                o.textures_delta.clear();
+                texts = o
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            for t in [T::CaFile, T::ProbCaFile] {
+                assert_eq!(
+                    texts.iter().any(|x| x == t.get(lang)),
+                    transport.uses_tls(),
+                    "{transport:?} {t:?}: {texts:?}"
+                );
+            }
+            assert_eq!(st.draft.blocking_errors().is_empty(), !transport.uses_tls());
+            assert_eq!(st.draft.ca_file, r"C:\certs\ca.exe");
+        }
+    }
+}
+
+/// An error too long for the two lines of the save bar is cut off there; hovering it, or
+/// moving the keyboard focus to it, shows all of it. A text that fits takes no focus.
+#[test]
+fn a_cut_off_error_can_be_read_in_full() {
+    for (error, cut_off) in [(LONG_ERROR, true), ("disk full", false)] {
+        let state = SaveState::Error(error.into());
+        let all = T::SaveFailed.get(Lang::Nl).replace("{}", error);
+        for hover in [false, true] {
+            let ctx = Context::default();
+            theme::install(&ctx);
+            // Per frame: every drawing of the error, as (cut off, position).
+            let mut frames: Vec<Vec<(bool, Rect)>> = Vec::new();
+            for pass in 0..40 {
+                let mut events = Vec::new();
+                if hover {
+                    // Once: a tooltip waits until the pointer rests.
+                    if pass == 3
+                        && let Some((_, at)) = frames.last().and_then(|f| f.first())
+                    {
+                        events.push(egui::Event::PointerMoved(at.center()));
+                    }
+                } else if pass == 3 || pass == 6 {
+                    // First to Try again, then to the text.
+                    events.push(egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MIN.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    theme::page_area(
+                        ui,
+                        |_| {},
+                        Some(|ui: &mut egui::Ui| forms::action_bar(ui, &state, false, Lang::Nl)),
+                    );
+                });
+                o.textures_delta.clear();
+                frames.push(
+                    o.shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == all => {
+                                let at = t.galley.rect.translate(t.pos.to_vec2());
+                                Some((t.galley.elided, at))
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                );
+            }
+            let what = format!("{error}, hover={hover}");
+            let first: Vec<bool> = frames[2].iter().map(|(e, _)| *e).collect();
+            assert_eq!(first, [cut_off], "{what}: before");
+            let last = frames.last().unwrap();
+            assert!(last.iter().any(|(e, _)| !e), "{what}: the whole text shows");
+            assert_eq!(last.len(), 1 + usize::from(cut_off), "{what}: {last:?}");
         }
     }
 }

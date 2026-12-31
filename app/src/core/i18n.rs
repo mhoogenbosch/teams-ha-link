@@ -285,6 +285,7 @@ strings! {
     ChangedDiscoveryOff => "MQTT discovery is now off.", "MQTT-discovery staat nu uit.";
     ChangedDiscoveryOn => "MQTT discovery is now on.", "MQTT-discovery staat nu aan.";
     PendingApply => "Not applied yet: press Enter, leave the field or click Save.", "Nog niet toegepast: druk op Enter, verlaat het veld of klik op Opslaan.";
+    SaveFailed => "Could not save: {}", "Opslaan mislukt: {}";
     NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
     NotSavedConnection => "Not saved: a field under Connection needs fixing.", "Niet opgeslagen: een veld bij Verbinding moet verbeterd worden.";
     DataSection => "Data", "Gegevens";

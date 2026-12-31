@@ -561,13 +561,17 @@ Rules for all signals:
     focus loss, Save or leaving the page; a save bar shows only while there is something to
     tell, under the page so Tab reaches the fields first; an invalid field also shows it on
     the other pages; its only button is one that does something: Save while edits wait, "Go to
-    Connection" for an invalid field seen from another page, "Try again" after a failed save,
-    none for "Saved" or on Connection for an invalid field, where fixing the field saves; the
-    bar keeps its height between states): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
+    Connection" for an invalid field seen from another page, "Try again" after a failed save
+    ("Could not save:" and what Windows said), none for "Saved" or on Connection for an
+    invalid field, where fixing the field saves; the bar keeps its height between states, an
+    error over two lines is cut off and shows in full on hover or keyboard focus): host,
+    transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
     the Home Assistant address for pages from a camera popup (empty: open nothing) and whether
     those open in the Home Assistant app in Edge (off by default, §7.4), home
     gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
-    text: encrypted but not verified) with the trusted fingerprint, optional CA file, MQTT
+    text: encrypted but not verified) with the trusted fingerprint, optional CA file (checked
+    only with TLS/WSS, like the WS path only with WS/WSS: a hidden field keeps its value but
+    never blocks saving; with TLS and a wrong CA file the app does not connect), MQTT
     version, device id, discovery prefix, MQTT discovery and remote settings. A changed
     certificate shows at the top with "Trust the new certificate" (only with TLS and
     self-signed on, as before; otherwise the block explains that).

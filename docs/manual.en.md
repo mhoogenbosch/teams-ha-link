@@ -327,8 +327,8 @@ it offers to take them over without losing anything.
    are saved automatically; the bar then says "Saved." for a moment, without a button.
    Fields with a problem turn red with an explanation; once you fix one, the app saves it as
    above. While one blocks saving, the bar also shows on the other pages, with a button
-   **Go to Connection**. If saving itself fails, the bar shows the error with a button
-   **Try again**. **Quit** and
+   **Go to Connection**. If saving itself fails, the bar says "Could not save:" with the
+   error from Windows, and has a button **Try again**. **Quit** and
    signing out of Windows also save a pending edit, as long as all fields are valid.
 4. Under the menu, the connection state turns to "Connected". In Home Assistant, a new
    device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration. With the
@@ -349,7 +349,8 @@ About security:
   never appears in logs or in the diagnostics.
 - With **TLS** or **WSS**, the broker's certificate is checked against the certificates
   Windows trusts. Does your broker use its own certificate authority? Choose its CA file
-  under **Advanced → CA certificate**.
+  under **Advanced → CA certificate**. Without TLS that field is hidden and does not count;
+  the app keeps what was there and checks it again with TLS or WSS.
 - **Allow self-signed certificate** (under **Advanced**) encrypts the connection without a certificate
   authority. The app trusts the first certificate the broker presents and shows its
   SHA-256 fingerprint under the switch; compare it once with

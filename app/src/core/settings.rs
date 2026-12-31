@@ -456,7 +456,9 @@ impl Settings {
         !self.broker_host.is_empty()
     }
 
-    /// Validates every field. An empty host is allowed (not configured yet) but reported.
+    /// Validates every field that is in use; the window shows the same ones. The WebSocket
+    /// path and the CA file keep their value while the transport does not use them, and count
+    /// again as soon as it does. An empty host is allowed (not configured yet) but reported.
     pub fn validate(&self) -> Vec<FieldError> {
         let mut e = Vec::new();
         let mut push = |field, problem| e.push(FieldError { field, problem });
@@ -474,7 +476,7 @@ impl Settings {
         if !valid_text(&self.username, MAX_USER) {
             push(Field::Username, Problem::UsernameInvalid);
         }
-        if !valid_ca_path(&self.ca_file) {
+        if self.transport.uses_tls() && !valid_ca_path(&self.ca_file) {
             push(Field::CaFile, Problem::CaFileInvalid);
         }
         if !valid_prefix(&self.discovery_prefix) {
@@ -723,7 +725,7 @@ mod tests {
         let mut s = Settings {
             broker_host: "bad host".into(),
             broker_port: 0,
-            transport: Transport::Ws,
+            transport: Transport::Wss,
             ws_path: "no-slash".into(),
             discovery_prefix: "a/#".into(),
             device_id: "UPPER".into(),
@@ -746,6 +748,37 @@ mod tests {
         s = Settings::default();
         assert_eq!(s.validate().len(), 1); // only "host empty"
         assert_eq!(s.blocking_errors(), vec![]);
+    }
+
+    /// A wrong value in a field that the transport does not use, and that the window hides,
+    /// never blocks saving. It is kept, also in the file, and counts again with a transport
+    /// that uses it.
+    #[test]
+    fn a_hidden_field_does_not_block_saving() {
+        for transport in Transport::ALL {
+            let mut s = Settings {
+                broker_host: "ha.local".into(),
+                transport,
+                ws_path: "no-slash".into(),
+                ca_file: r"C:\certs\ca.exe".into(),
+                ..Settings::default()
+            };
+            s.normalize();
+            let s = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+            assert_eq!(s.ca_file, r"C:\certs\ca.exe");
+            assert_eq!(s.ws_path, "no-slash");
+            let mut want = Vec::new();
+            if transport.is_websocket() {
+                want.push(Field::WsPath);
+            }
+            if transport.uses_tls() {
+                want.push(Field::CaFile);
+            }
+            for errors in [s.blocking_errors(), s.connection_errors()] {
+                let fields: Vec<Field> = errors.iter().map(|e| e.field).collect();
+                assert_eq!(fields, want, "{transport:?}");
+            }
+        }
     }
 
     #[test]
