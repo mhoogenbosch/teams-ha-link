@@ -19,7 +19,7 @@ use teams_ha_link::core::settings::{ManagedEdits, Settings, Theme, to_hex};
 use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
-use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
+use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState, SettingsFile};
 use teams_ha_link::ui::sysfont;
 use teams_ha_link::ui::theme::{self, Callout, UNIT};
 use teams_ha_link::ui::views::{self, Section};
@@ -87,6 +87,7 @@ pub struct GuiApp {
     /// A connection text field has edits that are not applied yet.
     conn_pending: bool,
     save_state: SaveState,
+    settings_file: SettingsFile,
     /// When the last save succeeded: the save bar says so for a moment.
     saved_at: Option<Instant>,
     section: Section,
@@ -214,6 +215,7 @@ impl GuiApp {
             edited_at: None,
             conn_pending: false,
             save_state: SaveState::Idle,
+            settings_file: SettingsFile::default(),
             saved_at: None,
             section: Section::Overview,
             windows_dutch: init.windows_dutch,
@@ -316,14 +318,24 @@ impl GuiApp {
     }
 
     fn write_settings(&mut self) {
-        match self.settings.to_toml() {
-            Ok(t) => {
-                if let Err(e) = atomic_write(&self.data_dir.join("settings.toml"), t.as_bytes()) {
-                    tracing::warn!(error = %e, "settings could not be saved");
-                    self.save_state = SaveState::Error(e.to_string());
-                }
-            }
-            Err(e) => self.save_state = SaveState::Error(e.to_string()),
+        let path = self.data_dir.join("settings.toml");
+        let result = self
+            .settings
+            .to_toml()
+            .map_err(|e| e.to_string())
+            .and_then(|t| atomic_write(&path, t.as_bytes()).map_err(|e| e.to_string()));
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, "settings could not be saved");
+            self.save_state = SaveState::Error(e.clone());
+        }
+        self.settings_file.wrote(result);
+    }
+
+    /// Writes the settings again after a failed write, such as that of a learned
+    /// fingerprint: nothing else would, as long as the draft is invalid.
+    fn repair_settings_file(&mut self) {
+        if self.settings_file.behind() {
+            self.write_settings();
         }
     }
 
@@ -383,7 +395,8 @@ impl GuiApp {
         draft.normalize();
         draft.drop_pin_if_broker_changed(&self.settings);
         if !draft.can_be_saved() {
-            self.save_state = SaveState::Invalid;
+            self.repair_settings_file();
+            self.save_state = self.settings_file.after_refusal();
             return;
         }
         // An emptied field leaves the stored password alone; only the button removes it.
@@ -446,6 +459,7 @@ impl GuiApp {
         if self.conn_pending || self.edited_at.is_some() {
             self.try_save();
         }
+        self.repair_settings_file();
     }
 
     fn edited(&mut self, ctx: &egui::Context) {

@@ -613,7 +613,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    through), the user can clear the damaged fingerprint under Advanced; the text there says
    that this is first use again. A fingerprint learned on first use is stored at once, also
    when the app ends right after; settings from the window that do not have it yet never undo
-   it for the same broker (host, port, transport, self-signed on).
+   it for the same broker (host, port, transport, self-signed on). When writing it fails, the
+   next save (also a refused one) and the end of the app write it again, and a refused save
+   does not hide the error.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or

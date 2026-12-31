@@ -39,6 +39,34 @@ pub enum SaveState {
     Error(String),
 }
 
+/// Whether the settings file has what the app uses: remembers a failed write until one
+/// succeeds.
+#[derive(Debug, Default)]
+pub struct SettingsFile {
+    failed: Option<String>,
+}
+
+impl SettingsFile {
+    /// Notes the outcome of a write.
+    pub fn wrote(&mut self, result: Result<(), String>) {
+        self.failed = result.err();
+    }
+
+    /// The last write failed: the file lacks something, such as a fingerprint just learned.
+    pub fn behind(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// What the save bar shows after a save was refused for an invalid field. A failed write
+    /// that was not repaired in the meantime goes first, so "Try again" does not disappear;
+    /// the field shows its own error.
+    pub fn after_refusal(&self) -> SaveState {
+        self.failed
+            .clone()
+            .map_or(SaveState::Invalid, SaveState::Error)
+    }
+}
+
 /// Inline validation message under a field.
 pub fn error_line(ui: &mut egui::Ui, text: &str) {
     let p = theme::palette(ui);
@@ -1395,6 +1423,29 @@ mod tests {
             switched_value(sent(), false, false, Lang::Nl),
             (("3 min".to_owned(), false), false)
         );
+    }
+
+    /// A learned fingerprint could not be written and the draft is invalid: the error stays
+    /// until a write succeeds, and only then the bar is about the field.
+    #[test]
+    fn a_refused_save_does_not_hide_a_failed_write() {
+        let mut file = SettingsFile::default();
+        assert!(!file.behind());
+        assert_eq!(file.after_refusal(), SaveState::Invalid);
+        for _ in 0..2 {
+            file.wrote(Err("disk full".into()));
+            assert!(file.behind());
+            assert_eq!(file.after_refusal(), SaveState::Error("disk full".into()));
+        }
+        for on_connection in [true, false] {
+            assert_eq!(
+                bar_button(&file.after_refusal(), on_connection),
+                Some((BarAction::Save, T::TryAgain))
+            );
+        }
+        file.wrote(Ok(()));
+        assert!(!file.behind());
+        assert_eq!(file.after_refusal(), SaveState::Invalid);
     }
 
     #[test]
