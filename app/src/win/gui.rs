@@ -484,7 +484,13 @@ impl GuiApp {
             s.transport.label(),
             s.protocol,
             s.allow_self_signed,
-            !s.cert_pin.is_empty(),
+            if s.cert_pin_damaged() {
+                "damaged"
+            } else if s.cert_pin.is_empty() {
+                "false"
+            } else {
+                "true"
+            },
             !s.ca_file.is_empty(),
             !s.username.is_empty(),
             !s.password_protected.is_empty()

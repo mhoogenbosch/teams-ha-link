@@ -77,6 +77,7 @@ strings! {
 
     PrNoConnection => "No connection to the broker", "Geen verbinding met de broker";
     PrCertChanged => "No connection: the broker has a different certificate", "Geen verbinding: de broker heeft een ander certificaat";
+    PrCertPinDamaged => "No connection: the saved certificate fingerprint is damaged", "Geen verbinding: de bewaarde vingerafdruk van het certificaat is beschadigd";
     PrInvalidSettings => "The connection settings are not right", "De verbindingsgegevens kloppen niet";
     PrInvalidSettingsText => "Fix the fields marked in red under Connection.", "Verbeter de rood gemarkeerde velden bij Verbinding.";
     PrPlaintext => "The connection is not encrypted", "De verbinding is niet versleuteld";
@@ -208,8 +209,10 @@ strings! {
     SelfSignedWarning => "Warning: the broker's certificate is not checked by a certificate authority. The app trusts the first certificate it sees and refuses a different one until you confirm it, so check its fingerprint once under Connection, Advanced.", "Let op: het certificaat van de broker wordt niet door een certificaatautoriteit gecontroleerd. De app vertrouwt het eerste certificaat dat hij ziet en weigert een ander certificaat tot je dat bevestigt; controleer de vingerafdruk dus één keer bij Verbinding, Geavanceerd.";
     CertPinned => "Trusted certificate (SHA-256):", "Vertrouwd certificaat (SHA-256):";
     CertNotPinnedYet => "No certificate trusted yet: the first certificate the broker presents will be trusted.", "Nog geen certificaat vertrouwd: het eerste certificaat dat de broker laat zien, wordt vertrouwd.";
+    CertPinUnreadable => "The saved fingerprint of the trusted certificate is damaged. No self-signed certificate is trusted until you trust one yourself.", "De bewaarde vingerafdruk van het vertrouwde certificaat is beschadigd. Er wordt geen zelfondertekend certificaat vertrouwd tot je er zelf een vertrouwt.";
     CertPinHelp => "Compare with: openssl x509 -noout -fingerprint -sha256 -in <broker certificate>", "Vergelijk met: openssl x509 -noout -fingerprint -sha256 -in <brokercertificaat>";
     CertChangedWarning => "The broker presented a different certificate than the trusted one, so the app does not connect. If you replaced the broker certificate yourself, check the new fingerprint and trust it under Connection. Otherwise someone may be pretending to be your broker.", "De broker liet een ander certificaat zien dan het vertrouwde, dus de app verbindt niet. Heb je het brokercertificaat zelf vervangen, controleer dan de nieuwe vingerafdruk en vertrouw hem bij Verbinding. Zo niet, dan doet iemand zich misschien voor als jouw broker.";
+    CertPinDamagedWarning => "The saved fingerprint of the trusted certificate is damaged, so the app cannot check the broker's certificate and does not connect. Compare the fingerprint below with that of your broker certificate and trust it under Connection only if they are the same. If they differ, someone may be pretending to be your broker.", "De bewaarde vingerafdruk van het vertrouwde certificaat is beschadigd, dus de app kan het certificaat van de broker niet controleren en verbindt niet. Vergelijk de vingerafdruk hieronder met die van je brokercertificaat en vertrouw hem bij Verbinding alleen als ze gelijk zijn. Verschillen ze, dan doet iemand zich misschien voor als jouw broker.";
     CertNewFingerprint => "New certificate (SHA-256):", "Nieuw certificaat (SHA-256):";
     CertTrustNew => "Trust the new certificate", "Nieuw certificaat vertrouwen";
     CertTrustNeedsSelfSigned => "You can only trust it here with TLS and Allow self-signed certificate on (under Advanced).", "Vertrouwen kan hier alleen met TLS en Zelfondertekend certificaat toestaan aan (bij Geavanceerd).";

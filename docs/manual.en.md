@@ -359,6 +359,9 @@ About security:
   the top of the **Connection** page. Replaced the certificate yourself? Check it and click
   **Trust the new certificate** there. That button is only there while TLS and **Allow
   self-signed certificate** are on; otherwise the block says so.
+  If the saved fingerprint itself is damaged (the settings file was changed or damaged), the
+  app does not trust any self-signed certificate either and says so in the same place:
+  compare the fingerprint it shows and trust it in the same way.
   Changing the host, port or transport, or turning the option off, forgets the trusted
   certificate.
 - If you connect without encryption to an address outside your own network, the app warns

@@ -1,0 +1,10 @@
+type = "security"
+pr = 137
+
+[en]
+summary = "With Allow self-signed certificate on, a damaged saved fingerprint no longer makes the app trust the first certificate it sees after you change a setting."
+detail = "The app keeps refusing, says that the saved fingerprint is damaged and shows the broker's one, so you can compare it and trust it yourself. This could only happen when the settings file was damaged or edited by hand."
+
+[nl]
+summary = "Met Zelfondertekend certificaat toestaan aan zorgt een beschadigde bewaarde vingerafdruk er niet meer voor dat de app na het wijzigen van een instelling het eerste certificaat vertrouwt dat hij ziet."
+detail = "De app blijft weigeren, zegt dat de bewaarde vingerafdruk beschadigd is en toont die van de broker, zodat je hem kunt vergelijken en zelf vertrouwen. Dit kon alleen als het instellingenbestand beschadigd was of met de hand was aangepast."

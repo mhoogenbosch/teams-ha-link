@@ -124,14 +124,13 @@ impl SettingsForm<'_> {
         fields::commits(r, *self.conn_pending)
     }
 
-    /// The certificate a broker presented instead of the trusted one, and whether the user
-    /// can trust it here (TLS with self-signed on, as before).
-    fn changed_cert(&self, u: &UiState) -> Option<(String, bool)> {
+    /// The warning about a refused certificate, its fingerprint, and whether the user can
+    /// trust it here (TLS with self-signed on, as before).
+    fn refused_cert<'u>(&self, u: &'u UiState) -> Option<(&'u Warning, &'u str, bool)> {
         let can_trust = self.draft.transport.uses_tls() && self.draft.allow_self_signed;
-        u.warnings.iter().find_map(|w| match w {
-            Warning::CertChanged(fp) => Some((fp.clone(), can_trust)),
-            _ => None,
-        })
+        u.warnings
+            .iter()
+            .find_map(|w| Some((w, w.refused_certificate()?, can_trust)))
     }
 
     /// The help under "Allow self-signed": the trusted fingerprint (or that none is trusted
@@ -139,6 +138,8 @@ impl SettingsForm<'_> {
     fn cert_pin_help(&self, lang: Lang) -> String {
         let pinned = if self.draft.cert_pin.is_empty() {
             T::CertNotPinnedYet.get(lang).to_owned()
+        } else if self.draft.cert_pin_damaged() {
+            T::CertPinUnreadable.get(lang).to_owned()
         } else {
             format!(
                 "{} {}",
@@ -483,26 +484,27 @@ pub fn connection_page(
     let mut out = SettingsOutcome::default();
     theme::page_header(ui, T::NavConnection.get(lang), Some(T::ConnSub.get(lang)));
 
-    if let Some((fp, can_trust)) = st.changed_cert(u) {
-        let mut text = views::cert_changed_text(&fp, lang);
+    if let Some((w, fp, can_trust)) = st.refused_cert(u)
+        && let Some((title, mut text)) = views::refused_cert(w, lang)
+    {
         if can_trust {
             // Deliberately not the accent-filled button: trusting needs a check first.
             if theme::problem(
                 ui,
                 Callout::Error,
-                T::PrCertChanged.get(lang),
+                title.get(lang),
                 &text,
                 Some((T::CertTrustNew.get(lang), false)),
             ) {
-                tracing::info!("the user trusted a changed broker certificate");
-                st.draft.cert_pin = fp;
+                tracing::info!("the user trusted a refused broker certificate");
+                fp.clone_into(&mut st.draft.cert_pin);
                 out.commit = true;
             }
         } else {
             // The Overview page leads here: say why there is no button (#121 review N7).
             text.push('\n');
             text.push_str(T::CertTrustNeedsSelfSigned.get(lang));
-            theme::problem(ui, Callout::Error, T::PrCertChanged.get(lang), &text, None);
+            theme::problem(ui, Callout::Error, title.get(lang), &text, None);
         }
     }
 

@@ -367,7 +367,11 @@ Over veiligheid:
   een ander certificaat zien, dan verbindt de app niet en toont hij de nieuwe vingerafdruk op het **Overzicht** en
   bovenaan **Verbinding**. Heb je het certificaat zelf vervangen? Controleer het en klik daar
   op **Nieuw certificaat vertrouwen**. Die knop staat er alleen zolang TLS en
-  **Zelfondertekend certificaat toestaan** aan staan; anders zegt het blok dat. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
+  **Zelfondertekend certificaat toestaan** aan staan; anders zegt het blok dat.
+  Is de bewaarde vingerafdruk zelf beschadigd (het instellingenbestand is gewijzigd of
+  beschadigd), dan vertrouwt de app ook geen enkel zelfondertekend certificaat en zegt hij
+  dat op dezelfde plek: vergelijk de vingerafdruk die hij toont en vertrouw hem op dezelfde
+  manier. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
   de app het vertrouwde certificaat.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
   je ook een waarschuwing. Gebruik in dat geval TLS.

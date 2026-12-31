@@ -113,7 +113,8 @@ pub struct Settings {
     pub password_protected: String,
     pub allow_self_signed: bool,
     /// SHA-256 of the trusted broker certificate when self-signed certificates are allowed
-    /// (64 lowercase hex digits). Empty = trust the first certificate seen (#15).
+    /// (64 lowercase hex digits). Empty = trust the first certificate seen (#15). One that
+    /// cannot be read stays as it is and matches nothing, see [`Self::cert_pin_damaged`].
     pub cert_pin: String,
     pub ca_file: String,
     pub discovery_prefix: String,
@@ -520,7 +521,15 @@ impl Settings {
             .collect()
     }
 
-    /// Normalises MAC addresses (lowercase, colon separated) and removes duplicates.
+    /// A certificate is pinned but its fingerprint cannot be read (a damaged or hand-edited
+    /// file). It matches no certificate until the user trusts one; it is never taken for
+    /// "no certificate pinned yet".
+    pub fn cert_pin_damaged(&self) -> bool {
+        !self.cert_pin.is_empty() && super::tls::parse_fingerprint(&self.cert_pin).is_none()
+    }
+
+    /// Normalises the settings: spaces around texts, the form of the certificate
+    /// fingerprint, and MAC addresses (lowercase, colon separated, no duplicates).
     pub fn normalize(&mut self) {
         let mut macs: Vec<String> = self
             .home_gateway_macs
@@ -537,13 +546,13 @@ impl Settings {
         self.device_id = self.device_id.trim().to_owned();
         self.ca_file = self.ca_file.trim().to_owned();
         self.ha_url = self.ha_url.trim().to_owned();
-        self.cert_pin = if self.allow_self_signed && self.transport.uses_tls() {
-            super::tls::parse_fingerprint(self.cert_pin.trim())
-                .map(|fp| super::tls::fingerprint_hex(&fp))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        if !(self.allow_self_signed && self.transport.uses_tls()) {
+            self.cert_pin.clear();
+        } else if let Some(fp) = super::tls::parse_fingerprint(&self.cert_pin) {
+            self.cert_pin = super::tls::fingerprint_hex(&fp);
+        }
+        // Otherwise empty (first use) or damaged: a damaged one is kept, because an empty
+        // one would trust the first certificate seen.
     }
 
     /// Forgets the pinned certificate when it belonged to another broker address (#15).
@@ -877,10 +886,12 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.cert_pin, "ab".repeat(32));
-        let mut junk = s.clone();
-        junk.cert_pin = "not a fingerprint".into();
-        junk.normalize();
-        assert_eq!(junk.cert_pin, "");
+        // An empty pin is the first use and stays empty.
+        let mut first = s.clone();
+        first.cert_pin.clear();
+        first.normalize();
+        assert_eq!(first.cert_pin, "");
+        assert!(!first.cert_pin_damaged() && !s.cert_pin_damaged());
         let mut off = s.clone();
         off.allow_self_signed = false;
         off.normalize();
@@ -893,6 +904,33 @@ mod tests {
         moved.broker_port = 8884;
         moved.drop_pin_if_broker_changed(&s);
         assert_eq!(moved.cert_pin, "");
+    }
+
+    /// A fingerprint that cannot be read is never made empty: empty means "trust the first
+    /// certificate seen".
+    #[test]
+    fn a_damaged_pin_is_kept() {
+        let good = "ab".repeat(32);
+        for bad in [
+            "not a fingerprint",
+            " ",
+            &good[..62],
+            &format!("{good}ab"),
+            &"+a".repeat(32),
+            "\u{0}\u{202e}é",
+        ] {
+            let mut s = Settings {
+                broker_host: "mqtt.local".into(),
+                transport: Transport::Tls,
+                allow_self_signed: true,
+                cert_pin: bad.into(),
+                ..Settings::default()
+            };
+            s.normalize();
+            let s = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+            assert_eq!(s.cert_pin, bad);
+            assert!(s.cert_pin_damaged());
+        }
     }
 
     #[test]

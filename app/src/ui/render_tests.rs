@@ -118,6 +118,8 @@ enum Case {
     /// was turned off (not applied yet) and the broker certificate changed with
     /// self-signed off (no trust button).
     Blocked,
+    /// The saved fingerprint of the trusted certificate cannot be read.
+    PinDamaged,
     /// Just saved: the save bar for a moment.
     Saved,
     /// Writing the settings failed.
@@ -136,6 +138,7 @@ impl Case {
             Case::Unsaved => "-unsaved",
             Case::Installing => "-installing",
             Case::Blocked => "-blocked",
+            Case::PinDamaged => "-pindamaged",
             Case::Saved => "-saved",
             Case::SaveFailed => "-savefailed",
             Case::SaveFailedLong => "-savefailedlong",
@@ -158,6 +161,8 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::About, Case::Installing),
         (Section::Sensors, Case::Blocked),
         (Section::Connection, Case::Blocked),
+        (Section::Overview, Case::PinDamaged),
+        (Section::Connection, Case::PinDamaged),
         (Section::Connection, Case::Saved),
         (Section::General, Case::Saved),
         (Section::Connection, Case::SaveFailed),
@@ -219,6 +224,10 @@ fn state(case: Case) -> UiState {
     if case == Case::Blocked {
         u.warnings = vec![Warning::CertChanged("cd".repeat(32))];
     }
+    if case == Case::PinDamaged {
+        u.mqtt = MqttStatus::Disconnected("TLS".into());
+        u.warnings = vec![Warning::CertPinDamaged("cd".repeat(32))];
+    }
     if case == Case::Trouble {
         u.mqtt =
             MqttStatus::Disconnected("TLS handshake failed: certificate does not match".into());
@@ -244,6 +253,8 @@ fn state(case: Case) -> UiState {
     }
     u
 }
+
+const DAMAGED_PIN: &str = "xyzzy\u{0}\u{202e}";
 
 const STORED_BLOB: &str = "5ec2e7a1b10b";
 
@@ -281,6 +292,11 @@ impl FormState {
         if case == Case::Trouble {
             draft.device_id = "Not Valid!".into();
             draft.audio_device_name = true;
+        }
+        if case == Case::PinDamaged {
+            draft.cert_pin = DAMAGED_PIN.into();
+            // Opens Advanced, where the help on the fingerprint is.
+            draft.device_id = "Not Valid!".into();
         }
         if case == Case::Blocked {
             draft.broker_host = "mqtt example".into();
@@ -1112,6 +1128,29 @@ fn focus_when_the_save_button_disappears() {
             frame(&ctx, &next, &[(Tab, shift)]);
             let f = frame(&ctx, &next, &[]);
             assert_eq!((f.first, f.last), (!shift, shift), "{f:?}");
+        }
+    }
+}
+
+/// With a damaged saved fingerprint the window says so, shows the broker's fingerprint to
+/// compare, and offers to trust it on Connection. The damaged value itself never shows.
+#[test]
+fn a_damaged_fingerprint_is_explained() {
+    for lang in [Lang::En, Lang::Nl] {
+        for section in [Section::Overview, Section::Connection] {
+            let r = render(START_TALL, false, section, Case::PinDamaged, lang);
+            let texts = shown_texts(&r);
+            let has = |s: &str| texts.iter().any(|t| t.contains(s));
+            assert!(has(T::PrCertPinDamaged.get(lang)), "{texts:?}");
+            assert!(has(T::CertPinDamagedWarning.get(lang)), "{texts:?}");
+            assert!(has("CD:CD:CD"), "{texts:?}");
+            assert!(
+                !has(T::PrCertChanged.get(lang)) && !has("xyzzy"),
+                "{texts:?}"
+            );
+            let on_connection = section == Section::Connection;
+            assert_eq!(has(T::CertTrustNew.get(lang)), on_connection);
+            assert_eq!(has(T::CertPinUnreadable.get(lang)), on_connection);
         }
     }
 }

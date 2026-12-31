@@ -573,7 +573,8 @@ Rules for all signals:
     only with TLS/WSS, like the WS path only with WS/WSS: a hidden field keeps its value but
     never blocks saving; with TLS and a wrong CA file the app does not connect), MQTT
     version, device id, discovery prefix, MQTT discovery and remote settings. A changed
-    certificate shows at the top with "Trust the new certificate" (only with TLS and
+    certificate, or any self-signed one while the stored fingerprint is damaged, shows at the
+    top with "Trust the new certificate" (only with TLS and
     self-signed on, as before; otherwise the block explains that).
   - **General** (auto-saves): start with Windows, updates (Install automatically/Ask before
     installing/Do not check, §2a), theme (Like Windows/Light/Dark, following Windows live),
@@ -605,7 +606,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    optional user CA file). Never silently fall back to plaintext or to unverified TLS.
    "Allow self-signed" is an explicit opt-in shown with a warning in the UI and the log.
    With it, the broker certificate is pinned by SHA-256 on first use; a changed certificate
-   is refused until the user trusts it (#15).
+   is refused until the user trusts it (#15). A stored fingerprint that cannot be read is
+   kept, matches nothing and is never taken for "none yet": the app says so and trusts a
+   self-signed certificate only after the user does.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or

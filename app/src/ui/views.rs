@@ -195,14 +195,21 @@ pub fn fingerprint_text(hex: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Text for a changed certificate: the warning and the new fingerprint.
-pub fn cert_changed_text(fp: &str, lang: Lang) -> String {
-    format!(
+/// Title and text for a refused certificate: why, and its fingerprint. `None` for other
+/// warnings.
+pub fn refused_cert(w: &Warning, lang: Lang) -> Option<(T, String)> {
+    let (title, why) = match w {
+        Warning::CertChanged(_) => (T::PrCertChanged, T::CertChangedWarning),
+        Warning::CertPinDamaged(_) => (T::PrCertPinDamaged, T::CertPinDamagedWarning),
+        _ => return None,
+    };
+    let text = format!(
         "{}\n{} {}",
-        T::CertChangedWarning.get(lang),
+        why.get(lang),
         T::CertNewFingerprint.get(lang),
-        fingerprint_text(fp)
-    )
+        fingerprint_text(w.refused_certificate()?)
+    );
+    Some((title, text))
 }
 
 /// Why TLS could not be set up, in the user's language; a text from Windows or the TLS
@@ -329,12 +336,13 @@ fn issues_for(warnings: &[Warning], lang: Lang) -> Vec<Issue> {
                 T::DuplicateDeviceIdWarning.get(lang).to_owned(),
                 to_conn,
             ),
-            Warning::CertChanged(fp) => (
-                Callout::Error,
-                T::PrCertChanged,
-                cert_changed_text(fp, lang),
-                Some((T::PrViewCertificate.get(lang), Section::Connection)),
-            ),
+            Warning::CertChanged(_) | Warning::CertPinDamaged(_) => {
+                let Some((title, text)) = refused_cert(w, lang) else {
+                    continue;
+                };
+                let button = Some((T::PrViewCertificate.get(lang), Section::Connection));
+                (Callout::Error, title, text, button)
+            }
             // Handled above.
             Warning::PlaintextPublic
             | Warning::PlaintextCredentials
@@ -359,7 +367,7 @@ pub fn issues(u: &UiState, lang: Lang) -> Vec<Issue> {
     let explained = u
         .warnings
         .iter()
-        .any(|w| matches!(w, Warning::CertChanged(_) | Warning::TlsSetup(_)));
+        .any(|w| w.refused_certificate().is_some() || matches!(w, Warning::TlsSetup(_)));
     let mut out = Vec::new();
     match &u.mqtt {
         MqttStatus::Disconnected(reason) if !explained => out.push(Issue {
@@ -638,6 +646,17 @@ mod tests {
             .find(|i| i.title == T::PrCertChanged.get(Lang::Nl))
             .unwrap();
         assert!(cert.text.contains("AB:AB"));
+        assert_eq!(cert.button.unwrap().1, Section::Connection);
+        // A damaged saved fingerprint has its own explanation, with the broker's one.
+        u.warnings.pop();
+        u.warnings.push(Warning::CertPinDamaged("cd".repeat(32)));
+        let list = issues(&u, Lang::Nl);
+        assert_eq!(list.len(), 5);
+        let cert = list
+            .iter()
+            .find(|i| i.title == T::PrCertPinDamaged.get(Lang::Nl))
+            .unwrap();
+        assert!(cert.text.contains("beschadigd") && cert.text.contains("CD:CD"));
         assert_eq!(cert.button.unwrap().1, Section::Connection);
         u.mqtt = MqttStatus::InvalidSettings;
         u.warnings.clear();

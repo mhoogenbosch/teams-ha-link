@@ -382,9 +382,23 @@ pub enum Warning {
     /// connection is refused until the user trusts it (#15). Holds the new fingerprint as
     /// 64 lowercase hex digits.
     CertChanged(String),
+    /// The broker presented a self-signed certificate while the stored fingerprint of the
+    /// trusted one cannot be read, so it cannot be compared; refused until the user trusts
+    /// it. Holds the fingerprint like [`Self::CertChanged`].
+    CertPinDamaged(String),
     /// Another PC publishes with the same device id: both overwrite each other's state, and
     /// one PC's Last Will marks the other offline (#19).
     DuplicateDeviceId,
+}
+
+impl Warning {
+    /// The fingerprint of a refused certificate that the user can trust in the window.
+    pub fn refused_certificate(&self) -> Option<&str> {
+        match self {
+            Warning::CertChanged(fp) | Warning::CertPinDamaged(fp) => Some(fp),
+            _ => None,
+        }
+    }
 }
 
 /// A certificate fingerprint the engine learned on first use, for the GUI to store (#15).
@@ -2097,7 +2111,7 @@ impl<P: Platform> Engine<P> {
                 });
                 self.shared.update(|u| {
                     u.mqtt = MqttStatus::Connected;
-                    u.warnings.retain(|w| !matches!(w, Warning::CertChanged(_)));
+                    u.warnings.retain(|w| w.refused_certificate().is_none());
                     if learned.is_some() {
                         u.learned_pin = learned;
                     }
@@ -2121,11 +2135,16 @@ impl<P: Platform> Engine<P> {
                     .as_ref()
                     .and_then(|p| p.refused_change())
                     .map(|fp| tls::fingerprint_hex(&fp));
+                let changed = changed.map(if self.settings.cert_pin_damaged() {
+                    Warning::CertPinDamaged
+                } else {
+                    Warning::CertChanged
+                });
                 self.shared.update(|u| {
                     u.mqtt = MqttStatus::Disconnected(reason);
-                    if let Some(fp) = changed {
-                        u.warnings.retain(|w| !matches!(w, Warning::CertChanged(_)));
-                        u.warnings.push(Warning::CertChanged(fp));
+                    if let Some(w) = changed {
+                        u.warnings.retain(|w| w.refused_certificate().is_none());
+                        u.warnings.push(w);
                     }
                 });
             }
@@ -5941,6 +5960,62 @@ mod tests {
             },
             Stats::default(),
         )
+    }
+
+    /// A stored fingerprint that cannot be read trusts nothing, also after a save of some
+    /// other setting in the window (which made it empty: "trust the first certificate").
+    /// Only trusting a certificate replaces it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_pin_trusts_nothing_until_the_user_trusts_a_certificate() {
+        async fn save(e: &mut Engine<Fake>, rx: &mut MqttRx, change: impl FnOnce(&mut Settings)) {
+            // As the window saves.
+            let old = e.settings.clone();
+            let mut draft = old.clone();
+            change(&mut draft);
+            draft.normalize();
+            draft.drop_pin_if_broker_changed(&old);
+            assert_eq!(draft.blocking_errors(), []);
+            let edits = ManagedEdits::between(&old, &draft);
+            let cmd = EngineCmd::ApplySettings {
+                settings: Box::new(draft),
+                edits,
+            };
+            e.on_cmd(cmd, rx).await;
+        }
+        let shown = [7u8; 32];
+        let (mut e, mut rx) = cmd_engine(Settings {
+            broker_host: "broker.invalid".into(),
+            transport: crate::core::settings::Transport::Tls,
+            allow_self_signed: true,
+            cert_pin: "ab".repeat(31) + "x",
+            ..Settings::default()
+        });
+        save(&mut e, &mut rx, |s| s.idle_minutes = !s.idle_minutes).await;
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        assert!(!pin.check(shown), "trusted the first certificate it saw");
+        assert_eq!(pin.learned(), None);
+
+        // The window tells it and offers the certificate.
+        e.on_mqtt(e.generation, MqttEvent::Disconnected("refused".into()));
+        let warnings = e.shared.snapshot().warnings;
+        let offered = warnings.iter().find_map(Warning::refused_certificate);
+        assert_eq!(offered, Some(tls::fingerprint_hex(&shown).as_str()));
+        assert!(warnings.contains(&Warning::CertPinDamaged(tls::fingerprint_hex(&shown))));
+
+        // The user trusts it.
+        save(&mut e, &mut rx, |s| {
+            s.cert_pin = tls::fingerprint_hex(&shown);
+        })
+        .await;
+        if let Some(c) = e.conn.take() {
+            c.task.abort();
+        }
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        assert!(pin.check(shown));
+        assert!(!pin.check([8u8; 32]));
+        assert_eq!(e.shared.snapshot().warnings.len(), 1, "only self-signed");
     }
 
     /// #72 review: the window turns remote management off from an older revision; the
