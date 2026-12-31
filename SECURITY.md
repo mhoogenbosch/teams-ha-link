@@ -49,6 +49,22 @@ not to be.
   default browser (`ShellExecuteW`, `http` or `https` only). So somebody who can write to the
   broker can choose which of the other pages of the user's own Home Assistant a click opens, and
   what the popup says.
+- With the setting **Open pages in the Home Assistant app** on this PC (off by default, cannot be
+  read or changed over MQTT) such a page goes to Microsoft Edge, in Home Assistant installed there
+  as an app. The app starts `msedge.exe` itself, without a shell, only from the Program Files
+  folders, with three fixed switches. The app id and the Edge profile come from the web apps that
+  Windows lists for this user, never from a message: only an app installed from the same scheme,
+  host and port as the setting counts, the id must be 32 letters `a` to `p`, and the profile
+  `Default` or `Profile <number>`. The page is the checked address above; it holds no spaces or
+  quotes, so it cannot add an argument. In every other case the default browser opens it.
+  Windows does not prove that such an entry comes from Edge: every installed package (MSIX,
+  Microsoft Store), also one in a sandbox, can declare the same extension with a text of its own,
+  and the name of Edge in that text proves nothing about the sender. A package that knows the
+  address of your Home Assistant can so choose the Edge profile and the app id, or, as a second
+  candidate, make the browser open instead. It cannot choose another program, extra arguments or
+  another address. What Edge does with an app id that is unknown or belongs to another app was
+  not measured. The signature is not checked: the package that Edge made on the PC we measured
+  has none that Windows reports (`SignatureKind` `None`), so a check would refuse the real app.
 - It never stores or sends Teams log lines, message content or meeting titles.
 - It never records or sends sound. For the `audio_output` sensor it reads only the kind of
   the default communications playback device and its name; the name (cleaned, at most 64

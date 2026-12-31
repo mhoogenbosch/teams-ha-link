@@ -683,7 +683,8 @@ pub fn connection_page(
     }
 
     theme::group_title(ui, T::HaUrlSection.get(lang));
-    Rows::new().row(
+    let mut rows = Rows::new();
+    rows.row(
         ui,
         T::HaUrlLabel.get(lang),
         Some(T::HaUrlHelp.get(lang)),
@@ -701,6 +702,16 @@ pub fn connection_page(
             let c = st.conn_field(&r, &mut out);
             out.commit |= c;
             st.field_errors(ui, Field::HaUrl, lang);
+        },
+    );
+    rows.row(
+        ui,
+        T::HaOpenInApp.get(lang),
+        Some(T::HaOpenInAppHelp.get(lang)),
+        SWITCH_WIDTH,
+        |ui, _| {
+            out.commit |=
+                theme::toggle(ui, &mut st.draft.ha_open_in_app, T::HaOpenInApp.get(lang)).changed();
         },
     );
 

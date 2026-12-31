@@ -172,6 +172,10 @@ pub struct Settings {
     /// ([`super::hapage`]). Typed on this PC only: Home Assistant cannot read or change it,
     /// and it never goes to the broker. Empty (the default): nothing is opened.
     pub ha_url: String,
+    /// Open those pages in Home Assistant installed as an app in Edge instead of the browser
+    /// ([`super::edgeapp`]). Set on this PC only, like the address. Off by default; without
+    /// such an app the browser opens.
+    pub ha_open_in_app: bool,
 }
 
 impl Default for Settings {
@@ -206,6 +210,7 @@ impl Default for Settings {
             sharing_toasts: SharingToasts::Queue,
             popup_in_meeting: true,
             ha_url: String::new(),
+            ha_open_in_app: false,
         }
     }
 }
@@ -764,6 +769,19 @@ mod tests {
             // Shown in the window, but the app still connects (review N2).
             assert_eq!(s.connection_errors(), []);
         }
+    }
+
+    #[test]
+    fn open_in_app_is_off_until_chosen() {
+        // A settings file from before this setting.
+        let old = Settings::from_toml("ha_url = \"https://ha.example.com\"\n").unwrap();
+        assert!(!old.ha_open_in_app);
+        let on = Settings {
+            ha_open_in_app: true,
+            ..old
+        };
+        let back = Settings::from_toml(&on.to_toml().unwrap()).unwrap();
+        assert!(back.ha_open_in_app);
     }
 
     #[test]

@@ -22,7 +22,8 @@ transport between the app and the broker.
   toasts with a camera picture and buttons, and camera popups (a window with a large
   picture that never takes the focus, and is not shown while you share your screen, while
   the PC is locked, or during a Focus session or a full-screen app; with up to three buttons,
-  and a click can open a page of your Home Assistant; the picture can refresh about every second).
+  and a click can open a page of your Home Assistant, in the browser or in Home Assistant
+  installed as an app in Edge; the picture can refresh about every second).
   The camera popup, the sensors Audio output,
   Idle minutes and Screen sharing, and the **Install** button of the update entity need app
   0.3.2 or newer and integration 0.4.0 or newer. The buttons, the page and the refreshing
@@ -103,7 +104,7 @@ via MQTT.
   vergadering op een van je apparaten" per persoon, meldingen met camerabeeld en knoppen, en
   camerapopups (een venster met een grote foto dat nooit de focus pakt, en niet verschijnt
   terwijl je je scherm deelt, als de pc vergrendeld is, of tijdens een focussessie of een app op volledig scherm; met tot drie knoppen, en een klik kan een pagina van je Home
-  Assistant openen; de foto kan ongeveer elke seconde verversen). De camerapopup,
+  Assistant openen, in de browser of in Home Assistant geïnstalleerd als app in Edge; de foto kan ongeveer elke seconde verversen). De camerapopup,
   de sensoren Audio output, Idle minutes en Screen sharing, en de knop **Installeren** van de
   update-entiteit vragen app 0.3.2 of nieuwer en integratie 0.4.0 of nieuwer. De knoppen, de pagina en de
   verversende foto van een camerapopup, en de sensoren Displays, External display en On AC
