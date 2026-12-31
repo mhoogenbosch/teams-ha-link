@@ -411,6 +411,37 @@ pub struct LearnedPin {
     pub fingerprint: String,
 }
 
+impl LearnedPin {
+    /// The pin in `s`, with the broker it belongs to.
+    fn of(s: &Settings) -> Self {
+        Self {
+            broker_host: s.broker_host.clone(),
+            broker_port: s.broker_port,
+            transport: s.transport,
+            fingerprint: s.cert_pin.clone(),
+        }
+    }
+
+    /// Puts the pin in the window's settings and its draft, if it still belongs to the
+    /// configured broker and nothing is pinned yet (also not a damaged pin). Returns whether
+    /// it did, so the settings must be written.
+    pub fn store_in(&self, settings: &mut Settings, draft: &mut Settings) -> bool {
+        if !settings.allow_self_signed
+            || !settings.cert_pin.is_empty()
+            || self.broker_host != settings.broker_host
+            || self.broker_port != settings.broker_port
+            || self.transport != settings.transport
+        {
+            return false;
+        }
+        settings.cert_pin.clone_from(&self.fingerprint);
+        if draft.cert_pin.is_empty() {
+            draft.cert_pin.clone_from(&self.fingerprint);
+        }
+        true
+    }
+}
+
 /// Managed settings changed by the engine (#59 part 3), for the GUI to store.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManagedChange {
@@ -552,6 +583,12 @@ impl Shared {
 
     pub fn snapshot(&self) -> UiState {
         self.ui.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+
+    /// The window forgot the certificate (another broker, self-signed off): a learned pin
+    /// that is still waiting must not come back.
+    pub fn forget_learned_pin(&self) {
+        self.update(|u| u.learned_pin = None);
     }
 
     fn update(&self, f: impl FnOnce(&mut UiState)) {
@@ -2101,13 +2138,8 @@ impl<P: Platform> Engine<P> {
                     }
                 }
                 let learned = learned.map(|fingerprint| {
-                    self.settings.cert_pin.clone_from(&fingerprint);
-                    LearnedPin {
-                        broker_host: self.settings.broker_host.clone(),
-                        broker_port: self.settings.broker_port,
-                        transport: self.settings.transport,
-                        fingerprint,
-                    }
+                    self.settings.cert_pin = fingerprint;
+                    LearnedPin::of(&self.settings)
                 });
                 self.shared.update(|u| {
                     u.mqtt = MqttStatus::Connected;
@@ -3951,6 +3983,12 @@ impl<P: Platform> Engine<P> {
                 new.ha_discovery = self.settings.ha_discovery;
                 new.remote_settings = self.settings.remote_settings;
                 new.settings_revision = self.settings.settings_revision;
+                // The window saved before it took over a pin learned a moment ago: its empty
+                // one would trust the first certificate again.
+                let kept_pin = self.settings.keeps_pin_over(&new);
+                if kept_pin {
+                    new.cert_pin.clone_from(&self.settings.cert_pin);
+                }
                 let edited = edits.apply(&mut new);
                 if edited {
                     new.settings_revision = new.settings_revision.saturating_add(1);
@@ -3998,6 +4036,11 @@ impl<P: Platform> Engine<P> {
                 if reconnect {
                     // A pin learned for the old connection settings is no longer news.
                     self.shared.update(|u| u.learned_pin = None);
+                }
+                if kept_pin {
+                    // Offered (again), so the window stores it.
+                    let pin = LearnedPin::of(&self.settings);
+                    self.shared.update(|u| u.learned_pin = Some(pin));
                 }
                 if reconnect || topics_changed {
                     self.go_offline(mqtt_rx, false).await;
@@ -5960,6 +6003,161 @@ mod tests {
             },
             Stats::default(),
         )
+    }
+
+    type Change = fn(&mut Settings);
+
+    /// The window's `change`, from the settings it has, as it sends them after a save.
+    fn window_save(from: &Settings, change: impl FnOnce(&mut Settings)) -> (EngineCmd, Settings) {
+        let mut draft = from.clone();
+        change(&mut draft);
+        draft.normalize();
+        draft.drop_pin_if_broker_changed(from);
+        assert_eq!(draft.blocking_errors(), []);
+        let cmd = EngineCmd::ApplySettings {
+            settings: Box::new(draft.clone()),
+            edits: ManagedEdits::between(from, &draft),
+        };
+        (cmd, draft)
+    }
+
+    /// An engine that learned the certificate `[7; 32]` on first use, and the settings of a
+    /// window that has not taken over its fingerprint yet.
+    fn engine_with_a_learned_pin() -> (Engine<Fake>, MqttRx, Settings) {
+        let (mut e, rx) = cmd_engine(Settings {
+            broker_host: "broker.invalid".into(),
+            transport: crate::core::settings::Transport::Tls,
+            allow_self_signed: true,
+            ..Settings::default()
+        });
+        e.settings.mqtt_enabled = true;
+        e.home = HomeState::AnyNetwork;
+        let window = e.settings.clone();
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        assert!(pin.check([7u8; 32]), "first use");
+        e.on_mqtt(e.generation, MqttEvent::Connected);
+        assert_eq!(e.settings.cert_pin, tls::fingerprint_hex(&[7u8; 32]));
+        assert!(e.shared.snapshot().learned_pin.is_some());
+        (e, rx, window)
+    }
+
+    /// Whether the next connection accepts a self-signed certificate it has not seen.
+    fn trusts_another_certificate(e: &mut Engine<Fake>) -> bool {
+        if let Some(c) = e.conn.take() {
+            c.task.abort();
+        }
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        pin.check([8u8; 32])
+    }
+
+    /// The window saves before it took over the fingerprint the engine just learned: its
+    /// empty one is out of date and must not start first use again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_save_does_not_undo_a_pin_that_was_just_learned() {
+        let learned = tls::fingerprint_hex(&[7u8; 32]);
+        for reconnects in [false, true] {
+            let (mut e, mut rx, window) = engine_with_a_learned_pin();
+            let (cmd, _) = window_save(&window, |s| {
+                if reconnects {
+                    s.username = "someone".into();
+                } else {
+                    s.idle_minutes = !s.idle_minutes;
+                }
+            });
+            let connection = e.generation;
+            e.on_cmd(cmd, &mut rx).await;
+            assert_eq!(e.settings.cert_pin, learned, "reconnects={reconnects}");
+            assert_eq!(e.generation != connection, reconnects, "only when needed");
+            // Still offered to the window, so it reaches the disk.
+            let offered = e.shared.snapshot().learned_pin.map(|l| l.fingerprint);
+            assert_eq!(offered.as_deref(), Some(learned.as_str()));
+            assert!(!trusts_another_certificate(&mut e), "first use again");
+        }
+    }
+
+    /// The window takes a learned fingerprint only for the broker it has and only when
+    /// nothing is pinned, and never over a certificate the user just trusted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_window_stores_a_learned_pin() {
+        let (e, _rx, window) = engine_with_a_learned_pin();
+        let learned = e.shared.snapshot().learned_pin.unwrap();
+        let store = |change: Change| {
+            let mut s = window.clone();
+            change(&mut s);
+            let mut draft = s.clone();
+            let stored = learned.store_in(&mut s, &mut draft);
+            assert_eq!(s.cert_pin, draft.cert_pin);
+            (stored, s.cert_pin)
+        };
+        assert_eq!(store(|_| ()), (true, learned.fingerprint.clone()));
+        let refused: [(Change, &str); 5] = [
+            (|s| s.cert_pin = "damaged".into(), "damaged"),
+            (|s| s.allow_self_signed = false, ""),
+            (|s| s.broker_host = "other.invalid".into(), ""),
+            (|s| s.broker_port += 1, ""),
+            (|s| s.transport = crate::core::settings::Transport::Wss, ""),
+        ];
+        for (change, pin) in refused {
+            assert_eq!(store(change), (false, pin.to_owned()));
+        }
+        let (mut s, mut draft) = (window.clone(), window.clone());
+        draft.cert_pin = "ab".repeat(32);
+        assert!(learned.store_in(&mut s, &mut draft));
+        assert_eq!(draft.cert_pin, "ab".repeat(32));
+        // Forgotten in the window: gone for good.
+        e.shared.forget_learned_pin();
+        assert_eq!(e.shared.snapshot().learned_pin, None);
+    }
+
+    /// Forgetting the certificate on purpose still works, also right after it was learned.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pin_can_still_be_forgotten_on_purpose() {
+        use crate::core::settings::Transport;
+        let ways: [(&str, &[Change]); 5] = [
+            (
+                "switch off and on",
+                &[
+                    |s| s.allow_self_signed = false,
+                    |s| s.allow_self_signed = true,
+                ],
+            ),
+            ("host", &[|s| s.broker_host = "other.invalid".into()]),
+            ("port", &[|s| s.broker_port += 1]),
+            ("transport", &[|s| s.transport = Transport::Wss]),
+            (
+                "transport and back",
+                &[
+                    |s| s.transport = Transport::Tcp,
+                    |s| s.transport = Transport::Tls,
+                ],
+            ),
+        ];
+        for (what, steps) in ways {
+            let (mut e, mut rx, mut window) = engine_with_a_learned_pin();
+            for step in steps {
+                let (cmd, saved) = window_save(&window, step);
+                e.on_cmd(cmd, &mut rx).await;
+                window = saved;
+            }
+            assert_eq!(e.settings.cert_pin, "", "{what}");
+            assert_eq!(e.shared.snapshot().learned_pin, None, "{what}");
+            assert!(trusts_another_certificate(&mut e), "{what}");
+        }
+        // The button that clears a damaged fingerprint.
+        let (mut e, mut rx) = cmd_engine(Settings {
+            broker_host: "broker.invalid".into(),
+            transport: Transport::Tls,
+            allow_self_signed: true,
+            cert_pin: "damaged".into(),
+            ..Settings::default()
+        });
+        assert!(!trusts_another_certificate(&mut e));
+        let (cmd, _) = window_save(&e.settings.clone(), |s| s.cert_pin.clear());
+        e.on_cmd(cmd, &mut rx).await;
+        assert_eq!(e.settings.cert_pin, "");
+        assert!(trusts_another_certificate(&mut e));
     }
 
     /// A stored fingerprint that cannot be read trusts nothing, also after a save of some

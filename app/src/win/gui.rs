@@ -22,7 +22,7 @@ use teams_ha_link::core::toast::ToastContent;
 use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
-use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
+use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState, SettingsFile};
 use teams_ha_link::ui::sysfont;
 use teams_ha_link::ui::theme::{self, Callout, UNIT};
 use teams_ha_link::ui::views::{self, Section};
@@ -94,6 +94,7 @@ pub struct GuiApp {
     /// A connection text field has edits that are not applied yet.
     conn_pending: bool,
     save_state: SaveState,
+    settings_file: SettingsFile,
     /// When the last save succeeded: the save bar says so for a moment.
     saved_at: Option<Instant>,
     section: Section,
@@ -254,6 +255,7 @@ impl GuiApp {
             edited_at: None,
             conn_pending: false,
             save_state: SaveState::Idle,
+            settings_file: SettingsFile::default(),
             saved_at: None,
             section: Section::Overview,
             windows_dutch: init.windows_dutch,
@@ -390,14 +392,24 @@ impl GuiApp {
     }
 
     fn write_settings(&mut self) {
-        match self.settings.to_toml() {
-            Ok(t) => {
-                if let Err(e) = atomic_write(&self.data_dir.join("settings.toml"), t.as_bytes()) {
-                    tracing::warn!(error = %e, "settings could not be saved");
-                    self.save_state = SaveState::Error(e.to_string());
-                }
-            }
-            Err(e) => self.save_state = SaveState::Error(e.to_string()),
+        let path = self.data_dir.join("settings.toml");
+        let result = self
+            .settings
+            .to_toml()
+            .map_err(|e| e.to_string())
+            .and_then(|t| atomic_write(&path, t.as_bytes()).map_err(|e| e.to_string()));
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, "settings could not be saved");
+            self.save_state = SaveState::Error(e.clone());
+        }
+        self.settings_file.wrote(result);
+    }
+
+    /// Writes the settings again after a failed write, such as that of a learned
+    /// fingerprint: nothing else would, as long as the draft is invalid.
+    fn repair_settings_file(&mut self) {
+        if self.settings_file.behind() {
+            self.write_settings();
         }
     }
 
@@ -407,19 +419,10 @@ impl GuiApp {
         let Some(lp) = &u.learned_pin else {
             return;
         };
-        let s = &self.settings;
-        if !s.allow_self_signed
-            || !s.cert_pin.is_empty()
-            || lp.broker_host != s.broker_host
-            || lp.broker_port != s.broker_port
-            || lp.transport != s.transport
-        {
-            return;
+        if lp.store_in(&mut self.settings, &mut self.draft) {
+            tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
+            self.write_settings();
         }
-        tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
-        self.settings.cert_pin.clone_from(&lp.fingerprint);
-        self.draft.cert_pin.clone_from(&lp.fingerprint);
-        self.write_settings();
     }
 
     /// Stores the managed settings with the revision the engine gave them (#59 part 3): a
@@ -459,11 +462,15 @@ impl GuiApp {
     fn try_save(&mut self) {
         self.edited_at = None;
         self.conn_pending = false;
+        // A pin learned since the last frame goes along instead of an empty one.
+        let u = self.shared.snapshot();
+        self.adopt_learned_pin(&u);
         let mut draft = self.draft.clone();
         draft.normalize();
         draft.drop_pin_if_broker_changed(&self.settings);
         if !draft.can_be_saved() {
-            self.save_state = SaveState::Invalid;
+            self.repair_settings_file();
+            self.save_state = self.settings_file.after_refusal();
             return;
         }
         // An emptied field leaves the stored password alone; only the button removes it.
@@ -496,6 +503,11 @@ impl GuiApp {
             self.saved_at = Some(Instant::now());
             self.ctx.request_repaint_after(SAVED_SHOWN);
         }
+        if self.settings.cert_pin.is_empty() {
+            // Forgotten here, or none yet. If the engine learned one for this broker just
+            // now, it offers it again when it gets these settings.
+            self.shared.forget_learned_pin();
+        }
         let _ = self.cmd.send(EngineCmd::ApplySettings {
             settings: Box::new(self.settings.clone()),
             edits,
@@ -515,9 +527,13 @@ impl GuiApp {
         // A change the engine made last (Home Assistant) is stored before the app ends.
         let u = self.shared.snapshot();
         self.adopt_managed_change(&u);
+        // So is the certificate it trusted on first use, or the next start would trust the
+        // first one again.
+        self.adopt_learned_pin(&u);
         if self.conn_pending || self.edited_at.is_some() {
             self.try_save();
         }
+        self.repair_settings_file();
     }
 
     fn edited(&mut self, ctx: &egui::Context) {
