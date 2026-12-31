@@ -4,6 +4,14 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.6.0 — 2026-12-31
+
+**In het kort:** Een pagina uit een camerapopup kan nu openen in Home Assistant als geïnstalleerde app in Microsoft Edge, als je dat aanzet bij Verbinding. Voor zover wij weten beschrijft Microsoft deze manier om een app te openen nergens, dus een latere versie van Edge kan dit veranderen; openen pagina's niet goed meer, zet de instelling dan uit. Laat je de instelling uit, dan verandert er niets, en de integratie Teams HA Link hoeft niet te worden bijgewerkt.
+
+### ✨ Nieuw
+
+- Pagina's uit een camerapopup kunnen openen in Home Assistant als geïnstalleerde app in Microsoft Edge, in plaats van in een browsertabblad. Zet bij Verbinding Open pagina's in de Home Assistant-app aan; standaard staat dit uit. Elke klik opent een nieuw venster, en wordt de app niet gevonden, dan opent de pagina in je browser. (#133)
+
 ## v0.5.0 — 2026-12-29
 
 **In het kort:** Een camerapopup kan nu knoppen hebben, een pagina van je Home Assistant openen en zijn foto verversen, en er zijn nieuwe sensoren voor je beeldschermen en netstroom. Gebruik je de integratie Teams HA Link, werk die dan eerst bij naar versie 0.6.0: die versie is nodig voor de nieuwe popupfuncties en de nieuwe sensoren. Om pagina's te openen vul je bij Verbinding het adres van je Home Assistant in; standaard is het leeg en dan opent er niets. Je instellingen en alles wat al werkte blijven zoals ze zijn.
