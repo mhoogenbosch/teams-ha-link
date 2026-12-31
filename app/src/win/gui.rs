@@ -296,6 +296,8 @@ impl GuiApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.shown = true;
+        // If this very frame finds the graphics device lost, the new window gets the focus.
+        self.last_window.focused = true;
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
