@@ -15,6 +15,44 @@ $ErrorActionPreference = 'Stop'
 $exePath = (Resolve-Path $Exe).Path
 $logs = Join-Path $env:LOCALAPPDATA 'TeamsHaLink\logs'
 
+# Not Process.MainWindowHandle: winit's helper window counts as visible there, so it is never 0.
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class AppWindows {
+    private delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] private static extern bool EnumWindows(EnumProc proc, IntPtr param);
+    [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+    // Windows of the process with exactly this title: how many exist, and how many are visible.
+    public static int[] Count(uint pid, string title) {
+        int all = 0, visible = 0;
+        EnumWindows((hwnd, param) => {
+            uint owner;
+            GetWindowThreadProcessId(hwnd, out owner);
+            var text = new StringBuilder(256);
+            GetWindowText(hwnd, text, text.Capacity);
+            if (owner == pid && text.ToString() == title) {
+                all++;
+                if (IsWindowVisible(hwnd)) visible++;
+            }
+            return true;
+        }, IntPtr.Zero);
+        return new[] { all, visible };
+    }
+}
+'@
+
+# One window of the app exists (a lost one is really gone), and it is visible or not.
+function Assert-Window($App, [int]$Visible, [string]$Message) {
+    $count = [AppWindows]::Count($App.Id, 'Teams HA Link')
+    if ($count[0] -ne 1 -or $count[1] -ne $Visible) {
+        throw "$Message (windows: $($count[0]), visible: $($count[1]))"
+    }
+}
+
 function Read-AppLog {
     (Get-ChildItem $logs -File -ErrorAction SilentlyContinue | Sort-Object Name | Get-Content -Raw) -join "`n"
 }
@@ -62,23 +100,29 @@ function Assert-Survived($App, [string]$Log, [int]$Losses) {
     if ((Measure-Text $Log 'Teams HA Link starting') -ne 1) { throw 'the app started more than once' }
 }
 
+Invoke-Scenario 'hidden, no loss (what the checks compare with)' 0 @('--autostart') -WaitSeconds 60 -Check {
+    param($App, $Log)
+    Assert-Survived $App $Log 0
+    Assert-Window $App 0 'the window is not hidden after a start in the tray'
+}
+
 Invoke-Scenario 'the window is open' 2 @() -WaitSeconds 60 -Check {
     param($App, $Log)
     Assert-Survived $App $Log 2
-    if ($App.MainWindowHandle -eq 0) { throw 'the window did not come back' }
+    Assert-Window $App 1 'the window did not come back'
 }
 
 Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 60 -Check {
     param($App, $Log)
     Assert-Survived $App $Log 2
-    if ($App.MainWindowHandle -ne 0) { throw 'the hidden window came up by itself' }
+    Assert-Window $App 0 'the hidden window came up by itself'
     # The new window works: a second launch brings it up.
     $second = Start-Process -FilePath $exePath -PassThru
     if (-not $second.WaitForExit(20000)) { $second.Kill(); throw 'the second launch kept running' }
     Start-Sleep -Seconds 3
     $App.Refresh()
     if ($App.HasExited) { throw 'the app exited when its window was opened' }
-    if ($App.MainWindowHandle -eq 0) { throw 'the window does not open any more' }
+    Assert-Window $App 1 'the window does not open any more'
 }
 
 Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 90 -Check {
