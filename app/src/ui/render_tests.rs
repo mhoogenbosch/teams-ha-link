@@ -118,6 +118,10 @@ enum Case {
     /// was turned off (not applied yet) and the broker certificate changed with
     /// self-signed off (no trust button).
     Blocked,
+    /// The saved fingerprint of the trusted certificate cannot be read.
+    PinDamaged,
+    /// The same, but connected: the certificate passes the normal check.
+    PinDamagedConnected,
     /// Just saved: the save bar for a moment.
     Saved,
     /// Writing the settings failed.
@@ -136,6 +140,8 @@ impl Case {
             Case::Unsaved => "-unsaved",
             Case::Installing => "-installing",
             Case::Blocked => "-blocked",
+            Case::PinDamaged => "-pindamaged",
+            Case::PinDamagedConnected => "-pindamagedconnected",
             Case::Saved => "-saved",
             Case::SaveFailed => "-savefailed",
             Case::SaveFailedLong => "-savefailedlong",
@@ -158,6 +164,9 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::About, Case::Installing),
         (Section::Sensors, Case::Blocked),
         (Section::Connection, Case::Blocked),
+        (Section::Overview, Case::PinDamaged),
+        (Section::Connection, Case::PinDamaged),
+        (Section::Connection, Case::PinDamagedConnected),
         (Section::Connection, Case::Saved),
         (Section::General, Case::Saved),
         (Section::Connection, Case::SaveFailed),
@@ -219,6 +228,10 @@ fn state(case: Case) -> UiState {
     if case == Case::Blocked {
         u.warnings = vec![Warning::CertChanged("cd".repeat(32))];
     }
+    if case == Case::PinDamaged {
+        u.mqtt = MqttStatus::Disconnected("TLS".into());
+        u.warnings = vec![Warning::CertPinDamaged("cd".repeat(32))];
+    }
     if case == Case::Trouble {
         u.mqtt =
             MqttStatus::Disconnected("TLS handshake failed: certificate does not match".into());
@@ -244,6 +257,8 @@ fn state(case: Case) -> UiState {
     }
     u
 }
+
+const DAMAGED_PIN: &str = "xyzzy\u{0}\u{202e}";
 
 const STORED_BLOB: &str = "5ec2e7a1b10b";
 
@@ -281,6 +296,9 @@ impl FormState {
         if case == Case::Trouble {
             draft.device_id = "Not Valid!".into();
             draft.audio_device_name = true;
+        }
+        if matches!(case, Case::PinDamaged | Case::PinDamagedConnected) {
+            draft.cert_pin = DAMAGED_PIN.into();
         }
         if case == Case::Blocked {
             draft.broker_host = "mqtt example".into();
@@ -1112,6 +1130,149 @@ fn focus_when_the_save_button_disappears() {
             frame(&ctx, &next, &[(Tab, shift)]);
             let f = frame(&ctx, &next, &[]);
             assert_eq!((f.first, f.last), (!shift, shift), "{f:?}");
+        }
+    }
+}
+
+/// With a damaged saved fingerprint the window says so, shows the broker's fingerprint to
+/// compare, and offers to trust it on Connection. The damaged value itself never shows.
+#[test]
+fn a_damaged_fingerprint_is_explained() {
+    for lang in [Lang::En, Lang::Nl] {
+        for section in [Section::Overview, Section::Connection] {
+            let r = render(START_TALL, false, section, Case::PinDamaged, lang);
+            let texts = shown_texts(&r);
+            let has = |s: &str| texts.iter().any(|t| t.contains(s));
+            assert!(has(T::PrCertPinDamaged.get(lang)), "{texts:?}");
+            assert!(has(T::CertPinDamagedWarning.get(lang)), "{texts:?}");
+            assert!(has("CD:CD:CD"), "{texts:?}");
+            assert!(
+                !has(T::PrCertChanged.get(lang)) && !has("xyzzy"),
+                "{texts:?}"
+            );
+            let on_connection = section == Section::Connection;
+            assert_eq!(has(T::CertTrustNew.get(lang)), on_connection);
+            assert_eq!(has(T::CertPinUnreadable.get(lang)), on_connection);
+            assert!(has(T::CertBrokerFingerprint.get(lang)), "{texts:?}");
+            assert!(!has(T::CertNewFingerprint.get(lang)), "{texts:?}");
+            // A refused certificate: trust it, never clear.
+            assert!(!has(T::CertPinForgetButton.get(lang)), "{texts:?}");
+        }
+    }
+}
+
+/// A damaged fingerprint can be cleared only while connected with nothing refused and
+/// every field valid (or the save would be refused), by a click on a button whose text tells
+/// what that means. Without the click it stays.
+#[test]
+fn a_damaged_fingerprint_is_cleared_only_by_a_click() {
+    type Change = fn(&mut Settings);
+    let ok: (&str, Change) = ("nothing", |_| ());
+    let invalid: [(&str, Change); 5] = [
+        ("host", |s| s.broker_host = "mqtt example".into()),
+        ("port", |s| s.broker_port = 0),
+        ("CA file", |s| s.ca_file = r"C:\certs\ca.exe".into()),
+        ("device id", |s| s.device_id = "Not Valid!".into()),
+        // Not on this page.
+        ("HA address", |s| s.ha_url = "not an address".into()),
+    ];
+    let mut cases = vec![
+        (MqttStatus::Connected, false, true, ok, true),
+        // A save trims spaces, so they refuse nothing.
+        (
+            MqttStatus::Connected,
+            false,
+            true,
+            ("spaces", |s| s.device_id = " my_pc ".into()),
+            true,
+        ),
+        (MqttStatus::Connected, false, false, ok, false),
+        (MqttStatus::Connected, true, true, ok, false),
+        (MqttStatus::Connecting, false, true, ok, false),
+        (MqttStatus::Away, false, true, ok, false),
+        (MqttStatus::Disconnected("x".into()), false, true, ok, false),
+        (MqttStatus::Disconnected("x".into()), true, true, ok, false),
+    ];
+    cases.extend(invalid.map(|i| (MqttStatus::Connected, false, true, i, false)));
+    for lang in [Lang::En, Lang::Nl] {
+        for (mqtt, refused, damaged, (field, change), offered) in cases.clone() {
+            let what =
+                format!("{lang:?} {mqtt:?} refused={refused} damaged={damaged} edited={field}");
+            let mut u = state(Case::PinDamagedConnected);
+            u.mqtt = mqtt;
+            if refused {
+                u.warnings = vec![Warning::CertPinDamaged("cd".repeat(32))];
+            }
+            let mut st = FormState::for_case(Case::PinDamagedConnected);
+            if !damaged {
+                st.draft.cert_pin = "ab".repeat(32);
+            }
+            change(&mut st.draft);
+            assert_eq!(
+                st.draft.can_be_saved(),
+                !invalid.iter().any(|i| i.0 == field)
+            );
+            let before = st.draft.cert_pin.clone();
+            let ctx = Context::default();
+            theme::install(&ctx);
+            let mut button: Option<Rect> = None;
+            let mut explained = false;
+            let mut commits = 0;
+            for pass in 0..8 {
+                let mut events = Vec::new();
+                if let (5 | 6, Some(at)) = (pass, button) {
+                    assert_eq!(st.draft.cert_pin, before, "{what}: before the click");
+                    events.push(egui::Event::PointerMoved(at.center()));
+                    events.push(egui::Event::PointerButton {
+                        pos: at.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: pass == 5,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, START_TALL.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    let mut form = forms::SettingsForm {
+                        draft: &mut st.draft,
+                        password_stored: st.password_stored,
+                        password: &mut st.password,
+                        password_edit: &mut st.password_edit,
+                        port_text: &mut st.port_text,
+                        mac_input: &mut st.mac_input,
+                        conn_pending: &mut st.conn_pending,
+                        autostart: true,
+                        autostart_err: None,
+                        machine_name: "DESKTOP-EXAMPLE01",
+                        installing: false,
+                        save_blocked: false,
+                    };
+                    let out = forms::connection_page(ui, &mut form, &u, lang);
+                    commits += u32::from(out.commit);
+                });
+                o.textures_delta.clear();
+                let text_at = |text: &str| {
+                    o.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                };
+                if pass < 5 {
+                    button = text_at(T::CertPinForgetButton.get(lang));
+                    explained = text_at(T::CertPinForgetHelp.get(lang)).is_some();
+                }
+            }
+            assert_eq!(button.is_some(), offered, "{what}");
+            assert_eq!(explained, offered, "{what}");
+            assert_eq!(commits, u32::from(offered), "{what}");
+            let after = if offered { "" } else { before.as_str() };
+            assert_eq!(st.draft.cert_pin, after, "{what}");
         }
     }
 }

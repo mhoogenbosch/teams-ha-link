@@ -8,7 +8,7 @@ use egui::{Align, Layout, RichText};
 use super::fields::{self, PasswordEdit};
 use super::theme::{self, CONTROL_WIDTH, Callout, Icon, Rows, SWITCH_WIDTH, UNIT};
 use super::views;
-use crate::core::engine::{HomeState, UiState, Warning, connection_warnings_for};
+use crate::core::engine::{HomeState, MqttStatus, UiState, Warning, connection_warnings_for};
 use crate::core::hapage::MAX_HA_URL;
 use crate::core::i18n::{Lang, T, audio_output_text, presence_text, problem_text};
 use crate::core::idle::IdleState;
@@ -124,14 +124,28 @@ impl SettingsForm<'_> {
         fields::commits(r, *self.conn_pending)
     }
 
-    /// The certificate a broker presented instead of the trusted one, and whether the user
-    /// can trust it here (TLS with self-signed on, as before).
-    fn changed_cert(&self, u: &UiState) -> Option<(String, bool)> {
+    /// The warning about a refused certificate, its fingerprint, and whether the user can
+    /// trust it here (TLS with self-signed on, as before).
+    fn refused_cert<'u>(&self, u: &'u UiState) -> Option<(&'u Warning, &'u str, bool)> {
         let can_trust = self.draft.transport.uses_tls() && self.draft.allow_self_signed;
-        u.warnings.iter().find_map(|w| match w {
-            Warning::CertChanged(fp) => Some((fp.clone(), can_trust)),
-            _ => None,
-        })
+        u.warnings
+            .iter()
+            .find_map(|w| Some((w, w.refused_certificate()?, can_trust)))
+    }
+
+    /// Whether to offer clearing a damaged fingerprint. Only while connected: then the
+    /// broker's certificate passed the normal check, and there is no refused certificate to
+    /// trust instead. Clearing means "trust the first certificate seen" again, so it is
+    /// never offered while the certificate is unknown or was refused. Nor while a field is
+    /// invalid: the save would be refused, and a later one would take the empty fingerprint
+    /// along when the certificate may have been refused in the meantime.
+    fn can_forget_pin(&self, u: &UiState) -> bool {
+        self.draft.cert_pin_damaged()
+            && u.mqtt == MqttStatus::Connected
+            && self.refused_cert(u).is_none()
+            && self.draft.transport.uses_tls()
+            && self.draft.allow_self_signed
+            && self.draft.can_be_saved()
     }
 
     /// The help under "Allow self-signed": the trusted fingerprint (or that none is trusted
@@ -139,6 +153,8 @@ impl SettingsForm<'_> {
     fn cert_pin_help(&self, lang: Lang) -> String {
         let pinned = if self.draft.cert_pin.is_empty() {
             T::CertNotPinnedYet.get(lang).to_owned()
+        } else if self.draft.cert_pin_damaged() {
+            T::CertPinUnreadable.get(lang).to_owned()
         } else {
             format!(
                 "{} {}",
@@ -483,26 +499,27 @@ pub fn connection_page(
     let mut out = SettingsOutcome::default();
     theme::page_header(ui, T::NavConnection.get(lang), Some(T::ConnSub.get(lang)));
 
-    if let Some((fp, can_trust)) = st.changed_cert(u) {
-        let mut text = views::cert_changed_text(&fp, lang);
+    if let Some((w, fp, can_trust)) = st.refused_cert(u)
+        && let Some((title, mut text)) = views::refused_cert(w, lang)
+    {
         if can_trust {
             // Deliberately not the accent-filled button: trusting needs a check first.
             if theme::problem(
                 ui,
                 Callout::Error,
-                T::PrCertChanged.get(lang),
+                title.get(lang),
                 &text,
                 Some((T::CertTrustNew.get(lang), false)),
             ) {
-                tracing::info!("the user trusted a changed broker certificate");
-                st.draft.cert_pin = fp;
+                tracing::info!("the user trusted a refused broker certificate");
+                fp.clone_into(&mut st.draft.cert_pin);
                 out.commit = true;
             }
         } else {
             // The Overview page leads here: say why there is no button (#121 review N7).
             text.push('\n');
             text.push_str(T::CertTrustNeedsSelfSigned.get(lang));
-            theme::problem(ui, Callout::Error, T::PrCertChanged.get(lang), &text, None);
+            theme::problem(ui, Callout::Error, title.get(lang), &text, None);
         }
     }
 
@@ -775,7 +792,9 @@ pub fn connection_page(
             .family(theme::strong_family())
             .color(pal.text),
     )
-    .id_salt("advanced");
+    .id_salt("advanced")
+    // A damaged fingerprint is explained, and can be cleared, in here.
+    .default_open(st.draft.cert_pin_damaged());
     if advanced_error {
         header = header.open(Some(true));
     }
@@ -798,6 +817,23 @@ pub fn connection_page(
                     .changed();
                 },
             );
+            if st.can_forget_pin(u) {
+                rows.row(
+                    ui,
+                    T::CertPinForget.get(lang),
+                    Some(T::CertPinForgetHelp.get(lang)),
+                    CONTROL_WIDTH,
+                    |ui, _| {
+                        let p = theme::palette(ui);
+                        let text = T::CertPinForgetButton.get(lang);
+                        if theme::secondary_button_colored(ui, text, p.error).clicked() {
+                            tracing::info!("the user cleared the damaged certificate fingerprint");
+                            st.draft.cert_pin.clear();
+                            out.commit = true;
+                        }
+                    },
+                );
+            }
             rows.row(
                 ui,
                 T::CaFile.get(lang),

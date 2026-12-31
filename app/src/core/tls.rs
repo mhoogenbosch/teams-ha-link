@@ -100,10 +100,12 @@ pub fn fingerprint(der: &[u8]) -> Fingerprint {
     out
 }
 
-/// Parses a stored fingerprint: 64 hex digits, optionally separated by colons.
+/// Parses a stored fingerprint: 64 hex digits, optionally separated by colons, spaces around
+/// it ignored.
 pub fn parse_fingerprint(s: &str) -> Option<Fingerprint> {
-    let hex: String = s.chars().filter(|c| *c != ':').collect();
-    if hex.len() != 64 {
+    let hex: String = s.trim().chars().filter(|c| *c != ':').collect();
+    // `from_str_radix` alone also takes a plus sign.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = [0u8; 32];
@@ -179,7 +181,7 @@ impl CertPin {
 
     /// Whether `fp` is acceptable; records it as seen and pins it on first use.
     #[cfg(test)]
-    fn check(&self, fp: Fingerprint) -> bool {
+    pub(super) fn check(&self, fp: Fingerprint) -> bool {
         self.pin_check(fp).accepted()
     }
 
@@ -413,6 +415,8 @@ mod tests {
         assert_eq!(parse_fingerprint(""), None);
         assert_eq!(parse_fingerprint(&hex[..62]), None);
         assert_eq!(parse_fingerprint(&"zz".repeat(32)), None);
+        assert_eq!(parse_fingerprint(&"+a".repeat(32)), None);
+        assert_eq!(parse_fingerprint(&format!(" {hex}\n")), Some(fp));
     }
 
     #[test]
