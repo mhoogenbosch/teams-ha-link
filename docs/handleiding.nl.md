@@ -304,8 +304,8 @@ De app stuurt zijn status naar je MQTT-broker. In Home Assistant is de
   persoonssensor "in een vergadering op een van je apparaten" en meldingen met camerabeeld
   en knoppen toe ([Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)).
 
-Installeer haar via HACS als custom repository; de stappen staan in
-[haar README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository). Tussen app en broker blijft het
+Installeer haar via de Marketplace als custom repository; de stappen staan in
+[haar README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation). Tussen app en broker blijft het
 hoe dan ook MQTT.
 
 **Zonder de integratie** werkt de app zelfstandig via MQTT Discovery: met **Entiteiten

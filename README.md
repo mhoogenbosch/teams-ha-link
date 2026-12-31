@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/logo/logo.png" alt="Teams HA Link" width="420"></p>
 
-# Teams HA Link
+# 💼 Teams HA Link
 
 A small Windows tray app that shows your Microsoft Teams status in Home Assistant.
 
@@ -11,12 +11,12 @@ where the sound of calls goes (headset or speakers), minutes since your last key
 mouse, touch or pen input, whether you share your screen in Teams, how many displays are active, whether the PC runs on mains power, and meeting statistics. You can also mute the Windows microphone, send a notification
 to the PC, and show a camera popup with a large picture (for example the doorbell) from Home Assistant.
 
-**How it fits together:** Teams HA Link on the PC → your MQTT broker (for example
+🔗 **How it fits together:** Teams HA Link on the PC → your MQTT broker (for example
 Mosquitto) → the [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. MQTT is always the
 transport between the app and the broker.
 
-- **Recommended: the companion integration** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), installed through
-  HACS (as a custom repository). It finds each PC by itself and, with app 0.2.0 or newer
+- 🧩 **Recommended: the companion integration** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), installed from
+  the Marketplace (as a custom repository). It finds each PC by itself and, with app 0.2.0 or newer
   and integration 0.2.0 or newer, owns that PC's entities: one device per PC, with update
   check, repairs, automation triggers, a person-level "in a meeting on any device" sensor,
   toasts with a camera picture and buttons, and camera popups (a window with a large
@@ -30,18 +30,18 @@ transport between the app and the broker.
   picture of a camera popup, and the sensors Displays, External display and On AC power need
   app 0.5.0 or newer and integration 0.6.0 or newer. Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
-  [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository).
-- **Without the integration** the app still works on its own: with **Create the entities
+  [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation).
+- 📡 **Without the integration** the app still works on its own: with **Create the entities
   with MQTT discovery** on (setting `ha_discovery`, on by default) it announces its
   entities through MQTT Discovery, and they appear under the MQTT integration. The
   integration takes over from there when you accept its repair, which asks the app (with
   your OK on the PC) to turn that setting off.
 
-- One portable `.exe` per architecture (x64 and ARM64). Windows 10 22H2 and Windows 11.
-- **No admin rights needed, ever.** Everything stays under your own user account.
-- No cloud, no Microsoft account access, no message content. Only the derived state
+- 📦 One portable `.exe` per architecture (x64 and ARM64). Windows 10 22H2 and Windows 11.
+- 👤 **No admin rights needed, ever.** Everything stays under your own user account.
+- 🔒 No cloud, no Microsoft account access, no message content. Only the derived state
   leaves the PC, and only to your own MQTT broker.
-- **Automatic updates, only signed releases.** The installed app updates itself, never
+- 🔄 **Automatic updates, only signed releases.** The installed app updates itself, never
   during a meeting or call, and only installs an exe signed with the project's own
   certificate (checksum, Windows signature check, pinned signer, architecture, version,
   product name) from an immutable release, and puts the previous version back if the new
@@ -52,15 +52,17 @@ transport between the app and the broker.
   request a day to the GitHub API; its User-Agent holds only the app name and version, no
   user or PC data, and there is no telemetry. Coming from 0.2.1 or older? Install 0.2.2 once
   by hand; from then on updates arrive by themselves.
-- 100% Rust, MIT licence.
+- 🦀 100% Rust, MIT licence.
 
-Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/handleiding.nl.md).
-The Home Assistant side: [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha).
+📖 Get started with the manual: [English](docs/manual.en.md) · [Nederlands](docs/handleiding.nl.md).
+🏠 The Home Assistant side: [Teams HA Link integration](https://github.com/mhoogenbosch/teams-ha-link-ha).
 
-Changes: [CHANGELOG.md](CHANGELOG.md). Security: [SECURITY.md](SECURITY.md).
-Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
+📜 Changes: [CHANGELOG.md](CHANGELOG.md). 🔒 Security: [SECURITY.md](SECURITY.md).
+🤝 Contributing: [CONTRIBUTING.md](CONTRIBUTING.md).
 
-### Signed releases
+<a id="signed-releases"></a>
+
+### 🔏 Signed releases
 
 The release exes are Authenticode-signed with a Certum Open Source code signing certificate.
 Windows shows the publisher as "Open Source Developer Bernardus M. Hoogenbosch".
@@ -80,7 +82,9 @@ checks with `--signer-workflow mhoogenbosch/teams-ha-link/.github/workflows/rele
 --source-ref refs/tags/<tag>`.
 See [docs/CODESIGNING.md](docs/CODESIGNING.md).
 
-## Nederlands
+<a id="nederlands"></a>
+
+## 🌷 Nederlands
 
 Teams HA Link is een kleine Windows-app in het systeemvak die je Microsoft Teams-status
 naar Home Assistant stuurt. De app leest de eigen logbestanden van Teams en een paar
@@ -93,11 +97,11 @@ statistieken over je vergadertijd. Vanuit Home Assistant kun je ook de
 Windows-microfoon dempen, een melding op de pc laten verschijnen en een camerapopup met een
 grote foto tonen (bijvoorbeeld de deurbel).
 
-**Zo hangt het samen:** Teams HA Link op de pc → je MQTT-broker (bijvoorbeeld Mosquitto) →
+🔗 **Zo hangt het samen:** Teams HA Link op de pc → je MQTT-broker (bijvoorbeeld Mosquitto) →
 de [integratie Teams HA Link](https://github.com/mhoogenbosch/teams-ha-link-ha) in Home Assistant. Tussen app en broker gaat het altijd
 via MQTT.
 
-- **Aanbevolen: de companion-integratie** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), te installeren via HACS
+- 🧩 **Aanbevolen: de companion-integratie** [`teams_ha_link`](https://github.com/mhoogenbosch/teams-ha-link-ha), te installeren via de Marketplace
   (als custom repository). Die vindt elke pc vanzelf en beheert, met app 0.2.0 of nieuwer
   en integratie 0.2.0 of nieuwer, de entiteiten van die pc: één apparaat per pc, met
   updatecontrole, reparatiemeldingen, triggers voor automatiseringen, een sensor "in een
@@ -111,16 +115,16 @@ via MQTT.
   power vragen app 0.5.0 of nieuwer en integratie 0.6.0 of nieuwer.
   Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
   langetermijnstatistiek behouden.
-- **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**
+- 📡 **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**
   aan (instelling `ha_discovery`, standaard aan) meldt hij zijn entiteiten via MQTT
   Discovery, en die verschijnen bij de MQTT-integratie. De integratie neemt het daarna over
   als je haar reparatiemelding accepteert; die vraagt de app (na jouw akkoord op de pc) die
   instelling uit te zetten.
 
-Je hebt **geen beheerdersrechten** nodig. Alles blijft onder je eigen gebruikersaccount,
+🔒 Je hebt **geen beheerdersrechten** nodig. Alles blijft onder je eigen gebruikersaccount,
 en er gaat niets naar de cloud: alleen de status, en alleen naar je eigen MQTT-broker.
 
-De geïnstalleerde app **werkt zichzelf bij**, nooit tijdens een vergadering of gesprek, en
+🔄 De geïnstalleerde app **werkt zichzelf bij**, nooit tijdens een vergadering of gesprek, en
 installeert alleen een exe die met het eigen certificaat van het project is ondertekend. Je
 kunt ook kiezen voor eerst vragen, of het uitzetten. Met de companion-integratie kan de
 update-entiteit in Home Assistant de app vragen nu te kijken; installeren gebeurt dan nog
@@ -129,9 +133,9 @@ anoniem aan de GitHub-API of er een nieuwe versie is; de User-Agent bevat alleen
 versie van de app, geen gebruikers- of pc-gegevens, en er is geen telemetrie. Heb je 0.2.1
 of ouder? Installeer 0.2.2 één keer met de hand; daarna komen updates vanzelf.
 
-Lees de [handleiding](docs/handleiding.nl.md) om te beginnen.
+📖 Lees de [handleiding](docs/handleiding.nl.md) om te beginnen.
 
-De exe's zijn digitaal ondertekend door "Open Source Developer Bernardus M. Hoogenbosch"
+🔏 De exe's zijn digitaal ondertekend door "Open Source Developer Bernardus M. Hoogenbosch"
 (Certum); de vingerafdruk van het certificaat staat hierboven en in
 [docs/CODESIGNING.md](docs/CODESIGNING.md).
 
