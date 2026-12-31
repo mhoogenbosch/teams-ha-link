@@ -98,7 +98,7 @@ fn options(state: WindowState, work_area: Option<egui::Vec2>) -> eframe::NativeO
 
 /// wgpu tells when the device is lost, always before egui-wgpu panics over it. The device
 /// that is dropped with a window reports `Destroyed`, which is not a loss.
-fn watch_device(cc: &eframe::CreationContext<'_>) {
+fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake) {
     let Some(rs) = &cc.wgpu_render_state else {
         return;
     };
@@ -109,7 +109,9 @@ fn watch_device(cc: &eframe::CreationContext<'_>) {
     rs.device
         .set_device_lost_callback(|reason, message| note_device_lost(reason, &message));
     #[cfg(feature = "graphics-loss-test")]
-    loss_test::schedule(&rs.device);
+    loss_test::schedule(&rs.device, wake);
+    #[cfg(not(feature = "graphics-loss-test"))]
+    let _ = wake;
 }
 
 fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
@@ -117,6 +119,16 @@ fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
         graphics::note_lost();
         tracing::warn!(message, "window: the graphics device is lost");
     }
+}
+
+/// Puts an empty message in this thread's queue, so winit's loop goes round and passes on a
+/// panic it caught outside a window message (a hidden window is painted there).
+fn nudge_event_loop() {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
+    // SAFETY: posts a message without pointers to the calling thread itself.
+    let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_NULL, WPARAM(0), LPARAM(0)) };
 }
 
 /// Runs the window until the app ends. `first` runs once, when the first window exists.
@@ -138,30 +150,33 @@ pub fn run(
     loop {
         // Whether this round got a working window; else it was a failed attempt.
         let mut built = false;
-        let ended = panicguard::run_window(AssertUnwindSafe(|| {
-            eframe::run_native(
-                "Teams HA Link",
-                options(state, work_area()),
-                Box::new(|cc| {
-                    watch_device(cc);
-                    wake.set(&cc.egui_ctx);
-                    let hosted = if let Some(app) = &app {
-                        app.borrow_mut().attach(cc, state.shown);
-                        tracing::info!("window: built again after the lost graphics device");
-                        app.clone()
-                    } else {
-                        let (init, first) = start.take().ok_or("the window has no app")?;
-                        first();
-                        let new = Rc::new(RefCell::new(GuiApp::new(cc, init)));
-                        app = Some(new.clone());
-                        new
-                    };
-                    built = true;
-                    cc.egui_ctx.request_repaint();
-                    Ok(Box::new(Hosted(hosted)))
-                }),
-            )
-        }));
+        let ended = panicguard::run_window(
+            nudge_event_loop,
+            AssertUnwindSafe(|| {
+                eframe::run_native(
+                    "Teams HA Link",
+                    options(state, work_area()),
+                    Box::new(|cc| {
+                        watch_device(cc, wake);
+                        wake.set(&cc.egui_ctx);
+                        let hosted = if let Some(app) = &app {
+                            app.borrow_mut().attach(cc, state.shown);
+                            tracing::info!("window: built again after the lost graphics device");
+                            app.clone()
+                        } else {
+                            let (init, first) = start.take().ok_or("the window has no app")?;
+                            first();
+                            let new = Rc::new(RefCell::new(GuiApp::new(cc, init)));
+                            app = Some(new.clone());
+                            new
+                        };
+                        built = true;
+                        cc.egui_ctx.request_repaint();
+                        Ok(Box::new(Hosted(hosted)))
+                    }),
+                )
+            }),
+        );
         match ended {
             Some(Ok(())) => return ExitCode::SUCCESS,
             Some(Err(e)) => tracing::error!(error = %e, "window could not be created"),
@@ -231,7 +246,7 @@ mod loss_test {
 
     static DONE: AtomicUsize = AtomicUsize::new(0);
 
-    pub fn schedule(device: &eframe::wgpu::Device) {
+    pub fn schedule(device: &eframe::wgpu::Device, wake: &super::GuiWake) {
         let wanted = std::env::var("THL_TEST_GRAPHICS_LOSS")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -239,10 +254,12 @@ mod loss_test {
         if DONE.fetch_add(1, Ordering::Relaxed) >= wanted {
             return;
         }
-        let device = device.clone();
+        let (device, wake) = (device.clone(), wake.clone());
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(3));
             super::remove_device(&device);
+            // A frame, also when nothing changes: the loss shows only then.
+            wake.wake();
         });
     }
 }
@@ -306,10 +323,10 @@ mod tests {
         panicguard::install_hook();
         match scenario.as_str() {
             "removed" => {
-                let r = panicguard::run_window(|| draw_after(remove_device));
+                let r = panicguard::run_window(|| {}, || draw_after(remove_device));
                 println!("THL caught: {}, lost: {}", r.is_none(), graphics::is_lost());
                 graphics::note_restored();
-                let r = panicguard::run_window(|| draw_after(|_| {}));
+                let r = panicguard::run_window(|| {}, || draw_after(|_| {}));
                 println!("THL next device draws: {}", r.is_some());
             }
             // The same loss without the guard: what happened before #131 was fixed.
@@ -318,10 +335,13 @@ mod tests {
                 println!("THL not reached");
             }
             "own-panic" => {
-                let _ = panicguard::run_window(|| {
-                    graphics::note_lost();
-                    panic!("test: our own bug while the device is lost");
-                });
+                let _ = panicguard::run_window(
+                    || {},
+                    || {
+                        graphics::note_lost();
+                        panic!("test: our own bug while the device is lost");
+                    },
+                );
                 println!("THL not reached");
             }
             other => panic!("unknown scenario {other}"),

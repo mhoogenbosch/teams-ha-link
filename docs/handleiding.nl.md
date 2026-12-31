@@ -1297,6 +1297,15 @@ sharing**. Het logboek van de app meldt dan één keer per gesprek dat de microf
 herkend is (met alleen het aantal vensters en knoppen dat hij bekeek). "In meeting" en de
 andere signalen werken gewoon door.
 
+**Het venster verdwijnt even en komt vanzelf terug.**
+Windows heeft het grafische stuurprogramma herstart, bijvoorbeeld tijdens een update daarvan.
+De app bouwt zijn venster na een paar seconden opnieuw op; Teams en de verbinding met Home
+Assistant lopen door, en wat je aan het typen was blijft staan. Blijft het stuurprogramma
+uitvallen (meer dan 5 keer in 10 minuten, of het venster lukt niet meer), dan stopt de app en
+staat de pc in Home Assistant op niet beschikbaar. In het logbestand (Over → **Logmap
+openen**, of `%LOCALAPPDATA%\TeamsHaLink\logs`) staat dan "the app stops" met de reden. Start
+de app weer zodra het stuurprogramma werkt.
+
 **Er verschijnen geen meldingen.**
 Kijk in Windows bij **Instellingen → Systeem → Meldingen**: meldingen moeten aan staan, ook
 voor "Teams HA Link". In de focusmodus ("Niet storen") houdt Windows meldingen tegen. De
