@@ -388,7 +388,7 @@ impl GuiApp {
         let mut draft = self.draft.clone();
         draft.normalize();
         draft.drop_pin_if_broker_changed(&self.settings);
-        if !draft.blocking_errors().is_empty() {
+        if !draft.can_be_saved() {
             self.save_state = SaveState::Invalid;
             return;
         }

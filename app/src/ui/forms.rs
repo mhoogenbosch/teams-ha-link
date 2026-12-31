@@ -136,13 +136,16 @@ impl SettingsForm<'_> {
     /// Whether to offer clearing a damaged fingerprint. Only while connected: then the
     /// broker's certificate passed the normal check, and there is no refused certificate to
     /// trust instead. Clearing means "trust the first certificate seen" again, so it is
-    /// never offered while the certificate is unknown or was refused.
+    /// never offered while the certificate is unknown or was refused. Nor while a field is
+    /// invalid: the save would be refused, and a later one would take the empty fingerprint
+    /// along when the certificate may have been refused in the meantime.
     fn can_forget_pin(&self, u: &UiState) -> bool {
         self.draft.cert_pin_damaged()
             && u.mqtt == MqttStatus::Connected
             && self.refused_cert(u).is_none()
             && self.draft.transport.uses_tls()
             && self.draft.allow_self_signed
+            && self.draft.can_be_saved()
     }
 
     /// The help under "Allow self-signed": the trusted fingerprint (or that none is trusted
@@ -789,7 +792,9 @@ pub fn connection_page(
             .family(theme::strong_family())
             .color(pal.text),
     )
-    .id_salt("advanced");
+    .id_salt("advanced")
+    // A damaged fingerprint is explained, and can be cleared, in here.
+    .default_open(st.draft.cert_pin_damaged());
     if advanced_error {
         header = header.open(Some(true));
     }

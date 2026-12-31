@@ -364,7 +364,8 @@ About security:
   compare the fingerprint it shows and trust it in the same way. If the broker's certificate
   passes the normal check, the app connects anyway, and you can remove the damaged one with
   **Clear fingerprint** under **Advanced**. After that the next certificate the broker
-  presents is trusted without a question, as on first use.
+  presents is trusted without a question, as on first use. The button is not there while a
+  setting is invalid.
   Changing the host, port or transport, or turning the option off, forgets the trusted
   certificate.
 - If you connect without encryption to an address outside your own network, the app warns
