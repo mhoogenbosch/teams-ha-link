@@ -667,6 +667,15 @@ Rules for all signals:
     maximising activates it. Scroll and
     cursor positions are lost. What the user picks in the tray menu meanwhile waits for the
     new window. If building fails: again after 2, 5, 10, 10 and 10 s.
+  - During the restart the displays can fall back to another scale or resolution for a few
+    seconds, and Windows then changes the window too. So the size is kept in points, never
+    below the minimum, and the place from before a display change counts when the loss comes
+    within 10 s of it, or when the displays are back by then (`core/place.rs`). A window
+    that is built again while the displays are still different goes to its old place once
+    they have been back for 1 s, for at most 60 s; a minimised or maximised one is left
+    alone. A scale the user chose meanwhile stays: same size in points.
+    CI checks this with a real change of the scale, 150% to 100% and back
+    (`scripts/ci/Test-WindowPlace.ps1`).
   - Errors of eframe, egui-wgpu, wgpu-core and wgpu-hal go to the log, so it has the Windows
     error code of the loss: each text once a minute, at most 10 texts, 300 characters each.
     A new window that is drawn in software while the one before used a graphics adapter is

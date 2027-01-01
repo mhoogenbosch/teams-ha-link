@@ -157,6 +157,10 @@ jobs:
           # Shows that the check of the release exe above looks for the right text.
           if (-not [IO.File]::ReadAllText($exe, [Text.Encoding]::Latin1).Contains('THL_TEST_GRAPHICS_LOSS')) { throw 'the test build does not contain THL_TEST_GRAPHICS_LOSS' }
           ./scripts/ci/Test-GraphicsLoss.ps1 -Exe $exe
+      - name: The window keeps its size and place over a graphics loss with a scale change (test build)
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: pwsh
+        run: ./scripts/ci/Test-WindowPlace.ps1 -Exe target/${{ matrix.target }}/debug/teams-ha-link.exe
       - name: No static import of optional Windows DLLs (Media Foundation is missing on Windows N)
         shell: pwsh
         run: |
