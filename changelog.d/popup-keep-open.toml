@@ -1,0 +1,10 @@
+type = "new"
+pr = 142
+
+[en]
+summary = "A button in a camera popup can leave the popup open and show whether it worked, for example Opened or Failed after you open the door."
+detail = "Without word from Home Assistant within 15 seconds the button says so. This needs companion integration 0.7.0 or newer and the option keep_open on the button."
+
+[nl]
+summary = "Een knop in een camerapopup kan de popup open laten en tonen of het gelukt is, bijvoorbeeld Geopend of Mislukt nadat je de deur opent."
+detail = "Hoort de app binnen 15 seconden niets van Home Assistant, dan zegt de knop dat. Dit vraagt companion-integratie 0.7.0 of nieuwer en de optie keep_open op de knop."
