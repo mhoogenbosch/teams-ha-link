@@ -274,9 +274,10 @@ Add-Type -AssemblyName System.Drawing
 $bitmap = New-Object System.Drawing.Bitmap 320, 180
 $stream = New-Object System.IO.MemoryStream
 $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
-$keepOpen = 45
+# Long enough for two losses, which take about 30 s, also on a slow runner.
+$keepOpen = 60
 # The app opens this popup at its start.
-function Set-TestPopup([hashtable]$Button) {
+function Use-TestPopup([hashtable]$Button) {
     $env:THL_TEST_GRAPHICS_LOSS_POPUP = @{
         id = 'test'; title = 'Door'; image = [Convert]::ToBase64String($stream.ToArray()); timeout = 120; keep_open_time = $keepOpen
         buttons = @(@{ id = 'open'; title = 'Open' } + $Button)
@@ -289,8 +290,8 @@ function Get-LogTime([string]$Text) {
 }
 $stays = 'camera popup button clicked; the popup stays open'
 try {
-    Set-TestPopup @{ confirm = $true; keep_open = $true }
-    Invoke-Scenario 'a camera popup stays open after a click' 2 @() -WaitSeconds 90 -LossAfter 12 -Prepare {
+    Use-TestPopup @{ confirm = $true; keep_open = $true }
+    Invoke-Scenario 'a camera popup stays open after a click' 2 @() -WaitSeconds 90 -LossAfter 10 -Prepare {
         Wait-Until { [AppWindows]::Popup() -ne [IntPtr]::Zero } 'the popup did not open' -LimitSeconds 8
         $script:popup = [AppWindows]::Popup()
         # Clicks count only after 0.7 s; the first one asks, the second one is the answer.
@@ -298,7 +299,6 @@ try {
             Start-Sleep -Seconds 1
             [AppWindows]::ClickPopupButton($script:popup)
         }
-        $script:clicked = Get-Date
         Wait-Until { (Measure-Text (Read-AppLog) $stays) -eq 1 } 'the click on the button did not count' -LimitSeconds 3
     } -Check {
         param($App)
@@ -314,16 +314,16 @@ try {
         if ([AppWindows]::Popup() -ne $script:popup) { throw 'a click on the used button closed the popup' }
         if ([AppWindows]::Text($script:popup) -ne $text) { throw 'a click on the used button changed it' }
         if ((Measure-Text (Read-AppLog) $stays) -ne 1) { throw 'the used button counted again' }
-        Wait-Until { [AppWindows]::Popup() -eq [IntPtr]::Zero } 'the popup stays open for ever'
-        $open = ((Get-Date) - $script:clicked).TotalSeconds
+        Wait-Until { [AppWindows]::Popup() -eq [IntPtr]::Zero } 'the popup stays open for ever' -LimitSeconds 90
+        # Both times from the log of the app, so a slow check does not count.
+        $open = ((Get-LogTime 'camera popup closed: its time is up') - (Get-LogTime $stays)).TotalSeconds
         Write-Output "the popup closed $open s after the click"
         if ([Math]::Abs($open - $keepOpen) -gt 4) { throw "expected about $keepOpen s" }
-        if ((Read-AppLog) -notmatch 'camera popup closed: its time is up') { throw 'the popup was not closed because its time was up' }
     }
 
     # The click says how long ago the popup was asked for, also when the window was built again
     # in between (#144).
-    Set-TestPopup @{}
+    Use-TestPopup @{}
     Invoke-Scenario 'a click in a camera popup after the window was built again' 1 @() -WaitSeconds 90 -LossAfter 6 -Check {
         param($App)
         Assert-Window $App 1 'the window did not come back'

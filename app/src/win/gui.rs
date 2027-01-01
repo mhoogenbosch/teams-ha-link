@@ -327,7 +327,7 @@ impl GuiApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.shown = true;
-        self.open_request.ask();
+        self.open_request.ask(Instant::now());
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1230,7 +1230,7 @@ impl eframe::App for GuiApp {
             if self.start_hidden {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
-            if self.open_request.is_waiting() {
+            if self.open_request.is_waiting(Instant::now()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }

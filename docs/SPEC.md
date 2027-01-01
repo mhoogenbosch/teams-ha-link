@@ -657,8 +657,8 @@ Rules for all signals:
     only when it is restored. After 2 s a new window is built: hidden if it was hidden, else
     at the same place and size, or in the middle of the primary screen when its title bar
     would be off every screen. It takes the focus only when the user asked for the window
-    (tray icon, starting the app again) and the device was lost before it could be drawn
-    (#139). A window that was maximised is maximised again when the user goes to it, because
+    (tray icon, starting the app again) less than 10 s ago and the device was lost before it
+    could be drawn (#139). A window that was maximised is maximised again when the user goes to it, because
     maximising activates it. Scroll and
     cursor positions are lost. What the user picks in the tray menu meanwhile waits for the
     new window. If building fails: again after 2, 5, 10, 10 and 10 s.

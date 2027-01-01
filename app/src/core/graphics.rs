@@ -34,18 +34,23 @@ pub fn is_lost() -> bool {
 
 /// Whether the user's request to open the window has been carried out. A window that comes
 /// back after a loss does not take the focus, except when the device was lost before the
-/// window the user asked for could be drawn (#139).
+/// window the user asked for could be drawn (#139), and then only for
+/// [`OPEN_REQUEST_TIME`]: after that the user has gone on with something else.
 #[derive(Debug, Default)]
 pub struct OpenRequest {
-    waiting: bool,
+    asked: Option<Instant>,
     drawn: bool,
 }
 
+/// So long a request for the window may still give it the focus. A normal rebuild takes about
+/// [`REBUILD_WAIT`]; with failed attempts it can take more than half a minute.
+pub const OPEN_REQUEST_TIME: Duration = Duration::from_secs(10);
+
 impl OpenRequest {
     /// The user asked for the window (tray icon, or starting the app again).
-    pub fn ask(&mut self) {
+    pub fn ask(&mut self, now: Instant) {
         *self = Self {
-            waiting: true,
+            asked: Some(now),
             drawn: false,
         };
     }
@@ -68,8 +73,9 @@ impl OpenRequest {
     }
 
     /// Whether the new window takes the focus.
-    pub fn is_waiting(&self) -> bool {
-        self.waiting
+    pub fn is_waiting(&self, now: Instant) -> bool {
+        self.asked
+            .is_some_and(|t| now.saturating_duration_since(t) < OPEN_REQUEST_TIME)
     }
 }
 
@@ -330,11 +336,12 @@ mod tests {
 
     #[test]
     fn a_new_window_takes_the_focus_only_for_a_request_that_was_not_drawn() {
+        let t0 = Instant::now();
         // One frame of a window; the device is lost while it is drawn, or not.
         let frame = |r: &mut OpenRequest, asked: bool, lost: bool| {
             r.next_frame();
             if asked {
-                r.ask();
+                r.ask(t0);
             }
             r.drawing();
             if lost {
@@ -343,21 +350,28 @@ mod tests {
         };
         let mut r = OpenRequest::default();
         frame(&mut r, false, true);
-        assert!(!r.is_waiting(), "nobody asked");
+        assert!(!r.is_waiting(t0), "nobody asked");
         // Drawing the frame of the request fails, and so does the first of the next window.
         frame(&mut r, true, true);
-        assert!(r.is_waiting());
+        assert!(r.is_waiting(t0));
         frame(&mut r, false, true);
-        assert!(r.is_waiting());
+        assert!(r.is_waiting(t0));
         // That one is drawn: a later loss leaves the focus alone.
         frame(&mut r, false, false);
         frame(&mut r, false, true);
-        assert!(!r.is_waiting());
+        assert!(!r.is_waiting(t0));
         // A minimised window handles the request without drawing; the next frame then fails.
         r.next_frame();
-        r.ask();
+        r.ask(t0);
         frame(&mut r, false, true);
-        assert!(r.is_waiting());
+        assert!(r.is_waiting(t0));
+        // Rebuilding took several attempts: the user has gone on by now.
+        let last = t0 + OPEN_REQUEST_TIME;
+        assert!(r.is_waiting(last.checked_sub(Duration::from_millis(1)).unwrap()));
+        assert!(!r.is_waiting(last));
+        // Asking again counts from then.
+        r.ask(last);
+        assert!(r.is_waiting(last));
     }
 
     /// The update watch puts the previous version back when the new one ends before it
