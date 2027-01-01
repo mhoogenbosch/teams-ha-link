@@ -688,16 +688,81 @@ mod tests {
         (device, queue)
     }
 
-    fn d3d12() -> Option<windows::Win32::Foundation::HMODULE> {
-        // SAFETY: a plain query.
-        unsafe {
-            windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("d3d12.dll"))
+    /// Says when Windows destroys a device, which is when its last reference goes: a COM object
+    /// without functions, which the device releases then.
+    mod device_end {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use eframe::wgpu;
+        use windows_of_wgpu::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface as _};
+
+        #[repr(C)]
+        struct Probe {
+            vtable: &'static IUnknown_Vtbl,
         }
-        .ok()
+
+        static PROBE: Probe = Probe {
+            vtable: &IUnknown_Vtbl {
+                QueryInterface: query,
+                AddRef: add_ref,
+                Release: release,
+            },
+        };
+        static REFS: AtomicU32 = AtomicU32::new(1);
+
+        unsafe extern "system" fn query(
+            _: *mut c_void,
+            _: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            // SAFETY: the caller gives a place for the answer.
+            unsafe { out.write(std::ptr::null_mut()) };
+            HRESULT(0x8000_4002_u32.cast_signed()) // E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn add_ref(_: *mut c_void) -> u32 {
+            REFS.fetch_add(1, Ordering::SeqCst) + 1
+        }
+
+        unsafe extern "system" fn release(_: *mut c_void) -> u32 {
+            let left = REFS.fetch_sub(1, Ordering::SeqCst) - 1;
+            if left == 0 {
+                println!("THL device destroyed");
+            }
+            left
+        }
+
+        pub fn report(device: &wgpu::Device) {
+            // SAFETY: `PROBE` lives for ever and starts with its table of functions; its one
+            // reference goes to `probe`, and the device takes its own.
+            unsafe {
+                let probe = IUnknown::from_raw((&raw const PROBE).cast_mut().cast());
+                device
+                    .as_hal::<wgpu::hal::api::Dx12>()
+                    .expect("a DX12 device")
+                    .raw_device()
+                    .SetPrivateDataInterface(&GUID::from_u128(0x131_139), &probe)
+                    .expect("attach the probe");
+            }
+        }
     }
 
-    fn d3d12_loaded() -> bool {
-        d3d12().is_some()
+    /// Says when wgpu's last handle goes; it unloads `d3d12.dll` right after.
+    struct WgpuEnd;
+
+    impl log::Log for WgpuEnd {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.args().as_str() == Some("Global::drop") {
+                println!("THL wgpu unloads d3d12.dll");
+            }
+        }
+
+        fn flush(&self) {}
     }
 
     /// A call that wgpu refuses with an ordinary error, whatever state the device is in.
@@ -780,21 +845,17 @@ mod tests {
                 });
                 println!("THL not reached");
             }
-            // The last handle on wgpu goes, and with it d3d12.dll, as when a lost window goes.
+            // The last handles on wgpu go, as when the lost window is cleaned up.
             "teardown" => {
+                log::set_logger(&WgpuEnd).expect("no other logger");
+                log::set_max_level(log::LevelFilter::Trace);
                 let (device, queue) = watched_device();
-                println!("THL d3d12.dll in use: {}", d3d12_loaded());
+                device_end::report(&device);
+                remove_device(&device);
+                cause_error(&device);
                 drop(queue);
+                println!("THL last handle");
                 drop(device);
-                println!("THL d3d12.dll after: {}", d3d12_loaded());
-                for i in 1..=5 {
-                    if let Some(h) = d3d12() {
-                        // SAFETY: an experiment in a process of its own, which ends here.
-                        let r = unsafe { windows::Win32::Foundation::FreeLibrary(h) };
-                        println!("THL free {i}: {r:?}, loaded: {}", d3d12_loaded());
-                    }
-                }
-                std::process::exit(0);
             }
             other => panic!("unknown scenario {other}"),
         }
@@ -830,9 +891,17 @@ mod tests {
         let (code, text) = run("error-of-a-removed-device");
         assert_eq!(code, Some(0), "{text}");
         assert!(text.contains("THL caught: false, lost: true"), "{text}");
+        // Released after that, a device crashes in the unloaded DLL. Not so on a CI runner,
+        // where something else keeps the DLL loaded, so look at the order.
         let (code, text) = run("teardown");
-        panic!("EXPERIMENT {code:x?} {text}");
-        #[allow(unreachable_code)]
+        assert_eq!(code, Some(0), "{text}");
+        let order: Vec<_> = text.lines().filter_map(|l| l.split_once("THL ")).collect();
+        let order: Vec<_> = order.iter().map(|(_, event)| *event).collect();
+        assert_eq!(
+            order,
+            ["last handle", "device destroyed", "wgpu unloads d3d12.dll"],
+            "{text}"
+        );
         for scenario in ["error-of-a-working-device", "unguarded", "own-panic"] {
             let (code, text) = run(scenario);
             assert_eq!(
