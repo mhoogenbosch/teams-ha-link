@@ -11,6 +11,7 @@ use eframe::egui;
 use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::engine::{EngineCmd, SHUTDOWN_GUI_WAIT, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
+use teams_ha_link::core::graphics::OpenRequest;
 use teams_ha_link::core::i18n::{Lang, T};
 use teams_ha_link::core::install::{
     DeleteError, DownloadDeletion, InstallError, InstallEvent, InstallStep, RunRepair, Version,
@@ -129,6 +130,8 @@ pub struct GuiApp {
     /// The window was maximised before it was built again (#131). Maximising also activates
     /// a window, so it waits until the user goes to the window.
     maximize_on_focus: bool,
+    /// The user asked for the window; a window built again meanwhile gets the focus (#139).
+    open_request: OpenRequest,
     /// Question text for [`Confirm::ReplaceInstalled`] and [`Confirm::RemoveDataLeftovers`].
     replace_text: String,
     /// Older copies in the install folder, offered for removal after installing (#44).
@@ -279,6 +282,7 @@ impl GuiApp {
             wake: init.wake,
             shown: !init.start_hidden,
             maximize_on_focus: false,
+            open_request: OpenRequest::default(),
             replace_text: String::new(),
             leftovers,
             leftovers_failed: Vec::new(),
@@ -299,6 +303,7 @@ impl GuiApp {
         self.start_hidden = !shown;
         self.shown = shown;
         self.maximize_on_focus = maximized;
+        self.open_request.new_window();
         self.first_frame = true;
     }
 
@@ -322,6 +327,7 @@ impl GuiApp {
 
     fn show_window(&mut self, ctx: &egui::Context) {
         self.shown = true;
+        self.open_request.ask(Instant::now());
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -1218,10 +1224,14 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, wake: GuiWake) -> Receiver<In
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.open_request.next_frame();
         if self.first_frame {
             self.first_frame = false;
             if self.start_hidden {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            if self.open_request.is_waiting(Instant::now()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
         if self.maximize_on_focus && ctx.input(|i| i.viewport().focused == Some(true)) {
@@ -1263,6 +1273,7 @@ impl eframe::App for GuiApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             self.shown = false;
+            self.open_request = OpenRequest::default();
             self.commit_pending();
         }
         self.poll_install();
@@ -1292,6 +1303,7 @@ impl eframe::App for GuiApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.open_request.drawing();
         let u = self.shared.snapshot();
         let lang = self.lang();
         let ctx = ui.ctx().clone();

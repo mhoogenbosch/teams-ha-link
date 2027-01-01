@@ -32,6 +32,53 @@ pub fn is_lost() -> bool {
     LOST.load(Ordering::SeqCst)
 }
 
+/// Whether the user's request to open the window has been carried out. A window that comes
+/// back after a loss does not take the focus, except when the device was lost before the
+/// window the user asked for could be drawn (#139), and then only for
+/// [`OPEN_REQUEST_TIME`]: after that the user has gone on with something else.
+#[derive(Debug, Default)]
+pub struct OpenRequest {
+    asked: Option<Instant>,
+    drawn: bool,
+}
+
+/// So long a request for the window may still give it the focus. A normal rebuild takes about
+/// [`REBUILD_WAIT`]; with failed attempts it can take more than half a minute.
+pub const OPEN_REQUEST_TIME: Duration = Duration::from_secs(10);
+
+impl OpenRequest {
+    /// The user asked for the window (tray icon, or starting the app again).
+    pub fn ask(&mut self, now: Instant) {
+        *self = Self {
+            asked: Some(now),
+            drawn: false,
+        };
+    }
+
+    /// The window is being drawn; if that fails, no next frame follows in this window.
+    pub fn drawing(&mut self) {
+        self.drawn = true;
+    }
+
+    /// A frame begins, so the one before did not fail.
+    pub fn next_frame(&mut self) {
+        if self.drawn {
+            *self = Self::default();
+        }
+    }
+
+    /// A new window replaces the lost one, whose last frame failed.
+    pub fn new_window(&mut self) {
+        self.drawn = false;
+    }
+
+    /// Whether the new window takes the focus.
+    pub fn is_waiting(&self, now: Instant) -> bool {
+        self.asked
+            .is_some_and(|t| now.saturating_duration_since(t) < OPEN_REQUEST_TIME)
+    }
+}
+
 /// Whether a panic at this source file comes from the graphics stack: egui-wgpu, the wgpu
 /// crates or DX12's memory allocator. The crate folder decides (`egui-wgpu-0.38.1`), so the
 /// place of the registry, which a release build maps to another name, does not matter.
@@ -285,6 +332,69 @@ mod tests {
         let long = "é".repeat(ERROR_LOG_CHARS + 5);
         let (text, _) = log.admit(next, &long).unwrap();
         assert_eq!(text.chars().count(), ERROR_LOG_CHARS);
+    }
+
+    #[test]
+    fn a_new_window_takes_the_focus_only_for_a_request_that_was_not_drawn() {
+        let t0 = Instant::now();
+        // One frame of a window; the device is lost while it is drawn, or not.
+        let frame = |r: &mut OpenRequest, asked: bool, lost: bool| {
+            r.next_frame();
+            if asked {
+                r.ask(t0);
+            }
+            r.drawing();
+            if lost {
+                r.new_window();
+            }
+        };
+        let mut r = OpenRequest::default();
+        frame(&mut r, false, true);
+        assert!(!r.is_waiting(t0), "nobody asked");
+        // Drawing the frame of the request fails, and so does the first of the next window.
+        frame(&mut r, true, true);
+        assert!(r.is_waiting(t0));
+        frame(&mut r, false, true);
+        assert!(r.is_waiting(t0));
+        // That one is drawn: a later loss leaves the focus alone.
+        frame(&mut r, false, false);
+        frame(&mut r, false, true);
+        assert!(!r.is_waiting(t0));
+        // A minimised window handles the request without drawing; the next frame then fails.
+        r.next_frame();
+        r.ask(t0);
+        frame(&mut r, false, true);
+        assert!(r.is_waiting(t0));
+        // Rebuilding took several attempts: the user has gone on by now.
+        let last = t0 + OPEN_REQUEST_TIME;
+        assert!(r.is_waiting(last.checked_sub(Duration::from_millis(1)).unwrap()));
+        assert!(!r.is_waiting(last));
+        // Asking again counts from then.
+        r.ask(last);
+        assert!(r.is_waiting(last));
+    }
+
+    /// The update watch puts the previous version back when the new one ends before it
+    /// confirmed its start. The app must not get there by giving up on the graphics driver:
+    /// even with every window lost at once, the confirmation comes well before (#139).
+    #[test]
+    fn an_update_is_confirmed_before_the_app_gives_up() {
+        use crate::core::update::START_CONFIRM_DELAY;
+        let start = Instant::now();
+        let mut r = Recovery::default();
+        let mut at = start;
+        while let Next::Rebuild(wait) = r.lost(at) {
+            at += wait;
+        }
+        assert!(at - start >= START_CONFIRM_DELAY + Duration::from_secs(3));
+        let mut r = Recovery::default();
+        let mut waited = Duration::ZERO;
+        let mut next = r.lost(start);
+        while let Next::Rebuild(wait) = next {
+            waited += wait;
+            next = r.failed();
+        }
+        assert!(waited >= START_CONFIRM_DELAY + Duration::from_secs(3));
     }
 
     #[test]

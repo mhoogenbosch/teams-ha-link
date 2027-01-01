@@ -328,6 +328,9 @@ pub enum EngineCmd {
         forget: bool,
         done: std::sync::mpsc::Sender<ShutdownReport>,
     },
+    /// Test builds only: a `popup/show` message, as if Home Assistant sent it.
+    #[cfg(feature = "graphics-loss-test")]
+    TestPopup(String),
 }
 
 /// What a shutdown managed to send to the broker.
@@ -4039,6 +4042,9 @@ impl<P: Platform> Engine<P> {
     /// Publishes the answer to a camera popup (#101), not retained. Without a connection it
     /// is lost: the companion then sees its own deadline.
     fn publish_popup_result(&self, payload: &str) {
+        // The only way to see it without a broker.
+        #[cfg(feature = "graphics-loss-test")]
+        tracing::info!(payload, "TEST: popup/result");
         #[cfg(test)]
         if let Ok(mut sent) = self.sent.lock() {
             sent.push((self.topics().popup_result(), payload.to_owned()));
@@ -4248,6 +4254,11 @@ impl<P: Platform> Engine<P> {
             EngineCmd::RefreshNetwork => self.check_network(),
             // The updater logs each answer; here it only goes out.
             EngineCmd::UpdateAnswer(a) => self.publish_update_result(&a.payload()),
+            #[cfg(feature = "graphics-loss-test")]
+            EngineCmd::TestPopup(payload) => {
+                let topic = self.topics().popup_show();
+                self.on_message(&topic, payload.as_bytes(), false);
+            }
             EngineCmd::Shutdown { .. } => {}
         }
     }

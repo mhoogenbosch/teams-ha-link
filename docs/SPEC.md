@@ -643,13 +643,23 @@ Rules for all signals:
   - Only this panic: on the window thread, while wgpu has reported the device lost (a driver
     restart, or no graphics memory left), and from the source of egui-wgpu, wgpu or
     gpu-allocator. The log keeps the panic with its location and message. Every other panic
-    ends the app (§7.8).
+    ends the app (§7.8). The crate folder in the panic's location decides, so CI and the
+    release workflow check that the exe still holds that path
+    (`scripts/ci/Test-GraphicsLossExe.ps1`).
+  - A call can fail on a removed device before wgpu has noticed the loss, such as giving the
+    window another size; wgpu then returns an ordinary error and by default panics on it
+    (#139). The app handles these errors itself, on every new device: it asks Windows
+    (`ID3D12Device::GetDeviceRemovedReason`). Device removed: noted as a loss, and the next
+    frame takes the normal path. Device fine: a bug, so the app ends with code 2. The log has
+    the reason Windows gives.
   - The loss shows at the next frame, so a hidden window is built again when something
     changes or when the user opens it. A minimised window is not drawn and notices the loss
     only when it is restored. After 2 s a new window is built: hidden if it was hidden, else
     at the same place and size, or in the middle of the primary screen when its title bar
-    would be off every screen. It never takes the focus; a window that was maximised is
-    maximised again when the user goes to it, because maximising activates it. Scroll and
+    would be off every screen. It takes the focus only when the user asked for the window
+    (tray icon, starting the app again) less than 10 s ago and the device was lost before it
+    could be drawn (#139). A window that was maximised is maximised again when the user goes to it, because
+    maximising activates it. Scroll and
     cursor positions are lost. What the user picks in the tray menu meanwhile waits for the
     new window. If building fails: again after 2, 5, 10, 10 and 10 s.
   - Errors of eframe, egui-wgpu, wgpu-core and wgpu-hal go to the log, so it has the Windows
@@ -660,9 +670,26 @@ Rules for all signals:
     saves, shows a Windows notification that it stopped (waits at most 2 s for it),
     publishes `offline`, logs why and ends with exit code 2. The app never starts
     itself again, so no count has to survive a restart, and no second copy can appear.
+    This does not undo an update: the start is confirmed to the update watch after 5 s
+    (§2), and giving up takes at least 10 s, also when every window is lost at once.
+  - What still ends the app: a crash inside the graphics driver itself, which runs in this
+    process and cannot be caught (no exit code 2, nothing in the log); a panic of the
+    graphics crates before anything has noticed the loss; and a loss while the very first
+    window after a start is being made, because there is no device to watch yet. In the first
+    5 s after an update these end in a rollback, like every failed start.
   - Test builds only: the Cargo feature `graphics-loss-test` (never enabled by the release
     workflow) removes the DX12 device of the first `THL_TEST_GRAPHICS_LOSS` windows. CI runs
-    the app with it on Windows (`scripts/ci/Test-GraphicsLoss.ps1`).
+    the app with it on Windows (`scripts/ci/Test-GraphicsLoss.ps1`): lost between two frames,
+    just before the window gets another size, and in the frame in which the user opens the
+    window; and that a camera popup meanwhile stays as it is, with a used button off and
+    `elapsed_ms` still counted from the request. Not covered: a loss in the middle of drawing a frame (the software renderer of a
+    CI runner crashes on that) and a real driver.
+  - By hand, with a real driver and a release build: `pnputil /restart-device "<instance id>"`
+    as administrator, with the id of the display adapter from
+    `pnputil /enum-devices /class Display`. The screen goes black for a moment. The window
+    must come back after a few seconds in the same place, and the log must say "the graphics
+    device is lost" with the reason. Win+Ctrl+Shift+B is not a reliable test: on an Intel Arc
+    it did not lose the device.
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable with a visible focus, names for screen readers on the
   menu items and switches, meaning never by colour alone, readable at 100–200% scaling.
@@ -759,8 +786,8 @@ The app runs on managed company laptops. Treat every input as hostile.
    `unwrap()`/`expect()` on runtime data (panics only for programmer errors).
    A panic hook writes a crash note to the log and ends the app with exit code 2 (LWT
    marks it offline; the update watch reads 2 as a crash). There are two exceptions. The
-   window's panic over a lost graphics device unwinds to the window's event handler (§6). And checking a
-   received picture (rich toast, camera popup): `core/panicguard.rs` marks the thread,
+   window's panic over a lost graphics device unwinds to the window's event handler (§6).
+   And checking a received picture (rich toast, camera popup): `core/panicguard.rs` marks the thread,
    the hook lets that one panic unwind to the check, which refuses the picture (`invalid`)
    and logs a warning with only the code location. A second panic while it unwinds, or any
    panic after the check on the same thread, still ends the app with code 2.

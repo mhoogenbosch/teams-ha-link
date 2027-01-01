@@ -26,6 +26,7 @@ use teams_ha_link::core::graphics::{self, ErrorLog, Next, Recovery};
 use teams_ha_link::core::panicguard;
 use teams_ha_link::core::popup::Rect;
 use teams_ha_link::ui::theme;
+use windows_of_wgpu::Win32::Graphics::Direct3D12::ID3D12Device;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -173,6 +174,8 @@ impl eframe::App for Hosted {
         #[cfg(feature = "graphics-loss-test")]
         loss_test::run_if_due(ctx, frame);
         self.0.borrow_mut().logic(ctx, frame);
+        #[cfg(feature = "graphics-loss-test")]
+        loss_test::run_if_opened(frame, self.0.borrow().is_shown());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -202,9 +205,8 @@ fn options(shown: bool, again: bool, work_area: Option<egui::Vec2>) -> eframe::N
     }
 }
 
-/// wgpu tells when the device is lost, always before egui-wgpu panics over it. The device
-/// that is dropped with a window reports `Destroyed`, which is not a loss. `had_gpu` is
-/// whether the window before this one had a real graphics adapter.
+/// Watches the device of a new window. `had_gpu` is whether the window before this one had a
+/// real graphics adapter.
 fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell<bool>) {
     let Some(rs) = &cc.wgpu_render_state else {
         return;
@@ -219,18 +221,54 @@ fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell
     }
     // First, so a loss from here on is not wiped out.
     graphics::note_restored();
-    rs.device
-        .set_device_lost_callback(|reason, message| note_device_lost(reason, &message));
+    watch_loss(&rs.device);
     #[cfg(feature = "graphics-loss-test")]
     loss_test::schedule(wake);
     #[cfg(not(feature = "graphics-loss-test"))]
     let _ = wake;
 }
 
-fn note_device_lost(reason: wgpu::DeviceLostReason, message: &str) {
-    if reason == wgpu::DeviceLostReason::Unknown {
+/// Notes the loss of `device`, which wgpu tells in two ways. Mostly it reports the loss. But
+/// a call that fails without wgpu seeing why (giving the window another size, #139) comes
+/// back as an ordinary error, on which wgpu panics by default; so ask Windows then. After a
+/// loss nothing has to stop here: the next frame fails, and that ends only the window.
+fn watch_loss(device: &wgpu::Device) {
+    // Windows' own device, taken once: asking wgpu for it takes locks of wgpu, and a handle
+    // to wgpu's device would keep that alive for ever. This one goes away with it.
+    // SAFETY: only used to ask why the device was removed.
+    let raw = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.map(|d| d.raw_device().clone());
+    let of_loss = raw.clone();
+    device.set_device_lost_callback(move |why, message| {
+        // `Destroyed`: dropped together with its window, which is not a loss.
+        if why == wgpu::DeviceLostReason::Unknown {
+            note_device_lost(removed_reason(of_loss.as_ref()).as_deref(), &message);
+        }
+    });
+    device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
+        let reason = removed_reason(raw.as_ref());
+        if reason.is_some() || graphics::is_lost() {
+            note_device_lost(reason.as_deref(), &error.to_string());
+        } else {
+            // The device works, so this is a bug: stop, as wgpu does by default.
+            panic!("wgpu error: {error}");
+        }
+    }));
+}
+
+/// Why Windows removed the device, with the error code; `None` while it works.
+fn removed_reason(device: Option<&ID3D12Device>) -> Option<String> {
+    // SAFETY: a query on a device that this reference keeps alive, allowed on any thread.
+    let reason = unsafe { device?.GetDeviceRemovedReason() };
+    reason.err().map(|e| e.to_string())
+}
+
+fn note_device_lost(reason: Option<&str>, message: &str) {
+    // Later errors of the same device say nothing new.
+    if !graphics::is_lost() {
         graphics::note_lost();
-        tracing::warn!(message, "window: the graphics device is lost");
+        // Without a reason of Windows wgpu gave the device up, e.g. out of graphics memory.
+        let reason = reason.unwrap_or("none from Windows");
+        tracing::warn!(reason, message, "window: the graphics device is lost");
     }
 }
 
@@ -278,6 +316,10 @@ impl ApplicationHandler<UserEvent> for Shell<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        #[cfg(feature = "graphics-loss-test")]
+        if matches!(event, WindowEvent::Resized(_)) {
+            loss_test::run_at_resize();
+        }
         self.pass(event_loop, |e| e.window_event(event_loop, id, event));
     }
 
@@ -488,21 +530,31 @@ fn remove_device(device: &wgpu::Device) {
 
 /// Test builds only (`--features graphics-loss-test`, never a release): the first
 /// `THL_TEST_GRAPHICS_LOSS` windows lose their device `THL_TEST_GRAPHICS_LOSS_AFTER` seconds
-/// (3 without it) after they are built.
+/// (3 without it) after they are built. With `THL_TEST_GRAPHICS_LOSS_AT=resize` the window
+/// then changes its size and loses its device while the graphics crates handle that; with
+/// `show` it loses it in the frame in which the user opens the window from the tray.
 #[cfg(feature = "graphics-loss-test")]
 mod loss_test {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
 
     use eframe::{egui, wgpu};
+    use windows_of_wgpu::Win32::Graphics::Direct3D12::{
+        D3D12_FENCE_FLAG_NONE, ID3D12CommandQueue, ID3D12Device, ID3D12Fence,
+    };
 
     thread_local! {
         static WINDOWS: Cell<usize> = const { Cell::new(0) };
         static DUE: Cell<Option<Instant>> = const { Cell::new(None) };
+        static AT_RESIZE: Cell<Option<(wgpu::Device, wgpu::Queue)>> = const { Cell::new(None) };
     }
 
     fn number(name: &str) -> Option<usize> {
         std::env::var(name).ok()?.parse().ok()
+    }
+
+    fn is_at(moment: &str) -> bool {
+        std::env::var("THL_TEST_GRAPHICS_LOSS_AT").is_ok_and(|v| v == moment)
     }
 
     /// For every new window.
@@ -521,26 +573,91 @@ mod loss_test {
         });
     }
 
-    /// Before a frame. Removing a device tells wgpu that all its work is done, so wgpu frees
-    /// the memory of a frame that is still being drawn. A real graphics card has stopped by
-    /// then, but the software renderer of a CI runner draws on with threads of this process
-    /// and crashes. So here, on the thread that draws, and after the last frame is done.
+    /// Before a frame.
     pub fn run_if_due(ctx: &egui::Context, frame: &eframe::Frame) {
-        if DUE.get().is_none_or(|t| Instant::now() < t) {
+        if is_at("show") || DUE.get().is_none_or(|t| Instant::now() < t) {
             return;
         }
         DUE.set(None);
         let Some(rs) = frame.wgpu_render_state() else {
             return;
         };
-        // An empty submission comes after the last frame was presented.
-        rs.queue.submit([]);
-        if let Err(e) = rs.device.poll(wgpu::PollType::wait_indefinitely()) {
-            tracing::warn!(error = %e, "TEST: the last frame did not finish");
+        if is_at("resize") {
+            AT_RESIZE.set(Some((rs.device.clone(), rs.queue.clone())));
+            let size = ctx.input(|i| i.content_rect().size()) + egui::vec2(24.0, 16.0);
+            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            return;
         }
-        super::remove_device(&rs.device);
+        remove(&rs.device, &rs.queue);
         // A frame, also when nothing changes: the loss shows only then.
         ctx.request_repaint();
+    }
+
+    /// In a frame, after the app handled what the user asked for and before it is drawn.
+    pub fn run_if_opened(frame: &eframe::Frame, shown: bool) {
+        if is_at("show")
+            && shown
+            && DUE.take().is_some()
+            && let Some(rs) = frame.wgpu_render_state()
+        {
+            remove(&rs.device, &rs.queue);
+        }
+    }
+
+    /// Before eframe hears that the window has another size. wgpu then checks the device,
+    /// waits until its queue is empty and gives the surface its new size. The loss must come
+    /// during that wait, so the queue is held up until the device is removed.
+    pub fn run_at_resize() {
+        let Some((device, queue)) = AT_RESIZE.take() else {
+            return;
+        };
+        finish_frame(&device, &queue);
+        // SAFETY: the device is not destroyed by hand. The fence lives until the device is
+        // removed, which ends the wait for it.
+        let fence = unsafe {
+            device
+                .as_hal::<wgpu::hal::api::Dx12>()
+                .and_then(|d| hold_up(d.raw_device(), d.raw_queue()).ok())
+        };
+        tracing::warn!(done = fence.is_some(), "TEST: graphics queue held up");
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            super::remove_device(&device);
+            drop(fence);
+        });
+    }
+
+    /// Makes `queue` wait for a fence that nobody signals.
+    ///
+    /// # Safety
+    /// The fence must be kept until the device is removed.
+    unsafe fn hold_up(
+        device: &ID3D12Device,
+        queue: &ID3D12CommandQueue,
+    ) -> windows_of_wgpu::core::Result<ID3D12Fence> {
+        // SAFETY: plain calls on a device and its own queue.
+        unsafe {
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+            queue.Wait(&fence, 1)?;
+            Ok(fence)
+        }
+    }
+
+    /// Removing a device tells wgpu that all its work is done, so wgpu frees the memory of a
+    /// frame that is still being drawn. A real graphics card has stopped by then, but the
+    /// software renderer of a CI runner draws on with threads of this process and crashes.
+    /// So only on the thread that draws, and after the last frame is done.
+    fn remove(device: &wgpu::Device, queue: &wgpu::Queue) {
+        finish_frame(device, queue);
+        super::remove_device(device);
+    }
+
+    fn finish_frame(device: &wgpu::Device, queue: &wgpu::Queue) {
+        // An empty submission comes after the last frame was presented.
+        queue.submit([]);
+        if let Err(e) = device.poll(wgpu::PollType::wait_indefinitely()) {
+            tracing::warn!(error = %e, "TEST: the last frame did not finish");
+        }
     }
 }
 
@@ -549,9 +666,8 @@ mod tests {
     use super::*;
     use eframe::egui_wgpu;
 
-    /// One frame through egui-wgpu on a real DX12 device (a software one is enough), after
-    /// `lose` did something to it.
-    fn draw_after(lose: impl FnOnce(&wgpu::Device)) {
+    /// A real DX12 device (a software one is enough), watched like the window's.
+    fn watched_device() -> (wgpu::Device, wgpu::Queue) {
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
@@ -568,7 +684,23 @@ mod tests {
                 .await
                 .expect("a DX12 device")
         });
-        device.set_device_lost_callback(|reason, message| note_device_lost(reason, &message));
+        watch_loss(&device);
+        (device, queue)
+    }
+
+    /// A call that wgpu refuses with an ordinary error, whatever state the device is in.
+    fn cause_error(device: &wgpu::Device) {
+        let _ = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 4,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::MAP_WRITE,
+            mapped_at_creation: false,
+        });
+    }
+
+    /// One frame through egui-wgpu, after `lose` did something to its device.
+    fn draw_after(lose: impl FnOnce(&wgpu::Device)) {
+        let (device, queue) = watched_device();
         let mut renderer = egui_wgpu::Renderer::new(
             &device,
             wgpu::TextureFormat::Rgba8Unorm,
@@ -608,6 +740,21 @@ mod tests {
                 graphics::note_restored();
                 let r = panicguard::run_window(|| draw_after(|_| {}));
                 println!("THL next device draws: {}", r.is_some());
+            }
+            // The first call that fails gives an error instead of the news of the loss (#139).
+            "error-of-a-removed-device" => {
+                let r = panicguard::run_window(|| {
+                    let (device, _queue) = watched_device();
+                    remove_device(&device);
+                    assert!(!graphics::is_lost());
+                    cause_error(&device);
+                    cause_error(&device);
+                });
+                println!("THL caught: {}, lost: {}", r.is_none(), graphics::is_lost());
+            }
+            "error-of-a-working-device" => {
+                let _ = panicguard::run_window(|| cause_error(&watched_device().0));
+                println!("THL not reached");
             }
             // The same loss without the guard: what happened before #131 was fixed.
             "unguarded" => {
@@ -652,7 +799,10 @@ mod tests {
         assert_eq!(code, Some(0), "{text}");
         assert!(text.contains("THL caught: true, lost: true"), "{text}");
         assert!(text.contains("THL next device draws: true"), "{text}");
-        for scenario in ["unguarded", "own-panic"] {
+        let (code, text) = run("error-of-a-removed-device");
+        assert_eq!(code, Some(0), "{text}");
+        assert!(text.contains("THL caught: false, lost: true"), "{text}");
+        for scenario in ["error-of-a-working-device", "unguarded", "own-panic"] {
             let (code, text) = run(scenario);
             assert_eq!(
                 code,

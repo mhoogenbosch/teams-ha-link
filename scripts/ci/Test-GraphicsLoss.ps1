@@ -42,7 +42,37 @@ public static class AppWindows {
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     private struct Rect { public int Left, Top, Right, Bottom; }
+    private struct Point { public int X, Y; }
+
+    // The camera popup, while it is on the screen; zero otherwise.
+    public static IntPtr Popup() {
+        IntPtr hwnd = FindWindow("TeamsHaLinkPopup", null);
+        return IsWindowVisible(hwnd) ? hwnd : IntPtr.Zero;
+    }
+    public static string Text(IntPtr hwnd) {
+        var text = new StringBuilder(256);
+        GetWindowText(hwnd, text, text.Capacity);
+        return text.ToString();
+    }
+    // A click on the only button of the popup, which is along its bottom. The real mouse goes
+    // there too: a mouse elsewhere ends a press.
+    public static void ClickPopupButton(IntPtr hwnd) {
+        Rect r;
+        GetClientRect(hwnd, out r);
+        int x = r.Right / 2, y = r.Bottom - 24;
+        var at = new Point { X = x, Y = y };
+        ClientToScreen(hwnd, ref at);
+        SetCursorPos(at.X, at.Y);
+        System.Threading.Thread.Sleep(50);
+        foreach (uint msg in new uint[] { 0x200, 0x201, 0x202 }) PostMessage(hwnd, msg, IntPtr.Zero, (IntPtr)(y << 16 | x));
+        System.Threading.Thread.Sleep(150);
+    }
 
     public static IntPtr Find(uint pid, string title) {
         IntPtr found = IntPtr.Zero;
@@ -137,11 +167,12 @@ function Measure-Text([string]$Text, [string]$Pattern) {
 
 # Starts the app with so many losses, waits until every window has its device (or the app ends),
 # and runs the check. $Prepare runs when the first window is there, before its loss.
-function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scriptblock]$Check, [int]$WaitSeconds, [int]$LossAfter = 3, [scriptblock]$Prepare) {
+function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scriptblock]$Check, [int]$WaitSeconds, [int]$LossAfter = 3, [string]$LossAt, [scriptblock]$Prepare) {
     Write-Output "=== $Name"
     if (Test-Path $logs) { Remove-Item (Join-Path $logs '*') -Force }
     $env:THL_TEST_GRAPHICS_LOSS = "$Losses"
     $env:THL_TEST_GRAPHICS_LOSS_AFTER = "$LossAfter"
+    $env:THL_TEST_GRAPHICS_LOSS_AT = $LossAt
     $start = @{ FilePath = $exePath; PassThru = $true }
     if ($Arguments) { $start.ArgumentList = $Arguments }
     $app = Start-Process @start
@@ -149,9 +180,13 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
     $ok = $false
     try {
         if ($Prepare) {
-            Wait-Until { [AppWindows]::Count($app.Id, $title)[1] -eq 1 } 'the first window did not open'
+            $hidden = $Arguments -contains '--autostart'
+            Wait-Until -Message 'the first window did not open' -Condition {
+                $count = [AppWindows]::Count($app.Id, $title)
+                $count[0] -eq 1 -and ($hidden -or $count[1] -eq 1) -and (Read-AppLog) -match $ready
+            }
             & $Prepare $app
-            if ((Read-AppLog) -match 'the graphics device is lost') { throw 'the device was lost before the test was ready; raise LossAfter' }
+            if ($LossAt -ne 'show' -and (Read-AppLog) -match 'the graphics device is lost') { throw 'the device was lost before the test was ready; raise LossAfter' }
         }
         Wait-Until -LimitSeconds $WaitSeconds -Message "no '$ready' for every window in $WaitSeconds s" -Condition {
             $log = Read-AppLog
@@ -167,12 +202,13 @@ function Invoke-Scenario([string]$Name, [int]$Losses, [string[]]$Arguments, [scr
         if (-not $app.HasExited) { $app.Kill(); $app.WaitForExit() }
         if (-not $ok) { Write-Output '--- app log ---' }
         Read-AppLog
-        Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER -ErrorAction SilentlyContinue
+        Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER, Env:THL_TEST_GRAPHICS_LOSS_AT -ErrorAction SilentlyContinue
     }
 }
 
 # The Windows error code behind the loss is in the log, and errors do not flood it.
 function Assert-Reason([string]$Log) {
+    if ($Log -notmatch 'the graphics device is lost.*reason=.*0x887A0005') { throw 'the log does not say why Windows removed the device' }
     if ($Log -notmatch 'window: graphics error.*0x887A0005') { throw 'the log does not have the Windows error code of the loss' }
     $lines = Measure-Text $Log 'window: graphics error'
     if ($lines -gt 40) { throw "$lines graphics errors in the log" }
@@ -213,6 +249,15 @@ Invoke-Scenario 'the window is open' 2 @() -WaitSeconds 90 -Check {
     Assert-Survived $App 2
 }
 
+# The call that gives the window its new size then fails before wgpu has noticed the loss, with
+# an ordinary error (#139).
+Invoke-Scenario 'the device is lost while the window changes size' 2 @() -WaitSeconds 90 -LossAt 'resize' -Check {
+    param($App)
+    Assert-Window $App 1 'the window did not come back'
+    Assert-Survived $App 2
+    if ((Measure-Text (Read-AppLog) 'ResizeBuffers failed') -lt 1) { throw 'the loss did not come while the window got its new size' }
+}
+
 Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 90 -Check {
     param($App)
     Assert-Window $App 0 'the hidden window came up by itself'
@@ -223,11 +268,97 @@ Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 90 -Check {
     if ($App.HasExited) { throw 'the app exited when its window was opened' }
 }
 
+# A camera popup is open, and its button is clicked and off, while the window is lost twice.
+# The popup has its own thread and is drawn without the graphics device: it must not notice.
+Add-Type -AssemblyName System.Drawing
+$bitmap = New-Object System.Drawing.Bitmap 320, 180
+$stream = New-Object System.IO.MemoryStream
+$bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+# Long enough for two losses, which take about 30 s, also on a slow runner.
+$keepOpen = 60
+# The app opens this popup at its start.
+function Use-TestPopup([hashtable]$Button) {
+    $env:THL_TEST_GRAPHICS_LOSS_POPUP = @{
+        id = 'test'; title = 'Door'; image = [Convert]::ToBase64String($stream.ToArray()); timeout = 120; keep_open_time = $keepOpen
+        buttons = @(@{ id = 'open'; title = 'Open' } + $Button)
+    } | ConvertTo-Json -Compress -Depth 4
+}
+# When the app logged the first line with this text.
+function Get-LogTime([string]$Text) {
+    if ((Read-AppLog) -notmatch "(?m)^(\S+Z) .*$([regex]::Escape($Text))") { throw "not in the log: $Text" }
+    [DateTimeOffset]::Parse($Matches[1], [cultureinfo]::InvariantCulture)
+}
+$stays = 'camera popup button clicked; the popup stays open'
+try {
+    Use-TestPopup @{ confirm = $true; keep_open = $true }
+    Invoke-Scenario 'a camera popup stays open after a click' 2 @() -WaitSeconds 90 -LossAfter 10 -Prepare {
+        Wait-Until { [AppWindows]::Popup() -ne [IntPtr]::Zero } 'the popup did not open' -LimitSeconds 8
+        $script:popup = [AppWindows]::Popup()
+        # Clicks count only after 0.7 s; the first one asks, the second one is the answer.
+        foreach ($i in 1, 2) {
+            Start-Sleep -Seconds 1
+            [AppWindows]::ClickPopupButton($script:popup)
+        }
+        Wait-Until { (Measure-Text (Read-AppLog) $stays) -eq 1 } 'the click on the button did not count' -LimitSeconds 3
+    } -Check {
+        param($App)
+        Assert-Window $App 1 'the window did not come back'
+        Assert-Survived $App 2
+        if ([AppWindows]::Popup() -ne $script:popup) { throw 'the popup did not stay open' }
+        $text = [AppWindows]::Text($script:popup)
+        if ($text -notlike 'Open: *') { throw "the popup does not show that its button was used: $text" }
+        foreach ($i in 1, 2, 3) {
+            Start-Sleep -Seconds 1
+            [AppWindows]::ClickPopupButton($script:popup)
+        }
+        if ([AppWindows]::Popup() -ne $script:popup) { throw 'a click on the used button closed the popup' }
+        if ([AppWindows]::Text($script:popup) -ne $text) { throw 'a click on the used button changed it' }
+        if ((Measure-Text (Read-AppLog) $stays) -ne 1) { throw 'the used button counted again' }
+        Wait-Until { [AppWindows]::Popup() -eq [IntPtr]::Zero } 'the popup stays open for ever' -LimitSeconds 90
+        # Both times from the log of the app, so a slow check does not count.
+        $open = ((Get-LogTime 'camera popup closed: its time is up') - (Get-LogTime $stays)).TotalSeconds
+        Write-Output "the popup closed $open s after the click"
+        if ([Math]::Abs($open - $keepOpen) -gt 4) { throw "expected about $keepOpen s" }
+    }
+
+    # The click says how long ago the popup was asked for, also when the window was built again
+    # in between (#144).
+    Use-TestPopup @{}
+    Invoke-Scenario 'a click in a camera popup after the window was built again' 1 @() -WaitSeconds 90 -LossAfter 6 -Check {
+        param($App)
+        Assert-Window $App 1 'the window did not come back'
+        Assert-Survived $App 1
+        [AppWindows]::ClickPopupButton([AppWindows]::Popup())
+        Wait-Until { [AppWindows]::Popup() -eq [IntPtr]::Zero } 'the click did not count' -LimitSeconds 5
+        if ((Read-AppLog) -notmatch 'TEST: popup/result.*"elapsed_ms\\*":(\d+)') { throw 'no answer with elapsed_ms' }
+        $elapsed = [int]$Matches[1] / 1000
+        $click = Get-LogTime 'TEST: popup/result'
+        $asked = ($click - (Get-LogTime 'camera popup requested')).TotalSeconds
+        $built = ($click - (Get-LogTime $rebuilt)).TotalSeconds
+        Write-Output "elapsed_ms: $elapsed s; asked for $asked s before the click, window built again $built s before it"
+        if ($asked - $built -lt 5) { throw 'the window was built again too early for this check' }
+        if ([Math]::Abs($elapsed - $asked) -gt 1) { throw 'elapsed_ms does not count from the request' }
+    }
+}
+finally {
+    Remove-Item Env:THL_TEST_GRAPHICS_LOSS_POPUP -ErrorAction SilentlyContinue
+}
+
 # A window of another program, for the focus.
 $form = 'Add-Type -AssemblyName System.Windows.Forms; $f = New-Object System.Windows.Forms.Form; $f.Text = ''THL other program''; [void]$f.ShowDialog()'
 $other = Start-Process powershell.exe -ArgumentList '-NoProfile', '-STA', '-Command', "`"$form`"" -PassThru
 try {
     Wait-Until { [AppWindows]::Find($other.Id, 'THL other program') -ne [IntPtr]::Zero } 'the other program did not start'
+    # The loss shows in the very frame that should bring the window up (#139).
+    Invoke-Scenario 'the user opens the window from the tray while the device is lost' 1 @('--autostart') -WaitSeconds 90 -LossAfter 0 -LossAt 'show' -Prepare {
+        Enter-OtherApp
+        Invoke-SecondLaunch
+    } -Check {
+        param($App)
+        Assert-Window $App 1 'the window did not come up'
+        Assert-Survived $App 1
+        if ([AppWindows]::ForegroundPid() -ne $App.Id) { throw 'the window the user opened does not have the focus' }
+    }
     foreach ($maximized in $false, $true) {
         $kind = if ($maximized) { 'maximised' } else { 'moved' }
         Invoke-Scenario "the user works in another program ($kind window)" 1 @() -WaitSeconds 90 -LossAfter 15 -Prepare {
@@ -258,7 +389,11 @@ finally {
     if (-not $other.HasExited) { $other.Kill() }
 }
 
-Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 120 -Check {
+# As the first start after an update, with every window lost at once: the start is confirmed
+# to the update watch before the app gives up, so the update is not undone (#139).
+$token = '0123456789abcdef'
+$confirmed = New-Object System.Threading.EventWaitHandle $false, ManualReset, "Local\TeamsHaLink-start-$token"
+Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart', '--confirm-start', $token) -WaitSeconds 120 -LossAfter 0 -Check {
     param($App)
     if (-not $App.HasExited) { throw 'the app keeps trying for ever' }
     if ($App.ExitCode -ne 2) { throw "exit code $($App.ExitCode), expected 2" }
@@ -266,6 +401,7 @@ Invoke-Scenario 'a driver that keeps failing' 999 @('--autostart') -WaitSeconds 
     $built = Measure-Text $log $rebuilt
     if ($built -ne 5) { throw "the window was built again $built times, expected 5" }
     if ($log -notmatch 'the app stops: the graphics device was lost too often') { throw 'the log does not say why the app stopped' }
+    if (-not $confirmed.WaitOne(0)) { throw 'the app stopped before it confirmed its start to the update watch' }
     # Whether Windows shows it depends on the runner; the app must have tried, and not hang on it.
     if ($log -notmatch 'told the user with a notification|the stop notification') { throw 'the app did not try to tell the user' }
     Assert-Reason $log
