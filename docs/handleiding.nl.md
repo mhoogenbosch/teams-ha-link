@@ -1192,6 +1192,12 @@ antwoord schrijven, en is dan dus feitelijk een sleutel van de deur. De companio
 onder [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Bedenk dat iedereen achter je ontgrendelde pc kan klikken.
 
+**Een klik die te laat aankomt, doet niets.** Valt het netwerk even weg, dan kan een klik tot
+ongeveer een minuut later bij Home Assistant aankomen. Met companion-integratie v0.7.0 of later
+en app 0.7.0 of later telt een klik die langer dan 10 seconden onderweg was niet meer: het
+antwoord is dan `too_late`, zonder knop, dus de deur blijft dicht. Een popup die open blijft,
+zegt "Mislukt". Open de deur dan op een andere manier.
+
 In je eigen MQTT-bericht zijn dit de extra velden van `popup/show`:
 
 - `path` (optioneel): de pagina voor een klik op de foto. Begint met één `/`, hooguit 256
@@ -1278,6 +1284,11 @@ volgt nog één `popup/result` zonder `open`: stuur tot dan foto's. Stuur
 `teamshalink/laptop_1234/popup/feedback`, niet retained. `text` is optioneel, hooguit 40 tekens.
 Alleen het eerste bericht telt, en alleen voor een aangeklikte knop van de popup die nog open is;
 er komt geen antwoord.
+
+Elk antwoord met de reden `clicked` heeft ook `elapsed_ms`: hoeveel milliseconden na het verzoek
+je klikte. Vergelijk dat met de tijd sinds je het verzoek stuurde; is het verschil meer dan 10
+seconden, negeer de klik dan. Staan de topics één voor één in de ACL van je broker, voeg dan
+`popup/feedback` toe: Home Assistant schrijft het en deze pc leest het.
 
 ## 10. Het venster en het pictogram
 

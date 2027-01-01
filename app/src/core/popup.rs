@@ -57,7 +57,8 @@
 //!   the first click only asks "click again" and falls back after [`CONFIRM_TIME`]; a second
 //!   click within that time counts. `path`: a page that opens with the click as well.
 //! * The answer to a chosen button is `{"id", "button": "open", "reason": "clicked"}`;
-//!   every other answer keeps its two fields.
+//!   every other answer keeps its two fields. Every click also has `elapsed_ms`
+//!   ([`click_payload`]).
 //!
 //! A button only counts while its popup is on the screen, and a popup with one of these
 //! fields ignores clicks in its first [`CLICK_GUARD`]: somebody who was just clicking there
@@ -474,19 +475,24 @@ pub fn result_payload(id: &str, reason: Reason) -> String {
     json!({ "id": id, "reason": reason.as_str() }).to_string()
 }
 
-/// The `popup/result` payload, with the button the user chose, if any.
-pub fn answer_payload(id: &str, button: Option<&str>, reason: Reason) -> String {
-    match button {
-        Some(b) => json!({ "id": id, "button": b, "reason": reason.as_str() }).to_string(),
-        None => result_payload(id, reason),
-    }
-}
-
-/// The `popup/result` payload of a button that leaves the popup open; one without `open`
+/// The `popup/result` payload of a click, `elapsed` after the request came in: on a button,
+/// or on the popup itself. With `open` the button leaves the popup open; one without it
 /// follows when the popup closes.
-pub fn kept_open_payload(id: &str, button: &str) -> String {
-    json!({ "id": id, "button": button, "open": true, "reason": Reason::Clicked.as_str() })
-        .to_string()
+///
+/// `elapsed_ms` lets the companion see how long the click was on its way, without clocks that
+/// agree: what it measures between sending the request and getting the click, minus this. A
+/// click can arrive late: TCP keeps trying while the network is away, so one made then
+/// arrives once it is back, up to about a minute later.
+pub fn click_payload(id: &str, button: Option<&str>, open: bool, elapsed: Duration) -> String {
+    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let mut v = json!({ "id": id, "elapsed_ms": ms, "reason": Reason::Clicked.as_str() });
+    if let Some(b) = button {
+        v["button"] = b.into();
+    }
+    if open {
+        v["open"] = true.into();
+    }
+    v.to_string()
 }
 
 /// What the window reported about a shown popup.
@@ -1950,13 +1956,18 @@ mod tests {
 
     #[test]
     fn a_chosen_button_is_in_the_answer() {
-        let v = |b| -> serde_json::Value {
-            serde_json::from_str(&answer_payload("i", b, Reason::Clicked)).unwrap()
+        let v = |b, open| -> serde_json::Value {
+            let elapsed = Duration::from_micros(3_210_900);
+            serde_json::from_str(&click_payload("i", b, open, elapsed)).unwrap()
         };
+        let want = json!({"id": "i", "button": "open", "elapsed_ms": 3210, "reason": "clicked"});
+        assert_eq!(v(Some("open"), false), want);
+        let mut kept = want;
+        kept["open"] = true.into();
+        assert_eq!(v(Some("open"), true), kept);
         assert_eq!(
-            v(Some("open")),
-            json!({"id": "i", "button": "open", "reason": "clicked"})
+            v(None, false),
+            json!({"id": "i", "elapsed_ms": 3210, "reason": "clicked"})
         );
-        assert_eq!(v(None), json!({"id": "i", "reason": "clicked"}));
     }
 }

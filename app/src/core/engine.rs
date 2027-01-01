@@ -298,6 +298,9 @@ pub enum PlatformEvent {
     Popup {
         serial: u64,
         outcome: popup::Outcome,
+        /// When it happened in the window. The engine can get to it later (a slow tick, the
+        /// PC slept), and a click that waited must not look fresh.
+        at: Instant,
     },
 }
 
@@ -1013,6 +1016,8 @@ struct CurrentPopup {
     path: Option<String>,
     buttons: Vec<popup::PopupButton>,
     keep_open_time: Duration,
+    /// When the request came in. On Windows this clock also runs while the PC sleeps.
+    received: Instant,
     /// The buttons that were clicked while the popup stayed.
     kept: Vec<KeptButton>,
     stage: PopupStage,
@@ -3122,6 +3127,7 @@ impl<P: Platform> Engine<P> {
             path,
             buttons,
             keep_open_time,
+            received: now,
             kept: Vec::new(),
             stage: PopupStage::Decoding {
                 deadline: now + POPUP_DECODE_TIMEOUT,
@@ -3458,9 +3464,9 @@ impl<P: Platform> Engine<P> {
     /// counts only here: for the popup with this serial, and only while it is on the screen
     /// for the engine too. A click that crosses the timeout, a lock or a share comes too late
     /// and does nothing.
-    fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+    fn on_popup_outcome_at(&mut self, serial: u64, outcome: popup::Outcome, at: Instant) {
         if let popup::Outcome::Button(b) = outcome
-            && self.keep_popup_open(serial, b, Instant::now())
+            && self.keep_popup_open(serial, b, at)
         {
             return;
         }
@@ -3474,21 +3480,26 @@ impl<P: Platform> Engine<P> {
             (None, Some(current)) => (current, false),
             (None, None) => return,
         };
-        let (reason, button, path) = match outcome {
-            popup::Outcome::Clicked => (popup::Reason::Clicked, None, p.path.clone()),
-            popup::Outcome::Closed => (popup::Reason::Clicked, None, None),
-            popup::Outcome::Failed => (popup::Reason::Suppressed, None, None),
+        let (button, path) = match outcome {
+            popup::Outcome::Clicked => (None, p.path.clone()),
+            popup::Outcome::Closed | popup::Outcome::Failed => (None, None),
             popup::Outcome::Button(i) => match p.buttons.get(usize::from(i)) {
-                Some(b) => (popup::Reason::Clicked, Some(b.id.clone()), b.path.clone()),
+                Some(b) => (Some(b.id.clone()), b.path.clone()),
                 // Cannot happen: the window got its buttons from this popup.
-                None => (popup::Reason::Clicked, None, None),
+                None => (None, None),
             },
+        };
+        let answer = if outcome == popup::Outcome::Failed {
+            popup::result_payload(&p.id, popup::Reason::Suppressed)
+        } else {
+            let elapsed = at.saturating_duration_since(p.received);
+            popup::click_payload(&p.id, button.as_deref(), false, elapsed)
         };
         tracing::info!(outcome = ?outcome, "camera popup ended");
         if behind {
-            self.end_prev_popup_with(button.as_deref(), reason);
+            self.end_prev_popup_with(&answer);
         } else {
-            self.finish_popup_with(button.as_deref(), reason);
+            self.finish_popup_with(&answer);
         }
         if let Some(path) = path {
             self.open_ha_page(&path);
@@ -3523,7 +3534,12 @@ impl<P: Platform> Engine<P> {
             wait_until: Some(now + popup::feedback_wait(p.keep_open_time)),
             answered: false,
         });
-        let payload = popup::kept_open_payload(&p.id, &b.id);
+        let payload = popup::click_payload(
+            &p.id,
+            Some(&b.id),
+            true,
+            now.saturating_duration_since(p.received),
+        );
         let path = b.path.clone();
         tracing::info!(button, "camera popup button clicked; the popup stays open");
         self.publish_popup_result(&payload);
@@ -3626,11 +3642,17 @@ impl<P: Platform> Engine<P> {
     /// picture, and publishes `reason` (not rate limited: one popup at a time, and the
     /// requests were rate limited when they came in).
     fn finish_popup(&mut self, reason: popup::Reason) {
-        self.finish_popup_with(None, reason);
+        if let Some(answer) = self
+            .popup
+            .as_ref()
+            .map(|p| popup::result_payload(&p.id, reason))
+        {
+            self.finish_popup_with(&answer);
+        }
     }
 
-    /// [`Self::finish_popup`], with the button the user chose.
-    fn finish_popup_with(&mut self, button: Option<&str>, reason: popup::Reason) {
+    /// [`Self::finish_popup`], with this answer.
+    fn finish_popup_with(&mut self, answer: &str) {
         let Some(p) = self.popup.take() else {
             return;
         };
@@ -3646,21 +3668,27 @@ impl<P: Platform> Engine<P> {
             PopupStage::Checking { .. } => {}
             PopupStage::Shown { .. } => self.platform.hide_popup(p.serial),
         }
-        self.publish_popup_result(&popup::answer_payload(&p.id, button, reason));
+        self.publish_popup_result(answer);
         // A popup that waited on the screen behind this one is the current one again.
         self.popup = self.popup_prev.take();
     }
 
     /// Ends the popup that waited on the screen behind a newer one, with its one answer.
     fn end_prev_popup(&mut self, reason: popup::Reason) {
-        self.end_prev_popup_with(None, reason);
+        if let Some(answer) = self
+            .popup_prev
+            .as_ref()
+            .map(|p| popup::result_payload(&p.id, reason))
+        {
+            self.end_prev_popup_with(&answer);
+        }
     }
 
-    /// [`Self::end_prev_popup`], with the button the user chose.
-    fn end_prev_popup_with(&mut self, button: Option<&str>, reason: popup::Reason) {
+    /// [`Self::end_prev_popup`], with this answer.
+    fn end_prev_popup_with(&mut self, answer: &str) {
         if let Some(prev) = self.popup_prev.take() {
             self.platform.hide_popup(prev.serial);
-            self.publish_popup_result(&popup::answer_payload(&prev.id, button, reason));
+            self.publish_popup_result(answer);
         }
     }
 
@@ -4106,7 +4134,11 @@ impl<P: Platform> Engine<P> {
             }
             PlatformEvent::NetworkChanged => self.check_network(),
             PlatformEvent::RichToast { serial, outcome } => self.on_rich_toast(serial, outcome),
-            PlatformEvent::Popup { serial, outcome } => self.on_popup_outcome(serial, outcome),
+            PlatformEvent::Popup {
+                serial,
+                outcome,
+                at,
+            } => self.on_popup_outcome_at(serial, outcome, at),
         }
     }
 
@@ -5706,6 +5738,11 @@ mod tests {
     }
 
     impl Engine<Fake> {
+        /// An outcome that the window reports now.
+        fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+            self.on_popup_outcome_at(serial, outcome, Instant::now());
+        }
+
         /// Waits until every image sent to the blocking thread is back and handled.
         async fn settle_images(&mut self) {
             while !self.preparing.is_empty() {
@@ -7694,7 +7731,9 @@ mod tests {
             .filter(|(t, _)| *t == topic)
             .map(|(_, p)| {
                 let v: serde_json::Value = serde_json::from_str(p).unwrap();
-                assert_eq!(v.as_object().unwrap().len(), 2, "{p}");
+                let clicked = v["reason"] == "clicked";
+                assert_eq!(v["elapsed_ms"].is_u64(), clicked, "{p}");
+                assert_eq!(v.as_object().unwrap().len(), 2 + usize::from(clicked));
                 (
                     v["id"].as_str().unwrap().to_owned(),
                     v["reason"].as_str().unwrap().to_owned(),
@@ -7776,8 +7815,50 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|(t, _)| *t == topic)
-            .map(|(_, p)| serde_json::from_str(p).unwrap())
+            .map(|(_, p)| {
+                let mut v: serde_json::Value = serde_json::from_str(p).unwrap();
+                // Another number every time; only a click has it.
+                let elapsed = v.as_object_mut().unwrap().remove("elapsed_ms");
+                let clicked = v["reason"] == "clicked";
+                assert_eq!(elapsed.is_some_and(|e| e.is_u64()), clicked, "{p}");
+                v
+            })
             .collect()
+    }
+
+    /// Every click says how long after the request it was made, as the window saw it: also
+    /// when the engine gets to it much later, or the PC slept in between.
+    #[test]
+    fn a_click_says_how_old_its_popup_was() {
+        let elapsed = |e: &Engine<Fake>| -> Vec<u64> {
+            let topic = e.topics().popup_result();
+            e.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t == topic)
+                .filter_map(|(_, p)| {
+                    let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                    v["elapsed_ms"].as_u64()
+                })
+                .collect()
+        };
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        let received = e.popup.as_ref().unwrap().received;
+        let after = |ms: u64| received + Duration::from_millis(ms);
+        // A button that leaves the popup open, and one that closes it.
+        e.on_popup_outcome_at(s, popup::Outcome::Button(0), after(4200));
+        e.on_popup_outcome_at(s, popup::Outcome::Button(2), after(9001));
+        // A click on the picture; the clock never gives a negative time.
+        let s = show_door(&mut e, "b", t0);
+        let before = e.popup.as_ref().unwrap().received;
+        e.on_popup_outcome_at(s, popup::Outcome::Clicked, before);
+        // A close without a click has no time.
+        let s = show_door(&mut e, "c", t0);
+        e.on_popup_outcome_at(s, popup::Outcome::Failed, after(5000));
+        assert_eq!(elapsed(&e), [4200, 9001, 0]);
     }
 
     /// Shows a popup with [`ACTIONS`]; returns its serial.
@@ -8228,6 +8309,7 @@ mod tests {
             PlatformEvent::Popup {
                 serial: e.platform.popups[0].0,
                 outcome: popup::Outcome::Clicked,
+                at: Instant::now(),
             },
             &mut rx,
         )

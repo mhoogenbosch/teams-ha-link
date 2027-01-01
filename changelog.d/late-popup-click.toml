@@ -1,0 +1,10 @@
+type = "security"
+pr = 144
+
+[en]
+summary = "A click in a camera popup that reaches Home Assistant more than 10 seconds late, for example after a network dropout, no longer opens a door or does anything else."
+detail = "A popup that stays open then says Failed. This needs companion integration 0.7.0 or newer."
+
+[nl]
+summary = "Een klik in een camerapopup die meer dan 10 seconden te laat bij Home Assistant aankomt, bijvoorbeeld na een netwerkstoring, opent geen deur meer en doet ook verder niets."
+detail = "Een popup die open blijft, zegt dan Mislukt. Dit vraagt companion-integratie 0.7.0 of nieuwer."

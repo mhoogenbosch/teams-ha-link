@@ -507,6 +507,24 @@ Rules for all signals:
     comes while the popup is open replaces it. The app itself never says that something
     succeeded. The texts also go to screen readers (a UI Automation notification and the
     window's name), because the window never has the focus.
+  - **A click that arrives late** (every popup, no capability): each `popup/result` with the
+    reason `clicked` also has `elapsed_ms`, whole milliseconds between the moment the app got
+    the `popup/show` and the moment of the click in the window, on the clock of this PC
+    (`Instant`, on Windows `QueryPerformanceCounter`, which also counts sleep). Other reasons
+    do not have it, and a receiver ignores fields it does not know. The companion knows how
+    long ago it sent the request; what is left after subtracting `elapsed_ms` is the time the
+    request and the click spent on their way, without clocks that agree. Above 10 s (less for
+    a `keep_open_time` below 20: two thirds of `popup::feedback_wait`, so always before the
+    popup says that there was no answer) it does not count the click: no `clicked`, no button,
+    but the reason `too_late`. A negative, larger or unreadable `elapsed_ms` is refused as
+    well; a click without it (app 0.6.1 and older) counts as before. When a refused click left
+    the popup open, the companion sends `popup/feedback` with `"ok": false`.
+    *Why:* the app publishes with QoS 1. An unacknowledged publish is not sent again after a
+    reconnect (every session is clean, tested), and nothing is published while the connection
+    is known to be down. But while the network is silently away the click sits in the TCP
+    connection, which the app gives up only after its keep-alive (30–60 s); when the
+    network returns before that, TCP still delivers it. Measured with a local broker and all
+    packets dropped for 5–45 s: the click arrived up to 52 s after it was made.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
