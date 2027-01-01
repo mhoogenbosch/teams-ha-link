@@ -372,7 +372,12 @@ fn report(serial: u64, outcome: Outcome) {
         if let Ok(st) = s.try_borrow()
             && let Some(st) = st.as_ref()
         {
-            let _ = st.tx.send(PlatformEvent::Popup { serial, outcome });
+            let at = Instant::now();
+            let _ = st.tx.send(PlatformEvent::Popup {
+                serial,
+                outcome,
+                at,
+            });
         }
     });
 }
@@ -1114,7 +1119,9 @@ mod tests {
 
     fn outcome(rx: &mut UnboundedReceiver<PlatformEvent>) -> Option<(u64, Outcome)> {
         match rx.try_recv() {
-            Ok(PlatformEvent::Popup { serial, outcome }) => Some((serial, outcome)),
+            Ok(PlatformEvent::Popup {
+                serial, outcome, ..
+            }) => Some((serial, outcome)),
             Ok(other) => panic!("unexpected {other:?}"),
             Err(_) => None,
         }
