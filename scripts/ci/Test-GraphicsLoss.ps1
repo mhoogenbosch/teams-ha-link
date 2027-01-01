@@ -42,7 +42,37 @@ public static class AppWindows {
     [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hwnd, int command);
     [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr hwnd);
     [DllImport("user32.dll")] private static extern void keybd_event(byte key, byte scan, uint flags, UIntPtr extra);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
+    [DllImport("user32.dll")] private static extern bool ClientToScreen(IntPtr hwnd, ref Point point);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
     private struct Rect { public int Left, Top, Right, Bottom; }
+    private struct Point { public int X, Y; }
+
+    // The camera popup, while it is on the screen; zero otherwise.
+    public static IntPtr Popup() {
+        IntPtr hwnd = FindWindow("TeamsHaLinkPopup", null);
+        return IsWindowVisible(hwnd) ? hwnd : IntPtr.Zero;
+    }
+    public static string Text(IntPtr hwnd) {
+        var text = new StringBuilder(256);
+        GetWindowText(hwnd, text, text.Capacity);
+        return text.ToString();
+    }
+    // A click on the only button of the popup, which is along its bottom. The real mouse goes
+    // there too: a mouse elsewhere ends a press.
+    public static void ClickPopupButton(IntPtr hwnd) {
+        Rect r;
+        GetClientRect(hwnd, out r);
+        int x = r.Right / 2, y = r.Bottom - 24;
+        var at = new Point { X = x, Y = y };
+        ClientToScreen(hwnd, ref at);
+        SetCursorPos(at.X, at.Y);
+        System.Threading.Thread.Sleep(50);
+        foreach (uint msg in new uint[] { 0x200, 0x201, 0x202 }) PostMessage(hwnd, msg, IntPtr.Zero, (IntPtr)(y << 16 | x));
+        System.Threading.Thread.Sleep(150);
+    }
 
     public static IntPtr Find(uint pid, string title) {
         IntPtr found = IntPtr.Zero;
@@ -236,6 +266,54 @@ Invoke-Scenario 'hidden in the tray' 2 @('--autostart') -WaitSeconds 90 -Check {
     Invoke-SecondLaunch
     Assert-Window $App 1 'the window does not open any more'
     if ($App.HasExited) { throw 'the app exited when its window was opened' }
+}
+
+# A camera popup is open, and its button is clicked and off, while the window is lost twice.
+# The popup has its own thread and is drawn without the graphics device: it must not notice.
+Add-Type -AssemblyName System.Drawing
+$bitmap = New-Object System.Drawing.Bitmap 320, 180
+$stream = New-Object System.IO.MemoryStream
+$bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
+$keepOpen = 45
+$env:THL_TEST_GRAPHICS_LOSS_POPUP = @{
+    id = 'test'; title = 'Door'; image = [Convert]::ToBase64String($stream.ToArray()); timeout = 120; keep_open_time = $keepOpen
+    buttons = @(@{ id = 'open'; title = 'Open'; confirm = $true; keep_open = $true })
+} | ConvertTo-Json -Compress -Depth 4
+$stays = 'camera popup button clicked; the popup stays open'
+try {
+    Invoke-Scenario 'a camera popup stays open after a click' 2 @() -WaitSeconds 90 -LossAfter 12 -Prepare {
+        Wait-Until { [AppWindows]::Popup() -ne [IntPtr]::Zero } 'the popup did not open' -LimitSeconds 8
+        $script:popup = [AppWindows]::Popup()
+        # Clicks count only after 0.7 s; the first one asks, the second one is the answer.
+        foreach ($i in 1, 2) {
+            Start-Sleep -Seconds 1
+            [AppWindows]::ClickPopupButton($script:popup)
+        }
+        $script:clicked = Get-Date
+        Wait-Until { (Measure-Text (Read-AppLog) $stays) -eq 1 } 'the click on the button did not count' -LimitSeconds 3
+    } -Check {
+        param($App)
+        Assert-Window $App 1 'the window did not come back'
+        Assert-Survived $App 2
+        if ([AppWindows]::Popup() -ne $script:popup) { throw 'the popup did not stay open' }
+        $text = [AppWindows]::Text($script:popup)
+        if ($text -notlike 'Open: *') { throw "the popup does not show that its button was used: $text" }
+        foreach ($i in 1, 2, 3) {
+            Start-Sleep -Seconds 1
+            [AppWindows]::ClickPopupButton($script:popup)
+        }
+        if ([AppWindows]::Popup() -ne $script:popup) { throw 'a click on the used button closed the popup' }
+        if ([AppWindows]::Text($script:popup) -ne $text) { throw 'a click on the used button changed it' }
+        if ((Measure-Text (Read-AppLog) $stays) -ne 1) { throw 'the used button counted again' }
+        Wait-Until { [AppWindows]::Popup() -eq [IntPtr]::Zero } 'the popup stays open for ever'
+        $open = ((Get-Date) - $script:clicked).TotalSeconds
+        Write-Output "the popup closed $open s after the click"
+        if ([Math]::Abs($open - $keepOpen) -gt 4) { throw "expected about $keepOpen s" }
+        if ((Read-AppLog) -notmatch 'camera popup closed: its time is up') { throw 'the popup was not closed because its time was up' }
+    }
+}
+finally {
+    Remove-Item Env:THL_TEST_GRAPHICS_LOSS_POPUP -ErrorAction SilentlyContinue
 }
 
 # A window of another program, for the focus.

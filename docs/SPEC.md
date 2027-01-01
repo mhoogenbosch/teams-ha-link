@@ -663,7 +663,8 @@ Rules for all signals:
     workflow) removes the DX12 device of the first `THL_TEST_GRAPHICS_LOSS` windows. CI runs
     the app with it on Windows (`scripts/ci/Test-GraphicsLoss.ps1`): lost between two frames,
     just before the window gets another size, and in the frame in which the user opens the
-    window. Not covered: a loss in the middle of drawing a frame (the software renderer of a
+    window; and that a camera popup whose button left it open stays as it is meanwhile. Not
+    covered: a loss in the middle of drawing a frame (the software renderer of a
     CI runner crashes on that) and a real driver.
   - By hand, with a real driver and a release build: `pnputil /restart-device "<instance id>"`
     as administrator, with the id of the display adapter from

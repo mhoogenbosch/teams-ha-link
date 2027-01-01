@@ -462,6 +462,12 @@ pub fn main() -> ExitCode {
         update_requests: updates.requester(),
     });
 
+    // Test builds only: a camera popup that is open while the window loses its device (#139).
+    #[cfg(feature = "graphics-loss-test")]
+    if let Ok(payload) = std::env::var("THL_TEST_GRAPHICS_LOSS_POPUP") {
+        let _ = cmd_tx.send(EngineCmd::TestPopup(payload));
+    }
+
     let init = GuiInit {
         shared: shared.clone(),
         cmd: cmd_tx,

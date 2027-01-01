@@ -325,6 +325,9 @@ pub enum EngineCmd {
         forget: bool,
         done: std::sync::mpsc::Sender<ShutdownReport>,
     },
+    /// Test builds only: a `popup/show` message, as if Home Assistant sent it.
+    #[cfg(feature = "graphics-loss-test")]
+    TestPopup(String),
 }
 
 /// What a shutdown managed to send to the broker.
@@ -4216,6 +4219,11 @@ impl<P: Platform> Engine<P> {
             EngineCmd::RefreshNetwork => self.check_network(),
             // The updater logs each answer; here it only goes out.
             EngineCmd::UpdateAnswer(a) => self.publish_update_result(&a.payload()),
+            #[cfg(feature = "graphics-loss-test")]
+            EngineCmd::TestPopup(payload) => {
+                let topic = self.topics().popup_show();
+                self.on_message(&topic, payload.as_bytes(), false);
+            }
             EngineCmd::Shutdown { .. } => {}
         }
     }
