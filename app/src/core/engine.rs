@@ -4042,6 +4042,9 @@ impl<P: Platform> Engine<P> {
     /// Publishes the answer to a camera popup (#101), not retained. Without a connection it
     /// is lost: the companion then sees its own deadline.
     fn publish_popup_result(&self, payload: &str) {
+        // The only way to see it without a broker.
+        #[cfg(feature = "graphics-loss-test")]
+        tracing::info!(payload, "TEST: popup/result");
         #[cfg(test)]
         if let Ok(mut sent) = self.sent.lock() {
             sent.push((self.topics().popup_result(), payload.to_owned()));

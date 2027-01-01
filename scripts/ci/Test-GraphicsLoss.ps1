@@ -275,12 +275,21 @@ $bitmap = New-Object System.Drawing.Bitmap 320, 180
 $stream = New-Object System.IO.MemoryStream
 $bitmap.Save($stream, [System.Drawing.Imaging.ImageFormat]::Png)
 $keepOpen = 45
-$env:THL_TEST_GRAPHICS_LOSS_POPUP = @{
-    id = 'test'; title = 'Door'; image = [Convert]::ToBase64String($stream.ToArray()); timeout = 120; keep_open_time = $keepOpen
-    buttons = @(@{ id = 'open'; title = 'Open'; confirm = $true; keep_open = $true })
-} | ConvertTo-Json -Compress -Depth 4
+# The app opens this popup at its start.
+function Set-TestPopup([hashtable]$Button) {
+    $env:THL_TEST_GRAPHICS_LOSS_POPUP = @{
+        id = 'test'; title = 'Door'; image = [Convert]::ToBase64String($stream.ToArray()); timeout = 120; keep_open_time = $keepOpen
+        buttons = @(@{ id = 'open'; title = 'Open' } + $Button)
+    } | ConvertTo-Json -Compress -Depth 4
+}
+# When the app logged the first line with this text.
+function Get-LogTime([string]$Text) {
+    if ((Read-AppLog) -notmatch "(?m)^(\S+Z) .*$([regex]::Escape($Text))") { throw "not in the log: $Text" }
+    [DateTimeOffset]::Parse($Matches[1], [cultureinfo]::InvariantCulture)
+}
 $stays = 'camera popup button clicked; the popup stays open'
 try {
+    Set-TestPopup @{ confirm = $true; keep_open = $true }
     Invoke-Scenario 'a camera popup stays open after a click' 2 @() -WaitSeconds 90 -LossAfter 12 -Prepare {
         Wait-Until { [AppWindows]::Popup() -ne [IntPtr]::Zero } 'the popup did not open' -LimitSeconds 8
         $script:popup = [AppWindows]::Popup()
@@ -310,6 +319,25 @@ try {
         Write-Output "the popup closed $open s after the click"
         if ([Math]::Abs($open - $keepOpen) -gt 4) { throw "expected about $keepOpen s" }
         if ((Read-AppLog) -notmatch 'camera popup closed: its time is up') { throw 'the popup was not closed because its time was up' }
+    }
+
+    # The click says how long ago the popup was asked for, also when the window was built again
+    # in between (#144).
+    Set-TestPopup @{}
+    Invoke-Scenario 'a click in a camera popup after the window was built again' 1 @() -WaitSeconds 90 -LossAfter 6 -Check {
+        param($App)
+        Assert-Window $App 1 'the window did not come back'
+        Assert-Survived $App 1
+        [AppWindows]::ClickPopupButton([AppWindows]::Popup())
+        Wait-Until { [AppWindows]::Popup() -eq [IntPtr]::Zero } 'the click did not count' -LimitSeconds 5
+        if ((Read-AppLog) -notmatch 'TEST: popup/result.*"elapsed_ms\\*":(\d+)') { throw 'no answer with elapsed_ms' }
+        $elapsed = [int]$Matches[1] / 1000
+        $click = Get-LogTime 'TEST: popup/result'
+        $asked = ($click - (Get-LogTime 'camera popup requested')).TotalSeconds
+        $built = ($click - (Get-LogTime $rebuilt)).TotalSeconds
+        Write-Output "elapsed_ms: $elapsed s; asked for $asked s before the click, window built again $built s before it"
+        if ($asked - $built -lt 5) { throw 'the window was built again too early for this check' }
+        if ([Math]::Abs($elapsed - $asked) -gt 1) { throw 'elapsed_ms does not count from the request' }
     }
 }
 finally {
