@@ -688,6 +688,18 @@ mod tests {
         (device, queue)
     }
 
+    fn d3d12() -> Option<windows::Win32::Foundation::HMODULE> {
+        // SAFETY: a plain query.
+        unsafe {
+            windows::Win32::System::LibraryLoader::GetModuleHandleW(windows::core::w!("d3d12.dll"))
+        }
+        .ok()
+    }
+
+    fn d3d12_loaded() -> bool {
+        d3d12().is_some()
+    }
+
     /// A call that wgpu refuses with an ordinary error, whatever state the device is in.
     fn cause_error(device: &wgpu::Device) {
         let _ = device.create_buffer(&wgpu::BufferDescriptor {
@@ -768,6 +780,22 @@ mod tests {
                 });
                 println!("THL not reached");
             }
+            // The last handle on wgpu goes, and with it d3d12.dll, as when a lost window goes.
+            "teardown" => {
+                let (device, queue) = watched_device();
+                println!("THL d3d12.dll in use: {}", d3d12_loaded());
+                drop(queue);
+                drop(device);
+                println!("THL d3d12.dll after: {}", d3d12_loaded());
+                for i in 1..=5 {
+                    if let Some(h) = d3d12() {
+                        // SAFETY: an experiment in a process of its own, which ends here.
+                        let r = unsafe { windows::Win32::Foundation::FreeLibrary(h) };
+                        println!("THL free {i}: {r:?}, loaded: {}", d3d12_loaded());
+                    }
+                }
+                std::process::exit(0);
+            }
             other => panic!("unknown scenario {other}"),
         }
     }
@@ -802,6 +830,9 @@ mod tests {
         let (code, text) = run("error-of-a-removed-device");
         assert_eq!(code, Some(0), "{text}");
         assert!(text.contains("THL caught: false, lost: true"), "{text}");
+        let (code, text) = run("teardown");
+        panic!("EXPERIMENT {code:x?} {text}");
+        #[allow(unreachable_code)]
         for scenario in ["error-of-a-working-device", "unguarded", "own-panic"] {
             let (code, text) = run(scenario);
             assert_eq!(
