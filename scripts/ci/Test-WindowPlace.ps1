@@ -30,7 +30,7 @@ using System;
 using System.Runtime.InteropServices;
 using System.Text;
 public static class Screen {
-    [StructLayout(LayoutKind.Sequential)] private struct Header { public int Type, Size; public long Adapter; public uint Id; }
+    [StructLayout(LayoutKind.Sequential)] private struct Header { public int Type, Size, AdapterLow, AdapterHigh; public uint Id; }
     [StructLayout(LayoutKind.Sequential)] private struct GetScale { public Header Head; public int Min, Current, Max; }
     [StructLayout(LayoutKind.Sequential)] private struct SetScale { public Header Head; public int Value; }
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -79,7 +79,7 @@ public static class Screen {
         var path = new byte[72 * paths];
         QueryDisplayConfig(2, ref paths, path, ref modes, new byte[64 * modes], IntPtr.Zero);
         // The source of the first path: its adapter and id.
-        return new Header { Type = type, Size = size, Adapter = BitConverter.ToInt64(path, 0), Id = BitConverter.ToUInt32(path, 8) };
+        return new Header { Type = type, Size = size, AdapterLow = BitConverter.ToInt32(path, 0), AdapterHigh = BitConverter.ToInt32(path, 4), Id = BitConverter.ToUInt32(path, 8) };
     }
     // Steps of the scale, relative to what Windows recommends. This is what the Settings app uses.
     public static int[] Scales() {
