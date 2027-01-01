@@ -29,7 +29,9 @@ transport between the app and the broker.
   0.3.2 or newer and integration 0.4.0 or newer. The buttons, the page and the refreshing
   picture of a camera popup, and the sensors Displays, External display and On AC power need
   app 0.5.0 or newer and integration 0.6.0 or newer. Opening that page in Home Assistant
-  installed as an app in Edge needs app 0.6.0 or newer, and no newer integration. Moving an existing PC over keeps every
+  installed as an app in Edge needs app 0.6.0 or newer, and no newer integration. A button that
+  leaves the popup open and shows whether it worked needs app 0.7.0 and integration 0.7.0 or
+  newer. Moving an existing PC over keeps every
   entity_id, its history and long-term statistics. See its
   [installation steps](https://github.com/mhoogenbosch/teams-ha-link-ha#installation).
 - 📡 **Without the integration** the app still works on its own: with **Create the entities
@@ -115,6 +117,8 @@ via MQTT.
   verversende foto van een camerapopup, en de sensoren Displays, External display en On AC
   power vragen app 0.5.0 of nieuwer en integratie 0.6.0 of nieuwer. Die pagina openen in Home
   Assistant als geïnstalleerde app in Edge vraagt app 0.6.0 of nieuwer, en geen nieuwere integratie.
+  Een knop die de popup open laat en toont of het gelukt is, vraagt app 0.7.0 en integratie 0.7.0
+  of nieuwer.
   Bij het overzetten van een bestaande pc blijven alle entity_id's, de geschiedenis en de
   langetermijnstatistiek behouden.
 - 📡 **Zonder de integratie** werkt de app ook: met **Entiteiten aanmaken met MQTT-discovery**

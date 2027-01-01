@@ -488,11 +488,12 @@ The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) us
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`,
-`popup_refresh`, and `update_install` from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
+`popup_refresh`, `popup_keep_open`, and `update_install` from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
 Screen sharing, and update requests from Home Assistant came in app 0.3.2; the companion
 integration supports them from v0.4.0. The buttons, the page and the refreshing picture of a
 camera popup, and the sensors Displays, External display and On AC power came in app 0.5.0; the
-companion integration supports them from v0.6.0. With plain MQTT discovery the sensors need no
+companion integration supports them from v0.6.0. A button that leaves the popup open came in
+app 0.7.0, with companion integration v0.7.0. With plain MQTT discovery the sensors need no
 companion at all.
 
 | Topic | Direction | What it holds |
@@ -503,6 +504,7 @@ companion at all.
 | `toast/result` | app → Home Assistant | The outcome: which button, or why it ended |
 | `popup/show` | Home Assistant → app | A camera popup: a window with a large picture (see [A camera popup with a large picture](#a-camera-popup-with-a-large-picture)) |
 | `popup/update` | Home Assistant → app | A newer picture for the open popup (see [A picture that refreshes](#a-picture-that-refreshes)) |
+| `popup/feedback` | Home Assistant → app | What came of a button that leaves the popup open (see [A button that leaves the popup open](#a-button-that-leaves-the-popup-open)) |
 | `popup/result` | app → Home Assistant | Why the popup ended, or why it was not shown |
 | `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
 | `settings/set` | Home Assistant → app | A change of those settings |
@@ -1196,6 +1198,55 @@ In your own MQTT messages, send `{"id": "door-1", "image": "<base64 JPEG>"}` to
 message at most 528 KiB). There is no answer: the app ignores a message for another popup, or
 one that comes too late. Stop when `popup/result` has the answer of that popup. App 0.4.0 and
 older do not know this topic: look for `popup_refresh` in `features`.
+
+### A button that leaves the popup open
+
+Normally a click closes the popup. For a door you want to see who comes in, and whether it
+really opened. Give the button `keep_open: true` for that. This needs app 0.7.0 and companion
+integration v0.7.0 or later; without the option nothing changes.
+
+- After the click (with `confirm`: the second one) Home Assistant gets the answer at once, and
+  the popup stays. The button says **Busy…** and is off: it cannot be clicked again in this
+  popup, so nothing runs twice. The other buttons and the picture keep working.
+- Home Assistant then says what came of it, with the action `teams_ha_link.update_popup`. The
+  button turns green with a ✓ or red with a ✕, and says "Done", "Failed" or your own words. A
+  screen reader that supports notifications of Windows is told as well.
+- When the app hears nothing within 15 seconds, it says **No answer from Home Assistant**. Then you
+  do not know whether it worked: check the door. The app never says by itself that something
+  worked.
+- The popup closes 20 seconds after the click, whatever was left of its timeout. You can choose
+  10 to 60 seconds with `keep_open_time`, and close it earlier with a click on the picture or the
+  right mouse button. It still disappears at once when you share your screen or lock the PC, and
+  a newer popup takes its place.
+
+```yaml
+# In place of the last part of the example above; the button has keep_open: true as well.
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'clicked' and popup.button == 'open' }}"
+    then:
+      - action: lock.unlock
+        target:
+          entity_id: lock.front_door
+        continue_on_error: true
+      - wait_template: "{{ is_state('lock.front_door', 'unlocked') }}"
+        timeout: 10
+      - action: teams_ha_link.update_popup
+        data:
+          device_id: 0123456789abcdef0123456789abcdef
+          popup_id: "{{ popup.id }}"
+          success: "{{ wait.completed }}"
+          message: "{{ 'Unlocked' if wait.completed else 'Not unlocked' }}"
+```
+
+In your own MQTT messages (only when `popup_keep_open` is in `features`): `"keep_open": true` in
+a button and `"keep_open_time": 20` next to `buttons` in `popup/show`. The click answers
+`{"id": "door-1", "button": "open", "open": true, "reason": "clicked"}`, and one more
+`popup/result` without `open` follows when the popup closes: keep sending pictures until then.
+Send `{"id": "door-1", "button": "open", "ok": true, "text": "Opened"}` to
+`teamshalink/laptop_1234/popup/feedback`, not retained. `text` is optional, at most 40
+characters. Only the first message counts, and only for a clicked button of the popup that is
+still open; there is no answer.
 
 ## 10. The window and the tray icon
 

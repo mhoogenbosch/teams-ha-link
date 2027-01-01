@@ -125,6 +125,14 @@ not to be.
   broker ACL, with the second click (`confirm`) on, and only right after the request; see
   "Broker security" of the companion integration. The PC's own MQTT password may write
   `popup/result`, so with a button for a door that password is in effect a key to that door.
+- A button with `keep_open` (capability `popup_keep_open`) leaves the popup open after its
+  click. It still counts once per popup, in the window and in the engine. What Home Assistant
+  says on `popup/feedback` only changes the text and the colour of that button: never a click, a
+  page or an answer. It is taken once, live only, for the id of the popup on the screen and a
+  button that was clicked in it; the text is cleaned, plain and at most 40 characters. The app
+  never claims a result itself. Whoever can write that topic and read the id can make the popup
+  say "Opened" while the door is not, so it needs the same broker ACL. The label is also the name
+  of the window and goes to screen readers; other programs of the user can read it there.
 - The window reads Segoe UI (`segoeui.ttf`, and `seguisb.ttf` or `segoeuib.ttf` for titles)
   read-only from the Windows Fonts folder that Windows reports (not from an environment
   variable), at most 32 MiB per file, and checks each file before egui gets it; on any
