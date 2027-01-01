@@ -4,6 +4,18 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.7.2 — 2027-01-01
+
+**In short:** The window keeps its size when Windows restarts the graphics driver, and Video on now also reads the camera button in Teams. That may help if you use a virtual camera, but it has not been tried with a real one yet. Your settings stay as they are, and this version works with the same Teams HA Link integration as app 0.7.1.
+
+### 👍 Improved
+
+- Video on now also reads the camera button in the Teams window, which may help with a virtual camera that Windows does not report (#125). The Dutch labels of that button were measured in Teams; the English labels and a real virtual camera have not been tried yet. When the app does not recognise the button, the sensor works as before. (#129)
+
+### 🐛 Fixed
+
+- The window keeps its size when Windows restarts the graphics driver. On a screen with a scale above 100%, for example 150%, it could come back smaller after every restart. (#149)
+
 ## v0.7.1 — 2027-01-01
 
 **In short:** A button in a camera popup can now leave the popup open and show whether it worked, and a click in a camera popup that arrives too late no longer counts. If you use the Teams HA Link integration, [update it to version 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0) first: both need that version. Your settings and everything that already worked stay as they are. Version 0.7.0 of the app was skipped and never released.
