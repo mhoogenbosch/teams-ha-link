@@ -24,6 +24,7 @@ use super::camera::CameraMonitor;
 use super::popup::PopupHost;
 use super::uia::UiaProbe;
 use super::{consent, dpapi, hardware, network, process, toast};
+use teams_ha_link::core::camerabutton::CameraWatch;
 use teams_ha_link::core::micbutton::MicMissNotice;
 use teams_ha_link::core::probe::ProbeStatus;
 
@@ -34,6 +35,8 @@ pub struct WinPlatform {
     uia: Option<UiaProbe>,
     teams_pids: HashSet<u32>,
     ui_muted: Option<bool>,
+    /// What the Teams window last said about the camera (#125).
+    ui_camera: CameraWatch,
     /// What the Teams window last said about screen sharing (#3).
     ui_sharing: Option<bool>,
     /// The screen-sharing detection is on (#3).
@@ -47,6 +50,8 @@ pub struct WinPlatform {
     share_looks: u64,
     /// Once per call, logs that the microphone button was not recognised (v0.3.1).
     mic_miss: MicMissNotice,
+    /// The same for the camera button (#125).
+    camera_miss: MicMissNotice,
     /// The default communications playback device as last read (#4): read again on a
     /// device notification and on every full evaluation.
     output: (AudioOutput, Option<String>),
@@ -82,12 +87,14 @@ impl WinPlatform {
             uia: None,
             teams_pids: HashSet::new(),
             ui_muted: None,
+            ui_camera: CameraWatch::default(),
             ui_sharing: None,
             share_on: false,
             in_call: false,
             meeting_hint: false,
             share_looks: 0,
             mic_miss: MicMissNotice::default(),
+            camera_miss: MicMissNotice::default(),
             output: (AudioOutput::Unknown, None),
             displays: (Displays::default(), -1),
             limits: BTreeMap::new(),
@@ -269,6 +276,7 @@ impl Platform for WinPlatform {
                 if full {
                     u.request(&self.teams_pids, self.share_on);
                 }
+                let mut camera = None;
                 // Never waits: picks up an answer from the worker thread if there is one.
                 match u.status() {
                     ProbeStatus::Done(Ok(r)) => {
@@ -284,6 +292,15 @@ impl Platform for WinPlatform {
                                  unknown"
                             );
                         }
+                        // With the microphone button understood, the window is in a language
+                        // we know, so only the camera button is new or renamed (#125).
+                        if self.camera_miss.look(r.muted.is_some(), r.camera.is_some()) {
+                            tracing::info!(
+                                "the Teams camera button was not recognised in this call; Video \
+                                 on follows the camera use that Windows reports"
+                            );
+                        }
+                        camera = Some(r.camera);
                         self.ui_muted = r.muted.filter(|_| mic);
                         self.ui_sharing = r.sharing.filter(|_| self.share_on);
                         self.share_looks += 1;
@@ -291,6 +308,7 @@ impl Platform for WinPlatform {
                     }
                     ProbeStatus::Done(Err(e)) => {
                         self.ui_muted = None;
+                        camera = Some(None);
                         self.ui_sharing = None;
                         self.share_looks += 1;
                         self.limit(Feature::UiAutomation, &e);
@@ -302,10 +320,17 @@ impl Platform for WinPlatform {
                             );
                         }
                         self.ui_muted = None;
+                        self.ui_camera.unknown();
                         self.ui_sharing = None;
                     }
                     // A slow answer keeps the previous value, so the state does not flap.
                     ProbeStatus::TimedOut | ProbeStatus::Pending | ProbeStatus::Idle => {}
+                }
+                if self.ui_camera.sample(raw.teams_camera_in_use, camera)
+                    && let Some(u) = self.uia.as_ref()
+                {
+                    let started = u.request(&self.teams_pids, self.share_on);
+                    self.ui_camera.asked(started);
                 }
             }
         } else {
@@ -313,12 +338,15 @@ impl Platform for WinPlatform {
             // up at the start of the next call (#18).
             self.ui_muted = None;
             self.ui_sharing = None;
+            self.ui_camera.call_over();
             self.mic_miss.call_over();
+            self.camera_miss.call_over();
             if let Some(u) = self.uia.as_ref() {
                 u.discard();
             }
         }
         raw.teams_ui_muted = self.ui_muted;
+        raw.teams_ui_camera = self.ui_camera.value();
         self.in_call = in_call;
         raw.teams_ui_sharing = if self.share_on { self.ui_sharing } else { None };
         raw
