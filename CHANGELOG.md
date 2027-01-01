@@ -4,6 +4,22 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.7.0 — 2027-01-01
+
+**In short:** A button in a camera popup can now leave the popup open and show whether it worked, and a click in a camera popup that arrives too late no longer counts. If you use the Teams HA Link integration, [update it to version 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0) first: both need that version. Your settings and everything that already worked stay as they are.
+
+### ✨ New
+
+- A button in a camera popup can leave the popup open and show whether it worked, for example Opened or Failed after you open the door. If Home Assistant does not answer in time, the button says so. This needs integration 0.7.0 or newer and the option keep_open on the button; the [manual](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.0/docs/manual.en.md#a-button-that-leaves-the-popup-open) has an example. (#142)
+
+### 🐛 Fixed
+
+- The app now also keeps running when the graphics driver restarts just as the window changes size. Before, the app could stop without a word in that case. A window you open yourself during such a restart now also comes to the front. (#141)
+
+### 🔒 Security
+
+- A click in a camera popup that reaches Home Assistant more than 10 seconds late, for example after a network dropout, no longer counts, so it no longer opens a door. If the button also opens a page, that page still opens, because the app does that itself at the click. This needs integration 0.7.0 or newer; a popup that stays open then says Failed. (#144)
+
 ## v0.6.1 — 2026-12-31
 
 **In short:** This version fixes a few problems and adds no new functions: when Windows restarts the graphics driver, the app now normally builds its window again instead of stopping, and the bar at the bottom shows a button only when it does something. If you use Allow self-signed certificate, the app is stricter in two rare cases in which it could trust a new certificate without asking. Your settings stay as they are, and the Teams HA Link integration does not need an update.
