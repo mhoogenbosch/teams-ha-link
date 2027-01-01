@@ -493,7 +493,7 @@ Screen sharing, and update requests from Home Assistant came in app 0.3.2; the c
 integration supports them from v0.4.0. The buttons, the page and the refreshing picture of a
 camera popup, and the sensors Displays, External display and On AC power came in app 0.5.0; the
 companion integration supports them from v0.6.0. A button that leaves the popup open came in
-app 0.7.0, with companion integration v0.7.0. With plain MQTT discovery the sensors need no
+app 0.7.1, with companion integration v0.7.0. With plain MQTT discovery the sensors need no
 companion at all.
 
 | Topic | Direction | What it holds |
@@ -1164,9 +1164,9 @@ companion integration explains the ACL under
 [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Remember that anybody at your unlocked PC can click.
 
-**A click that comes too late does nothing.** When the network drops out for a moment, a click
+**A click that comes too late no longer counts.** When the network drops out for a moment, a click
 can reach Home Assistant up to about a minute later. With companion integration v0.7.0 or later
-and app 0.7.0 or later, a click that was on its way for more than 10 seconds no longer counts:
+and app 0.7.1 or later, a click that was on its way for more than 10 seconds no longer counts:
 the answer is then `too_late`, without a button, so the door stays shut. A popup that stays open
 says "Failed". Open the door in another way.
 
@@ -1210,7 +1210,7 @@ older do not know this topic: look for `popup_refresh` in `features`.
 ### A button that leaves the popup open
 
 Normally a click closes the popup. For a door you want to see who comes in, and whether it
-really opened. Give the button `keep_open: true` for that. This needs app 0.7.0 and companion
+really opened. Give the button `keep_open: true` for that. This needs app 0.7.1 and companion
 integration v0.7.0 or later; without the option nothing changes.
 
 - After the click (with `confirm`: the second one) Home Assistant gets the answer at once, and
