@@ -29,7 +29,7 @@ const LIVE_LABELS: [&str; 4] = ["mute", "mute mic", "dempen", "microfoon dempen"
 
 /// Whether `n` (trimmed, lowercase) is exactly `label`, optionally followed by a shortcut
 /// hint in parentheses.
-fn is_label(n: &str, label: &str) -> bool {
+pub(super) fn is_label(n: &str, label: &str) -> bool {
     n.strip_prefix(label)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(" (") || rest.starts_with('('))
 }

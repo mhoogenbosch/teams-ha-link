@@ -96,6 +96,9 @@ not to be.
   when toasts stay held until Teams clearly shows that sharing stopped or the call ends. The setting **Detect screen sharing in Teams** (on by default) turns it
   off: then nothing is looked for, no toast is held back, the MQTT discovery entity is
   removed and the retained state cleared.
+- For `video_on` (#125) the same look checks the button labels for Teams' camera button; only
+  on or off comes out of it. When the button is not recognised the log says so once per call,
+  without any label.
 - A camera popup (#101) shows a picture that Home Assistant sends over MQTT (base64 PNG or
   JPEG, never a link the app fetches). The picture travels over the user's broker like that
   of a rich toast, so anyone who may read `teamshalink/<device_id>/popup/show` can see it:

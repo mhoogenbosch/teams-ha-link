@@ -93,14 +93,62 @@ pub fn is_stop_sharing_label(name: &str) -> bool {
     })
 }
 
+/// Which Teams windows one look could read (#125 review N12, N16).
+#[derive(Debug)]
+pub struct WindowReads<E> {
+    /// Windows read to the end.
+    pub read: u32,
+    missed: bool,
+    failed: Option<E>,
+}
+
+impl<E> Default for WindowReads<E> {
+    fn default() -> Self {
+        Self {
+            read: 0,
+            missed: false,
+            failed: None,
+        }
+    }
+}
+
+impl<E> WindowReads<E> {
+    /// A window that could not be read. `still_there`: it is still visible after that. One
+    /// that closed or hid meanwhile is no reason to call the look failed, but it can have been
+    /// the presenter toolbar with the stop-sharing button, so it counts for
+    /// [`Self::all_read`] all the same.
+    pub fn miss(&mut self, still_there: bool, error: E) {
+        self.missed = true;
+        if still_there {
+            self.failed = Some(error);
+        }
+    }
+
+    /// Every window was read: only then a button that was not seen is not there.
+    pub fn all_read(&self) -> bool {
+        !self.missed
+    }
+
+    /// The error of a look that failed as a whole: no window could be read, and one that
+    /// failed is still there.
+    pub fn failure(self) -> Option<E> {
+        self.failed.filter(|_| self.read == 0)
+    }
+}
+
 /// What one look at the Teams windows says: `Some(true)` the stop-sharing button is there;
 /// `Some(false)` it is not, while the meeting controls were found and understood (the
-/// mute button's label was read, so the window is in a language we know); `None` when
+/// mute button's label was read, so the window is in a language we know) and every window
+/// could be read (`all_read`: the button may be in the one that could not); `None` when
 /// that cannot be said.
-pub fn ui_sharing(stop_button_seen: bool, controls_understood: bool) -> Option<bool> {
+pub fn ui_sharing(
+    stop_button_seen: bool,
+    controls_understood: bool,
+    all_read: bool,
+) -> Option<bool> {
     if stop_button_seen {
         Some(true)
-    } else if controls_understood {
+    } else if controls_understood && all_read {
         Some(false)
     } else {
         None
@@ -349,10 +397,44 @@ mod tests {
 
     #[test]
     fn what_one_look_says() {
-        assert_eq!(ui_sharing(true, true), Some(true));
-        assert_eq!(ui_sharing(true, false), Some(true));
-        assert_eq!(ui_sharing(false, true), Some(false));
-        assert_eq!(ui_sharing(false, false), None);
+        assert_eq!(ui_sharing(true, true, true), Some(true));
+        assert_eq!(ui_sharing(true, false, true), Some(true));
+        assert_eq!(ui_sharing(false, true, true), Some(false));
+        assert_eq!(ui_sharing(false, false, true), None);
+        // A window that could not be read may hold the button: never a certain "not sharing".
+        assert_eq!(ui_sharing(false, true, false), None);
+        assert_eq!(ui_sharing(true, true, false), Some(true));
+    }
+
+    #[test]
+    fn a_window_that_hides_during_the_look_is_not_a_certain_no() {
+        let all: WindowReads<&str> = WindowReads {
+            read: 2,
+            ..Default::default()
+        };
+        assert!(all.all_read());
+        assert_eq!(all.failure(), None);
+        // The presenter toolbar hid while it was read; the meeting window was fine.
+        for still_there in [false, true] {
+            let mut r = WindowReads {
+                read: 1,
+                ..Default::default()
+            };
+            r.miss(still_there, "gone");
+            assert!(!r.all_read());
+            assert_eq!(ui_sharing(false, true, r.all_read()), None);
+            assert_eq!(ui_sharing(true, true, r.all_read()), Some(true));
+            assert_eq!(r.failure(), None, "the other window was read");
+        }
+        // Nothing was read: a failed look only when the window is still there.
+        let mut r = WindowReads::default();
+        r.miss(false, "gone");
+        assert!(!r.all_read());
+        assert_eq!(r.failure(), None);
+        let mut r = WindowReads::default();
+        r.miss(true, "busy");
+        r.miss(false, "gone");
+        assert_eq!(r.failure(), Some("busy"));
     }
 
     #[test]
