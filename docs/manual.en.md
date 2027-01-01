@@ -1162,6 +1162,12 @@ companion integration explains the ACL under
 [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Remember that anybody at your unlocked PC can click.
 
+**A click that comes too late does nothing.** When the network drops out for a moment, a click
+can reach Home Assistant up to about a minute later. With companion integration v0.7.0 or later
+and app 0.7.0 or later, a click that was on its way for more than 10 seconds no longer counts:
+the answer is then `too_late`, without a button, so the door stays shut. A popup that stays open
+says "Failed". Open the door in another way.
+
 In your own MQTT message these are the extra fields of `popup/show`:
 
 - `path` (optional): the page for a click on the picture. It starts with one `/`, has at most
@@ -1247,6 +1253,11 @@ Send `{"id": "door-1", "button": "open", "ok": true, "text": "Opened"}` to
 `teamshalink/laptop_1234/popup/feedback`, not retained. `text` is optional, at most 40
 characters. Only the first message counts, and only for a clicked button of the popup that is
 still open; there is no answer.
+
+Every answer with the reason `clicked` also has `elapsed_ms`: how many milliseconds after the
+request you clicked. Compare it with the time since you sent the request; if they differ by more
+than 10 seconds, ignore the click. If your broker's ACL lists topics one by one, add
+`popup/feedback`: Home Assistant writes it and this PC reads it.
 
 ## 10. The window and the tray icon
 
