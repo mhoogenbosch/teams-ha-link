@@ -94,7 +94,19 @@ jobs:
       - run: cargo clippy --all-targets --locked --target ${{ matrix.target }} -- -D warnings
       - name: Tests (x64 only, runs natively)
         if: matrix.target == 'x86_64-pc-windows-msvc'
+        env:
+          THL_POPUP_SHOTS: ${{ runner.temp }}/popup-shots
         run: cargo test --locked --target ${{ matrix.target }}
+      # The camera popup is drawn by Windows itself, so this is the only place to see it
+      # without installing the app.
+      - name: Keep the pictures of the camera popup
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: popup-pictures
+          path: ${{ runner.temp }}/popup-shots/*.png
+          if-no-files-found: error
+          retention-days: 7
       - run: cargo build --release --locked -p teams-ha-link --target ${{ matrix.target }}
       - name: The release exe can recover from a lost graphics device, and has no test code for it
         shell: pwsh

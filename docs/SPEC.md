@@ -481,6 +481,32 @@ Rules for all signals:
     leaves the last good one. No answer. It changes the picture only: not the timeout, the
     size (another shape is fitted in the same area, `popup::fit`), the privacy gate or a
     waiting second click; only the picture's area is redrawn. Memory only, like the first one.
+  - `popup_keep_open` (`core/popup.rs`): a button that leaves the popup open and shows what Home
+    Assistant says about it, for a door: you want to see who comes in, and whether it opened.
+    Two optional fields in `popup/show`, sent only when the capability is in `features`:
+    `keep_open` in a button (a bool, default false) and `keep_open_time` next to `buttons`
+    (10–60 s, default 20). Without `keep_open` nothing changes.
+    **Click** (with `confirm`: the second one): the answer goes out at once as `{"id",
+    "button", "open": true, "reason": "clicked"}`, and the popup stays. Every such button counts
+    once per popup: the window switches it off and says "Busy…", and the engine refuses a second
+    one as well. The other buttons, the picture and `popup/update` keep working. The popup now
+    closes `keep_open_time` after this click, whatever was left of its `timeout` (more or
+    less). The gate of `popup_image` stays in force: sharing or a lock still closes it at once.
+    **Last message**: every popup that sent `"open": true` sends exactly one more
+    `popup/result` without `open` when it closes, with the reasons above (`button` only when
+    another button closed it), so the companion knows when to stop sending pictures.
+    **Feedback**: inbound `popup/feedback` `{"id", "button", "ok", "text"?}`
+    (`deny_unknown_fields`; `ok` a bool; `text` cleaned, one line, at most 40 characters, only
+    drawn), at most 1 KiB, retained ignored, pre-limit 6 then one per second. Only for the popup
+    on the screen with this `id`, only for a button that was clicked and stayed open, and only
+    the first one: anything else is dropped without an answer. It never causes a click, a page
+    or a `popup/result`. The button then says `text` or "Done" / "Failed", with a ✓ or ✕ and
+    its own colour, and stays off; the popup stays at least 5 s more to read it.
+    **No feedback** within 15 s (`popup::feedback_wait`; 5 s before the popup closes when
+    `keep_open_time` is shorter than 20): "No answer from Home Assistant"; feedback that still
+    comes while the popup is open replaces it. The app itself never says that something
+    succeeded. The texts also go to screen readers (a UI Automation notification and the
+    window's name), because the window never has the focus.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
