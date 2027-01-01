@@ -652,6 +652,11 @@ Rules for all signals:
     (`ID3D12Device::GetDeviceRemovedReason`). Device removed: noted as a loss, and the next
     frame takes the normal path. Device fine: a bug, so the app ends with code 2. The log has
     the reason Windows gives.
+  - To ask that, the app holds a reference to Windows' device of its own. wgpu unloads
+    `d3d12.dll` with its last handle, and releasing a device after that crashes: v0.7.0 did
+    so on a real graphics card (`D3D12Core.dll`, 0xC0000005), while cleaning up the lost
+    window. So the reference lives together with a handle on wgpu's instance,
+    which keeps the DLL loaded, and is released first (`WatchedDevice`).
   - The loss shows at the next frame, so a hidden window is built again when something
     changes or when the user opens it. A minimised window is not drawn and notices the loss
     only when it is restored. After 2 s a new window is built: hidden if it was hidden, else
@@ -684,6 +689,11 @@ Rules for all signals:
     window; and that a camera popup meanwhile stays as it is, with a used button off and
     `elapsed_ms` still counted from the request. Not covered: a loss in the middle of drawing a frame (the software renderer of a
     CI runner crashes on that) and a real driver.
+    On a CI runner `d3d12.dll` stays loaded whatever wgpu does, so releasing the device too
+    late does not crash there; a unit test checks the order instead
+    (`a_removed_device_ends_only_the_window`). Only the test by hand below shows
+    the whole recovery on a real driver; look in the Windows event log too, because a crash
+    there leaves nothing in the app's log.
   - By hand, with a real driver and a release build: `pnputil /restart-device "<instance id>"`
     as administrator, with the id of the display adapter from
     `pnputil /enum-devices /class Display`. The screen goes black for a moment. The window
