@@ -1,0 +1,24 @@
+name: Probe (temporary)
+on:
+  push:
+    branches: [fix/window-size-after-loss]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        code: [old, new]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - shell: pwsh
+        continue-on-error: true
+        run: |
+          if ('${{ matrix.code }}' -eq 'old') { git checkout b118d0c -- app; git rm -q --cached app/src/core/place.rs; Remove-Item app/src/core/place.rs }
+          cargo build --locked -p teams-ha-link --features graphics-loss-test
+          ./scripts/ci/Test-WindowPlace.ps1 -Exe target/debug/teams-ha-link.exe

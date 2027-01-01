@@ -9,23 +9,29 @@ use std::panic::AssertUnwindSafe;
 use std::process::ExitCode;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
-    MonitorFromPoint, MonitorFromRect,
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect,
+};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetWindowPlacement, GetWindowRect, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetWindowPos, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, SW_SHOWMAXIMIZED,
+    SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
 };
 
 use eframe::{EframeWinitApplication, UserEvent, egui, wgpu};
 use teams_ha_link::core::graphics::{self, ErrorLog, Next, Recovery};
 use teams_ha_link::core::panicguard;
+use teams_ha_link::core::place::{Display, Place, PlaceMemory};
 use teams_ha_link::core::popup::Rect;
 use teams_ha_link::ui::theme;
+use windows::core::BOOL;
 use windows_of_wgpu::Win32::Graphics::Direct3D12::ID3D12Device;
 use winit::application::ApplicationHandler;
 use winit::event::{DeviceEvent, DeviceId, StartCause, WindowEvent};
@@ -60,14 +66,6 @@ impl GuiWake {
     }
 }
 
-/// Where the window is on the screens, in physical pixels.
-#[derive(Clone, Copy, Debug)]
-struct Place {
-    /// The outer rectangle; for a maximised window the one it goes back to.
-    rect: Rect,
-    maximized: bool,
-}
-
 fn from_win(r: RECT) -> Rect {
     Rect {
         left: r.left,
@@ -85,7 +83,54 @@ fn hwnd_of(cc: &eframe::CreationContext<'_>) -> Option<HWND> {
     }
 }
 
-fn read_place(hwnd: HWND) -> Option<Place> {
+/// The screens as they are now.
+fn displays() -> Vec<Display> {
+    unsafe extern "system" fn add(
+        monitor: HMONITOR,
+        _: HDC,
+        area: *mut RECT,
+        list: LPARAM,
+    ) -> BOOL {
+        let (mut dpi, mut same) = (0, 0);
+        // SAFETY: Windows gives a valid area, and `list` is the vector below, which nothing
+        // else uses during the call. The query writes two numbers; a stale handle is an error.
+        unsafe {
+            let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &raw mut dpi, &raw mut same);
+            (*(list.0 as *mut Vec<Display>)).push(Display {
+                area: from_win(*area),
+                dpi,
+            });
+        }
+        true.into()
+    }
+    let mut list: Vec<Display> = Vec::new();
+    // SAFETY: `add` runs only during this call, on this thread.
+    let _ = unsafe { EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut list as isize)) };
+    list
+}
+
+/// The scale of the window's screen, and the size of its title bar and borders at that scale.
+fn scale_and_frame(hwnd: HWND) -> Option<(u32, (i32, i32))> {
+    let mut r = RECT::default();
+    // SAFETY: queries about a window, and a calculation that writes one RECT.
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        #[expect(clippy::cast_sign_loss, reason = "the styles are bit masks")]
+        let style = |index| GetWindowLongW(hwnd, index) as u32;
+        AdjustWindowRectExForDpi(
+            &raw mut r,
+            WINDOW_STYLE(style(GWL_STYLE)),
+            false,
+            WINDOW_EX_STYLE(style(GWL_EXSTYLE)),
+            dpi,
+        )
+        .ok()?;
+        (dpi > 0).then(|| (dpi, (r.right - r.left, r.bottom - r.top)))
+    }
+}
+
+/// Where the window is, and whether it is neither minimised nor maximised.
+fn read_place(hwnd: HWND) -> Option<(Place, bool)> {
     let mut p = WINDOWPLACEMENT {
         length: u32::try_from(size_of::<WINDOWPLACEMENT>()).ok()?,
         ..Default::default()
@@ -95,20 +140,19 @@ fn read_place(hwnd: HWND) -> Option<Place> {
     let command = i32::try_from(p.showCmd).ok()?;
     let maximized = command == SW_SHOWMAXIMIZED.0
         || (command == SW_SHOWMINIMIZED.0 && p.flags.contains(WPF_RESTORETOMAXIMIZED));
-    let rect = if maximized || command == SW_SHOWMINIMIZED.0 {
-        // Relative to the work area, so off by a taskbar at the top or left; close enough.
-        p.rcNormalPosition
-    } else {
+    let normal = !maximized && command != SW_SHOWMINIMIZED.0;
+    let rect = if normal {
         // Unlike the placement this is also right for a window snapped to a side.
         let mut r = RECT::default();
         // SAFETY: writes one RECT; a stale handle gives an error.
         unsafe { GetWindowRect(hwnd, &raw mut r) }.ok()?;
         r
+    } else {
+        // Relative to the work area, so off by a taskbar at the top or left; close enough.
+        p.rcNormalPosition
     };
-    Some(Place {
-        rect: from_win(rect),
-        maximized,
-    })
+    let (dpi, frame) = scale_and_frame(hwnd)?;
+    Some((Place::new(from_win(rect), frame, dpi, maximized), normal))
 }
 
 fn work_area_of(monitor: HMONITOR) -> Option<Rect> {
@@ -122,30 +166,35 @@ fn work_area_of(monitor: HMONITOR) -> Option<Rect> {
         .then(|| from_win(info.rcWork))
 }
 
-/// Puts the new, still hidden window where the lost one was, also on a second screen; in the
-/// middle of the primary screen when that place is gone.
-fn restore_place(hwnd: HWND, old: Rect) {
-    let strip = graphics::title_strip(old);
-    let strip = RECT {
-        left: strip.left,
-        top: strip.top,
-        right: strip.right,
-        bottom: strip.bottom,
-    };
-    // SAFETY: plain queries.
-    let (nearest, primary) = unsafe {
-        (
-            MonitorFromRect(&raw const strip, MONITOR_DEFAULTTONULL),
-            MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
-        )
-    };
-    let Some(primary) = work_area_of(primary) else {
-        return;
-    };
-    let to = graphics::window_place(old, work_area_of(nearest), primary);
-    // Twice: when the first call takes the window to a screen with another scale, winit
-    // answers with a size for that scale, and the second call sets the wanted one.
+/// Puts the window where it was before the loss, also on a second screen; in the middle of
+/// the primary screen when that place is gone.
+fn restore_place(hwnd: HWND, place: Place) {
+    let min = theme::WINDOW_MIN_SIZE;
+    // Twice: the first call can take the window to a screen with another scale, where the
+    // same size in points is another one in pixels.
     for _ in 0..2 {
+        let Some((dpi, frame)) = scale_and_frame(hwnd) else {
+            return;
+        };
+        let old = place.window(frame, dpi, (min.x.into(), min.y.into()));
+        let strip = graphics::title_strip(old);
+        let strip = RECT {
+            left: strip.left,
+            top: strip.top,
+            right: strip.right,
+            bottom: strip.bottom,
+        };
+        // SAFETY: plain queries.
+        let (nearest, primary) = unsafe {
+            (
+                MonitorFromRect(&raw const strip, MONITOR_DEFAULTTONULL),
+                MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            )
+        };
+        let Some(primary) = work_area_of(primary) else {
+            return;
+        };
+        let to = graphics::window_place(old, work_area_of(nearest), primary);
         // SAFETY: the app's own window, on its own thread.
         let moved = unsafe {
             SetWindowPos(
@@ -167,19 +216,57 @@ fn restore_place(hwnd: HWND, old: Rect) {
 
 /// The app behind the current window. Kept outside eframe, which drops its own app together
 /// with a lost window.
-struct Hosted(Rc<RefCell<GuiApp>>);
+struct Hosted {
+    app: Rc<RefCell<GuiApp>>,
+    hwnd: Option<HWND>,
+    places: Rc<RefCell<PlaceMemory>>,
+    /// The scale for which the smallest size of the window was set.
+    scale: Option<f32>,
+}
+
+impl Hosted {
+    /// Keeps the window right when the scale or the displays change.
+    fn follow_displays(&mut self, ctx: &egui::Context) {
+        let scale = ctx.input(|i| i.viewport().native_pixels_per_point);
+        let waiting = self.places.borrow().is_waiting(Instant::now());
+        if waiting {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
+        if !waiting && self.scale == scale {
+            return;
+        }
+        let Some(hwnd) = self.hwnd else { return };
+        // A minimised or maximised window keeps its size; it gets its turn later.
+        if !read_place(hwnd).is_some_and(|(_, normal)| normal) {
+            return;
+        }
+        if self.scale != scale {
+            // eframe turns the smallest size into pixels once, when it builds the window.
+            self.scale = scale;
+            ctx.send_viewport_cmd(egui::ViewportCommand::MinInnerSize(
+                theme::WINDOW_MIN_SIZE / ctx.zoom_factor(),
+            ));
+        }
+        let place = self.places.borrow_mut().due(Instant::now(), &displays());
+        if let Some(place) = place {
+            restore_place(hwnd, place);
+            tracing::info!("window: the displays are back, and so is its old place");
+        }
+    }
+}
 
 impl eframe::App for Hosted {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(feature = "graphics-loss-test")]
         loss_test::run_if_due(ctx, frame);
-        self.0.borrow_mut().logic(ctx, frame);
+        self.follow_displays(ctx);
+        self.app.borrow_mut().logic(ctx, frame);
         #[cfg(feature = "graphics-loss-test")]
-        loss_test::run_if_opened(frame, self.0.borrow().is_shown());
+        loss_test::run_if_opened(frame, self.app.borrow().is_shown());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.0.borrow_mut().ui(ui, frame);
+        self.app.borrow_mut().ui(ui, frame);
     }
 }
 
@@ -298,8 +385,13 @@ fn note_device_lost(reason: Option<&str>, message: &str) {
 struct Shell<'a> {
     eframe: Option<EframeWinitApplication<'a>>,
     hwnd: &'a Cell<Option<HWND>>,
-    /// Where the window was when its device turned out to be lost.
-    place: Option<Place>,
+    places: &'a RefCell<PlaceMemory>,
+}
+
+fn note_place(hwnd: Option<HWND>, places: &RefCell<PlaceMemory>) {
+    if let Some((place, _)) = hwnd.and_then(read_place) {
+        places.borrow_mut().moved(Instant::now(), place, displays());
+    }
 }
 
 impl<'a> Shell<'a> {
@@ -312,8 +404,7 @@ impl<'a> Shell<'a> {
             return;
         };
         if panicguard::run_window(AssertUnwindSafe(|| handle(eframe))).is_none() {
-            // The window itself still exists.
-            self.place = self.hwnd.take().and_then(read_place);
+            self.hwnd.set(None);
             let broken = self.eframe.take();
             let _ = panicguard::run_window(AssertUnwindSafe(|| drop(broken)));
             event_loop.exit();
@@ -335,6 +426,10 @@ impl ApplicationHandler<UserEvent> for Shell<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        // Before eframe draws, which is where a loss shows.
+        if matches!(event, WindowEvent::Moved(_) | WindowEvent::Resized(_)) {
+            note_place(self.hwnd.get(), self.places);
+        }
         #[cfg(feature = "graphics-loss-test")]
         if matches!(event, WindowEvent::Resized(_)) {
             loss_test::run_at_resize();
@@ -435,6 +530,7 @@ pub fn run(
         }
     };
     let mut shown = !init.start_hidden;
+    let places = Rc::new(RefCell::new(PlaceMemory::default()));
     let mut place: Option<Place> = None;
     let had_gpu = Cell::new(false);
     let mut start = Some((init, first));
@@ -456,8 +552,9 @@ pub fn run(
                         let maximized = place.is_some_and(|p| p.maximized);
                         app.borrow_mut().attach(cc, shown, maximized);
                         if let (Some(hwnd), Some(p)) = (hwnd.get(), place) {
-                            restore_place(hwnd, p.rect);
+                            restore_place(hwnd, p);
                         }
+                        places.borrow_mut().rebuilt(Instant::now(), &displays());
                         tracing::info!("window: built again after the lost graphics device");
                         app.clone()
                     } else {
@@ -467,19 +564,24 @@ pub fn run(
                         app = Some(new.clone());
                         new
                     };
+                    note_place(hwnd.get(), &places);
                     built.set(true);
                     cc.egui_ctx.request_repaint();
-                    Ok(Box::new(Hosted(hosted)))
+                    Ok(Box::new(Hosted {
+                        app: hosted,
+                        hwnd: hwnd.get(),
+                        places: places.clone(),
+                        scale: None,
+                    }))
                 }),
                 &event_loop,
             )),
             hwnd: &hwnd,
-            place: None,
+            places: &places,
         };
         if let Err(e) = event_loop.run_app_on_demand(&mut shell) {
             tracing::error!(error = %e, "the event loop of the window stopped");
         }
-        let lost_place = shell.place;
         drop(shell);
         // Without an app this was the first window: nothing to go back to.
         let Some(app) = &app else {
@@ -490,6 +592,7 @@ pub fn run(
             recovery.failed()
         } else if graphics::is_lost() {
             shown = app.borrow().is_shown();
+            let lost_place = places.borrow_mut().lost(Instant::now());
             if let Some(mut p) = lost_place {
                 p.maximized |= app.borrow().is_maximize_waiting();
                 place = Some(p);
