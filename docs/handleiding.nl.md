@@ -506,7 +506,7 @@ minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in ap
 companion-integratie ondersteunt ze vanaf v0.4.0. De knoppen, de pagina en de verversende foto
 van een camerapopup, en de sensoren Displays, External display en On AC power kwamen in app
 0.5.0; de companion-integratie ondersteunt ze vanaf v0.6.0. Een knop die de popup open laat kwam
-in app 0.7.0, met companion-integratie v0.7.0. Met gewone MQTT-discovery hebben de
+in app 0.7.1, met companion-integratie v0.7.0. Met gewone MQTT-discovery hebben de
 sensoren helemaal geen companion nodig.
 
 | Topic | Richting | Inhoud |
@@ -1195,9 +1195,9 @@ antwoord schrijven, en is dan dus feitelijk een sleutel van de deur. De companio
 onder [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Bedenk dat iedereen achter je ontgrendelde pc kan klikken.
 
-**Een klik die te laat aankomt, doet niets.** Valt het netwerk even weg, dan kan een klik tot
+**Een klik die te laat aankomt, telt niet meer.** Valt het netwerk even weg, dan kan een klik tot
 ongeveer een minuut later bij Home Assistant aankomen. Met companion-integratie v0.7.0 of later
-en app 0.7.0 of later telt een klik die langer dan 10 seconden onderweg was niet meer: het
+en app 0.7.1 of later telt een klik die langer dan 10 seconden onderweg was niet meer: het
 antwoord is dan `too_late`, zonder knop, dus de deur blijft dicht. Een popup die open blijft,
 zegt "Mislukt". Open de deur dan op een andere manier.
 
@@ -1242,7 +1242,7 @@ ouder kennen dit topic niet: kijk of `popup_refresh` in `features` staat.
 ### Een knop die de popup open laat
 
 Normaal sluit een klik de popup. Bij een deur wil je juist zien wie er binnenkomt, en of hij echt
-openging. Geef de knop daarvoor `keep_open: true`. Dit vraagt app 0.7.0 en companion-integratie
+openging. Geef de knop daarvoor `keep_open: true`. Dit vraagt app 0.7.1 en companion-integratie
 v0.7.0 of later; zonder de optie verandert er niets.
 
 - Na de klik (met `confirm`: de tweede) krijgt Home Assistant meteen het antwoord, en de popup

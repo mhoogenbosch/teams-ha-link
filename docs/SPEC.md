@@ -655,8 +655,8 @@ Rules for all signals:
   - To ask that, the app holds a reference to Windows' device of its own. wgpu unloads
     `d3d12.dll` with its last handle, and releasing a device after that crashes: v0.7.0 did
     so on a real graphics card (`D3D12Core.dll`, 0xC0000005), while cleaning up the lost
-    window. So the reference lives together with a handle on wgpu's instance,
-    which keeps the DLL loaded, and is released first (`WatchedDevice`).
+    window. So the reference lives together with a handle on wgpu's instance, which keeps the
+    DLL loaded, and is released first (`WatchedDevice`).
   - The loss shows at the next frame, so a hidden window is built again when something
     changes or when the user opens it. A minimised window is not drawn and notices the loss
     only when it is restored. After 2 s a new window is built: hidden if it was hidden, else

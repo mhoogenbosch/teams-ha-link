@@ -767,7 +767,8 @@ mod tests {
         }
     }
 
-    /// Says when wgpu's last handle goes; it unloads `d3d12.dll` right after.
+    /// Says when wgpu's last handle goes; it unloads `d3d12.dll` right after. It needs the log
+    /// text "Global::drop" of wgpu-core, so the test can fail after an update of wgpu.
     struct WgpuEnd;
 
     impl log::Log for WgpuEnd {

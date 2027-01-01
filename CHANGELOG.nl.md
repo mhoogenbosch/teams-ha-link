@@ -4,21 +4,21 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
-## v0.7.0 — 2027-01-01
+## v0.7.1 — 2027-01-01
 
-**In het kort:** Een knop in een camerapopup kan de popup nu open laten en tonen of het gelukt is, en een klik in een camerapopup die te laat aankomt, telt niet meer. Gebruik je de integratie Teams HA Link, [werk die dan eerst bij naar versie 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0): beide vragen die versie. Je instellingen en alles wat al werkte blijven zoals ze zijn.
+**In het kort:** Een knop in een camerapopup kan de popup nu open laten en tonen of het gelukt is, en een klik in een camerapopup die te laat aankomt, telt niet meer. Gebruik je de integratie Teams HA Link, [werk die dan eerst bij naar versie 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0): beide vragen die versie. Je instellingen en alles wat al werkte blijven zoals ze zijn. Versie 0.7.0 van de app is overgeslagen en nooit uitgebracht.
 
 ### ✨ Nieuw
 
-- Een knop in een camerapopup kan de popup open laten en tonen of het gelukt is, bijvoorbeeld Geopend of Mislukt nadat je de deur opent. Antwoordt Home Assistant niet op tijd, dan zegt de knop dat. Dit vraagt integratie 0.7.0 of nieuwer en de optie keep_open op de knop; in de [handleiding](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.0/docs/handleiding.nl.md#een-knop-die-de-popup-open-laat) staat een voorbeeld. (#142)
+- Een knop in een camerapopup kan de popup open laten en tonen of het gelukt is, bijvoorbeeld Geopend of Mislukt nadat je de deur opent. Antwoordt Home Assistant niet op tijd, dan zegt de knop dat. Dit vraagt integratie 0.7.0 of nieuwer en de optie keep_open op de knop; in de [handleiding](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.1/docs/handleiding.nl.md#een-knop-die-de-popup-open-laat) staat een voorbeeld. (#142)
 
 ### 🐛 Opgelost
 
-- De app blijft nu ook draaien als het grafische stuurprogramma herstart net terwijl het venster van grootte verandert. Voorheen kon de app dan zonder melding stoppen. Een venster dat je zelf opent tijdens zo'n herstart komt nu ook naar voren. (#141)
+- De app blijft nu ook draaien als het grafische stuurprogramma herstart net terwijl het venster van grootte verandert. Voorheen kon de app dan zonder melding stoppen. Een venster dat je zelf opent tijdens zo'n herstart komt nu ook naar voren. (#141, #147)
 
 ### 🔒 Beveiliging
 
-- Een klik in een camerapopup die meer dan 10 seconden te laat bij Home Assistant aankomt, bijvoorbeeld na een netwerkstoring, telt niet meer, dus er gaat geen deur meer door open. Opent de knop ook een pagina, dan gaat die nog wel open, omdat de app dat zelf doet bij de klik. Dit vraagt integratie 0.7.0 of nieuwer; een popup die open blijft, zegt dan Mislukt. (#144)
+- Een klik in een camerapopup die meer dan 10 seconden te laat bij Home Assistant aankomt, bijvoorbeeld na een netwerkstoring, telt niet meer, dus hij opent geen deur meer. Opent de knop ook een pagina, dan gaat die nog wel open, omdat de app dat zelf doet bij de klik. Dit vraagt integratie 0.7.0 of nieuwer; een popup die open blijft, zegt dan Mislukt. (#144)
 
 ## v0.6.1 — 2026-12-31
 
