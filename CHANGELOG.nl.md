@@ -4,6 +4,18 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.7.2 — 2027-01-01
+
+**In het kort:** Het venster houdt zijn grootte als Windows het grafische stuurprogramma herstart, en Video on leest nu ook de cameraknop in Teams. Dat kan helpen als je een virtuele camera gebruikt, maar met een echte is het nog niet geprobeerd. Je instellingen blijven zoals ze zijn, en deze versie werkt met dezelfde integratie Teams HA Link als app 0.7.1.
+
+### 👍 Verbeterd
+
+- Video on leest nu ook de cameraknop in het Teams-venster, wat kan helpen bij een virtuele camera die Windows niet meldt (#125). De Nederlandse opschriften van die knop zijn gemeten in Teams; de Engelse opschriften en een echte virtuele camera zijn nog niet geprobeerd. Herkent de app de knop niet, dan werkt de sensor zoals voorheen. (#129)
+
+### 🐛 Opgelost
+
+- Het venster houdt zijn grootte als Windows het grafische stuurprogramma herstart. Op een scherm met een schaal boven 100%, bijvoorbeeld 150%, kon het na elke herstart kleiner terugkomen. (#149)
+
 ## v0.7.1 — 2027-01-01
 
 **In het kort:** Een knop in een camerapopup kan de popup nu open laten en tonen of het gelukt is, en een klik in een camerapopup die te laat aankomt, telt niet meer. Gebruik je de integratie Teams HA Link, [werk die dan eerst bij naar versie 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0): beide vragen die versie. Je instellingen en alles wat al werkte blijven zoals ze zijn. Versie 0.7.0 van de app is overgeslagen en nooit uitgebracht.
