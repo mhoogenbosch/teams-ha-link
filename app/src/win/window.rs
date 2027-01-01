@@ -221,31 +221,50 @@ fn watch_device(cc: &eframe::CreationContext<'_>, wake: &GuiWake, had_gpu: &Cell
     }
     // First, so a loss from here on is not wiped out.
     graphics::note_restored();
-    watch_loss(&rs.device);
+    watch_loss(&rs.instance, &rs.device);
     #[cfg(feature = "graphics-loss-test")]
     loss_test::schedule(wake);
     #[cfg(not(feature = "graphics-loss-test"))]
     let _ = wake;
 }
 
+/// Windows' own device behind a wgpu device, to ask why it was removed.
+///
+/// The code of a device is partly in `d3d12.dll`, which wgpu loads itself and unloads with its
+/// last handle. wgpu lets go of that handle before it drops an error handler, so a device that
+/// only the handler holds is released into an unloaded DLL: a crash in `D3D12Core.dll` while
+/// the lost window is cleaned up (v0.7.0 on a real graphics card). Hence the instance: it
+/// keeps the DLL loaded, and the order of the fields releases the device first.
+struct WatchedDevice {
+    raw: Option<ID3D12Device>,
+    _keeps_d3d12_loaded: wgpu::Instance,
+}
+
 /// Notes the loss of `device`, which wgpu tells in two ways. Mostly it reports the loss. But
 /// a call that fails without wgpu seeing why (giving the window another size, #139) comes
 /// back as an ordinary error, on which wgpu panics by default; so ask Windows then. After a
 /// loss nothing has to stop here: the next frame fails, and that ends only the window.
-fn watch_loss(device: &wgpu::Device) {
-    // Windows' own device, taken once: asking wgpu for it takes locks of wgpu, and a handle
-    // to wgpu's device would keep that alive for ever. This one goes away with it.
-    // SAFETY: only used to ask why the device was removed.
+fn watch_loss(instance: &wgpu::Instance, device: &wgpu::Device) {
+    // Taken once: asking wgpu for it takes locks of wgpu, and a handle to wgpu's device would
+    // keep that alive for ever.
+    // SAFETY: only used to ask why the device was removed, and released before the DLL goes.
     let raw = unsafe { device.as_hal::<wgpu::hal::api::Dx12>() }.map(|d| d.raw_device().clone());
-    let of_loss = raw.clone();
+    let watched = Arc::new(WatchedDevice {
+        raw,
+        _keeps_d3d12_loaded: instance.clone(),
+    });
+    // Weak: wgpu's instance owns this callback, so it must not hold the instance in turn.
+    let of_loss = Arc::downgrade(&watched);
     device.set_device_lost_callback(move |why, message| {
         // `Destroyed`: dropped together with its window, which is not a loss.
         if why == wgpu::DeviceLostReason::Unknown {
-            note_device_lost(removed_reason(of_loss.as_ref()).as_deref(), &message);
+            let watched = of_loss.upgrade();
+            let raw = watched.as_ref().and_then(|w| w.raw.as_ref());
+            note_device_lost(removed_reason(raw).as_deref(), &message);
         }
     });
     device.on_uncaptured_error(Arc::new(move |error: wgpu::Error| {
-        let reason = removed_reason(raw.as_ref());
+        let reason = removed_reason(watched.raw.as_ref());
         if reason.is_some() || graphics::is_lost() {
             note_device_lost(reason.as_deref(), &error.to_string());
         } else {
@@ -684,8 +703,85 @@ mod tests {
                 .await
                 .expect("a DX12 device")
         });
-        watch_loss(&device);
+        watch_loss(&instance, &device);
         (device, queue)
+    }
+
+    /// Says when Windows destroys a device, which is when its last reference goes: a COM object
+    /// without functions, which the device releases then.
+    mod device_end {
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        use eframe::wgpu;
+        use windows_of_wgpu::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface as _};
+
+        #[repr(C)]
+        struct Probe {
+            vtable: &'static IUnknown_Vtbl,
+        }
+
+        static PROBE: Probe = Probe {
+            vtable: &IUnknown_Vtbl {
+                QueryInterface: query,
+                AddRef: add_ref,
+                Release: release,
+            },
+        };
+        static REFS: AtomicU32 = AtomicU32::new(1);
+
+        unsafe extern "system" fn query(
+            _: *mut c_void,
+            _: *const GUID,
+            out: *mut *mut c_void,
+        ) -> HRESULT {
+            // SAFETY: the caller gives a place for the answer.
+            unsafe { out.write(std::ptr::null_mut()) };
+            HRESULT(0x8000_4002_u32.cast_signed()) // E_NOINTERFACE
+        }
+
+        unsafe extern "system" fn add_ref(_: *mut c_void) -> u32 {
+            REFS.fetch_add(1, Ordering::SeqCst) + 1
+        }
+
+        unsafe extern "system" fn release(_: *mut c_void) -> u32 {
+            let left = REFS.fetch_sub(1, Ordering::SeqCst) - 1;
+            if left == 0 {
+                println!("THL device destroyed");
+            }
+            left
+        }
+
+        pub fn report(device: &wgpu::Device) {
+            // SAFETY: `PROBE` lives for ever and starts with its table of functions; its one
+            // reference goes to `probe`, and the device takes its own.
+            unsafe {
+                let probe = IUnknown::from_raw((&raw const PROBE).cast_mut().cast());
+                device
+                    .as_hal::<wgpu::hal::api::Dx12>()
+                    .expect("a DX12 device")
+                    .raw_device()
+                    .SetPrivateDataInterface(&GUID::from_u128(0x131_139), &probe)
+                    .expect("attach the probe");
+            }
+        }
+    }
+
+    /// Says when wgpu's last handle goes; it unloads `d3d12.dll` right after.
+    struct WgpuEnd;
+
+    impl log::Log for WgpuEnd {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            if record.args().as_str() == Some("Global::drop") {
+                println!("THL wgpu unloads d3d12.dll");
+            }
+        }
+
+        fn flush(&self) {}
     }
 
     /// A call that wgpu refuses with an ordinary error, whatever state the device is in.
@@ -768,6 +864,18 @@ mod tests {
                 });
                 println!("THL not reached");
             }
+            // The last handles on wgpu go, as when the lost window is cleaned up.
+            "teardown" => {
+                log::set_logger(&WgpuEnd).expect("no other logger");
+                log::set_max_level(log::LevelFilter::Trace);
+                let (device, queue) = watched_device();
+                device_end::report(&device);
+                remove_device(&device);
+                cause_error(&device);
+                drop(queue);
+                println!("THL last handle");
+                drop(device);
+            }
             other => panic!("unknown scenario {other}"),
         }
     }
@@ -802,6 +910,17 @@ mod tests {
         let (code, text) = run("error-of-a-removed-device");
         assert_eq!(code, Some(0), "{text}");
         assert!(text.contains("THL caught: false, lost: true"), "{text}");
+        // Released after that, a device crashes in the unloaded DLL. Not so on a CI runner,
+        // where something else keeps the DLL loaded, so look at the order.
+        let (code, text) = run("teardown");
+        assert_eq!(code, Some(0), "{text}");
+        let order: Vec<_> = text.lines().filter_map(|l| l.split_once("THL ")).collect();
+        let order: Vec<_> = order.iter().map(|(_, event)| *event).collect();
+        assert_eq!(
+            order,
+            ["last handle", "device destroyed", "wgpu unloads d3d12.dll"],
+            "{text}"
+        );
         for scenario in ["error-of-a-working-device", "unguarded", "own-panic"] {
             let (code, text) = run(scenario);
             assert_eq!(
