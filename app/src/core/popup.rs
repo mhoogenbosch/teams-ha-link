@@ -57,7 +57,8 @@
 //!   the first click only asks "click again" and falls back after [`CONFIRM_TIME`]; a second
 //!   click within that time counts. `path`: a page that opens with the click as well.
 //! * The answer to a chosen button is `{"id", "button": "open", "reason": "clicked"}`;
-//!   every other answer keeps its two fields.
+//!   every other answer keeps its two fields. Every click also has `elapsed_ms`
+//!   ([`click_payload`]).
 //!
 //! A button only counts while its popup is on the screen, and a popup with one of these
 //! fields ignores clicks in its first [`CLICK_GUARD`]: somebody who was just clicking there
@@ -79,6 +80,28 @@
 //! it is dropped; a picture that fails its checks leaves the last good one. There is no
 //! answer, and nothing else about the popup changes: not its time, a button that waits for
 //! its second click, or its size ([`fit`]).
+//!
+//! ## A button that leaves the popup open (capability `popup_keep_open`)
+//!
+//! With `"keep_open": true` in a button the popup stays after the click, for
+//! `keep_open_time` seconds (in `popup/show`; [`MIN_KEEP_OPEN_SECS`]–[`MAX_KEEP_OPEN_SECS`],
+//! default [`DEFAULT_KEEP_OPEN_SECS`]). The answer goes out at once, and a last one without
+//! `open` when the popup closes:
+//!
+//! ```json
+//! {"id": "3f2b…", "button": "open", "open": true, "reason": "clicked"}
+//! {"id": "3f2b…", "reason": "timeout"}
+//! ```
+//!
+//! Home Assistant tells what came of it on `teamshalink/<device_id>/popup/feedback` (live
+//! only, at most [`MAX_FEEDBACK_PAYLOAD`] bytes):
+//!
+//! ```json
+//! {"id": "3f2b…", "button": "open", "ok": true, "text": "Opened"}
+//! ```
+//!
+//! The button shows it. Only the first one counts, and only for a clicked button of the popup
+//! on the screen. The app never says by itself that something succeeded.
 
 use std::time::{Duration, Instant};
 
@@ -130,6 +153,17 @@ pub const MAX_UPSCALE: f64 = 2.0;
 /// Share of the work area the popup may take, in each direction.
 pub const SCREEN_SHARE: f64 = 0.9;
 const MAX_TITLE_CHARS: usize = 120;
+/// How long the popup stays after a click on a button with `keep_open`.
+pub const MIN_KEEP_OPEN_SECS: u64 = 10;
+pub const MAX_KEEP_OPEN_SECS: u64 = 60;
+pub const DEFAULT_KEEP_OPEN_SECS: u64 = 20;
+/// A clicked button waits this long for [`Feedback`] ([`feedback_wait`]).
+pub const FEEDBACK_WAIT: Duration = Duration::from_secs(15);
+/// The popup stays at least this long after the feedback, to read it.
+pub const FEEDBACK_SHOWN: Duration = Duration::from_secs(5);
+/// Maximum `popup/feedback` payload.
+pub const MAX_FEEDBACK_PAYLOAD: usize = 1024;
+const MAX_FEEDBACK_CHARS: usize = 40;
 /// A popup with buttons or a page ignores clicks that begin within this time after it
 /// appeared, or after an earlier click that came too soon.
 pub const CLICK_GUARD: Duration = Duration::from_millis(700);
@@ -149,6 +183,8 @@ pub struct PopupButton {
     pub title: String,
     /// Needs a second click.
     pub confirm: bool,
+    /// Leaves the popup open and waits for [`Feedback`].
+    pub keep_open: bool,
     /// The Home Assistant page that opens with it, a checked path.
     pub path: Option<String>,
 }
@@ -159,6 +195,7 @@ impl std::fmt::Debug for PopupButton {
         f.debug_struct("PopupButton")
             .field("id", &self.id)
             .field("confirm", &self.confirm)
+            .field("keep_open", &self.keep_open)
             .field("opens", &self.path.is_some())
             .finish_non_exhaustive()
     }
@@ -175,6 +212,8 @@ pub struct PopupRequest {
     /// The Home Assistant page a click on the picture opens, a checked path.
     pub path: Option<String>,
     pub buttons: Vec<PopupButton>,
+    /// How long the popup stays after a click on a button with `keep_open`.
+    pub keep_open_time: Duration,
 }
 
 /// Never prints the picture (#101: never in a log).
@@ -209,6 +248,8 @@ struct ButtonJson {
     #[serde(default)]
     confirm: Option<bool>,
     #[serde(default)]
+    keep_open: Option<bool>,
+    #[serde(default)]
     path: Option<String>,
 }
 
@@ -227,6 +268,8 @@ struct PopupJson {
     path: Option<String>,
     #[serde(default)]
     buttons: Option<Vec<ButtonJson>>,
+    #[serde(default)]
+    keep_open_time: Option<u64>,
 }
 
 /// Parses a `popup/show` payload. `clean` is the text cleaner of toasts (control and bidi
@@ -264,6 +307,11 @@ pub fn parse(
         Some(w) if (MIN_WIDTH..=MAX_WIDTH).contains(&w) => w,
         Some(_) => return Err(refused()),
     };
+    let keep_open_time = match j.keep_open_time {
+        None => Duration::from_secs(DEFAULT_KEEP_OPEN_SECS),
+        Some(s) if (MIN_KEEP_OPEN_SECS..=MAX_KEEP_OPEN_SECS).contains(&s) => Duration::from_secs(s),
+        Some(_) => return Err(refused()),
+    };
     let bad_path = |p: &Option<String>| p.as_deref().is_some_and(|p| !hapage::valid_path(p));
     if bad_path(&j.path) {
         return Err(refused());
@@ -286,6 +334,7 @@ pub fn parse(
             id: b.id,
             title,
             confirm: b.confirm.unwrap_or(false),
+            keep_open: b.keep_open.unwrap_or(false),
             path: b.path,
         });
     }
@@ -298,6 +347,7 @@ pub fn parse(
         width,
         path: j.path,
         buttons,
+        keep_open_time,
     })
 }
 
@@ -338,6 +388,64 @@ pub fn parse_update(payload: &[u8]) -> Option<PopupUpdate> {
     Some(PopupUpdate { id: j.id, image })
 }
 
+/// What Home Assistant says came of a button that left the popup open (`popup_keep_open`).
+#[derive(Clone, PartialEq, Eq)]
+pub struct Feedback {
+    pub id: String,
+    pub button: String,
+    pub ok: bool,
+    /// Shown instead of the app's own word; cleaned, on one line.
+    pub text: Option<String>,
+}
+
+/// Never prints the text.
+impl std::fmt::Debug for Feedback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Feedback")
+            .field("id", &self.id)
+            .field("button", &self.button)
+            .field("ok", &self.ok)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FeedbackJson {
+    id: String,
+    button: String,
+    ok: bool,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+/// Parses a `popup/feedback` payload; `None` for anything that is not one.
+pub fn parse_feedback(payload: &[u8], clean: impl Fn(&str, usize) -> String) -> Option<Feedback> {
+    if payload.len() > MAX_FEEDBACK_PAYLOAD {
+        return None;
+    }
+    let j: FeedbackJson = serde_json::from_slice(payload).ok()?;
+    if !valid_id(&j.id) || !valid_button_id(&j.button) {
+        return None;
+    }
+    let text = j
+        .text
+        .map(|t| clean(&t.replace('\n', " "), MAX_FEEDBACK_CHARS))
+        .filter(|t| !t.is_empty());
+    Some(Feedback {
+        id: j.id,
+        button: j.button,
+        ok: j.ok,
+        text,
+    })
+}
+
+/// How long a clicked button waits for [`Feedback`] in a popup that stays `keep_open` after
+/// the click; what it says then must still be readable before the popup closes.
+pub fn feedback_wait(keep_open: Duration) -> Duration {
+    FEEDBACK_WAIT.min(keep_open.saturating_sub(FEEDBACK_SHOWN))
+}
+
 /// Why a popup ended, or was not shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reason {
@@ -367,12 +475,24 @@ pub fn result_payload(id: &str, reason: Reason) -> String {
     json!({ "id": id, "reason": reason.as_str() }).to_string()
 }
 
-/// The `popup/result` payload, with the button the user chose, if any.
-pub fn answer_payload(id: &str, button: Option<&str>, reason: Reason) -> String {
-    match button {
-        Some(b) => json!({ "id": id, "button": b, "reason": reason.as_str() }).to_string(),
-        None => result_payload(id, reason),
+/// The `popup/result` payload of a click, `elapsed` after the request came in: on a button,
+/// or on the popup itself. With `open` the button leaves the popup open; one without it
+/// follows when the popup closes.
+///
+/// `elapsed_ms` lets the companion see how long the click was on its way, without clocks that
+/// agree: what it measures between sending the request and getting the click, minus this. A
+/// click can arrive late: TCP keeps trying while the network is away, so one made then
+/// arrives once it is back, up to about a minute later.
+pub fn click_payload(id: &str, button: Option<&str>, open: bool, elapsed: Duration) -> String {
+    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    let mut v = json!({ "id": id, "elapsed_ms": ms, "reason": Reason::Clicked.as_str() });
+    if let Some(b) = button {
+        v["button"] = b.into();
     }
+    if open {
+        v["open"] = true.into();
+    }
+    v.to_string()
 }
 
 /// What the window reported about a shown popup.
@@ -382,7 +502,8 @@ pub enum Outcome {
     Clicked,
     /// The user closed it with another mouse button: opens nothing.
     Closed,
-    /// The user chose this button (and confirmed it, when it asks for that).
+    /// The user chose this button (and confirmed it, when it asks for that). With
+    /// `keep_open` the popup is still on the screen.
     Button(u8),
     /// Windows could not show it.
     Failed,
@@ -407,6 +528,8 @@ pub enum Click {
     Repaint,
     /// The popup ends with this outcome.
     Done(Outcome),
+    /// This button was chosen and the popup stays; the button does not count again.
+    Kept(u8),
 }
 
 /// Decides which clicks count. The window hands over its left-button messages and draws
@@ -415,6 +538,10 @@ pub enum Click {
 pub struct Clicks {
     /// Per button: needs a second click.
     confirm: Vec<bool>,
+    /// Per button: leaves the popup open.
+    keep_open: Vec<bool>,
+    /// Per button: chosen, and off from then on. Only for buttons that leave the popup open.
+    used: Vec<bool>,
     /// The popup has buttons or a page. Without them a click only closes it, and counts
     /// when the button is let go, as before `popup_actions`.
     guarded: bool,
@@ -431,6 +558,8 @@ impl Clicks {
     pub fn new(view: &PopupView, shown_at: Instant) -> Self {
         Self {
             confirm: view.buttons.iter().map(|b| b.confirm.is_some()).collect(),
+            keep_open: view.buttons.iter().map(|b| b.busy.is_some()).collect(),
+            used: vec![false; view.buttons.len()],
             guarded: view.opens || !view.buttons.is_empty(),
             ready_at: shown_at + CLICK_GUARD,
             pressed: None,
@@ -442,6 +571,11 @@ impl Clicks {
     /// The button that asks for its second click now.
     pub fn asking(&self) -> Option<usize> {
         self.asking.map(|(b, _)| b)
+    }
+
+    /// Whether button `b` was chosen and is off now.
+    pub fn used(&self, b: usize) -> bool {
+        self.used.get(b).copied().unwrap_or(false)
     }
 
     /// The left button went down on `target`.
@@ -488,12 +622,29 @@ impl Clicks {
                 let Some(&confirm) = self.confirm.get(b) else {
                     return Click::Nothing;
                 };
+                if self.used(b) {
+                    return if expired {
+                        Click::Repaint
+                    } else {
+                        Click::Nothing
+                    };
+                }
                 if confirm && self.asking() != Some(b) {
                     self.asking = Some((b, now));
                     self.confirm_at = now + CONFIRM_GUARD;
                     return Click::Repaint;
                 }
-                u8::try_from(b).map_or(Click::Nothing, |b| Click::Done(Outcome::Button(b)))
+                let Ok(n) = u8::try_from(b) else {
+                    return Click::Nothing;
+                };
+                if self.keep_open.get(b) != Some(&true) {
+                    return Click::Done(Outcome::Button(n));
+                }
+                if let Some(used) = self.used.get_mut(b) {
+                    *used = true;
+                }
+                self.asking = None;
+                Click::Kept(n)
             }
         }
     }
@@ -587,6 +738,8 @@ pub struct PopupView {
     /// A click on the picture opens a page.
     pub opens: bool,
     pub buttons: Vec<ButtonView>,
+    /// How long the popup stays after a click on a button with `busy`.
+    pub keep_open_time: Duration,
 }
 
 /// Never prints the title.
@@ -608,6 +761,8 @@ pub struct ButtonView {
     pub title: String,
     /// Needs a second click; this text is on the button while it waits for that.
     pub confirm: Option<String>,
+    /// Leaves the popup open; this text is on the button until there is a [`ButtonStatus`].
+    pub busy: Option<String>,
 }
 
 /// Never prints the texts.
@@ -615,7 +770,33 @@ impl std::fmt::Debug for ButtonView {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ButtonView")
             .field("confirm", &self.confirm.is_some())
+            .field("keep_open", &self.busy.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+/// What came of a button that left the popup open.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonState {
+    Done,
+    Failed,
+    /// Home Assistant did not say anything in time.
+    NoAnswer,
+}
+
+/// The state of a clicked button, as the window shows and speaks it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ButtonStatus {
+    pub state: ButtonState,
+    pub label: String,
+    /// For screen readers: with the title of the button.
+    pub spoken: String,
+}
+
+/// Never prints the texts.
+impl std::fmt::Debug for ButtonStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ButtonStatus").field(&self.state).finish()
     }
 }
 
@@ -1381,6 +1562,103 @@ mod tests {
         }
     }
 
+    #[test]
+    fn keep_open_fields() {
+        let secs = Duration::from_secs;
+        let r = with(
+            r#""buttons":[{"id":"open","title":"Open","keep_open":true},{"id":"no","title":"No"}]"#,
+        )
+        .unwrap();
+        assert!(r.buttons[0].keep_open && !r.buttons[1].keep_open);
+        assert_eq!(r.keep_open_time, secs(20));
+        let time = |t: &str| with(&format!(r#""keep_open_time":{t}"#)).map(|r| r.keep_open_time);
+        assert_eq!(time("10"), Ok(secs(10)));
+        assert_eq!(time("60"), Ok(secs(60)));
+        assert_eq!(time("null"), Ok(secs(20)));
+        for bad in ["9", "61", "-20", "20.5", "\"20\"", "true"] {
+            assert_eq!(time(bad).unwrap_err().id.as_deref(), Some("x1"), "{bad}");
+        }
+        for bad in ["1", "\"yes\""] {
+            let b = format!(r#""buttons":[{{"id":"a","title":"A","keep_open":{bad}}}]"#);
+            assert!(with(&b).is_err(), "{bad}");
+        }
+        // What it says at the end of the wait can still be read.
+        assert_eq!(feedback_wait(secs(20)), secs(15));
+        assert_eq!(feedback_wait(secs(60)), secs(15));
+        assert_eq!(feedback_wait(secs(10)), secs(5));
+    }
+
+    #[test]
+    fn feedback_payloads() {
+        let f = |p: &str| parse_feedback(p.as_bytes(), clean);
+        let ok = f(r#"{"id":"a","button":"open","ok":true,"text":" The\ndoor "}"#).unwrap();
+        assert_eq!((ok.ok, ok.text.as_deref()), (true, Some("The door")));
+        assert!(!format!("{ok:?}").contains("door"));
+        for none in [
+            r#"{"id":"a","button":"open","ok":false}"#,
+            r#"{"id":"a","button":"open","ok":false,"text":null}"#,
+            r#"{"id":"a","button":"open","ok":false,"text":" "}"#,
+        ] {
+            let got = f(none).unwrap();
+            assert_eq!((got.ok, got.text), (false, None), "{none}");
+        }
+        let long = f(&format!(
+            r#"{{"id":"a","button":"open","ok":true,"text":"{}"}}"#,
+            "é".repeat(200)
+        ))
+        .unwrap();
+        assert_eq!(long.text.unwrap().chars().count(), MAX_FEEDBACK_CHARS);
+        for bad in [
+            r#"{"id":"a","button":"open"}"#,
+            r#"{"id":"a","ok":true}"#,
+            r#"{"button":"open","ok":true}"#,
+            r#"{"id":"a b","button":"open","ok":true}"#,
+            r#"{"id":"a","button":"Open","ok":true}"#,
+            r#"{"id":"a","button":"open","ok":"true"}"#,
+            r#"{"id":"a","button":"open","ok":1}"#,
+            r#"{"id":"a","button":"open","ok":true,"url":"https://x.example"}"#,
+            r#"{"id":"a","button":"open","ok":true,"path":"/lovelace"}"#,
+            r#"{"id":"a","button":"open","ok":true,"text":5}"#,
+            "",
+            "[]",
+        ] {
+            assert!(f(bad).is_none(), "{bad}");
+        }
+        assert!(parse_feedback(&[b' '; MAX_FEEDBACK_PAYLOAD + 1], clean).is_none());
+    }
+
+    /// A button with `keep_open` counts once, whatever is clicked after it; the other
+    /// buttons and the picture go on.
+    #[test]
+    fn a_kept_open_button_counts_once() {
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        let mut v = view(false, &[true, false]);
+        v.buttons[0].busy = Some("Busy".into());
+        let mut c = Clicks::new(&v, t0);
+        let click = |c: &mut Clicks, t: Target, at: Instant| {
+            c.press(t, at);
+            c.release(t, at)
+        };
+        let open = Target::Button(0);
+        assert_eq!(click(&mut c, open, ms(1000)), Click::Repaint, "asks first");
+        assert_eq!(click(&mut c, open, ms(1100)), Click::Nothing, "too fast");
+        assert!(!c.used(0));
+        assert_eq!(click(&mut c, open, ms(2000)), Click::Kept(0));
+        assert!(c.used(0) && c.asking().is_none());
+        for n in 0..40 {
+            assert_eq!(click(&mut c, open, ms(2001 + n * 300)), Click::Nothing);
+        }
+        assert_eq!(
+            click(&mut c, Target::Button(1), ms(20_000)),
+            Click::Done(Outcome::Button(1))
+        );
+        assert_eq!(
+            click(&mut c, Target::Picture, ms(21_000)),
+            Click::Done(Outcome::Clicked)
+        );
+    }
+
     fn view(opens: bool, confirm: &[bool]) -> PopupView {
         PopupView {
             title: None,
@@ -1393,8 +1671,10 @@ mod tests {
                 .map(|c| ButtonView {
                     title: "B".into(),
                     confirm: c.then(|| "Click again".into()),
+                    busy: None,
                 })
                 .collect(),
+            keep_open_time: Duration::from_secs(DEFAULT_KEEP_OPEN_SECS),
         }
     }
 
@@ -1546,7 +1826,9 @@ mod tests {
             buttons: vec![ButtonView {
                 title: "secret-button".into(),
                 confirm: Some("secret-question".into()),
+                busy: Some("secret-busy".into()),
             }],
+            keep_open_time: Duration::from_secs(20),
         };
         for text in [
             format!("{r:?}"),
@@ -1674,13 +1956,18 @@ mod tests {
 
     #[test]
     fn a_chosen_button_is_in_the_answer() {
-        let v = |b| -> serde_json::Value {
-            serde_json::from_str(&answer_payload("i", b, Reason::Clicked)).unwrap()
+        let v = |b, open| -> serde_json::Value {
+            let elapsed = Duration::from_micros(3_210_900);
+            serde_json::from_str(&click_payload("i", b, open, elapsed)).unwrap()
         };
+        let want = json!({"id": "i", "button": "open", "elapsed_ms": 3210, "reason": "clicked"});
+        assert_eq!(v(Some("open"), false), want);
+        let mut kept = want;
+        kept["open"] = true.into();
+        assert_eq!(v(Some("open"), true), kept);
         assert_eq!(
-            v(Some("open")),
-            json!({"id": "i", "button": "open", "reason": "clicked"})
+            v(None, false),
+            json!({"id": "i", "elapsed_ms": 3210, "reason": "clicked"})
         );
-        assert_eq!(v(None), json!({"id": "i", "reason": "clicked"}));
     }
 }

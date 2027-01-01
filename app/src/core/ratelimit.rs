@@ -82,6 +82,12 @@ impl TokenBucket {
         Self::new(6, Duration::from_millis(250))
     }
 
+    /// Pre-limit in the connection task for `popup/feedback`: bursts of up to 6, then one per
+    /// second. A popup takes at most one per button.
+    pub const fn pre_popup_feedback() -> Self {
+        Self::new(6, Duration::from_secs(1))
+    }
+
     /// Pre-limit in the connection task for `settings/set` (#81): bursts of up to 6, then one
     /// per 5 s. Twice as loose as [`TokenBucket::settings_requests`].
     pub const fn pre_settings() -> Self {

@@ -7,11 +7,17 @@
 //! current state: "Turn camera off" means the camera is on. Only exact labels count
 //! (optionally followed by a shortcut hint in parentheses).
 //!
-//! **The labels are not measured in the Teams desktop app.** Microsoft's guide "Use a screen
-//! reader to join a meeting in Microsoft Teams" (support.microsoft.com) gives them, in
-//! English and in Dutch, for Teams *on the web* only; for the desktop app it names just the
-//! shortcut. A label that is not in the lists changes nothing: `video_on` then follows the
-//! camera signal, as before.
+//! Known labels:
+//! - Dutch: `Camera uitschakelen` / `Camera inschakelen`, measured in the new Teams desktop app
+//!   on 01-01-2027, without a shortcut hint.
+//! - English: `Turn camera off` / `Turn camera on`, **not measured in the desktop app**.
+//!   Microsoft's guide "Use a screen reader to join a meeting in Microsoft Teams"
+//!   (support.microsoft.com) gives them for Teams *on the web* only; for the desktop app it
+//!   names just the shortcut.
+//!
+//! A label that is not in the lists changes nothing: `video_on` then follows the camera signal,
+//! as before. The automation id of the button (`video-button` in that measurement) is not used:
+//! it does not say on or off, and asking for it would only lose a button with another id.
 //!
 //! The button only adds an "on" to that signal (`core/signals.rs`); its "off" never overrules
 //! a camera that Teams uses according to Windows.
@@ -121,15 +127,23 @@ impl CameraWatch {
 mod tests {
     use super::*;
 
-    /// Synthetic: these labels come from Microsoft's guide for Teams on the web, not from a
-    /// measurement in the desktop app.
+    /// Measured on 01-01-2027 in a Dutch new Teams desktop app, in the meeting window.
+    #[test]
+    fn measured_labels() {
+        assert_eq!(camera_from_label("Camera uitschakelen"), Some(true));
+        assert_eq!(camera_from_label("Camera inschakelen"), Some(false));
+        // The microphone button next to it.
+        assert_eq!(camera_from_label("Microfoon dempen"), None);
+    }
+
+    /// Synthetic: the English labels come from Microsoft's guide for Teams on the web, and no
+    /// shortcut hint was there in the measurement.
     #[test]
     fn documented_labels() {
         for (label, state) in [
             ("Turn camera off", Some(true)),
             ("Turn camera on", Some(false)),
-            ("Camera uitschakelen", Some(true)),
-            ("Camera inschakelen", Some(false)),
+            ("Camera uitschakelen (Ctrl+Shift+O)", Some(true)),
             ("Turn camera off (Ctrl+Shift+O)", Some(true)),
             ("  CAMERA inschakelen (Ctrl+Shift+O) ", Some(false)),
         ] {
@@ -166,8 +180,15 @@ mod tests {
         };
         assert_eq!(seen(&[]), None);
         assert_eq!(seen(&["Mute", "Turn camera off"]), Some(true));
-        // The meeting window and its small view.
-        assert_eq!(seen(&["Turn camera on", "Turn camera on"]), Some(false));
+        // Measured on 01-01-2027: the minimised meeting window and its small floating window
+        // are there at the same time, each with its own camera and microphone button.
+        let window = ["Microfoon dempen", "Camera uitschakelen"];
+        assert_eq!(seen(&[window, window].concat()), Some(true));
+        // The same with the camera off (not measured with two windows).
+        assert_eq!(
+            seen(&["Camera inschakelen", "Camera inschakelen"]),
+            Some(false)
+        );
         // A second meeting on hold, or one that you are about to join.
         assert_eq!(seen(&["Turn camera on", "Turn camera off"]), None);
     }

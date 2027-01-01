@@ -12,7 +12,7 @@ use teams_ha_link::core::capture;
 use teams_ha_link::core::engine::{Feature, LimitReason, Platform, PlatformError, PlatformEvent};
 use teams_ha_link::core::hapage::HaPage;
 use teams_ha_link::core::hardware::Displays;
-use teams_ha_link::core::popup::{PopupImage, PopupView};
+use teams_ha_link::core::popup::{ButtonStatus, PopupImage, PopupView};
 use teams_ha_link::core::signals::{RawInputs, Tri};
 use teams_ha_link::core::toast::{self as toast_text, ToastContent};
 use tokio::sync::mpsc::UnboundedSender;
@@ -492,14 +492,20 @@ impl Platform for WinPlatform {
         }
     }
 
+    fn set_popup_button(&mut self, serial: u64, button: u8, status: ButtonStatus) {
+        if let Some(host) = self.popup.as_ref() {
+            host.set_button(serial, button, status);
+        }
+    }
+
     fn hide_popup(&mut self, serial: u64) {
         if let Some(host) = self.popup.as_ref() {
             host.hide(serial);
         }
     }
 
-    fn open_page(&mut self, page: &HaPage) {
-        super::shell::open_page(page);
+    fn open_page(&mut self, page: &HaPage, in_app: bool) {
+        super::shell::open_page(page, in_app);
     }
 
     fn popup_quiet(&mut self) -> Option<bool> {

@@ -296,8 +296,8 @@ The app sends its state to your MQTT broker. In Home Assistant, the
   device", and toasts with a camera picture and buttons
   ([A notification with a picture and buttons](#a-notification-with-a-picture-and-buttons)).
 
-Install it through HACS as a custom repository; the steps are in
-[its README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository). MQTT stays the connection between
+Install it from the Marketplace as a custom repository; the steps are in
+[its README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation). MQTT stays the connection between
 the app and the broker either way.
 
 **Without the integration** the app works on its own through MQTT Discovery: with
@@ -324,8 +324,11 @@ it offers to take them over without losing anything.
 3. Connection fields (host, port, username, password and so on) take effect when you press
    **Enter**, leave the field, or click **Save** in the bar that appears at the bottom; going
    to another page applies them too. The other settings
-   are saved automatically. Fields with a problem turn red with an explanation. While one
-   blocks saving, the bar also shows on the other pages, with a button **Go to Connection**. **Quit** and
+   are saved automatically; the bar then says "Saved." for a moment, without a button.
+   Fields with a problem turn red with an explanation; once you fix one, the app saves it as
+   above. While one blocks saving, the bar also shows on the other pages, with a button
+   **Go to Connection**. If saving itself fails, the bar says "Could not save:" with the
+   error from Windows, and has a button **Try again**. **Quit** and
    signing out of Windows also save a pending edit, as long as all fields are valid.
 4. Under the menu, the connection state turns to "Connected". In Home Assistant, a new
    device "Teams HA Link (YOUR-PC-NAME)" appears under the MQTT integration. With the
@@ -346,7 +349,8 @@ About security:
   never appears in logs or in the diagnostics.
 - With **TLS** or **WSS**, the broker's certificate is checked against the certificates
   Windows trusts. Does your broker use its own certificate authority? Choose its CA file
-  under **Advanced → CA certificate**.
+  under **Advanced → CA certificate**. Without TLS that field is hidden and does not count;
+  the app keeps what was there and checks it again with TLS or WSS.
 - **Allow self-signed certificate** (under **Advanced**) encrypts the connection without a certificate
   authority. The app trusts the first certificate the broker presents and shows its
   SHA-256 fingerprint under the switch; compare it once with
@@ -355,6 +359,13 @@ About security:
   the top of the **Connection** page. Replaced the certificate yourself? Check it and click
   **Trust the new certificate** there. That button is only there while TLS and **Allow
   self-signed certificate** are on; otherwise the block says so.
+  If the saved fingerprint itself is damaged (the settings file was changed or damaged), the
+  app does not trust any self-signed certificate either and says so in the same place:
+  compare the fingerprint it shows and trust it in the same way. If the broker's certificate
+  passes the normal check, the app connects anyway, and you can remove the damaged one with
+  **Clear fingerprint** under **Advanced**. After that the next certificate the broker
+  presents is trusted without a question, as on first use. The button is not there while a
+  setting is invalid.
   Changing the host, port or transport, or turning the option off, forgets the trusted
   certificate.
 - If you connect without encryption to an address outside your own network, the app warns
@@ -477,9 +488,12 @@ The [companion integration](https://github.com/mhoogenbosch/teams-ha-link-ha) us
 extra topics under `teamshalink/<device id>/`. Plain MQTT discovery does not need them. The
 app lists what it supports in `features` of its `info` message (here: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`,
-`popup_refresh`, and `update_install` from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
+`popup_refresh`, `popup_keep_open`, and `update_install` from the installed copy only). The camera popup, the sensors Audio output, Idle minutes and
 Screen sharing, and update requests from Home Assistant came in app 0.3.2; the companion
-integration supports them from v0.4.0. With plain MQTT discovery the three sensors need no
+integration supports them from v0.4.0. The buttons, the page and the refreshing picture of a
+camera popup, and the sensors Displays, External display and On AC power came in app 0.5.0; the
+companion integration supports them from v0.6.0. A button that leaves the popup open came in
+app 0.7.1, with companion integration v0.7.0. With plain MQTT discovery the sensors need no
 companion at all.
 
 | Topic | Direction | What it holds |
@@ -490,6 +504,7 @@ companion at all.
 | `toast/result` | app → Home Assistant | The outcome: which button, or why it ended |
 | `popup/show` | Home Assistant → app | A camera popup: a window with a large picture (see [A camera popup with a large picture](#a-camera-popup-with-a-large-picture)) |
 | `popup/update` | Home Assistant → app | A newer picture for the open popup (see [A picture that refreshes](#a-picture-that-refreshes)) |
+| `popup/feedback` | Home Assistant → app | What came of a button that leaves the popup open (see [A button that leaves the popup open](#a-button-that-leaves-the-popup-open)) |
 | `popup/result` | app → Home Assistant | Why the popup ended, or why it was not shown |
 | `settings/state` | app → Home Assistant, retained | The settings Home Assistant may change (see [Settings from Home Assistant](#settings-from-home-assistant)) |
 | `settings/set` | Home Assistant → app | A change of those settings |
@@ -896,7 +911,9 @@ time-out. The same goes for ordinary notifications on `toast/send`, each topic c
 own. The answer is
 not kept on the broker: when the app is not connected at that moment, it is lost and the
 sender only sees its own time-out. When the app quits, waiting notifications are removed and
-answered with `suppressed`.
+answered with `suppressed`. Unlike a click in a camera popup, a click on a notification button
+is not checked for its age: after a network dropout it can arrive late and still count, so for
+a door use the [camera popup](#buttons-and-pages-in-a-camera-popup) instead.
 
 Every rich notification stays the long Windows time (about 25 seconds) as a banner, also one
 with buttons. The app deliberately does not use the Windows "reminder" style: that one breaks
@@ -1057,7 +1074,7 @@ notification: see [Privacy](#13-privacy).
 
 A camera popup can have up to three buttons below the picture, and a click can open a page of
 your Home Assistant in the browser, for example the page with the live camera. This needs a
-companion integration that supports it (or your own MQTT message).
+companion integration v0.6.0 or later (or your own MQTT message).
 
 **First set the address.** On the **Connection** page, under *Home Assistant pages*, type the
 **Home Assistant address** as you use it in the browser on this PC, for example
@@ -1065,6 +1082,27 @@ companion integration that supports it (or your own MQTT message).
 port, no page behind it. It is empty by default, and then nothing opens (a notification tells
 you so when you click). The address stays on this PC: it never goes to the broker, and Home
 Assistant cannot see or change it. A message can only name the page, such as `/lovelace/door`.
+
+**In the Home Assistant app instead of the browser?** If you installed Home Assistant as an app
+in Microsoft Edge on this PC (in Edge, open Home Assistant and choose to install the site as an
+app), you can turn on **Open pages in the Home Assistant app**, below the address. It is off by
+default. This needs app 0.6.0 or newer; the companion integration does not need an update for it.
+
+- Every click opens a new window of the app; it does not reuse one that is already open.
+- Teams HA Link looks for the app at every click, and only takes one that was installed from
+  exactly the address you typed (the same `http` or `https`, name and port). If it does not find
+  one, if Windows reports more than one that fits, or if Edge cannot be started, the page opens
+  in your browser, and the log says why.
+- Is the app installed in more than one Edge profile? Windows may still report only one of them
+  (that is what we saw with Edge 159), and then the page opens in that profile. You cannot
+  choose the profile in Teams HA Link.
+- Only the normal Edge works, not Beta, Dev or Canary, and not another browser.
+- Microsoft does not document this way to open a page in an installed app, as far as we know. It
+  works with Edge 159 on Windows 11; a later Edge can change it. If that happens, turn the
+  setting off.
+- The setting is only on this PC: Home Assistant cannot see or change it.
+
+What a click does:
 
 - A click on the picture opens the page of the popup. Without a page it just closes the popup.
 - A button sends its `id` to Home Assistant, and opens its own page if it has one.
@@ -1126,6 +1164,12 @@ companion integration explains the ACL under
 [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Remember that anybody at your unlocked PC can click.
 
+**A click that comes too late no longer counts.** When the network drops out for a moment, a click
+can reach Home Assistant up to about a minute later. With companion integration v0.7.0 or later
+and app 0.7.1 or later, a click that was on its way for more than 10 seconds no longer counts:
+the answer is then `too_late`, without a button, so the door stays shut. A popup that stays open
+says "Failed". Open the door in another way.
+
 In your own MQTT message these are the extra fields of `popup/show`:
 
 - `path` (optional): the page for a click on the picture. It starts with one `/`, has at most
@@ -1146,7 +1190,7 @@ One wrong field refuses the whole popup (`invalid`). The answer to a button is
 With `refresh: true` in `teams_ha_link.show_popup`, Home Assistant sends a new picture about
 every second for as long as the popup is open. It is a slow slide show, not video, and has no
 sound; let a click open a page with the camera to really watch or talk. It is off by default
-and needs a companion integration that supports it.
+and needs companion integration v0.6.0 or later.
 
 - Only the picture changes: the popup keeps its size and its timeout, and a button that waits
   for its second click keeps waiting. A picture of another shape gets bars beside it.
@@ -1162,6 +1206,60 @@ In your own MQTT messages, send `{"id": "door-1", "image": "<base64 JPEG>"}` to
 message at most 528 KiB). There is no answer: the app ignores a message for another popup, or
 one that comes too late. Stop when `popup/result` has the answer of that popup. App 0.4.0 and
 older do not know this topic: look for `popup_refresh` in `features`.
+
+### A button that leaves the popup open
+
+Normally a click closes the popup. For a door you want to see who comes in, and whether it
+really opened. Give the button `keep_open: true` for that. This needs app 0.7.1 and companion
+integration v0.7.0 or later; without the option nothing changes.
+
+- After the click (with `confirm`: the second one) Home Assistant gets the answer at once, and
+  the popup stays. The button says **Busy…** and is off: it cannot be clicked again in this
+  popup, so nothing runs twice. The other buttons and the picture keep working.
+- Home Assistant then says what came of it, with the action `teams_ha_link.update_popup`. The
+  button turns green with a ✓ or red with a ✕, and says "Done", "Failed" or your own words. A
+  screen reader that supports notifications of Windows is told as well.
+- When the app hears nothing within 15 seconds, it says **No answer from Home Assistant**. Then you
+  do not know whether it worked: check the door. The app never says by itself that something
+  worked.
+- The popup closes 20 seconds after the click, whatever was left of its timeout. You can choose
+  10 to 60 seconds with `keep_open_time`, and close it earlier with a click on the picture or the
+  right mouse button. It still disappears at once when you share your screen or lock the PC, and
+  a newer popup takes its place.
+
+```yaml
+# In place of the last part of the example above; the button has keep_open: true as well.
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'clicked' and popup.button == 'open' }}"
+    then:
+      - action: lock.unlock
+        target:
+          entity_id: lock.front_door
+        continue_on_error: true
+      - wait_template: "{{ is_state('lock.front_door', 'unlocked') }}"
+        timeout: 10
+      - action: teams_ha_link.update_popup
+        data:
+          device_id: 0123456789abcdef0123456789abcdef
+          popup_id: "{{ popup.id }}"
+          success: "{{ wait.completed }}"
+          message: "{{ 'Unlocked' if wait.completed else 'Not unlocked' }}"
+```
+
+In your own MQTT messages (only when `popup_keep_open` is in `features`): `"keep_open": true` in
+a button and `"keep_open_time": 20` next to `buttons` in `popup/show`. The click answers
+`{"id": "door-1", "button": "open", "open": true, "reason": "clicked"}`, and one more
+`popup/result` without `open` follows when the popup closes: keep sending pictures until then.
+Send `{"id": "door-1", "button": "open", "ok": true, "text": "Opened"}` to
+`teamshalink/laptop_1234/popup/feedback`, not retained. `text` is optional, at most 40
+characters. Only the first message counts, and only for a clicked button of the popup that is
+still open; there is no answer.
+
+Every answer with the reason `clicked` also has `elapsed_ms`: how many milliseconds after the
+request you clicked. Compare it with the time since you sent the request; if they differ by more
+than 10 seconds, ignore the click. If your broker's ACL lists topics one by one, add
+`popup/feedback`: Home Assistant writes it and this PC reads it.
 
 ## 10. The window and the tray icon
 
@@ -1244,12 +1342,29 @@ working.
 With a virtual camera (for example NVIDIA Broadcast or OBS) that program uses the real camera,
 and Windows may not see that Teams uses one. The app therefore also looks for the camera button
 in the Teams meeting window, with these labels: **Turn camera on** / **Turn camera off** and
-**Camera inschakelen** / **Camera uitschakelen**. Microsoft describes these labels for Teams in
-the browser; they have not been measured in the Teams desktop app, so the app may not recognise
-the button there. Then it only follows what Windows reports, and its log says once per call that
-the camera button was not recognised. The button can only turn *Video on* on: when Windows says
+**Camera inschakelen** / **Camera uitschakelen**. The Dutch labels were measured in the Teams
+desktop app (January 2027). The English ones come from Microsoft's guide for Teams in the
+browser and have not been measured in the desktop app yet, so the app may not recognise the
+button in an English Teams. Then it only follows what Windows reports, and its log says once per
+call that the camera button was not recognised. This has not been tried with a real virtual
+camera yet. The button can only turn *Video on* on: when Windows says
 that Teams uses the camera, that counts. With a virtual camera a change can take up to about
 15 seconds to show.
+
+**The window disappears for a moment and comes back by itself.**
+Windows restarted the graphics driver, for example during a driver update. The app builds its
+window again after a few seconds; Teams and the connection to Home Assistant carry on, and
+what you were typing stays. The page starts at the top again. If the window feels slower
+afterwards, Windows may be drawing it without the graphics card (the log then says "drawn
+without the graphics card"); restart the app to use the card again. If the driver keeps
+failing (more than 5 times in 10 minutes, or the window cannot be built again), the app tells
+you so in a notification and stops, and Home Assistant shows the PC as unavailable. The log
+(About → **Open log folder**, or `%LOCALAPPDATA%\TeamsHaLink\logs`) then says "the app stops"
+with the reason. Start the app again once the driver works.
+
+One case the app cannot handle: if the graphics driver itself crashes inside the app, Windows
+ends the app at once, without a notification or a line in the log. Start the app again; if it
+happens more often, update the graphics driver.
 
 **No notifications appear.**
 Check **Settings → System → Notifications** in Windows: notifications must be on, also for
@@ -1349,7 +1464,9 @@ Start-menu shortcut "Teams HA Link".
   broker with TLS and an ACL. On the PC the picture stays in memory only: it is never written
   to disk or to the log, and it is gone once the popup closes.
 - The **Home Assistant address** for pages from a camera popup stays on this PC, in the app's
-  settings file. It never goes to the broker or into the log or the diagnostics.
+  settings file. It never goes to the broker or into the log or the diagnostics. With **Open
+  pages in the Home Assistant app** on, a click asks Windows which web apps Edge installed for
+  you; the answer is only compared with that address, and not stored, sent or logged.
 - The app's own log files (`%LOCALAPPDATA%\TeamsHaLink\logs\`) contain no passwords and no
   Teams content, and are limited to 5 files of 1 MB.
 - The diagnostics you can copy contain no passwords or host names.

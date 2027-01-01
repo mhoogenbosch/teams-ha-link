@@ -260,11 +260,16 @@ pub trait Platform {
     /// Everything else about it stays.
     fn update_popup(&mut self, _serial: u64, _image: PopupImage) {}
 
+    /// Shows on button `button` of popup `serial` what came of its click
+    /// (`popup_keep_open`), if the popup is still on the screen.
+    fn set_popup_button(&mut self, _serial: u64, _button: u8, _status: popup::ButtonStatus) {}
+
     /// Closes popup `serial` if it is still on the screen, and lets go of its picture.
     fn hide_popup(&mut self, _serial: u64) {}
-    /// Opens a page of the user's own Home Assistant in the default browser. Called only for
-    /// a click in a camera popup (SPEC 7.4); must not wait for the browser.
-    fn open_page(&mut self, _page: &HaPage) {}
+    /// Opens a page of the user's own Home Assistant in the default browser, or with `in_app`
+    /// in Home Assistant installed as an app in Edge when there is one. Called only for a
+    /// click in a camera popup (SPEC 7.4); must not wait for the browser.
+    fn open_page(&mut self, _page: &HaPage, _in_app: bool) {}
     /// Whether Windows wants quiet now (#101): Do not disturb through a Focus session, a
     /// full-screen app, presentation mode or the screen saver. `None` when it cannot say.
     /// Read when a popup arrives and on every tick while one is on the screen, so it must
@@ -293,6 +298,9 @@ pub enum PlatformEvent {
     Popup {
         serial: u64,
         outcome: popup::Outcome,
+        /// When it happened in the window. The engine can get to it later (a slow tick, the
+        /// PC slept), and a click that waited must not look fresh.
+        at: Instant,
     },
 }
 
@@ -320,6 +328,9 @@ pub enum EngineCmd {
         forget: bool,
         done: std::sync::mpsc::Sender<ShutdownReport>,
     },
+    /// Test builds only: a `popup/show` message, as if Home Assistant sent it.
+    #[cfg(feature = "graphics-loss-test")]
+    TestPopup(String),
 }
 
 /// What a shutdown managed to send to the broker.
@@ -381,9 +392,23 @@ pub enum Warning {
     /// connection is refused until the user trusts it (#15). Holds the new fingerprint as
     /// 64 lowercase hex digits.
     CertChanged(String),
+    /// The broker presented a self-signed certificate while the stored fingerprint of the
+    /// trusted one cannot be read, so it cannot be compared; refused until the user trusts
+    /// it. Holds the fingerprint like [`Self::CertChanged`].
+    CertPinDamaged(String),
     /// Another PC publishes with the same device id: both overwrite each other's state, and
     /// one PC's Last Will marks the other offline (#19).
     DuplicateDeviceId,
+}
+
+impl Warning {
+    /// The fingerprint of a refused certificate that the user can trust in the window.
+    pub fn refused_certificate(&self) -> Option<&str> {
+        match self {
+            Warning::CertChanged(fp) | Warning::CertPinDamaged(fp) => Some(fp),
+            _ => None,
+        }
+    }
 }
 
 /// A certificate fingerprint the engine learned on first use, for the GUI to store (#15).
@@ -394,6 +419,37 @@ pub struct LearnedPin {
     pub transport: super::settings::Transport,
     /// 64 lowercase hex digits.
     pub fingerprint: String,
+}
+
+impl LearnedPin {
+    /// The pin in `s`, with the broker it belongs to.
+    fn of(s: &Settings) -> Self {
+        Self {
+            broker_host: s.broker_host.clone(),
+            broker_port: s.broker_port,
+            transport: s.transport,
+            fingerprint: s.cert_pin.clone(),
+        }
+    }
+
+    /// Puts the pin in the window's settings and its draft, if it still belongs to the
+    /// configured broker and nothing is pinned yet (also not a damaged pin). Returns whether
+    /// it did, so the settings must be written.
+    pub fn store_in(&self, settings: &mut Settings, draft: &mut Settings) -> bool {
+        if !settings.allow_self_signed
+            || !settings.cert_pin.is_empty()
+            || self.broker_host != settings.broker_host
+            || self.broker_port != settings.broker_port
+            || self.transport != settings.transport
+        {
+            return false;
+        }
+        settings.cert_pin.clone_from(&self.fingerprint);
+        if draft.cert_pin.is_empty() {
+            draft.cert_pin.clone_from(&self.fingerprint);
+        }
+        true
+    }
 }
 
 /// Managed settings changed by the engine (#59 part 3), for the GUI to store.
@@ -537,6 +593,12 @@ impl Shared {
 
     pub fn snapshot(&self) -> UiState {
         self.ui.lock().map(|u| u.clone()).unwrap_or_default()
+    }
+
+    /// The window forgot the certificate (another broker, self-signed off): a learned pin
+    /// that is still waiting must not come back.
+    pub fn forget_learned_pin(&self) {
+        self.update(|u| u.learned_pin = None);
     }
 
     fn update(&self, f: impl FnOnce(&mut UiState)) {
@@ -931,6 +993,17 @@ enum PopupStage {
     Shown { deadline: Instant },
 }
 
+/// A clicked button that left the popup open (`popup_keep_open`).
+#[derive(Debug)]
+struct KeptButton {
+    button: u8,
+    /// From then on it says that Home Assistant did not answer; `None` once it said so, or
+    /// once there was feedback.
+    wait_until: Option<Instant>,
+    /// Home Assistant's feedback came: only the first one counts.
+    answered: bool,
+}
+
 /// The one popup (#101). Whoever takes it out of [`Engine::popup`] answers it: so every
 /// request gets exactly one answer.
 struct CurrentPopup {
@@ -942,6 +1015,11 @@ struct CurrentPopup {
     /// The Home Assistant page a click on the picture opens (`popup_actions`).
     path: Option<String>,
     buttons: Vec<popup::PopupButton>,
+    keep_open_time: Duration,
+    /// When the request came in. On Windows this clock also runs while the PC sleeps.
+    received: Instant,
+    /// The buttons that were clicked while the popup stayed.
+    kept: Vec<KeptButton>,
     stage: PopupStage,
 }
 
@@ -2086,17 +2164,12 @@ impl<P: Platform> Engine<P> {
                     }
                 }
                 let learned = learned.map(|fingerprint| {
-                    self.settings.cert_pin.clone_from(&fingerprint);
-                    LearnedPin {
-                        broker_host: self.settings.broker_host.clone(),
-                        broker_port: self.settings.broker_port,
-                        transport: self.settings.transport,
-                        fingerprint,
-                    }
+                    self.settings.cert_pin = fingerprint;
+                    LearnedPin::of(&self.settings)
                 });
                 self.shared.update(|u| {
                     u.mqtt = MqttStatus::Connected;
-                    u.warnings.retain(|w| !matches!(w, Warning::CertChanged(_)));
+                    u.warnings.retain(|w| w.refused_certificate().is_none());
                     if learned.is_some() {
                         u.learned_pin = learned;
                     }
@@ -2120,11 +2193,16 @@ impl<P: Platform> Engine<P> {
                     .as_ref()
                     .and_then(|p| p.refused_change())
                     .map(|fp| tls::fingerprint_hex(&fp));
+                let changed = changed.map(if self.settings.cert_pin_damaged() {
+                    Warning::CertPinDamaged
+                } else {
+                    Warning::CertChanged
+                });
                 self.shared.update(|u| {
                     u.mqtt = MqttStatus::Disconnected(reason);
-                    if let Some(fp) = changed {
-                        u.warnings.retain(|w| !matches!(w, Warning::CertChanged(_)));
-                        u.warnings.push(Warning::CertChanged(fp));
+                    if let Some(w) = changed {
+                        u.warnings.retain(|w| w.refused_certificate().is_none());
+                        u.warnings.push(w);
                     }
                 });
             }
@@ -2286,6 +2364,7 @@ impl<P: Platform> Engine<P> {
             Ok(Inbound::UpdateInstall { id }) => self.on_update_install(id, now),
             Ok(Inbound::Popup(r)) => self.on_popup_request(*r, now),
             Ok(Inbound::PopupUpdate(u)) => self.on_popup_update(u, now),
+            Ok(Inbound::PopupFeedback(f)) => self.on_popup_feedback(&f, now),
             Ok(Inbound::PopupRefused { id }) => {
                 self.log_ignored(now, "popup refused");
                 let reason = if self.popup_open_with(&id) {
@@ -3025,6 +3104,7 @@ impl<P: Platform> Engine<P> {
             width,
             path,
             buttons,
+            keep_open_time,
         } = r;
         tracing::info!(
             bytes = image.len(),
@@ -3046,6 +3126,9 @@ impl<P: Platform> Engine<P> {
             timeout,
             path,
             buttons,
+            keep_open_time,
+            received: now,
+            kept: Vec::new(),
             stage: PopupStage::Decoding {
                 deadline: now + POPUP_DECODE_TIMEOUT,
             },
@@ -3235,8 +3318,10 @@ impl<P: Platform> Engine<P> {
                         .map(|b| popup::ButtonView {
                             title: b.title.clone(),
                             confirm: b.confirm.then(|| i18n::click_again(&b.title, lang)),
+                            busy: b.keep_open.then(|| T::PopupBusy.get(lang).to_owned()),
                         })
                         .collect(),
+                    keep_open_time: p.keep_open_time,
                 };
                 self.popup_check_then_show(view, now);
             }
@@ -3312,6 +3397,7 @@ impl<P: Platform> Engine<P> {
     /// The conditions are read at most once per tick, also with an old and a new popup in
     /// flight, so Windows' quiet state is asked (and logged) once (#107 point 10).
     fn popup_tick(&mut self, now: Instant) {
+        self.popup_no_feedback(now);
         let mut read: Option<popup::Conditions> = None;
         let mut conditions = |e: &mut Self| *read.get_or_insert_with(|| e.popup_conditions(now));
         if let Some(PopupStage::Shown { deadline }) = self.popup_prev.as_ref().map(|p| &p.stage) {
@@ -3378,7 +3464,12 @@ impl<P: Platform> Engine<P> {
     /// counts only here: for the popup with this serial, and only while it is on the screen
     /// for the engine too. A click that crosses the timeout, a lock or a share comes too late
     /// and does nothing.
-    fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+    fn on_popup_outcome_at(&mut self, serial: u64, outcome: popup::Outcome, at: Instant) {
+        if let popup::Outcome::Button(b) = outcome
+            && self.keep_popup_open(serial, b, at)
+        {
+            return;
+        }
         let shown =
             |p: &&CurrentPopup| p.serial == serial && matches!(p.stage, PopupStage::Shown { .. });
         let (p, behind) = match (
@@ -3389,24 +3480,141 @@ impl<P: Platform> Engine<P> {
             (None, Some(current)) => (current, false),
             (None, None) => return,
         };
-        let (reason, button, path) = match outcome {
-            popup::Outcome::Clicked => (popup::Reason::Clicked, None, p.path.clone()),
-            popup::Outcome::Closed => (popup::Reason::Clicked, None, None),
-            popup::Outcome::Failed => (popup::Reason::Suppressed, None, None),
+        let (button, path) = match outcome {
+            popup::Outcome::Clicked => (None, p.path.clone()),
+            popup::Outcome::Closed | popup::Outcome::Failed => (None, None),
             popup::Outcome::Button(i) => match p.buttons.get(usize::from(i)) {
-                Some(b) => (popup::Reason::Clicked, Some(b.id.clone()), b.path.clone()),
+                Some(b) => (Some(b.id.clone()), b.path.clone()),
                 // Cannot happen: the window got its buttons from this popup.
-                None => (popup::Reason::Clicked, None, None),
+                None => (None, None),
             },
+        };
+        let answer = if outcome == popup::Outcome::Failed {
+            popup::result_payload(&p.id, popup::Reason::Suppressed)
+        } else {
+            let elapsed = at.saturating_duration_since(p.received);
+            popup::click_payload(&p.id, button.as_deref(), false, elapsed)
         };
         tracing::info!(outcome = ?outcome, "camera popup ended");
         if behind {
-            self.end_prev_popup_with(button.as_deref(), reason);
+            self.end_prev_popup_with(&answer);
         } else {
-            self.finish_popup_with(button.as_deref(), reason);
+            self.finish_popup_with(&answer);
         }
         if let Some(path) = path {
             self.open_ha_page(&path);
+        }
+    }
+
+    /// A click on a button with `keep_open` (`popup_keep_open`): the answer goes out at once,
+    /// and the popup stays for its own time from now, whatever was left of its timeout.
+    /// Returns whether the click was for such a button; a second one does nothing.
+    fn keep_popup_open(&mut self, serial: u64, button: u8, now: Instant) -> bool {
+        let Some(p) = [self.popup_prev.as_mut(), self.popup.as_mut()]
+            .into_iter()
+            .flatten()
+            .find(|p| p.serial == serial)
+        else {
+            return false;
+        };
+        let PopupStage::Shown { deadline } = &mut p.stage else {
+            return false;
+        };
+        let Some(b) = p.buttons.get(usize::from(button)).filter(|b| b.keep_open) else {
+            return false;
+        };
+        if p.kept.iter().any(|k| k.button == button) {
+            tracing::debug!("a second click on a popup button that stayed open is ignored");
+            return true;
+        }
+        let until = now + p.keep_open_time;
+        *deadline = until;
+        p.kept.push(KeptButton {
+            button,
+            wait_until: Some(now + popup::feedback_wait(p.keep_open_time)),
+            answered: false,
+        });
+        let payload = popup::click_payload(
+            &p.id,
+            Some(&b.id),
+            true,
+            now.saturating_duration_since(p.received),
+        );
+        let path = b.path.clone();
+        tracing::info!(button, "camera popup button clicked; the popup stays open");
+        self.publish_popup_result(&payload);
+        self.on_screen_until(until);
+        if let Some(path) = path {
+            self.open_ha_page(&path);
+        }
+        true
+    }
+
+    /// What Home Assistant says came of a button that left the popup open. Only for the popup
+    /// on the screen with this id and a button that was clicked in it, and only the first
+    /// time: a late, repeated or made-up message changes nothing. It only changes the text.
+    fn on_popup_feedback(&mut self, f: &popup::Feedback, now: Instant) {
+        let lang = self.lang();
+        let found = [self.popup_prev.as_mut(), self.popup.as_mut()]
+            .into_iter()
+            .flatten()
+            .find(|p| p.id == f.id)
+            .and_then(|p| {
+                let PopupStage::Shown { deadline } = &mut p.stage else {
+                    return None;
+                };
+                let i = p.buttons.iter().position(|b| b.id == f.button)?;
+                let k = p
+                    .kept
+                    .iter_mut()
+                    .find(|k| usize::from(k.button) == i && !k.answered)?;
+                k.answered = true;
+                k.wait_until = None;
+                *deadline = (*deadline).max(now + popup::FEEDBACK_SHOWN);
+                let status = i18n::button_status(
+                    &p.buttons.get(i)?.title,
+                    Some((f.ok, f.text.as_deref())),
+                    lang,
+                );
+                Some((p.serial, k.button, status, *deadline))
+            });
+        let Some((serial, button, status, until)) = found else {
+            self.log_ignored(now, "popup feedback: not for a button that waits for it");
+            return;
+        };
+        tracing::info!(button, ok = f.ok, "feedback for a camera popup button");
+        self.on_screen_until(until);
+        self.platform.set_popup_button(serial, button, status);
+    }
+
+    /// Clicked buttons that waited long enough say that there was no answer. The app does not
+    /// know what happened, so it says nothing else.
+    fn popup_no_feedback(&mut self, now: Instant) {
+        let lang = self.lang();
+        let mut late = Vec::new();
+        for p in [self.popup_prev.as_mut(), self.popup.as_mut()]
+            .into_iter()
+            .flatten()
+        {
+            for k in &mut p.kept {
+                if k.wait_until.is_some_and(|t| now >= t)
+                    && let Some(b) = p.buttons.get(usize::from(k.button))
+                {
+                    k.wait_until = None;
+                    late.push((
+                        p.serial,
+                        k.button,
+                        i18n::button_status(&b.title, None, lang),
+                    ));
+                }
+            }
+        }
+        for (serial, button, status) in late {
+            tracing::warn!(
+                button,
+                "no feedback from Home Assistant for a camera popup button"
+            );
+            self.platform.set_popup_button(serial, button, status);
         }
     }
 
@@ -3416,7 +3624,7 @@ impl<P: Platform> Engine<P> {
     fn open_ha_page(&mut self, path: &str) {
         if let Some(page) = hapage::page(&self.settings.ha_url, path) {
             tracing::info!("opening a Home Assistant page after a click in the popup");
-            self.platform.open_page(&page);
+            self.platform.open_page(&page, self.settings.ha_open_in_app);
             return;
         }
         tracing::warn!("no page opened: the Home Assistant address is empty or not valid");
@@ -3434,11 +3642,17 @@ impl<P: Platform> Engine<P> {
     /// picture, and publishes `reason` (not rate limited: one popup at a time, and the
     /// requests were rate limited when they came in).
     fn finish_popup(&mut self, reason: popup::Reason) {
-        self.finish_popup_with(None, reason);
+        if let Some(answer) = self
+            .popup
+            .as_ref()
+            .map(|p| popup::result_payload(&p.id, reason))
+        {
+            self.finish_popup_with(&answer);
+        }
     }
 
-    /// [`Self::finish_popup`], with the button the user chose.
-    fn finish_popup_with(&mut self, button: Option<&str>, reason: popup::Reason) {
+    /// [`Self::finish_popup`], with this answer.
+    fn finish_popup_with(&mut self, answer: &str) {
         let Some(p) = self.popup.take() else {
             return;
         };
@@ -3454,21 +3668,27 @@ impl<P: Platform> Engine<P> {
             PopupStage::Checking { .. } => {}
             PopupStage::Shown { .. } => self.platform.hide_popup(p.serial),
         }
-        self.publish_popup_result(&popup::answer_payload(&p.id, button, reason));
+        self.publish_popup_result(answer);
         // A popup that waited on the screen behind this one is the current one again.
         self.popup = self.popup_prev.take();
     }
 
     /// Ends the popup that waited on the screen behind a newer one, with its one answer.
     fn end_prev_popup(&mut self, reason: popup::Reason) {
-        self.end_prev_popup_with(None, reason);
+        if let Some(answer) = self
+            .popup_prev
+            .as_ref()
+            .map(|p| popup::result_payload(&p.id, reason))
+        {
+            self.end_prev_popup_with(&answer);
+        }
     }
 
-    /// [`Self::end_prev_popup`], with the button the user chose.
-    fn end_prev_popup_with(&mut self, button: Option<&str>, reason: popup::Reason) {
+    /// [`Self::end_prev_popup`], with this answer.
+    fn end_prev_popup_with(&mut self, answer: &str) {
         if let Some(prev) = self.popup_prev.take() {
             self.platform.hide_popup(prev.serial);
-            self.publish_popup_result(&popup::answer_payload(&prev.id, button, reason));
+            self.publish_popup_result(answer);
         }
     }
 
@@ -3822,6 +4042,9 @@ impl<P: Platform> Engine<P> {
     /// Publishes the answer to a camera popup (#101), not retained. Without a connection it
     /// is lost: the companion then sees its own deadline.
     fn publish_popup_result(&self, payload: &str) {
+        // The only way to see it without a broker.
+        #[cfg(feature = "graphics-loss-test")]
+        tracing::info!(payload, "TEST: popup/result");
         #[cfg(test)]
         if let Ok(mut sent) = self.sent.lock() {
             sent.push((self.topics().popup_result(), payload.to_owned()));
@@ -3914,7 +4137,11 @@ impl<P: Platform> Engine<P> {
             }
             PlatformEvent::NetworkChanged => self.check_network(),
             PlatformEvent::RichToast { serial, outcome } => self.on_rich_toast(serial, outcome),
-            PlatformEvent::Popup { serial, outcome } => self.on_popup_outcome(serial, outcome),
+            PlatformEvent::Popup {
+                serial,
+                outcome,
+                at,
+            } => self.on_popup_outcome_at(serial, outcome, at),
         }
     }
 
@@ -3931,6 +4158,12 @@ impl<P: Platform> Engine<P> {
                 new.ha_discovery = self.settings.ha_discovery;
                 new.remote_settings = self.settings.remote_settings;
                 new.settings_revision = self.settings.settings_revision;
+                // The window saved before it took over a pin learned a moment ago: its empty
+                // one would trust the first certificate again.
+                let kept_pin = self.settings.keeps_pin_over(&new);
+                if kept_pin {
+                    new.cert_pin.clone_from(&self.settings.cert_pin);
+                }
                 let edited = edits.apply(&mut new);
                 if edited {
                     new.settings_revision = new.settings_revision.saturating_add(1);
@@ -3979,6 +4212,11 @@ impl<P: Platform> Engine<P> {
                     // A pin learned for the old connection settings is no longer news.
                     self.shared.update(|u| u.learned_pin = None);
                 }
+                if kept_pin {
+                    // Offered (again), so the window stores it.
+                    let pin = LearnedPin::of(&self.settings);
+                    self.shared.update(|u| u.learned_pin = Some(pin));
+                }
                 if reconnect || topics_changed {
                     self.go_offline(mqtt_rx, false).await;
                     self.next_setup_try = Instant::now();
@@ -4016,6 +4254,11 @@ impl<P: Platform> Engine<P> {
             EngineCmd::RefreshNetwork => self.check_network(),
             // The updater logs each answer; here it only goes out.
             EngineCmd::UpdateAnswer(a) => self.publish_update_result(&a.payload()),
+            #[cfg(feature = "graphics-loss-test")]
+            EngineCmd::TestPopup(payload) => {
+                let topic = self.topics().popup_show();
+                self.on_message(&topic, payload.as_bytes(), false);
+            }
             EngineCmd::Shutdown { .. } => {}
         }
     }
@@ -4561,8 +4804,11 @@ mod tests {
         popups_hidden: Vec<u64>,
         /// Newer pictures for a popup: its serial and their size.
         popup_updates: Vec<(u64, usize, usize)>,
+        /// What the buttons that left the popup open were told to show.
+        popup_buttons: Vec<(u64, u8, popup::ButtonStatus)>,
         /// Home Assistant pages opened by a click.
         pages: Vec<String>,
+        pages_in_app: Vec<bool>,
         popup_fails: bool,
         quiet: Option<bool>,
         /// How often `popup_quiet` was asked (#107 point 10).
@@ -4643,11 +4889,15 @@ mod tests {
         fn update_popup(&mut self, serial: u64, image: PopupImage) {
             self.popup_updates.push((serial, image.width, image.height));
         }
+        fn set_popup_button(&mut self, serial: u64, button: u8, status: popup::ButtonStatus) {
+            self.popup_buttons.push((serial, button, status));
+        }
         fn hide_popup(&mut self, serial: u64) {
             self.popups_hidden.push(serial);
         }
-        fn open_page(&mut self, page: &HaPage) {
+        fn open_page(&mut self, page: &HaPage, in_app: bool) {
             self.pages.push(page.as_str().to_owned());
+            self.pages_in_app.push(in_app);
         }
         fn popup_quiet(&mut self) -> Option<bool> {
             self.quiet_reads += 1;
@@ -5491,6 +5741,11 @@ mod tests {
     }
 
     impl Engine<Fake> {
+        /// An outcome that the window reports now.
+        fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
+            self.on_popup_outcome_at(serial, outcome, Instant::now());
+        }
+
         /// Waits until every image sent to the blocking thread is back and handled.
         async fn settle_images(&mut self) {
             while !self.preparing.is_empty() {
@@ -5938,6 +6193,217 @@ mod tests {
             },
             Stats::default(),
         )
+    }
+
+    type Change = fn(&mut Settings);
+
+    /// The window's `change`, from the settings it has, as it sends them after a save.
+    fn window_save(from: &Settings, change: impl FnOnce(&mut Settings)) -> (EngineCmd, Settings) {
+        let mut draft = from.clone();
+        change(&mut draft);
+        draft.normalize();
+        draft.drop_pin_if_broker_changed(from);
+        assert_eq!(draft.blocking_errors(), []);
+        let cmd = EngineCmd::ApplySettings {
+            settings: Box::new(draft.clone()),
+            edits: ManagedEdits::between(from, &draft),
+        };
+        (cmd, draft)
+    }
+
+    /// An engine that learned the certificate `[7; 32]` on first use, and the settings of a
+    /// window that has not taken over its fingerprint yet.
+    fn engine_with_a_learned_pin() -> (Engine<Fake>, MqttRx, Settings) {
+        let (mut e, rx) = cmd_engine(Settings {
+            broker_host: "broker.invalid".into(),
+            transport: crate::core::settings::Transport::Tls,
+            allow_self_signed: true,
+            ..Settings::default()
+        });
+        e.settings.mqtt_enabled = true;
+        e.home = HomeState::AnyNetwork;
+        let window = e.settings.clone();
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        assert!(pin.check([7u8; 32]), "first use");
+        e.on_mqtt(e.generation, MqttEvent::Connected);
+        assert_eq!(e.settings.cert_pin, tls::fingerprint_hex(&[7u8; 32]));
+        assert!(e.shared.snapshot().learned_pin.is_some());
+        (e, rx, window)
+    }
+
+    /// Whether the next connection accepts a self-signed certificate it has not seen.
+    fn trusts_another_certificate(e: &mut Engine<Fake>) -> bool {
+        if let Some(c) = e.conn.take() {
+            c.task.abort();
+        }
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        pin.check([8u8; 32])
+    }
+
+    /// The window saves before it took over the fingerprint the engine just learned: its
+    /// empty one is out of date and must not start first use again.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_save_does_not_undo_a_pin_that_was_just_learned() {
+        let learned = tls::fingerprint_hex(&[7u8; 32]);
+        for reconnects in [false, true] {
+            let (mut e, mut rx, window) = engine_with_a_learned_pin();
+            let (cmd, _) = window_save(&window, |s| {
+                if reconnects {
+                    s.username = "someone".into();
+                } else {
+                    s.idle_minutes = !s.idle_minutes;
+                }
+            });
+            let connection = e.generation;
+            e.on_cmd(cmd, &mut rx).await;
+            assert_eq!(e.settings.cert_pin, learned, "reconnects={reconnects}");
+            assert_eq!(e.generation != connection, reconnects, "only when needed");
+            // Still offered to the window, so it reaches the disk.
+            let offered = e.shared.snapshot().learned_pin.map(|l| l.fingerprint);
+            assert_eq!(offered.as_deref(), Some(learned.as_str()));
+            assert!(!trusts_another_certificate(&mut e), "first use again");
+        }
+    }
+
+    /// The window takes a learned fingerprint only for the broker it has and only when
+    /// nothing is pinned, and never over a certificate the user just trusted.
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_window_stores_a_learned_pin() {
+        let (e, _rx, window) = engine_with_a_learned_pin();
+        let learned = e.shared.snapshot().learned_pin.unwrap();
+        let store = |change: Change| {
+            let mut s = window.clone();
+            change(&mut s);
+            let mut draft = s.clone();
+            let stored = learned.store_in(&mut s, &mut draft);
+            assert_eq!(s.cert_pin, draft.cert_pin);
+            (stored, s.cert_pin)
+        };
+        assert_eq!(store(|_| ()), (true, learned.fingerprint.clone()));
+        let refused: [(Change, &str); 5] = [
+            (|s| s.cert_pin = "damaged".into(), "damaged"),
+            (|s| s.allow_self_signed = false, ""),
+            (|s| s.broker_host = "other.invalid".into(), ""),
+            (|s| s.broker_port += 1, ""),
+            (|s| s.transport = crate::core::settings::Transport::Wss, ""),
+        ];
+        for (change, pin) in refused {
+            assert_eq!(store(change), (false, pin.to_owned()));
+        }
+        let (mut s, mut draft) = (window.clone(), window.clone());
+        draft.cert_pin = "ab".repeat(32);
+        assert!(learned.store_in(&mut s, &mut draft));
+        assert_eq!(draft.cert_pin, "ab".repeat(32));
+        // Forgotten in the window: gone for good.
+        e.shared.forget_learned_pin();
+        assert_eq!(e.shared.snapshot().learned_pin, None);
+    }
+
+    /// Forgetting the certificate on purpose still works, also right after it was learned.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_pin_can_still_be_forgotten_on_purpose() {
+        use crate::core::settings::Transport;
+        let ways: [(&str, &[Change]); 5] = [
+            (
+                "switch off and on",
+                &[
+                    |s| s.allow_self_signed = false,
+                    |s| s.allow_self_signed = true,
+                ],
+            ),
+            ("host", &[|s| s.broker_host = "other.invalid".into()]),
+            ("port", &[|s| s.broker_port += 1]),
+            ("transport", &[|s| s.transport = Transport::Wss]),
+            (
+                "transport and back",
+                &[
+                    |s| s.transport = Transport::Tcp,
+                    |s| s.transport = Transport::Tls,
+                ],
+            ),
+        ];
+        for (what, steps) in ways {
+            let (mut e, mut rx, mut window) = engine_with_a_learned_pin();
+            for step in steps {
+                let (cmd, saved) = window_save(&window, step);
+                e.on_cmd(cmd, &mut rx).await;
+                window = saved;
+            }
+            assert_eq!(e.settings.cert_pin, "", "{what}");
+            assert_eq!(e.shared.snapshot().learned_pin, None, "{what}");
+            assert!(trusts_another_certificate(&mut e), "{what}");
+        }
+        // The button that clears a damaged fingerprint.
+        let (mut e, mut rx) = cmd_engine(Settings {
+            broker_host: "broker.invalid".into(),
+            transport: Transport::Tls,
+            allow_self_signed: true,
+            cert_pin: "damaged".into(),
+            ..Settings::default()
+        });
+        assert!(!trusts_another_certificate(&mut e));
+        let (cmd, _) = window_save(&e.settings.clone(), |s| s.cert_pin.clear());
+        e.on_cmd(cmd, &mut rx).await;
+        assert_eq!(e.settings.cert_pin, "");
+        assert!(trusts_another_certificate(&mut e));
+    }
+
+    /// A stored fingerprint that cannot be read trusts nothing, also after a save of some
+    /// other setting in the window (which made it empty: "trust the first certificate").
+    /// Only trusting a certificate replaces it.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_damaged_pin_trusts_nothing_until_the_user_trusts_a_certificate() {
+        async fn save(e: &mut Engine<Fake>, rx: &mut MqttRx, change: impl FnOnce(&mut Settings)) {
+            // As the window saves.
+            let old = e.settings.clone();
+            let mut draft = old.clone();
+            change(&mut draft);
+            draft.normalize();
+            draft.drop_pin_if_broker_changed(&old);
+            assert_eq!(draft.blocking_errors(), []);
+            let edits = ManagedEdits::between(&old, &draft);
+            let cmd = EngineCmd::ApplySettings {
+                settings: Box::new(draft),
+                edits,
+            };
+            e.on_cmd(cmd, rx).await;
+        }
+        let shown = [7u8; 32];
+        let (mut e, mut rx) = cmd_engine(Settings {
+            broker_host: "broker.invalid".into(),
+            transport: crate::core::settings::Transport::Tls,
+            allow_self_signed: true,
+            cert_pin: "ab".repeat(31) + "x",
+            ..Settings::default()
+        });
+        save(&mut e, &mut rx, |s| s.idle_minutes = !s.idle_minutes).await;
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        assert!(!pin.check(shown), "trusted the first certificate it saw");
+        assert_eq!(pin.learned(), None);
+
+        // The window tells it and offers the certificate.
+        e.on_mqtt(e.generation, MqttEvent::Disconnected("refused".into()));
+        let warnings = e.shared.snapshot().warnings;
+        let offered = warnings.iter().find_map(Warning::refused_certificate);
+        assert_eq!(offered, Some(tls::fingerprint_hex(&shown).as_str()));
+        assert!(warnings.contains(&Warning::CertPinDamaged(tls::fingerprint_hex(&shown))));
+
+        // The user trusts it.
+        save(&mut e, &mut rx, |s| {
+            s.cert_pin = tls::fingerprint_hex(&shown);
+        })
+        .await;
+        if let Some(c) = e.conn.take() {
+            c.task.abort();
+        }
+        e.connect();
+        let pin = e.conn.as_ref().unwrap().pin.clone().unwrap();
+        assert!(pin.check(shown));
+        assert!(!pin.check([8u8; 32]));
+        assert_eq!(e.shared.snapshot().warnings.len(), 1, "only self-signed");
     }
 
     /// #72 review: the window turns remote management off from an older revision; the
@@ -6610,6 +7076,25 @@ mod tests {
         assert_eq!(e.platform.toasts.len(), 0);
     }
 
+    /// A wrong CA file that was kept while the transport did not use it: with TLS the app
+    /// does not connect at all, so it never goes on without the file the user chose.
+    #[test]
+    fn a_wrong_ca_file_only_stops_tls() {
+        use crate::core::settings::Transport;
+        for transport in Transport::ALL {
+            let mut e = engine();
+            e.settings.broker_host = "ha.local".into();
+            e.settings.ca_file = r"C:\certs\ca.exe".into();
+            e.settings.transport = transport;
+            let want = if transport.uses_tls() {
+                MqttStatus::InvalidSettings
+            } else {
+                MqttStatus::Connecting
+            };
+            assert_eq!(e.desired_status(), want, "{transport:?}");
+        }
+    }
+
     #[test]
     fn desired_status_rules() {
         let mut e = engine();
@@ -7249,7 +7734,9 @@ mod tests {
             .filter(|(t, _)| *t == topic)
             .map(|(_, p)| {
                 let v: serde_json::Value = serde_json::from_str(p).unwrap();
-                assert_eq!(v.as_object().unwrap().len(), 2, "{p}");
+                let clicked = v["reason"] == "clicked";
+                assert_eq!(v["elapsed_ms"].is_u64(), clicked, "{p}");
+                assert_eq!(v.as_object().unwrap().len(), 2 + usize::from(clicked));
                 (
                     v["id"].as_str().unwrap().to_owned(),
                     v["reason"].as_str().unwrap().to_owned(),
@@ -7331,8 +7818,50 @@ mod tests {
             .unwrap()
             .iter()
             .filter(|(t, _)| *t == topic)
-            .map(|(_, p)| serde_json::from_str(p).unwrap())
+            .map(|(_, p)| {
+                let mut v: serde_json::Value = serde_json::from_str(p).unwrap();
+                // Another number every time; only a click has it.
+                let elapsed = v.as_object_mut().unwrap().remove("elapsed_ms");
+                let clicked = v["reason"] == "clicked";
+                assert_eq!(elapsed.is_some_and(|e| e.is_u64()), clicked, "{p}");
+                v
+            })
             .collect()
+    }
+
+    /// Every click says how long after the request it was made, as the window saw it: also
+    /// when the engine gets to it much later, or the PC slept in between.
+    #[test]
+    fn a_click_says_how_old_its_popup_was() {
+        let elapsed = |e: &Engine<Fake>| -> Vec<u64> {
+            let topic = e.topics().popup_result();
+            e.sent
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _)| *t == topic)
+                .filter_map(|(_, p)| {
+                    let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                    v["elapsed_ms"].as_u64()
+                })
+                .collect()
+        };
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        let received = e.popup.as_ref().unwrap().received;
+        let after = |ms: u64| received + Duration::from_millis(ms);
+        // A button that leaves the popup open, and one that closes it.
+        e.on_popup_outcome_at(s, popup::Outcome::Button(0), after(4200));
+        e.on_popup_outcome_at(s, popup::Outcome::Button(2), after(9001));
+        // A click on the picture; the clock never gives a negative time.
+        let s = show_door(&mut e, "b", t0);
+        let before = e.popup.as_ref().unwrap().received;
+        e.on_popup_outcome_at(s, popup::Outcome::Clicked, before);
+        // A close without a click has no time.
+        let s = show_door(&mut e, "c", t0);
+        e.on_popup_outcome_at(s, popup::Outcome::Failed, after(5000));
+        assert_eq!(elapsed(&e), [4200, 9001, 0]);
     }
 
     /// Shows a popup with [`ACTIONS`]; returns its serial.
@@ -7414,6 +7943,25 @@ mod tests {
             assert_eq!(e.platform.pages.len(), 0);
             assert_eq!(e.platform.toasts.len(), n + 1);
         }
+    }
+
+    /// `ha_open_in_app` decides where a page opens, not which one.
+    #[test]
+    fn popup_page_opens_in_the_app_only_when_chosen() {
+        let mut e = popup_engine();
+        e.settings.ha_url = "https://ha.example.com".into();
+        let t0 = Instant::now();
+        for (id, on) in [("a", false), ("b", true)] {
+            e.settings.ha_open_in_app = on;
+            let s = show_actions(&mut e, id, t0);
+            e.on_popup_outcome(s, popup::Outcome::Clicked);
+        }
+        assert_eq!(
+            e.platform.pages,
+            ["https://ha.example.com/lovelace/door"; 2]
+        );
+        assert_eq!(e.platform.pages_in_app, [false, true]);
+        assert!(!managed::state_payload(&e.settings).contains("in_app"));
     }
 
     /// A wrong address in a settings file edited by hand does not stop MQTT (review N2);
@@ -7764,6 +8312,7 @@ mod tests {
             PlatformEvent::Popup {
                 serial: e.platform.popups[0].0,
                 outcome: popup::Outcome::Clicked,
+                at: Instant::now(),
             },
             &mut rx,
         )
@@ -7881,6 +8430,192 @@ mod tests {
         let files: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(files.len(), 0, "{files:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const DOOR: &str = r#","timeout":60,"buttons":[
+        {"id":"open","title":"Open door","confirm":true,"keep_open":true},
+        {"id":"light","title":"Light","keep_open":true},
+        {"id":"talk","title":"Talk","path":"/lovelace/talk"}]"#;
+
+    fn show_door(e: &mut Engine<Fake>, id: &str, now: Instant) -> u64 {
+        send_popup(e, id, DOOR);
+        pump_popups(e, now);
+        e.platform.popups.last().unwrap().0
+    }
+
+    fn feedback(e: &mut Engine<Fake>, id: &str, button: &str, ok: bool, retained: bool) {
+        let topic = e.topics().popup_feedback();
+        let p =
+            serde_json::json!({"id": id, "button": button, "ok": ok, "text": "Opened"}).to_string();
+        e.on_message(&topic, p.as_bytes(), retained);
+    }
+
+    fn labels(e: &Engine<Fake>) -> Vec<(u64, u8, &str)> {
+        e.platform
+            .popup_buttons
+            .iter()
+            .map(|(s, b, st)| (*s, *b, st.label.as_str()))
+            .collect()
+    }
+
+    /// `popup_keep_open`: the answer goes out at once and only once, the popup stays and
+    /// takes pictures, shows the feedback, and says when it closes.
+    #[test]
+    fn a_kept_open_popup_answers_at_once_and_stays() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        let view = &e.platform.popups[0].1;
+        assert_eq!(view.buttons[0].busy.as_deref(), Some("Busy…"));
+        assert_eq!(view.buttons[2].busy, None);
+        assert!(e.keep_popup_open(s, 0, t0));
+        let clicked =
+            serde_json::json!({"id": "a", "button": "open", "open": true, "reason": "clicked"});
+        assert_eq!(popup_results(&e), [clicked]);
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        // Not again, however it comes in.
+        for _ in 0..5 {
+            e.on_popup_outcome(s, popup::Outcome::Button(0));
+        }
+        assert_eq!(popup_results(&e).len(), 1);
+        // The app says nothing about the door by itself.
+        assert_eq!(labels(&e), []);
+        send_update(
+            &mut e,
+            "a",
+            &toastimage::tests::png_of(16, 9, png::ColorType::Rgb),
+        );
+        pump_update(&mut e, t0);
+        assert_eq!(e.platform.popup_updates, [(s, 16, 9)]);
+        feedback(&mut e, "a", "open", true, false);
+        assert_eq!(labels(&e), [(s, 0, "✓ Opened")]);
+        assert_eq!(
+            e.platform.popup_buttons[0].2.spoken,
+            "Open door: Done. Opened"
+        );
+        // Only the first feedback counts, and there is no "no answer" after it.
+        feedback(&mut e, "a", "open", false, false);
+        e.popup_tick(t0 + Duration::from_secs(19));
+        assert_eq!(labels(&e).len(), 1);
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        // 20 s after the click, not at its timeout of 60 s.
+        e.popup_tick(t0 + Duration::from_secs(20));
+        assert_eq!(e.platform.popups_hidden, [s]);
+        assert_eq!(
+            popup_results(&e)[1],
+            serde_json::json!({"id": "a", "reason": "timeout"})
+        );
+        // Too late: nothing happens.
+        feedback(&mut e, "a", "open", false, false);
+        e.on_popup_outcome(s, popup::Outcome::Button(1));
+        assert_eq!((labels(&e).len(), popup_results(&e).len()), (1, 2));
+    }
+
+    /// Without feedback the button says so after 15 s; feedback after that is still true.
+    #[test]
+    fn a_kept_open_popup_without_feedback_says_so() {
+        let s = Duration::from_secs;
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        // Just before its timeout would be over: it stays 20 s from the click.
+        let serial = show_door(&mut e, "a", t0);
+        let click = t0 + s(59);
+        assert!(e.keep_popup_open(serial, 0, click));
+        e.popup_tick(click + s(14));
+        assert_eq!(labels(&e), []);
+        e.popup_tick(click + s(15));
+        e.popup_tick(click + s(16));
+        assert_eq!(labels(&e), [(serial, 0, "No answer from Home Assistant")]);
+        let f = popup::Feedback {
+            id: "a".into(),
+            button: "open".into(),
+            ok: false,
+            text: None,
+        };
+        // It comes at the last moment, and can still be read.
+        e.on_popup_feedback(&f, click + s(19));
+        assert_eq!(labels(&e)[1], (serial, 0, "✕ Failed"));
+        e.popup_tick(click + s(23));
+        assert_eq!(e.platform.popups_hidden, [] as [u64; 0]);
+        e.popup_tick(click + s(24));
+        assert_eq!(e.platform.popups_hidden, [serial]);
+    }
+
+    /// Feedback reaches only a clicked button of the popup on the screen, and never clicks.
+    #[test]
+    fn popup_feedback_that_does_not_belong_is_dropped() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        feedback(&mut e, "a", "open", true, false);
+        assert_eq!(labels(&e), [], "not clicked");
+        assert!(e.keep_popup_open(s, 0, t0));
+        feedback(&mut e, "a", "open", true, true);
+        feedback(&mut e, "b", "open", true, false);
+        feedback(&mut e, "a", "light", true, false);
+        feedback(&mut e, "a", "talk", true, false);
+        feedback(&mut e, "a", "other", true, false);
+        assert_eq!(labels(&e), []);
+        assert_eq!(popup_results(&e).len(), 1);
+        assert_eq!(e.platform.pages, [] as [String; 0]);
+        feedback(&mut e, "a", "open", true, false);
+        assert_eq!(labels(&e).len(), 1);
+    }
+
+    /// The other buttons go on: one that also stays, and one that closes the popup.
+    #[test]
+    fn the_other_buttons_of_a_kept_open_popup_go_on() {
+        let mut e = popup_engine();
+        let t0 = Instant::now();
+        let s = show_door(&mut e, "a", t0);
+        assert!(e.keep_popup_open(s, 0, t0));
+        assert!(e.keep_popup_open(s, 1, t0 + Duration::from_secs(1)));
+        feedback(&mut e, "a", "light", true, false);
+        assert_eq!(labels(&e), [(s, 1, "✓ Opened")]);
+        e.on_popup_outcome(s, popup::Outcome::Button(2));
+        assert_eq!(e.platform.popups_hidden, [s]);
+        let r = popup_results(&e);
+        assert_eq!(r.len(), 3);
+        assert_eq!(
+            (&r[1]["button"], &r[1]["open"]),
+            (&serde_json::json!("light"), &serde_json::json!(true))
+        );
+        assert_eq!(
+            r[2],
+            serde_json::json!({"id": "a", "button": "talk", "reason": "clicked"})
+        );
+    }
+
+    /// The privacy gate and a second ring end it like any popup, each with one last message.
+    #[test]
+    fn a_kept_open_popup_still_goes_at_once() {
+        let t0 = Instant::now();
+        let mut e = sharing_engine();
+        e.popup_limit = TokenBucket::new(100, Duration::from_millis(1));
+        window_says(&mut e, Some(false), t0);
+        let s = show_door(&mut e, "s", t0);
+        assert!(e.keep_popup_open(s, 0, t0));
+        window_says(&mut e, Some(true), t0 + Duration::from_secs(1));
+        assert_eq!(e.platform.popups_hidden, [s]);
+        assert_eq!(
+            popup_results(&e)[1..],
+            [serde_json::json!({"id": "s", "reason": "suppressed"})]
+        );
+        let mut e = popup_engine();
+        let a = show_door(&mut e, "a", t0);
+        // Clicked while the next popup is still being checked.
+        send_popup(&mut e, "b", DOOR);
+        assert!(e.keep_popup_open(a, 0, t0));
+        pump_popups(&mut e, t0);
+        assert_eq!(e.platform.popups_hidden, [a]);
+        assert_eq!(
+            popup_results(&e)[1..],
+            [serde_json::json!({"id": "a", "reason": "replaced"})]
+        );
+        // The result of the first door does not show on the new popup.
+        feedback(&mut e, "a", "open", true, false);
+        e.popup_tick(t0 + Duration::from_secs(16));
+        assert_eq!(labels(&e), []);
     }
 
     fn send_update(e: &mut Engine<Fake>, id: &str, png: &[u8]) {

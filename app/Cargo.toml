@@ -23,6 +23,9 @@ path = "src/main.rs"
 # THL_TEST_UPDATE_EXE / THL_TEST_UPDATE_VERSION, without GitHub or signature checks, to
 # test the install, start watch and rollback by hand (#93).
 local-update-test = []
+# Test builds only, never in a release: the window loses its graphics device as many times as
+# THL_TEST_GRAPHICS_LOSS says, to test that it comes back (#131).
+graphics-loss-test = []
 
 [lints]
 workspace = true
@@ -55,9 +58,16 @@ zeroize = "=1.9.2"
 [target.'cfg(windows)'.dependencies]
 # "clipboard": copy and paste in text fields via arboard (Win32 clipboard, #30).
 eframe = { version = "=0.38.1", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "wgpu_no_default_features"] }
+# The window's event loop is ours, so the app survives a lost graphics device (#131). Same
+# version eframe uses.
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+# eframe reports why a window could not be created only through `log`. Already in the tree.
+log = { version = "=0.4.35", default-features = false }
 wgpu = { version = "=30.0.2", default-features = false, features = ["dx12", "std", "wgsl"] }
 tray-icon = { version = "=0.29.0", default-features = false }
 windows = { version = "=0.101.0", features = [
+  # Home Assistant installed as an app in Edge: AppExtensionCatalog lists the web apps.
+  "ApplicationModel_AppExtensions",
   "Data_Xml_Dom",
   "Foundation",
   "UI_Notifications",
@@ -114,6 +124,11 @@ windows = { version = "=0.101.0", features = [
   "Win32_UI_WindowsAndMessaging",
 ] }
 windows-core = "=0.101.0"
+# The handler of a WinRT answer, to wait for it with a time limit. Already in the tree via windows.
+windows-future = "=0.101.0"
+# The windows version wgpu uses, for its DX12 device type: asks Windows whether and why the
+# graphics device was removed (#139). Already in the tree via wgpu.
+windows-of-wgpu = { package = "windows", version = "=0.62.2", default-features = false, features = ["Win32_Graphics_Direct3D12"] }
 
 [dev-dependencies]
 # Test-only: a local TLS broker for the end-to-end connect tests. Same versions as already

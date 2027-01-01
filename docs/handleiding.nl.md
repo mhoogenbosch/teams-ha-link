@@ -304,8 +304,8 @@ De app stuurt zijn status naar je MQTT-broker. In Home Assistant is de
   persoonssensor "in een vergadering op een van je apparaten" en meldingen met camerabeeld
   en knoppen toe ([Een melding met een afbeelding en knoppen](#een-melding-met-een-afbeelding-en-knoppen)).
 
-Installeer haar via HACS als custom repository; de stappen staan in
-[haar README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation-hacs-custom-repository). Tussen app en broker blijft het
+Installeer haar via de Marketplace als custom repository; de stappen staan in
+[haar README](https://github.com/mhoogenbosch/teams-ha-link-ha#installation). Tussen app en broker blijft het
 hoe dan ook MQTT.
 
 **Zonder de integratie** werkt de app zelfstandig via MQTT Discovery: met **Entiteiten
@@ -332,9 +332,11 @@ dan biedt ze aan ze over te nemen zonder dat er iets verloren gaat.
 3. Verbindingsvelden (host, poort, gebruikersnaam, wachtwoord enzovoort) gaan in als je op
    **Enter** drukt, het veld verlaat of op **Opslaan** klikt in de balk die dan onderaan
    verschijnt; naar een ander onderdeel gaan past ze ook toe. De andere instellingen
-   worden vanzelf opgeslagen. Klopt een veld niet, dan wordt het rood en staat erbij wat er
-   mis is. Zolang zo'n veld het opslaan tegenhoudt, staat de balk ook op de andere
-   onderdelen, met een knop **Naar Verbinding**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
+   worden vanzelf opgeslagen; de balk zegt dan even "Opgeslagen.", zonder knop. Klopt een
+   veld niet, dan wordt het rood en staat erbij wat er mis is; heb je het verbeterd, dan
+   slaat de app het op zoals hierboven. Zolang zo'n veld het opslaan tegenhoudt, staat de
+   balk ook op de andere onderdelen, met een knop **Naar Verbinding**. Mislukt het opslaan
+   zelf, dan staat er "Opslaan mislukt:" met de fout van Windows, en een knop **Opnieuw proberen**. Ook **Afsluiten** en afmelden bij Windows slaan een openstaande wijziging op, als
    alle velden kloppen.
 4. Onder het menu springt de verbindingsstatus op "Verbonden". In Home Assistant verschijnt bij
    de MQTT-integratie een nieuw apparaat "Teams HA Link (NAAM-VAN-JE-PC)". Heb je de
@@ -355,7 +357,9 @@ Over veiligheid:
   Windows-account. Het komt nooit in een logbestand of in de diagnose.
 - Bij **TLS** of **WSS** controleert de app het certificaat van de broker met de
   certificaten die Windows vertrouwt. Heeft je broker een eigen certificaatautoriteit?
-  Kies dan het CA-bestand bij **Geavanceerd → CA-certificaat**.
+  Kies dan het CA-bestand bij **Geavanceerd → CA-certificaat**. Zonder TLS is dat veld
+  verborgen en telt het niet mee; de app bewaart wat er stond, en met TLS of WSS controleert
+  hij het weer.
 - **Zelfondertekend certificaat toestaan** (onder **Geavanceerd**) versleutelt de verbinding zonder
   certificaatautoriteit. De app vertrouwt het eerste certificaat dat de broker laat zien en
   toont de SHA-256-vingerafdruk onder de schakelaar; vergelijk die één keer met
@@ -363,7 +367,14 @@ Over veiligheid:
   een ander certificaat zien, dan verbindt de app niet en toont hij de nieuwe vingerafdruk op het **Overzicht** en
   bovenaan **Verbinding**. Heb je het certificaat zelf vervangen? Controleer het en klik daar
   op **Nieuw certificaat vertrouwen**. Die knop staat er alleen zolang TLS en
-  **Zelfondertekend certificaat toestaan** aan staan; anders zegt het blok dat. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
+  **Zelfondertekend certificaat toestaan** aan staan; anders zegt het blok dat.
+  Is de bewaarde vingerafdruk zelf beschadigd (het instellingenbestand is gewijzigd of
+  beschadigd), dan vertrouwt de app ook geen enkel zelfondertekend certificaat en zegt hij
+  dat op dezelfde plek: vergelijk de vingerafdruk die hij toont en vertrouw hem op dezelfde
+  manier. Doorstaat het certificaat van de broker de gewone controle, dan verbindt de app wel
+  en kun je de beschadigde weghalen met **Vingerafdruk wissen** bij **Geavanceerd**. Daarna
+  wordt het eerstvolgende certificaat dat de broker laat zien zonder vraag vertrouwd, net als
+  bij het eerste gebruik. De knop is er niet zolang een instelling ongeldig is. Verander je host, poort of transport, of zet je de optie uit, dan vergeet
   de app het vertrouwde certificaat.
 - Maak je zonder versleuteling verbinding met een adres buiten je eigen netwerk, dan krijg
   je ook een waarschuwing. Gebruik in dat geval TLS.
@@ -489,10 +500,13 @@ De [companion-integratie](https://github.com/mhoogenbosch/teams-ha-link-ha) gebr
 extra topics onder `teamshalink/<apparaat-id>/`. Gewone MQTT-discovery heeft ze niet nodig.
 In `features` van het `info`-bericht staat wat de app ondersteunt (hier: `stats_hourly`, `toast_rich`,
 `managed_settings`, `ha_discovery_setting`, `meeting`, `popup_image`, `popup_actions`,
-`popup_refresh`, en alleen bij de
+`popup_refresh`, `popup_keep_open`, en alleen bij de
 geïnstalleerde kopie `update_install`). De camerapopup, de sensoren Audio output, Idle
 minutes en Screen sharing, en updateverzoeken vanuit Home Assistant kwamen in app 0.3.2; de
-companion-integratie ondersteunt ze vanaf v0.4.0. Met gewone MQTT-discovery hebben de drie
+companion-integratie ondersteunt ze vanaf v0.4.0. De knoppen, de pagina en de verversende foto
+van een camerapopup, en de sensoren Displays, External display en On AC power kwamen in app
+0.5.0; de companion-integratie ondersteunt ze vanaf v0.6.0. Een knop die de popup open laat kwam
+in app 0.7.1, met companion-integratie v0.7.0. Met gewone MQTT-discovery hebben de
 sensoren helemaal geen companion nodig.
 
 | Topic | Richting | Inhoud |
@@ -503,6 +517,7 @@ sensoren helemaal geen companion nodig.
 | `toast/result` | app → Home Assistant | De afloop: welke knop, of waarom hij eindigde |
 | `popup/show` | Home Assistant → app | Een camerapopup: een venster met een grote foto (zie [Een camerapopup met een grote foto](#een-camerapopup-met-een-grote-foto)) |
 | `popup/update` | Home Assistant → app | Een nieuwere foto voor de open popup (zie [Een foto die ververst](#een-foto-die-ververst)) |
+| `popup/feedback` | Home Assistant → app | Wat er is geworden van een knop die de popup open laat (zie [Een knop die de popup open laat](#een-knop-die-de-popup-open-laat)) |
 | `popup/result` | app → Home Assistant | Waarom de popup eindigde, of waarom hij niet verscheen |
 | `settings/state` | app → Home Assistant, retained | De instellingen die Home Assistant mag wijzigen (zie [Instellingen vanuit Home Assistant](#instellingen-vanuit-home-assistant)) |
 | `settings/set` | Home Assistant → app | Een wijziging van die instellingen |
@@ -919,7 +934,10 @@ zijn eigen time-out. Dat geldt ook voor gewone meldingen op `toast/send`, elk to
 geteld.
 Het antwoord blijft niet op de broker staan: is de app op dat moment niet verbonden, dan gaat
 het verloren en ziet de afzender alleen zijn eigen time-out. Stopt de app, dan verdwijnen
-wachtende meldingen en krijgen ze het antwoord `suppressed`.
+wachtende meldingen en krijgen ze het antwoord `suppressed`. Anders dan bij een camerapopup
+wordt een klik op een knop van een melding niet op ouderdom getoetst: na een netwerkstoring kan
+hij laat aankomen en dan nog steeds tellen, dus gebruik voor een deur liever de
+[camerapopup](#knoppen-en-paginas-in-een-camerapopup).
 
 Elke uitgebreide melding blijft de lange Windows-tijd (zo'n 25 seconden) als banner staan,
 ook een melding met knoppen. De app gebruikt bewust niet de Windows-stijl "herinnering": die
@@ -1083,7 +1101,7 @@ zie [Privacy](#13-privacy).
 
 Een camerapopup kan tot drie knoppen onder de foto hebben, en een klik kan een pagina van je
 Home Assistant openen in de browser, bijvoorbeeld de pagina met het livebeeld. Dit vraagt een
-companion-integratie die het ondersteunt (of je eigen MQTT-bericht).
+companion-integratie v0.6.0 of later (of je eigen MQTT-bericht).
 
 **Vul eerst het adres in.** Typ in het onderdeel **Verbinding**, onder *Pagina's van Home
 Assistant*, het **Adres van Home Assistant** zoals je het op deze pc in de browser gebruikt,
@@ -1092,6 +1110,29 @@ IP-adres en de poort, zonder pagina erachter. Het is standaard leeg, en dan open
 (een melding zegt dat als je klikt). Het adres blijft op deze pc: het gaat nooit naar de
 broker, en Home Assistant kan het niet zien of wijzigen. Een bericht kan alleen de pagina
 noemen, zoals `/lovelace/deur`.
+
+**In de Home Assistant-app in plaats van de browser?** Heb je Home Assistant op deze pc als app
+geïnstalleerd in Microsoft Edge (open Home Assistant in Edge en kies ervoor de site als app te
+installeren), dan kun je onder het adres **Open pagina's in de Home Assistant-app** aanzetten.
+Dit staat standaard uit. Het vraagt app 0.6.0 of nieuwer; de companion-integratie hoeft er niet
+voor te worden bijgewerkt.
+
+- Elke klik opent een nieuw venster van de app; een venster dat al open is, wordt niet
+  hergebruikt.
+- Teams HA Link zoekt de app bij elke klik, en neemt alleen een app die is geïnstalleerd vanaf
+  precies het adres dat je invulde (dezelfde `http` of `https`, naam en poort). Vindt hij er
+  geen, meldt Windows meer dan één passende app, of start Edge niet, dan opent de pagina in je
+  browser, en staat de reden in het logboek.
+- Staat de app in meer dan één Edge-profiel? Dan kan Windows er toch maar één melden (dat zagen
+  wij met Edge 159), en opent de pagina in dat profiel. Je kunt het profiel niet kiezen in
+  Teams HA Link.
+- Alleen de gewone Edge werkt, niet Beta, Dev of Canary, en geen andere browser.
+- Voor zover wij weten beschrijft Microsoft deze manier om een pagina in een geïnstalleerde app
+  te openen nergens. Het werkt met Edge 159 op Windows 11; een latere Edge kan dit veranderen.
+  Zet de instelling dan uit.
+- De instelling staat alleen op deze pc: Home Assistant kan haar niet zien of wijzigen.
+
+Wat een klik doet:
 
 - Een klik op de foto opent de pagina van de popup. Zonder pagina sluit die klik alleen de
   popup.
@@ -1154,6 +1195,12 @@ antwoord schrijven, en is dan dus feitelijk een sleutel van de deur. De companio
 onder [Broker security](https://github.com/mhoogenbosch/teams-ha-link-ha/blob/main/docs/broker-security.md).
 Bedenk dat iedereen achter je ontgrendelde pc kan klikken.
 
+**Een klik die te laat aankomt, telt niet meer.** Valt het netwerk even weg, dan kan een klik tot
+ongeveer een minuut later bij Home Assistant aankomen. Met companion-integratie v0.7.0 of later
+en app 0.7.1 of later telt een klik die langer dan 10 seconden onderweg was niet meer: het
+antwoord is dan `too_late`, zonder knop, dus de deur blijft dicht. Een popup die open blijft,
+zegt "Mislukt". Open de deur dan op een andere manier.
+
 In je eigen MQTT-bericht zijn dit de extra velden van `popup/show`:
 
 - `path` (optioneel): de pagina voor een klik op de foto. Begint met één `/`, hooguit 256
@@ -1175,7 +1222,7 @@ niet. App 0.4.0 en ouder weigeren deze velden: stuur ze alleen als `popup_action
 Met `refresh: true` in `teams_ha_link.show_popup` stuurt Home Assistant ongeveer elke seconde
 een nieuwe foto zolang de popup open is. Het is een trage diavoorstelling, geen video, en er is
 geen geluid; laat een klik een pagina met de camera openen om echt te kijken of te praten. Het
-staat standaard uit en vraagt een companion-integratie die het ondersteunt.
+staat standaard uit en vraagt companion-integratie v0.6.0 of later.
 
 - Alleen de foto verandert: de popup houdt zijn grootte en zijn tijd, en een knop die op zijn
   tweede klik wacht, blijft wachten. Een foto met een andere vorm krijgt balken ernaast.
@@ -1191,6 +1238,60 @@ In je eigen MQTT-berichten stuur je `{"id": "deur-1", "image": "<base64 JPEG>"}`
 hooguit 528 KiB). Er komt geen antwoord: de app negeert een bericht voor een andere popup, of
 een dat te laat komt. Stop als `popup/result` het antwoord van die popup heeft. App 0.4.0 en
 ouder kennen dit topic niet: kijk of `popup_refresh` in `features` staat.
+
+### Een knop die de popup open laat
+
+Normaal sluit een klik de popup. Bij een deur wil je juist zien wie er binnenkomt, en of hij echt
+openging. Geef de knop daarvoor `keep_open: true`. Dit vraagt app 0.7.1 en companion-integratie
+v0.7.0 of later; zonder de optie verandert er niets.
+
+- Na de klik (met `confirm`: de tweede) krijgt Home Assistant meteen het antwoord, en de popup
+  blijft staan. Op de knop staat **Bezig…** en hij is uit: in deze popup kun je er niet nog een
+  keer op klikken, dus niets wordt dubbel uitgevoerd. De andere knoppen en de foto blijven werken.
+- Home Assistant meldt daarna wat ervan geworden is, met de actie `teams_ha_link.update_popup`.
+  De knop wordt groen met een ✓ of rood met een ✕, met "Gelukt", "Mislukt" of je eigen woorden.
+  Een schermlezer die meldingen van Windows ondersteunt krijgt het ook door.
+- Hoort de app binnen 15 seconden niets, dan staat er **Geen antwoord van Home Assistant**. Je
+  weet dan niet of het gelukt is: kijk naar de deur. De app zegt nooit uit zichzelf dat iets
+  gelukt is.
+- De popup sluit 20 seconden na de klik, hoeveel er ook over was van zijn tijd. Met
+  `keep_open_time` kies je 10 tot 60 seconden, en met een klik op de foto of de rechtermuisknop
+  sluit je hem eerder. Hij verdwijnt nog steeds meteen als je je scherm deelt of de pc
+  vergrendelt, en een nieuwere popup neemt zijn plaats in.
+
+```yaml
+# In plaats van het laatste deel van het voorbeeld hierboven; de knop heeft ook keep_open: true.
+  - if:
+      - condition: template
+        value_template: "{{ popup.reason == 'clicked' and popup.button == 'open' }}"
+    then:
+      - action: lock.unlock
+        target:
+          entity_id: lock.voordeur
+        continue_on_error: true
+      - wait_template: "{{ is_state('lock.voordeur', 'unlocked') }}"
+        timeout: 10
+      - action: teams_ha_link.update_popup
+        data:
+          device_id: 0123456789abcdef0123456789abcdef
+          popup_id: "{{ popup.id }}"
+          success: "{{ wait.completed }}"
+          message: "{{ 'Van het slot' if wait.completed else 'Niet van het slot' }}"
+```
+
+In je eigen MQTT-berichten (alleen als `popup_keep_open` in `features` staat): `"keep_open": true`
+in een knop en `"keep_open_time": 20` naast `buttons` in `popup/show`. De klik antwoordt
+`{"id": "deur-1", "button": "open", "open": true, "reason": "clicked"}`, en als de popup sluit
+volgt nog één `popup/result` zonder `open`: stuur tot dan foto's. Stuur
+`{"id": "deur-1", "button": "open", "ok": true, "text": "Geopend"}` naar
+`teamshalink/laptop_1234/popup/feedback`, niet retained. `text` is optioneel, hooguit 40 tekens.
+Alleen het eerste bericht telt, en alleen voor een aangeklikte knop van de popup die nog open is;
+er komt geen antwoord.
+
+Elk antwoord met de reden `clicked` heeft ook `elapsed_ms`: hoeveel milliseconden na het verzoek
+je klikte. Vergelijk dat met de tijd sinds je het verzoek stuurde; is het verschil meer dan 10
+seconden, negeer de klik dan. Staan de topics één voor één in de ACL van je broker, voeg dan
+`popup/feedback` toe: Home Assistant schrijft het en deze pc leest het.
 
 ## 10. Het venster en het pictogram
 
@@ -1276,12 +1377,30 @@ andere signalen werken gewoon door.
 Met een virtuele camera (bijvoorbeeld NVIDIA Broadcast of OBS) gebruikt dat programma de echte
 camera, en ziet Windows misschien niet dat Teams er een gebruikt. De app zoekt daarom ook de
 cameraknop in het vergadervenster van Teams, met deze opschriften: **Camera inschakelen** /
-**Camera uitschakelen** en **Turn camera on** / **Turn camera off**. Microsoft beschrijft die
-opschriften voor Teams in de browser; in de desktop-app van Teams zijn ze niet gemeten, dus daar
-herkent de app de knop misschien niet. Dan volgt hij alleen wat Windows meldt, en staat er één
-keer per gesprek in het logboek dat de cameraknop niet herkend is. De knop kan *Video on* alleen
+**Camera uitschakelen** en **Turn camera on** / **Turn camera off**. De Nederlandse opschriften
+zijn gemeten in de desktop-app van Teams (januari 2027). De Engelse komen uit Microsofts uitleg
+over Teams in de browser en zijn in de desktop-app nog niet gemeten, dus in een Engelstalige
+Teams herkent de app de knop misschien niet. Dan volgt hij alleen wat Windows meldt, en staat er
+één keer per gesprek in het logboek dat de cameraknop niet herkend is. Met een echte virtuele
+camera is dit nog niet geprobeerd. De knop kan *Video on* alleen
 aanzetten: zegt Windows dat Teams de camera gebruikt, dan telt dat. Met een virtuele camera kan
 het tot ongeveer 15 seconden duren voor een wijziging te zien is.
+
+**Het venster verdwijnt even en komt vanzelf terug.**
+Windows heeft het grafische stuurprogramma herstart, bijvoorbeeld tijdens een update daarvan.
+De app bouwt zijn venster na een paar seconden opnieuw op; Teams en de verbinding met Home
+Assistant lopen door, en wat je aan het typen was blijft staan. De pagina begint weer
+bovenaan. Voelt het venster daarna trager, dan tekent Windows het misschien zonder de
+videokaart (in het logbestand staat dan "drawn without the graphics card"); start de app
+opnieuw om de videokaart weer te gebruiken. Blijft het stuurprogramma uitvallen (meer dan 5
+keer in 10 minuten, of het venster lukt niet meer), dan meldt de app dat in een melding en
+stopt hij, en staat de pc in Home Assistant op niet beschikbaar. In het logbestand (Over →
+**Logmap openen**, of `%LOCALAPPDATA%\TeamsHaLink\logs`) staat dan "the app stops" met de
+reden. Start de app weer zodra het stuurprogramma werkt.
+
+Eén geval kan de app niet opvangen: crasht het grafische stuurprogramma zelf binnen de app, dan
+sluit Windows de app meteen af, zonder melding of regel in het logbestand. Start de app dan
+opnieuw; gebeurt het vaker, werk dan het grafische stuurprogramma bij.
 
 **Er verschijnen geen meldingen.**
 Kijk in Windows bij **Instellingen → Systeem → Meldingen**: meldingen moeten aan staan, ook
@@ -1384,7 +1503,10 @@ snelkoppeling "Teams HA Link" in het Startmenu.
   broker met TLS en een ACL. Op de pc blijft de foto alleen in het geheugen: hij wordt nooit
   naar schijf of naar het logboek geschreven, en is weg zodra de popup sluit.
 - Het **Adres van Home Assistant** voor pagina's uit een camerapopup blijft op deze pc, in het
-  instellingenbestand van de app. Het gaat nooit naar de broker, het logboek of de diagnose.
+  instellingenbestand van de app. Het gaat nooit naar de broker, het logboek of de diagnose. Met **Open pagina's in de Home
+  Assistant-app** aan vraagt een klik aan Windows welke webapps Edge voor jou heeft
+  geïnstalleerd; dat antwoord wordt alleen met dat adres vergeleken, en niet bewaard, verstuurd
+  of gelogd.
 - De eigen logbestanden van de app (`%LOCALAPPDATA%\TeamsHaLink\logs\`) bevatten geen
   wachtwoorden en geen Teams-inhoud, en zijn beperkt tot 5 bestanden van 1 MB.
 - In de diagnose die je kunt kopiëren staan geen wachtwoorden en geen hostnamen.

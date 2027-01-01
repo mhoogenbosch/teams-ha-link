@@ -8,7 +8,7 @@ use egui::{Align, Layout, RichText};
 use super::fields::{self, PasswordEdit};
 use super::theme::{self, CONTROL_WIDTH, Callout, Icon, Rows, SWITCH_WIDTH, UNIT};
 use super::views;
-use crate::core::engine::{HomeState, UiState, Warning, connection_warnings_for};
+use crate::core::engine::{HomeState, MqttStatus, UiState, Warning, connection_warnings_for};
 use crate::core::hapage::MAX_HA_URL;
 use crate::core::i18n::{Lang, T, audio_output_text, presence_text, problem_text};
 use crate::core::idle::IdleState;
@@ -35,7 +35,36 @@ pub enum SaveState {
     Pending,
     Saved,
     Invalid,
+    /// Saving failed: what Windows said.
     Error(String),
+}
+
+/// Whether the settings file has what the app uses: remembers a failed write until one
+/// succeeds.
+#[derive(Debug, Default)]
+pub struct SettingsFile {
+    failed: Option<String>,
+}
+
+impl SettingsFile {
+    /// Notes the outcome of a write.
+    pub fn wrote(&mut self, result: Result<(), String>) {
+        self.failed = result.err();
+    }
+
+    /// The last write failed: the file lacks something, such as a fingerprint just learned.
+    pub fn behind(&self) -> bool {
+        self.failed.is_some()
+    }
+
+    /// What the save bar shows after a save was refused for an invalid field. A failed write
+    /// that was not repaired in the meantime goes first, so "Try again" does not disappear;
+    /// the field shows its own error.
+    pub fn after_refusal(&self) -> SaveState {
+        self.failed
+            .clone()
+            .map_or(SaveState::Invalid, SaveState::Error)
+    }
 }
 
 /// Inline validation message under a field.
@@ -123,14 +152,28 @@ impl SettingsForm<'_> {
         fields::commits(r, *self.conn_pending)
     }
 
-    /// The certificate a broker presented instead of the trusted one, and whether the user
-    /// can trust it here (TLS with self-signed on, as before).
-    fn changed_cert(&self, u: &UiState) -> Option<(String, bool)> {
+    /// The warning about a refused certificate, its fingerprint, and whether the user can
+    /// trust it here (TLS with self-signed on, as before).
+    fn refused_cert<'u>(&self, u: &'u UiState) -> Option<(&'u Warning, &'u str, bool)> {
         let can_trust = self.draft.transport.uses_tls() && self.draft.allow_self_signed;
-        u.warnings.iter().find_map(|w| match w {
-            Warning::CertChanged(fp) => Some((fp.clone(), can_trust)),
-            _ => None,
-        })
+        u.warnings
+            .iter()
+            .find_map(|w| Some((w, w.refused_certificate()?, can_trust)))
+    }
+
+    /// Whether to offer clearing a damaged fingerprint. Only while connected: then the
+    /// broker's certificate passed the normal check, and there is no refused certificate to
+    /// trust instead. Clearing means "trust the first certificate seen" again, so it is
+    /// never offered while the certificate is unknown or was refused. Nor while a field is
+    /// invalid: the save would be refused, and a later one would take the empty fingerprint
+    /// along when the certificate may have been refused in the meantime.
+    fn can_forget_pin(&self, u: &UiState) -> bool {
+        self.draft.cert_pin_damaged()
+            && u.mqtt == MqttStatus::Connected
+            && self.refused_cert(u).is_none()
+            && self.draft.transport.uses_tls()
+            && self.draft.allow_self_signed
+            && self.draft.can_be_saved()
     }
 
     /// The help under "Allow self-signed": the trusted fingerprint (or that none is trusted
@@ -138,6 +181,8 @@ impl SettingsForm<'_> {
     fn cert_pin_help(&self, lang: Lang) -> String {
         let pinned = if self.draft.cert_pin.is_empty() {
             T::CertNotPinnedYet.get(lang).to_owned()
+        } else if self.draft.cert_pin_damaged() {
+            T::CertPinUnreadable.get(lang).to_owned()
         } else {
             format!(
                 "{} {}",
@@ -482,26 +527,27 @@ pub fn connection_page(
     let mut out = SettingsOutcome::default();
     theme::page_header(ui, T::NavConnection.get(lang), Some(T::ConnSub.get(lang)));
 
-    if let Some((fp, can_trust)) = st.changed_cert(u) {
-        let mut text = views::cert_changed_text(&fp, lang);
+    if let Some((w, fp, can_trust)) = st.refused_cert(u)
+        && let Some((title, mut text)) = views::refused_cert(w, lang)
+    {
         if can_trust {
             // Deliberately not the accent-filled button: trusting needs a check first.
             if theme::problem(
                 ui,
                 Callout::Error,
-                T::PrCertChanged.get(lang),
+                title.get(lang),
                 &text,
                 Some((T::CertTrustNew.get(lang), false)),
             ) {
-                tracing::info!("the user trusted a changed broker certificate");
-                st.draft.cert_pin = fp;
+                tracing::info!("the user trusted a refused broker certificate");
+                fp.clone_into(&mut st.draft.cert_pin);
                 out.commit = true;
             }
         } else {
             // The Overview page leads here: say why there is no button (#121 review N7).
             text.push('\n');
             text.push_str(T::CertTrustNeedsSelfSigned.get(lang));
-            theme::problem(ui, Callout::Error, T::PrCertChanged.get(lang), &text, None);
+            theme::problem(ui, Callout::Error, title.get(lang), &text, None);
         }
     }
 
@@ -683,7 +729,8 @@ pub fn connection_page(
     }
 
     theme::group_title(ui, T::HaUrlSection.get(lang));
-    Rows::new().row(
+    let mut rows = Rows::new();
+    rows.row(
         ui,
         T::HaUrlLabel.get(lang),
         Some(T::HaUrlHelp.get(lang)),
@@ -701,6 +748,16 @@ pub fn connection_page(
             let c = st.conn_field(&r, &mut out);
             out.commit |= c;
             st.field_errors(ui, Field::HaUrl, lang);
+        },
+    );
+    rows.row(
+        ui,
+        T::HaOpenInApp.get(lang),
+        Some(T::HaOpenInAppHelp.get(lang)),
+        SWITCH_WIDTH,
+        |ui, _| {
+            out.commit |=
+                theme::toggle(ui, &mut st.draft.ha_open_in_app, T::HaOpenInApp.get(lang)).changed();
         },
     );
 
@@ -763,7 +820,9 @@ pub fn connection_page(
             .family(theme::strong_family())
             .color(pal.text),
     )
-    .id_salt("advanced");
+    .id_salt("advanced")
+    // A damaged fingerprint is explained, and can be cleared, in here.
+    .default_open(st.draft.cert_pin_damaged());
     if advanced_error {
         header = header.open(Some(true));
     }
@@ -786,6 +845,23 @@ pub fn connection_page(
                     .changed();
                 },
             );
+            if st.can_forget_pin(u) {
+                rows.row(
+                    ui,
+                    T::CertPinForget.get(lang),
+                    Some(T::CertPinForgetHelp.get(lang)),
+                    CONTROL_WIDTH,
+                    |ui, _| {
+                        let p = theme::palette(ui);
+                        let text = T::CertPinForgetButton.get(lang);
+                        if theme::secondary_button_colored(ui, text, p.error).clicked() {
+                            tracing::info!("the user cleared the damaged certificate fingerprint");
+                            st.draft.cert_pin.clear();
+                            out.commit = true;
+                        }
+                    },
+                );
+            }
             rows.row(
                 ui,
                 T::CaFile.get(lang),
@@ -1050,8 +1126,43 @@ pub fn commits_on_leaving(before: views::Section, now: views::Section) -> bool {
     before == views::Section::Connection && now != views::Section::Connection
 }
 
-/// The save bar: save state on the left, the primary Save on the right. Every field that
-/// can block saving is on Connection; elsewhere the bar says so and leads there.
+/// The button in the save bar and its text: only one that does something now. Saving with a
+/// field that needs fixing is refused, so on Connection there is none (fixing the field
+/// saves by itself). Only a field that shows on Connection can block saving (one hidden by
+/// the transport is not checked), so elsewhere the button leads there.
+pub fn bar_button(state: &SaveState, on_connection: bool) -> Option<(BarAction, T)> {
+    match state {
+        SaveState::Pending => Some((BarAction::Save, T::Save)),
+        SaveState::Error(_) => Some((BarAction::Save, T::TryAgain)),
+        SaveState::Invalid if !on_connection => Some((BarAction::ToConnection, T::OvToConnection)),
+        SaveState::Idle | SaveState::Saved | SaveState::Invalid => None,
+    }
+}
+
+/// The text in the save bar: at most two lines, the height the bar keeps free for it. Of a
+/// longer one (an error from Windows) the rest shows on hover and with the keyboard focus,
+/// which only such a text takes; a screen reader always gets all of it.
+fn bar_text(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
+    let mut job = egui::text::LayoutJob::simple(
+        text.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        color,
+        ui.available_width(),
+    );
+    job.wrap.max_rows = 2;
+    let elided = ui.fonts_mut(|f| f.layout_job(job.clone())).elided;
+    let mut label = egui::Label::new(job).wrap();
+    if elided {
+        label = label.sense(egui::Sense::focusable_noninteractive());
+    }
+    // On hover the label shows the whole text by itself.
+    let r = ui.add(label);
+    if elided && r.has_focus() && !r.hovered() {
+        r.show_tooltip_text(text);
+    }
+}
+
+/// The save bar: save state on the left, [`bar_button`] on the right.
 pub fn action_bar(
     ui: &mut egui::Ui,
     state: &SaveState,
@@ -1061,38 +1172,46 @@ pub fn action_bar(
     let p = theme::palette(ui);
     let mut action = None;
     let elsewhere = *state == SaveState::Invalid && !on_connection;
-    ui.horizontal(|ui| {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if theme::primary_button(ui, T::Save.get(lang)).clicked() {
-                action = Some(BarAction::Save);
+    let row = egui::vec2(ui.available_width(), theme::save_bar_row_height(ui));
+    ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+        ui.set_min_height(row.y);
+        if let Some((a, text)) = bar_button(state, on_connection) {
+            let text = text.get(lang);
+            let r = match a {
+                BarAction::Save => theme::primary_button(ui, text),
+                BarAction::ToConnection => theme::secondary_button(ui, text),
+            };
+            if r.clicked() {
+                action = Some(a);
             }
-            if elsewhere && theme::secondary_button(ui, T::OvToConnection.get(lang)).clicked() {
-                action = Some(BarAction::ToConnection);
-            }
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                let (icon, text, color) = match state {
-                    SaveState::Idle => (None, String::new(), p.weak),
-                    SaveState::Pending => (
-                        Some(Icon::Info),
-                        T::PendingApply.get(lang).to_owned(),
-                        p.warn,
-                    ),
-                    SaveState::Saved => (Some(Icon::Ok), T::Saved.get(lang).to_owned(), p.ok),
-                    SaveState::Invalid if elsewhere => (
-                        Some(Icon::Error),
-                        T::NotSavedConnection.get(lang).to_owned(),
-                        p.error,
-                    ),
-                    SaveState::Invalid => {
-                        (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
-                    }
-                    SaveState::Error(e) => (Some(Icon::Error), e.clone(), p.error),
-                };
-                if let Some(i) = icon {
-                    theme::icon(ui, i, color);
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            let (icon, text, color) = match state {
+                SaveState::Idle => (None, String::new(), p.weak),
+                SaveState::Pending => (
+                    Some(Icon::Info),
+                    T::PendingApply.get(lang).to_owned(),
+                    p.warn,
+                ),
+                SaveState::Saved => (Some(Icon::Ok), T::Saved.get(lang).to_owned(), p.ok),
+                SaveState::Invalid if elsewhere => (
+                    Some(Icon::Error),
+                    T::NotSavedConnection.get(lang).to_owned(),
+                    p.error,
+                ),
+                SaveState::Invalid => {
+                    (Some(Icon::Error), T::NotSaved.get(lang).to_owned(), p.error)
                 }
-                ui.add(egui::Label::new(RichText::new(text).color(color)).wrap());
-            });
+                SaveState::Error(e) => (
+                    Some(Icon::Error),
+                    T::SaveFailed.get(lang).replace("{}", e),
+                    p.error,
+                ),
+            };
+            if let Some(i) = icon {
+                theme::icon(ui, i, color);
+            }
+            bar_text(ui, &text, color);
         });
     });
     action
@@ -1306,6 +1425,29 @@ mod tests {
         );
     }
 
+    /// A learned fingerprint could not be written and the draft is invalid: the error stays
+    /// until a write succeeds, and only then the bar is about the field.
+    #[test]
+    fn a_refused_save_does_not_hide_a_failed_write() {
+        let mut file = SettingsFile::default();
+        assert!(!file.behind());
+        assert_eq!(file.after_refusal(), SaveState::Invalid);
+        for _ in 0..2 {
+            file.wrote(Err("disk full".into()));
+            assert!(file.behind());
+            assert_eq!(file.after_refusal(), SaveState::Error("disk full".into()));
+        }
+        for on_connection in [true, false] {
+            assert_eq!(
+                bar_button(&file.after_refusal(), on_connection),
+                Some((BarAction::Save, T::TryAgain))
+            );
+        }
+        file.wrote(Ok(()));
+        assert!(!file.behind());
+        assert_eq!(file.after_refusal(), SaveState::Invalid);
+    }
+
     #[test]
     fn the_save_bar_shows_only_with_something_to_tell() {
         use std::time::Duration;
@@ -1320,6 +1462,23 @@ mod tests {
         assert!(s(SaveState::Saved, Some(1)));
         assert!(!s(SaveState::Saved, Some(3)));
         assert!(!s(SaveState::Saved, None));
+    }
+
+    #[test]
+    fn the_save_bar_has_only_a_button_that_does_something() {
+        let failed = SaveState::Error("disk full".into());
+        for on_connection in [true, false] {
+            let b = |state: &SaveState| bar_button(state, on_connection);
+            assert_eq!(b(&SaveState::Idle), None);
+            assert_eq!(b(&SaveState::Saved), None);
+            assert_eq!(b(&SaveState::Pending), Some((BarAction::Save, T::Save)));
+            assert_eq!(b(&failed), Some((BarAction::Save, T::TryAgain)));
+        }
+        assert_eq!(bar_button(&SaveState::Invalid, true), None);
+        assert_eq!(
+            bar_button(&SaveState::Invalid, false),
+            Some((BarAction::ToConnection, T::OvToConnection))
+        );
     }
 
     #[test]

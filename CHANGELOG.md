@@ -4,6 +4,58 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.7.1 — 2027-01-01
+
+**In short:** A button in a camera popup can now leave the popup open and show whether it worked, and a click in a camera popup that arrives too late no longer counts. If you use the Teams HA Link integration, [update it to version 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0) first: both need that version. Your settings and everything that already worked stay as they are. Version 0.7.0 of the app was skipped and never released.
+
+### ✨ New
+
+- A button in a camera popup can leave the popup open and show whether it worked, for example Opened or Failed after you open the door. If Home Assistant does not answer in time, the button says so. This needs integration 0.7.0 or newer and the option keep_open on the button; the [manual](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.1/docs/manual.en.md#a-button-that-leaves-the-popup-open) has an example. (#142)
+
+### 🐛 Fixed
+
+- The app now also keeps running when the graphics driver restarts just as the window changes size. Before, the app could stop without a word in that case. A window you open yourself during such a restart now also comes to the front. (#141, #147)
+
+### 🔒 Security
+
+- A click in a camera popup that reaches Home Assistant more than 10 seconds late, for example after a network dropout, no longer counts, so it no longer opens a door. If the button also opens a page, that page still opens, because the app does that itself at the click. This needs integration 0.7.0 or newer; a popup that stays open then says Failed. (#144)
+
+## v0.6.1 — 2026-12-31
+
+**In short:** This version fixes a few problems and adds no new functions: when Windows restarts the graphics driver, the app now normally builds its window again instead of stopping, and the bar at the bottom shows a button only when it does something. If you use Allow self-signed certificate, the app is stricter in two rare cases in which it could trust a new certificate without asking. Your settings stay as they are, and the Teams HA Link integration does not need an update.
+
+### 👍 Improved
+
+- The bar at the bottom of the window shows a button only when it does something, so Save no longer shows after everything is already saved. If saving fails, the bar now says so and the button is called Try again. If a field under Connection needs fixing, the bar on the other pages only has Go to Connection. (#136)
+
+### 🐛 Fixed
+
+- The app now normally keeps running when Windows restarts the graphics driver, for example during a driver update. Before, the app stopped and Home Assistant saw the PC offline until you started it again. Now only the window is built again, in the same place, while Teams and the connection to Home Assistant carry on; in rare cases, or when the driver keeps failing, the app can still stop. (#135)
+- A wrong CA certificate path no longer blocks saving when the connection does not use TLS and the field is hidden. The path is kept. Back on TLS or WSS, the field shows again with its error, and the switch to TLS is only saved once the path is right or empty. (#136)
+
+### 🔒 Security
+
+- With Allow self-signed certificate on, a damaged saved fingerprint no longer makes the app trust the first certificate it sees after you change a setting. The app keeps refusing, says that the saved fingerprint is damaged and shows the broker's one, so you can compare it and trust it yourself; if the broker's certificate passes the normal check, the app connects and a button under Advanced clears the damaged fingerprint. This could only happen when the settings file was damaged or edited by hand. (#137)
+- With Allow self-signed certificate on, changing a setting or quitting at the very moment the app first trusts the broker's certificate no longer makes it trust the first certificate a second time. The app now keeps the fingerprint it just learned. Another broker or turning the option off and on still forgets it. (#138)
+
+## v0.6.0 — 2026-12-31
+
+**In short:** A page from a camera popup can now open in Home Assistant installed as an app in Microsoft Edge, if you turn that on under Connection. As far as we know Microsoft does not document this way to open an app, so a later version of Edge may change it; if pages no longer open well, turn the setting off. If you leave it off, nothing changes, and the Teams HA Link integration does not need an update.
+
+### ✨ New
+
+- Pages from a camera popup can open in Home Assistant installed as an app in Microsoft Edge, instead of in a browser tab. Turn on Open pages in the Home Assistant app on the Connection page; it is off by default. Every click opens a new window, and if the app is not found the page opens in your browser. (#133)
+
+## v0.5.0 — 2026-12-29
+
+**In short:** A camera popup can now have buttons, open a page of your Home Assistant and refresh its picture, and there are new sensors for your displays and mains power. If you use the Teams HA Link integration, update it to version 0.6.0 first: it needs that version for the new popup functions and the new sensors. To open pages, type the address of your Home Assistant on the Connection page; it is empty by default, and then nothing opens. Your settings and everything that already worked stay as they are.
+
+### ✨ New
+
+- A camera popup can have up to three buttons, and a click can open a page of your Home Assistant in the browser. A button can ask for a second click, and Home Assistant gets the button you chose. Pages open only on the Home Assistant address you type on this PC (Connection page), which is empty by default and never goes to the broker. (#126)
+- New sensors: how many displays are active, whether an external display is connected, and mains power or battery. What Windows does not tell is unknown; over Remote Desktop that can happen. Only a number and on or off go to your broker, never the name of a display. (#127)
+- The picture of a camera popup can refresh about every second while the popup is open. Off by default; you turn it on in the action in Home Assistant. It is a slow slide show, not video, and changes nothing else about the popup. (#128)
+
 ## v0.4.0 — 2026-12-28
 
 **In short:** The window has a new layout with a menu; your settings stay as they are and nothing changes in Home Assistant.

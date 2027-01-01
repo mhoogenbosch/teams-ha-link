@@ -104,7 +104,12 @@ impl Topics {
         format!("{}/popup/update", self.base())
     }
 
-    /// The one answer to a `popup/show` (#101), not retained.
+    /// What came of a button that left the popup open (`popup_keep_open`), live only.
+    pub fn popup_feedback(&self) -> String {
+        format!("{}/popup/feedback", self.base())
+    }
+
+    /// The answer to a `popup/show` (#101), not retained.
     pub fn popup_result(&self) -> String {
         format!("{}/popup/result", self.base())
     }
@@ -179,6 +184,7 @@ impl Topics {
             self.update_install(),
             self.popup_show(),
             self.popup_update(),
+            self.popup_feedback(),
         ]
     }
 }
@@ -421,6 +427,9 @@ pub const INFO_PROTOCOL: u32 = 1;
 /// * `popup_actions`: `popup/show` also takes `path` and `buttons`, and `popup/result` can
 ///   hold a `button`. An app without it refuses those fields.
 /// * `popup_refresh`: `popup/update`, newer pictures for the open popup.
+/// * `popup_keep_open`: `popup/show` also takes `keep_open` and `keep_open_time`,
+///   `popup/result` can hold `open`, and `popup/feedback`. An app without it refuses the
+///   fields.
 pub const CAPABILITIES: &[&str] = &[
     "stats_hourly",
     "toast_rich",
@@ -430,6 +439,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_POPUP_IMAGE,
     CAP_POPUP_ACTIONS,
     CAP_POPUP_REFRESH,
+    CAP_POPUP_KEEP_OPEN,
 ];
 
 /// Protocol 2 capability (#101): camera popups, see [`super::popup`].
@@ -438,6 +448,8 @@ pub const CAP_POPUP_IMAGE: &str = "popup_image";
 pub const CAP_POPUP_ACTIONS: &str = "popup_actions";
 /// Newer pictures for the open camera popup, see [`super::popup`].
 pub const CAP_POPUP_REFRESH: &str = "popup_refresh";
+/// A popup button that leaves the popup open, see [`super::popup`].
+pub const CAP_POPUP_KEEP_OPEN: &str = "popup_keep_open";
 
 /// Protocol 2 capability (#94): `update/install` and `update/result` (see
 /// [`super::updaterequest`]). Listed after [`CAPABILITIES`], and only by a copy whose
@@ -675,6 +687,7 @@ mod tests {
         assert!(features.contains(&"toast"));
         assert!(features.contains(&CAP_POPUP_IMAGE));
         assert!(features.contains(&CAP_POPUP_ACTIONS));
+        assert!(features.contains(&"popup_keep_open"));
         assert!(!features.contains(&CAP_UPDATE_INSTALL));
     }
 
@@ -754,7 +767,8 @@ mod tests {
         assert_eq!(t.update_result(), "teamshalink/my_pc/update/result");
         assert_eq!(t.popup_show(), "teamshalink/my_pc/popup/show");
         assert_eq!(t.popup_result(), "teamshalink/my_pc/popup/result");
-        assert_eq!(t.subscriptions().len(), 10);
+        assert_eq!(t.popup_feedback(), "teamshalink/my_pc/popup/feedback");
+        assert_eq!(t.subscriptions().len(), 11);
         // Everything the app subscribes to or publishes stays in its own namespace (the
         // broker ACL allows only `teamshalink/<device_id>/#`), except HA's status topic.
         let published = [

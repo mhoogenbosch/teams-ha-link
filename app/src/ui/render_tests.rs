@@ -95,6 +95,9 @@ fn start_size_fits_the_work_area() {
     assert_eq!(theme::initial_window_size(None), theme::WINDOW_SIZE);
 }
 
+/// A long message from Windows (error 32, in Dutch).
+const LONG_ERROR: &str = "Het proces heeft geen toegang tot het bestand omdat het door een ander proces wordt gebruikt. (os error 32)";
+
 /// The state a page is drawn in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Case {
@@ -115,6 +118,16 @@ enum Case {
     /// was turned off (not applied yet) and the broker certificate changed with
     /// self-signed off (no trust button).
     Blocked,
+    /// The saved fingerprint of the trusted certificate cannot be read.
+    PinDamaged,
+    /// The same, but connected: the certificate passes the normal check.
+    PinDamagedConnected,
+    /// Just saved: the save bar for a moment.
+    Saved,
+    /// Writing the settings failed.
+    SaveFailed,
+    /// The same with a long message.
+    SaveFailedLong,
 }
 
 impl Case {
@@ -127,6 +140,11 @@ impl Case {
             Case::Unsaved => "-unsaved",
             Case::Installing => "-installing",
             Case::Blocked => "-blocked",
+            Case::PinDamaged => "-pindamaged",
+            Case::PinDamagedConnected => "-pindamagedconnected",
+            Case::Saved => "-saved",
+            Case::SaveFailed => "-savefailed",
+            Case::SaveFailedLong => "-savefailedlong",
         }
     }
 }
@@ -146,6 +164,14 @@ fn cases() -> Vec<(Section, Case)> {
         (Section::About, Case::Installing),
         (Section::Sensors, Case::Blocked),
         (Section::Connection, Case::Blocked),
+        (Section::Overview, Case::PinDamaged),
+        (Section::Connection, Case::PinDamaged),
+        (Section::Connection, Case::PinDamagedConnected),
+        (Section::Connection, Case::Saved),
+        (Section::General, Case::Saved),
+        (Section::Connection, Case::SaveFailed),
+        (Section::General, Case::SaveFailed),
+        (Section::General, Case::SaveFailedLong),
     ]);
     v
 }
@@ -202,6 +228,10 @@ fn state(case: Case) -> UiState {
     if case == Case::Blocked {
         u.warnings = vec![Warning::CertChanged("cd".repeat(32))];
     }
+    if case == Case::PinDamaged {
+        u.mqtt = MqttStatus::Disconnected("TLS".into());
+        u.warnings = vec![Warning::CertPinDamaged("cd".repeat(32))];
+    }
     if case == Case::Trouble {
         u.mqtt =
             MqttStatus::Disconnected("TLS handshake failed: certificate does not match".into());
@@ -227,6 +257,8 @@ fn state(case: Case) -> UiState {
     }
     u
 }
+
+const DAMAGED_PIN: &str = "xyzzy\u{0}\u{202e}";
 
 const STORED_BLOB: &str = "5ec2e7a1b10b";
 
@@ -264,6 +296,9 @@ impl FormState {
         if case == Case::Trouble {
             draft.device_id = "Not Valid!".into();
             draft.audio_device_name = true;
+        }
+        if matches!(case, Case::PinDamaged | Case::PinDamagedConnected) {
+            draft.cert_pin = DAMAGED_PIN.into();
         }
         if case == Case::Blocked {
             draft.broker_host = "mqtt example".into();
@@ -325,9 +360,16 @@ fn window(
     let bar_state = match case {
         Case::Unsaved => SaveState::Pending,
         Case::Blocked => SaveState::Invalid,
+        Case::Saved => SaveState::Saved,
+        Case::SaveFailed => SaveState::Error("Access is denied. (os error 5)".into()),
+        Case::SaveFailedLong => SaveState::Error(LONG_ERROR.into()),
         _ => SaveState::Idle,
     };
-    let shown = forms::save_bar_shown(&bar_state, None, std::time::Duration::ZERO);
+    let shown = forms::save_bar_shown(
+        &bar_state,
+        Some(std::time::Duration::ZERO),
+        std::time::Duration::from_secs(3),
+    );
     egui::CentralPanel::default()
         .frame(egui::Frame::new().fill(p.panel))
         .show(ui, |ui| {
@@ -362,7 +404,10 @@ fn page(
         autostart_err: (case == Case::Trouble).then_some("Access is denied. (0x80070005)"),
         machine_name: "DESKTOP-EXAMPLE01",
         installing: case == Case::Installing,
-        save_blocked: case == Case::Blocked,
+        save_blocked: matches!(
+            case,
+            Case::Blocked | Case::SaveFailed | Case::SaveFailedLong
+        ),
     };
     match section {
         Section::Overview => {
@@ -774,6 +819,461 @@ fn menu_moves_on_top_in_a_narrow_window() {
             "{}",
             screen.name
         );
+    }
+}
+
+/// Per save state the text and the buttons in the save bar: a button only when it does
+/// something. The bar has the same height in every state, so the page stays in place.
+#[test]
+fn the_save_bar_per_state() {
+    const BUTTONS: [T; 3] = [T::Save, T::TryAgain, T::OvToConnection];
+    for screen in [START, MIN, MIN_200] {
+        for lang in [Lang::En, Lang::Nl] {
+            let mut heights = Vec::new();
+            let failed = T::SaveFailed
+                .get(lang)
+                .replace("{}", "Access is denied. (os error 5)");
+            let failed_long = T::SaveFailed.get(lang).replace("{}", LONG_ERROR);
+            for (section, case, text, button) in [
+                (
+                    Section::Connection,
+                    Case::Unsaved,
+                    T::PendingApply.get(lang),
+                    Some(T::Save),
+                ),
+                (Section::Connection, Case::Saved, T::Saved.get(lang), None),
+                (Section::General, Case::Saved, T::Saved.get(lang), None),
+                (
+                    Section::Connection,
+                    Case::Blocked,
+                    T::NotSaved.get(lang),
+                    None,
+                ),
+                (
+                    Section::Sensors,
+                    Case::Blocked,
+                    T::NotSavedConnection.get(lang),
+                    Some(T::OvToConnection),
+                ),
+                (
+                    Section::Connection,
+                    Case::SaveFailed,
+                    &failed,
+                    Some(T::TryAgain),
+                ),
+                (
+                    Section::General,
+                    Case::SaveFailed,
+                    &failed,
+                    Some(T::TryAgain),
+                ),
+                (
+                    Section::General,
+                    Case::SaveFailedLong,
+                    &failed_long,
+                    Some(T::TryAgain),
+                ),
+            ] {
+                let what = format!("{} {section:?} {case:?} {lang:?}", screen.name);
+                let r = render(screen, false, section, case, lang);
+                // The bar: the filled rect along the whole bottom of the page.
+                let bar = r
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Rect(b)
+                            if b.fill.a() > 0
+                                && (b.rect.max.y - screen.points.y).abs() < 1.0
+                                && b.rect.min.y > screen.points.y / 2.0
+                                && b.rect.width() > screen.points.x / 2.0 =>
+                        {
+                            Some(b.rect)
+                        }
+                        _ => None,
+                    })
+                    .reduce(egui::Rect::union)
+                    .unwrap_or_else(|| panic!("{what}: no save bar"));
+                let in_bar: Vec<String> = r
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => {
+                            let rect = t.galley.rect.translate(t.pos.to_vec2());
+                            (bar.contains_rect(rect) && s.clip_rect.intersects(bar))
+                                .then(|| t.galley.text().to_owned())
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert!(in_bar.iter().any(|t| t == text), "{what}: {in_bar:?}");
+                for b in BUTTONS {
+                    assert_eq!(
+                        in_bar.iter().any(|t| t == b.get(lang)),
+                        button == Some(b),
+                        "{what}: {b:?} in {in_bar:?}"
+                    );
+                }
+                assert_eq!(
+                    in_bar.len(),
+                    1 + usize::from(button.is_some()),
+                    "{what}: {in_bar:?}"
+                );
+                heights.push((what, bar.height()));
+            }
+            for (what, h) in &heights {
+                assert!((h - heights[0].1).abs() < 0.5, "{what}: {heights:?}");
+            }
+        }
+    }
+}
+
+/// A wrong CA file path shows its error only while its field shows: with TLS, also under a
+/// closed Advanced. Without TLS there is no field, no error and nothing that blocks saving;
+/// the path itself stays.
+#[test]
+fn a_wrong_ca_file_shows_only_with_tls() {
+    let u = state(Case::Normal);
+    for lang in [Lang::En, Lang::Nl] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        let mut st = FormState::for_case(Case::Normal);
+        st.draft.ca_file = r"C:\certs\ca.exe".into();
+        for transport in [
+            Transport::Tcp,
+            Transport::Tls,
+            Transport::Ws,
+            Transport::Wss,
+        ] {
+            st.draft.transport = transport;
+            let mut texts = Vec::new();
+            // Several passes: Advanced opens with an animation.
+            for pass in 0..40 {
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, START_TALL.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    window(ui, Section::Connection, Case::Normal, &u, lang, &mut st);
+                });
+                o.textures_delta.clear();
+                texts = o
+                    .shapes
+                    .iter()
+                    .filter_map(|s| match &s.shape {
+                        egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                        _ => None,
+                    })
+                    .collect();
+            }
+            for t in [T::CaFile, T::ProbCaFile] {
+                assert_eq!(
+                    texts.iter().any(|x| x == t.get(lang)),
+                    transport.uses_tls(),
+                    "{transport:?} {t:?}: {texts:?}"
+                );
+            }
+            assert_eq!(st.draft.blocking_errors().is_empty(), !transport.uses_tls());
+            assert_eq!(st.draft.ca_file, r"C:\certs\ca.exe");
+        }
+    }
+}
+
+/// An error too long for the two lines of the save bar is cut off there; hovering it, or
+/// moving the keyboard focus to it, shows all of it. A text that fits takes no focus.
+#[test]
+fn a_cut_off_error_can_be_read_in_full() {
+    for (error, cut_off) in [(LONG_ERROR, true), ("disk full", false)] {
+        let state = SaveState::Error(error.into());
+        let all = T::SaveFailed.get(Lang::Nl).replace("{}", error);
+        for hover in [false, true] {
+            let ctx = Context::default();
+            theme::install(&ctx);
+            // Per frame: every drawing of the error, as (cut off, position).
+            let mut frames: Vec<Vec<(bool, Rect)>> = Vec::new();
+            for pass in 0..40 {
+                let mut events = Vec::new();
+                if hover {
+                    // Once: a tooltip waits until the pointer rests.
+                    if pass == 3
+                        && let Some((_, at)) = frames.last().and_then(|f| f.first())
+                    {
+                        events.push(egui::Event::PointerMoved(at.center()));
+                    }
+                } else if pass == 3 || pass == 6 {
+                    // First to Try again, then to the text.
+                    events.push(egui::Event::Key {
+                        key: egui::Key::Tab,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MIN.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    theme::page_area(
+                        ui,
+                        |_| {},
+                        Some(|ui: &mut egui::Ui| forms::action_bar(ui, &state, false, Lang::Nl)),
+                    );
+                });
+                o.textures_delta.clear();
+                frames.push(
+                    o.shapes
+                        .iter()
+                        .filter_map(|s| match &s.shape {
+                            egui::Shape::Text(t) if t.galley.text() == all => {
+                                let at = t.galley.rect.translate(t.pos.to_vec2());
+                                Some((t.galley.elided, at))
+                            }
+                            _ => None,
+                        })
+                        .collect(),
+                );
+            }
+            let what = format!("{error}, hover={hover}");
+            let first: Vec<bool> = frames[2].iter().map(|(e, _)| *e).collect();
+            assert_eq!(first, [cut_off], "{what}: before");
+            let last = frames.last().unwrap();
+            assert!(last.iter().any(|(e, _)| !e), "{what}: the whole text shows");
+            assert_eq!(last.len(), 1 + usize::from(cut_off), "{what}: {last:?}");
+        }
+    }
+}
+
+/// Keyboard use of the save bar: Tab reaches the field and then the button. After a save the
+/// button is gone; Tab then goes on where it would have gone after the button (the start)
+/// and Shift+Tab to the last field. After a failed save the focus is on Try again.
+#[test]
+fn focus_when_the_save_button_disappears() {
+    fn frame(ctx: &Context, state: &SaveState, keys: &[(egui::Key, bool)]) -> Frame {
+        let mut events = Vec::new();
+        for (key, shift) in keys {
+            for pressed in [true, false] {
+                events.push(egui::Event::Key {
+                    key: *key,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: if *shift {
+                        egui::Modifiers::SHIFT
+                    } else {
+                        egui::Modifiers::NONE
+                    },
+                });
+            }
+        }
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, MIN.points)),
+            events,
+            ..RawInput::default()
+        };
+        let mut seen = Frame::default();
+        let mut o = ctx.run_ui(input, |ui| {
+            seen.action = theme::page_area(
+                ui,
+                |ui| {
+                    seen.first = theme::secondary_button(ui, "first").has_focus();
+                    seen.last = theme::secondary_button(ui, "last").has_focus();
+                },
+                Some(|ui: &mut egui::Ui| forms::action_bar(ui, state, true, Lang::En)),
+            )
+            .flatten();
+        });
+        o.textures_delta.clear();
+        seen.any = ctx.memory(egui::Memory::focused).is_some();
+        seen
+    }
+    #[derive(Debug, Default)]
+    struct Frame {
+        first: bool,
+        last: bool,
+        any: bool,
+        action: Option<forms::BarAction>,
+    }
+    use egui::Key::{Enter, Tab};
+
+    let failed = SaveState::Error("disk full".into());
+    for (next, shift) in [
+        (SaveState::Saved, false),
+        (SaveState::Saved, true),
+        (failed.clone(), false),
+    ] {
+        let ctx = Context::default();
+        theme::install(&ctx);
+        frame(&ctx, &SaveState::Pending, &[]);
+        assert!(frame(&ctx, &SaveState::Pending, &[(Tab, false)]).first);
+        frame(&ctx, &SaveState::Pending, &[(Tab, false)]);
+        assert!(frame(&ctx, &SaveState::Pending, &[]).last);
+        frame(&ctx, &SaveState::Pending, &[(Tab, false)]);
+        let f = frame(&ctx, &SaveState::Pending, &[]);
+        assert!(f.any && !f.first && !f.last, "focus on Save: {f:?}");
+        let f = frame(&ctx, &SaveState::Pending, &[(Enter, false)]);
+        assert_eq!(f.action, Some(forms::BarAction::Save));
+
+        // What the save led to.
+        frame(&ctx, &next, &[]);
+        let f = frame(&ctx, &next, &[]);
+        assert!(!f.first && !f.last, "{next:?}: the focus jumped: {f:?}");
+        assert_eq!(f.action, None, "{next:?}");
+        if next == failed {
+            let f = frame(&ctx, &next, &[(Enter, false)]);
+            assert_eq!(f.action, Some(forms::BarAction::Save), "Try again");
+        } else {
+            assert!(!f.any, "no focus on a button that is gone");
+            frame(&ctx, &next, &[(Tab, shift)]);
+            let f = frame(&ctx, &next, &[]);
+            assert_eq!((f.first, f.last), (!shift, shift), "{f:?}");
+        }
+    }
+}
+
+/// With a damaged saved fingerprint the window says so, shows the broker's fingerprint to
+/// compare, and offers to trust it on Connection. The damaged value itself never shows.
+#[test]
+fn a_damaged_fingerprint_is_explained() {
+    for lang in [Lang::En, Lang::Nl] {
+        for section in [Section::Overview, Section::Connection] {
+            let r = render(START_TALL, false, section, Case::PinDamaged, lang);
+            let texts = shown_texts(&r);
+            let has = |s: &str| texts.iter().any(|t| t.contains(s));
+            assert!(has(T::PrCertPinDamaged.get(lang)), "{texts:?}");
+            assert!(has(T::CertPinDamagedWarning.get(lang)), "{texts:?}");
+            assert!(has("CD:CD:CD"), "{texts:?}");
+            assert!(
+                !has(T::PrCertChanged.get(lang)) && !has("xyzzy"),
+                "{texts:?}"
+            );
+            let on_connection = section == Section::Connection;
+            assert_eq!(has(T::CertTrustNew.get(lang)), on_connection);
+            assert_eq!(has(T::CertPinUnreadable.get(lang)), on_connection);
+            assert!(has(T::CertBrokerFingerprint.get(lang)), "{texts:?}");
+            assert!(!has(T::CertNewFingerprint.get(lang)), "{texts:?}");
+            // A refused certificate: trust it, never clear.
+            assert!(!has(T::CertPinForgetButton.get(lang)), "{texts:?}");
+        }
+    }
+}
+
+/// A damaged fingerprint can be cleared only while connected with nothing refused and
+/// every field valid (or the save would be refused), by a click on a button whose text tells
+/// what that means. Without the click it stays.
+#[test]
+fn a_damaged_fingerprint_is_cleared_only_by_a_click() {
+    type Change = fn(&mut Settings);
+    let ok: (&str, Change) = ("nothing", |_| ());
+    let invalid: [(&str, Change); 5] = [
+        ("host", |s| s.broker_host = "mqtt example".into()),
+        ("port", |s| s.broker_port = 0),
+        ("CA file", |s| s.ca_file = r"C:\certs\ca.exe".into()),
+        ("device id", |s| s.device_id = "Not Valid!".into()),
+        // Not on this page.
+        ("HA address", |s| s.ha_url = "not an address".into()),
+    ];
+    let mut cases = vec![
+        (MqttStatus::Connected, false, true, ok, true),
+        // A save trims spaces, so they refuse nothing.
+        (
+            MqttStatus::Connected,
+            false,
+            true,
+            ("spaces", |s| s.device_id = " my_pc ".into()),
+            true,
+        ),
+        (MqttStatus::Connected, false, false, ok, false),
+        (MqttStatus::Connected, true, true, ok, false),
+        (MqttStatus::Connecting, false, true, ok, false),
+        (MqttStatus::Away, false, true, ok, false),
+        (MqttStatus::Disconnected("x".into()), false, true, ok, false),
+        (MqttStatus::Disconnected("x".into()), true, true, ok, false),
+    ];
+    cases.extend(invalid.map(|i| (MqttStatus::Connected, false, true, i, false)));
+    for lang in [Lang::En, Lang::Nl] {
+        for (mqtt, refused, damaged, (field, change), offered) in cases.clone() {
+            let what =
+                format!("{lang:?} {mqtt:?} refused={refused} damaged={damaged} edited={field}");
+            let mut u = state(Case::PinDamagedConnected);
+            u.mqtt = mqtt;
+            if refused {
+                u.warnings = vec![Warning::CertPinDamaged("cd".repeat(32))];
+            }
+            let mut st = FormState::for_case(Case::PinDamagedConnected);
+            if !damaged {
+                st.draft.cert_pin = "ab".repeat(32);
+            }
+            change(&mut st.draft);
+            assert_eq!(
+                st.draft.can_be_saved(),
+                !invalid.iter().any(|i| i.0 == field)
+            );
+            let before = st.draft.cert_pin.clone();
+            let ctx = Context::default();
+            theme::install(&ctx);
+            let mut button: Option<Rect> = None;
+            let mut explained = false;
+            let mut commits = 0;
+            for pass in 0..8 {
+                let mut events = Vec::new();
+                if let (5 | 6, Some(at)) = (pass, button) {
+                    assert_eq!(st.draft.cert_pin, before, "{what}: before the click");
+                    events.push(egui::Event::PointerMoved(at.center()));
+                    events.push(egui::Event::PointerButton {
+                        pos: at.center(),
+                        button: egui::PointerButton::Primary,
+                        pressed: pass == 5,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                }
+                let input = RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, START_TALL.points)),
+                    time: Some(f64::from(pass) * 0.1),
+                    events,
+                    ..RawInput::default()
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    let mut form = forms::SettingsForm {
+                        draft: &mut st.draft,
+                        password_stored: st.password_stored,
+                        password: &mut st.password,
+                        password_edit: &mut st.password_edit,
+                        port_text: &mut st.port_text,
+                        mac_input: &mut st.mac_input,
+                        conn_pending: &mut st.conn_pending,
+                        autostart: true,
+                        autostart_err: None,
+                        machine_name: "DESKTOP-EXAMPLE01",
+                        installing: false,
+                        save_blocked: false,
+                    };
+                    let out = forms::connection_page(ui, &mut form, &u, lang);
+                    commits += u32::from(out.commit);
+                });
+                o.textures_delta.clear();
+                let text_at = |text: &str| {
+                    o.shapes.iter().find_map(|s| match &s.shape {
+                        egui::Shape::Text(t) if t.galley.text() == text => {
+                            Some(t.galley.rect.translate(t.pos.to_vec2()))
+                        }
+                        _ => None,
+                    })
+                };
+                if pass < 5 {
+                    button = text_at(T::CertPinForgetButton.get(lang));
+                    explained = text_at(T::CertPinForgetHelp.get(lang)).is_some();
+                }
+            }
+            assert_eq!(button.is_some(), offered, "{what}");
+            assert_eq!(explained, offered, "{what}");
+            assert_eq!(commits, u32::from(offered), "{what}");
+            let after = if offered { "" } else { before.as_str() };
+            assert_eq!(st.draft.cert_pin, after, "{what}");
+        }
     }
 }
 

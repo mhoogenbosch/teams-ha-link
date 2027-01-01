@@ -8,18 +8,22 @@ use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use teams_ha_link::core::backoff::random_u64;
 use teams_ha_link::core::engine::{EngineCmd, SHUTDOWN_GUI_WAIT, Shared, UiState};
 use teams_ha_link::core::files::atomic_write;
+use teams_ha_link::core::graphics::OpenRequest;
 use teams_ha_link::core::i18n::{Lang, T};
 use teams_ha_link::core::install::{
     DeleteError, DownloadDeletion, InstallError, InstallEvent, InstallStep, RunRepair, Version,
     confirm_replace, install_progress, install_steps, run_repair,
 };
+use teams_ha_link::core::panicguard::CRASH_EXIT_CODE;
 use teams_ha_link::core::settings::{ManagedEdits, Settings, Theme, to_hex};
+use teams_ha_link::core::toast::ToastContent;
 use teams_ha_link::core::update::EXIT_QUIT_FOR_UPDATE;
 use teams_ha_link::core::{APP_VERSION, arch_name};
 use teams_ha_link::ui::fields::{PasswordChange, PasswordEdit};
-use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState};
+use teams_ha_link::ui::forms::{self, AboutAction, MAX_PASSWORD_CHARS, SaveState, SettingsFile};
 use teams_ha_link::ui::sysfont;
 use teams_ha_link::ui::theme::{self, Callout, UNIT};
 use teams_ha_link::ui::views::{self, Section};
@@ -31,6 +35,7 @@ use super::icons::APP_PNG_256;
 use super::shell::{self, Link};
 use super::tray::{Tray, TrayAction};
 use super::update::{UpdateCmd, UpdateHandle, UpdateStatus};
+use super::window::GuiWake;
 use super::{autostart, dpapi, install, shortcut};
 
 /// Messages from the tray/single-instance threads to the GUI.
@@ -60,6 +65,9 @@ enum Confirm {
 /// on Enter, when the field loses focus, or with Save, never halfway through typing (#28).
 const AUTOSAVE_DELAY: Duration = Duration::from_millis(700);
 
+/// How long a stop waits for Windows to take the notification about it.
+const STOP_TOAST_WAIT: Duration = Duration::from_secs(2);
+
 /// How long the save bar keeps saying "Saved".
 const SAVED_SHOWN: Duration = Duration::from_secs(3);
 
@@ -87,6 +95,7 @@ pub struct GuiApp {
     /// A connection text field has edits that are not applied yet.
     conn_pending: bool,
     save_state: SaveState,
+    settings_file: SettingsFile,
     /// When the last save succeeded: the save bar says so for a moment.
     saved_at: Option<Instant>,
     section: Section,
@@ -112,8 +121,17 @@ pub struct GuiApp {
     install_err: Option<InstallError>,
     /// An install running on its worker thread (#54).
     installing: Option<Installing>,
-    /// For the install worker to wake the window when a step starts.
+    /// The current window's context; a rebuilt window (#131) has a new one.
     ctx: egui::Context,
+    /// For the install worker to wake the window when a step starts.
+    wake: GuiWake,
+    /// The window is open, not hidden in the tray.
+    shown: bool,
+    /// The window was maximised before it was built again (#131). Maximising also activates
+    /// a window, so it waits until the user goes to the window.
+    maximize_on_focus: bool,
+    /// The user asked for the window; a window built again meanwhile gets the focus (#139).
+    open_request: OpenRequest,
     /// Question text for [`Confirm::ReplaceInstalled`] and [`Confirm::RemoveDataLeftovers`].
     replace_text: String,
     /// Older copies in the install folder, offered for removal after installing (#44).
@@ -143,6 +161,43 @@ pub struct GuiInit {
     pub start_hidden: bool,
     pub installed_from: Option<PathBuf>,
     pub updates: UpdateHandle,
+    pub wake: GuiWake,
+}
+
+/// The window's own look and pictures, needed again for every new window.
+fn dress(ctx: &egui::Context) -> Option<egui::TextureHandle> {
+    theme::install(ctx);
+    load_system_fonts(ctx);
+    eframe::icon_data::from_png_bytes(APP_PNG_256)
+        .ok()
+        .map(|icon| {
+            let img = egui::ColorImage::from_rgba_unmultiplied(
+                [icon.width as usize, icon.height as usize],
+                &icon.rgba,
+            );
+            ctx.load_texture("logo", img, egui::TextureOptions::LINEAR)
+        })
+}
+
+/// Tells the user with a Windows notification that the app stops over a graphics problem
+/// (#131). On a thread of its own, so a Windows that does not answer cannot hold up the stop.
+fn notify_stopped(lang: Lang) {
+    let content = ToastContent {
+        title: None,
+        message: T::StoppedGraphics.get(lang).to_owned(),
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("stop-toast".into())
+        .spawn(move || {
+            let _ = tx.send(super::toast::show(&content, random_u64()).map(drop));
+        });
+    match spawned.map(|_| rx.recv_timeout(STOP_TOAST_WAIT)) {
+        Ok(Ok(Ok(()))) => tracing::info!("told the user with a notification that the app stops"),
+        Ok(Ok(Err(e))) => tracing::warn!(error = %e, "could not show the stop notification"),
+        Ok(Err(_)) => tracing::warn!("Windows did not take the stop notification in time"),
+        Err(e) => tracing::warn!(error = %e, "could not show the stop notification"),
+    }
 }
 
 /// A question or message followed by a list of files (#44).
@@ -187,18 +242,7 @@ impl GuiApp {
         };
         let lang = Lang::resolve(init.settings.language, init.windows_dutch);
         let tray = Tray::new(lang, autostart, init.settings.mqtt_enabled);
-        theme::install(&cc.egui_ctx);
-        load_system_fonts(&cc.egui_ctx);
-        let logo = eframe::icon_data::from_png_bytes(APP_PNG_256)
-            .ok()
-            .map(|icon| {
-                let img = egui::ColorImage::from_rgba_unmultiplied(
-                    [icon.width as usize, icon.height as usize],
-                    &icon.rgba,
-                );
-                cc.egui_ctx
-                    .load_texture("logo", img, egui::TextureOptions::LINEAR)
-            });
+        let logo = dress(&cc.egui_ctx);
         Self {
             shared: init.shared,
             cmd: init.cmd,
@@ -214,6 +258,7 @@ impl GuiApp {
             edited_at: None,
             conn_pending: false,
             save_state: SaveState::Idle,
+            settings_file: SettingsFile::default(),
             saved_at: None,
             section: Section::Overview,
             windows_dutch: init.windows_dutch,
@@ -234,6 +279,10 @@ impl GuiApp {
             install_err: None,
             installing: None,
             ctx: cc.egui_ctx.clone(),
+            wake: init.wake,
+            shown: !init.start_hidden,
+            maximize_on_focus: false,
+            open_request: OpenRequest::default(),
             replace_text: String::new(),
             leftovers,
             leftovers_failed: Vec::new(),
@@ -245,7 +294,40 @@ impl GuiApp {
         Lang::resolve(self.settings.language, self.windows_dutch)
     }
 
-    fn show_window(ctx: &egui::Context) {
+    /// Moves the app to a new window, after the previous one lost its graphics device
+    /// (#131). Everything else stays: the tray icon, the page and what was typed.
+    pub fn attach(&mut self, cc: &eframe::CreationContext<'_>, shown: bool, maximized: bool) {
+        self.logo = dress(&cc.egui_ctx);
+        self.applied_theme = None;
+        self.ctx = cc.egui_ctx.clone();
+        self.start_hidden = !shown;
+        self.shown = shown;
+        self.maximize_on_focus = maximized;
+        self.open_request.new_window();
+        self.first_frame = true;
+    }
+
+    /// Whether the window is open, not hidden in the tray.
+    pub fn is_shown(&self) -> bool {
+        self.shown
+    }
+
+    /// Whether the window still has to be maximised, see [`Self::attach`].
+    pub fn is_maximize_waiting(&self) -> bool {
+        self.maximize_on_focus
+    }
+
+    /// Stops the app because its window cannot be built any more (#131): saves, tells the
+    /// user, publishes offline and exits with the code of a crash.
+    pub fn stop_without_window(&mut self) -> ! {
+        self.flush_pending();
+        notify_stopped(self.lang());
+        self.quit_with(true, CRASH_EXIT_CODE);
+    }
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.shown = true;
+        self.open_request.ask(Instant::now());
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
@@ -257,7 +339,7 @@ impl GuiApp {
 
     /// Quits with `code`: 0 for the user's own Quit, [`EXIT_QUIT_FOR_UPDATE`] for a quit that
     /// hands over to an update, so the update watch can tell the two apart (#98).
-    fn quit_with(&mut self, save: bool, code: u8) -> ! {
+    fn quit_with(&mut self, save: bool, code: i32) -> ! {
         // A launch from now on gives way without bringing up the window of a quitting app.
         super::single::stop_showing();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -270,7 +352,7 @@ impl GuiApp {
         // Remove the tray icon before exiting so no ghost icon stays behind.
         self.tray = None;
         tracing::info!("quit");
-        std::process::exit(i32::from(code));
+        std::process::exit(code);
     }
 
     fn toggle_autostart(&mut self, on: bool) {
@@ -293,7 +375,7 @@ impl GuiApp {
 
     fn handle_action(&mut self, ctx: &egui::Context, a: TrayAction) {
         match a {
-            TrayAction::Open => Self::show_window(ctx),
+            TrayAction::Open => self.show_window(ctx),
             TrayAction::ToggleConnect => {
                 self.settings.mqtt_enabled = !self.settings.mqtt_enabled;
                 self.draft.mqtt_enabled = self.settings.mqtt_enabled;
@@ -316,14 +398,24 @@ impl GuiApp {
     }
 
     fn write_settings(&mut self) {
-        match self.settings.to_toml() {
-            Ok(t) => {
-                if let Err(e) = atomic_write(&self.data_dir.join("settings.toml"), t.as_bytes()) {
-                    tracing::warn!(error = %e, "settings could not be saved");
-                    self.save_state = SaveState::Error(e.to_string());
-                }
-            }
-            Err(e) => self.save_state = SaveState::Error(e.to_string()),
+        let path = self.data_dir.join("settings.toml");
+        let result = self
+            .settings
+            .to_toml()
+            .map_err(|e| e.to_string())
+            .and_then(|t| atomic_write(&path, t.as_bytes()).map_err(|e| e.to_string()));
+        if let Err(e) = &result {
+            tracing::warn!(error = %e, "settings could not be saved");
+            self.save_state = SaveState::Error(e.clone());
+        }
+        self.settings_file.wrote(result);
+    }
+
+    /// Writes the settings again after a failed write, such as that of a learned
+    /// fingerprint: nothing else would, as long as the draft is invalid.
+    fn repair_settings_file(&mut self) {
+        if self.settings_file.behind() {
+            self.write_settings();
         }
     }
 
@@ -333,19 +425,10 @@ impl GuiApp {
         let Some(lp) = &u.learned_pin else {
             return;
         };
-        let s = &self.settings;
-        if !s.allow_self_signed
-            || !s.cert_pin.is_empty()
-            || lp.broker_host != s.broker_host
-            || lp.broker_port != s.broker_port
-            || lp.transport != s.transport
-        {
-            return;
+        if lp.store_in(&mut self.settings, &mut self.draft) {
+            tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
+            self.write_settings();
         }
-        tracing::info!("saving the fingerprint of the broker certificate trusted on first use");
-        self.settings.cert_pin.clone_from(&lp.fingerprint);
-        self.draft.cert_pin.clone_from(&lp.fingerprint);
-        self.write_settings();
     }
 
     /// Stores the managed settings with the revision the engine gave them (#59 part 3): a
@@ -385,11 +468,15 @@ impl GuiApp {
     fn try_save(&mut self) {
         self.edited_at = None;
         self.conn_pending = false;
+        // A pin learned since the last frame goes along instead of an empty one.
+        let u = self.shared.snapshot();
+        self.adopt_learned_pin(&u);
         let mut draft = self.draft.clone();
         draft.normalize();
         draft.drop_pin_if_broker_changed(&self.settings);
-        if !draft.blocking_errors().is_empty() {
-            self.save_state = SaveState::Invalid;
+        if !draft.can_be_saved() {
+            self.repair_settings_file();
+            self.save_state = self.settings_file.after_refusal();
             return;
         }
         // An emptied field leaves the stored password alone; only the button removes it.
@@ -422,6 +509,11 @@ impl GuiApp {
             self.saved_at = Some(Instant::now());
             self.ctx.request_repaint_after(SAVED_SHOWN);
         }
+        if self.settings.cert_pin.is_empty() {
+            // Forgotten here, or none yet. If the engine learned one for this broker just
+            // now, it offers it again when it gets these settings.
+            self.shared.forget_learned_pin();
+        }
         let _ = self.cmd.send(EngineCmd::ApplySettings {
             settings: Box::new(self.settings.clone()),
             edits,
@@ -441,9 +533,13 @@ impl GuiApp {
         // A change the engine made last (Home Assistant) is stored before the app ends.
         let u = self.shared.snapshot();
         self.adopt_managed_change(&u);
+        // So is the certificate it trusted on first use, or the next start would trust the
+        // first one again.
+        self.adopt_learned_pin(&u);
         if self.conn_pending || self.edited_at.is_some() {
             self.try_save();
         }
+        self.repair_settings_file();
     }
 
     fn edited(&mut self, ctx: &egui::Context) {
@@ -484,7 +580,13 @@ impl GuiApp {
             s.transport.label(),
             s.protocol,
             s.allow_self_signed,
-            !s.cert_pin.is_empty(),
+            if s.cert_pin_damaged() {
+                "damaged"
+            } else if s.cert_pin.is_empty() {
+                "false"
+            } else {
+                "true"
+            },
             !s.ca_file.is_empty(),
             !s.username.is_empty(),
             !s.password_protected.is_empty()
@@ -732,7 +834,7 @@ impl GuiApp {
         let steps = install_steps(autostart_on);
         self.install_err = None;
         self.installing = Some(Installing {
-            rx: spawn_install(self.exe.clone(), autostart_on, self.ctx.clone()),
+            rx: spawn_install(self.exe.clone(), autostart_on, self.wake.clone()),
             steps,
             current: InstallStep::Copy,
         });
@@ -1033,7 +1135,7 @@ impl Drop for ComGuard {
 /// step is reported before it starts and logged with its duration, so a slow step shows in
 /// the log. Copying and starting the installed copy must work; the shortcut and autostart
 /// are best effort, as before.
-fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiver<InstallEvent> {
+fn spawn_install(exe: PathBuf, autostart_on: bool, wake: GuiWake) -> Receiver<InstallEvent> {
     let (tx, rx) = std::sync::mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("install".into())
@@ -1054,7 +1156,7 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiv
             let _com = ComGuard(init.is_ok());
             let send = |ev: InstallEvent| {
                 let _ = tx.send(ev);
-                ctx.request_repaint();
+                wake.wake();
             };
             let all = Instant::now();
             let timed = |step: InstallStep, started: Instant| {
@@ -1122,15 +1224,23 @@ fn spawn_install(exe: PathBuf, autostart_on: bool, ctx: egui::Context) -> Receiv
 
 impl eframe::App for GuiApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.open_request.next_frame();
         if self.first_frame {
             self.first_frame = false;
             if self.start_hidden {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             }
+            if self.open_request.is_waiting(Instant::now()) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+        if self.maximize_on_focus && ctx.input(|i| i.viewport().focused == Some(true)) {
+            self.maximize_on_focus = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
         }
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
-                GuiMsg::Show | GuiMsg::TrayLeftClick => Self::show_window(ctx),
+                GuiMsg::Show | GuiMsg::TrayLeftClick => self.show_window(ctx),
                 GuiMsg::Flush(done) => {
                     self.flush_pending();
                     let _ = done.send(());
@@ -1143,13 +1253,13 @@ impl eframe::App for GuiApp {
                         "the update was undone while this copy was busy (a menu or dialog was open); staying on this version"
                     );
                     if super::single::resume_showing() {
-                        Self::show_window(ctx);
+                        self.show_window(ctx);
                     }
                     self.updates.send(UpdateCmd::InstallUndone);
                 }
                 GuiMsg::QuitForUpdate => {
                     self.flush_pending();
-                    self.quit_with(true, EXIT_QUIT_FOR_UPDATE);
+                    self.quit_with(true, i32::from(EXIT_QUIT_FOR_UPDATE));
                 }
                 GuiMsg::Menu(id) => {
                     if let Some(a) = self.tray.as_ref().and_then(|t| t.action_for(&id)) {
@@ -1162,6 +1272,8 @@ impl eframe::App for GuiApp {
             // Closing the window hides it to the tray; Quit is in the tray menu.
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            self.shown = false;
+            self.open_request = OpenRequest::default();
             self.commit_pending();
         }
         self.poll_install();
@@ -1191,6 +1303,7 @@ impl eframe::App for GuiApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.open_request.drawing();
         let u = self.shared.snapshot();
         let lang = self.lang();
         let ctx = ui.ctx().clone();

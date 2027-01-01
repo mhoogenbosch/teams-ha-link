@@ -1,6 +1,7 @@
 //! UI strings in English and Dutch.
 
 use super::audiooutput::AudioOutput;
+use super::popup::{ButtonState, ButtonStatus};
 use super::presence::Presence;
 use super::settings::{LanguagePref, Problem};
 
@@ -77,6 +78,7 @@ strings! {
 
     PrNoConnection => "No connection to the broker", "Geen verbinding met de broker";
     PrCertChanged => "No connection: the broker has a different certificate", "Geen verbinding: de broker heeft een ander certificaat";
+    PrCertPinDamaged => "No connection: the saved certificate fingerprint is damaged", "Geen verbinding: de bewaarde vingerafdruk van het certificaat is beschadigd";
     PrInvalidSettings => "The connection settings are not right", "De verbindingsgegevens kloppen niet";
     PrInvalidSettingsText => "Fix the fields marked in red under Connection.", "Verbeter de rood gemarkeerde velden bij Verbinding.";
     PrPlaintext => "The connection is not encrypted", "De verbinding is niet versleuteld";
@@ -208,9 +210,15 @@ strings! {
     SelfSignedWarning => "Warning: the broker's certificate is not checked by a certificate authority. The app trusts the first certificate it sees and refuses a different one until you confirm it, so check its fingerprint once under Connection, Advanced.", "Let op: het certificaat van de broker wordt niet door een certificaatautoriteit gecontroleerd. De app vertrouwt het eerste certificaat dat hij ziet en weigert een ander certificaat tot je dat bevestigt; controleer de vingerafdruk dus één keer bij Verbinding, Geavanceerd.";
     CertPinned => "Trusted certificate (SHA-256):", "Vertrouwd certificaat (SHA-256):";
     CertNotPinnedYet => "No certificate trusted yet: the first certificate the broker presents will be trusted.", "Nog geen certificaat vertrouwd: het eerste certificaat dat de broker laat zien, wordt vertrouwd.";
+    CertPinUnreadable => "The saved fingerprint of the trusted certificate is damaged. No self-signed certificate is trusted until you trust one yourself.", "De bewaarde vingerafdruk van het vertrouwde certificaat is beschadigd. Er wordt geen zelfondertekend certificaat vertrouwd tot je er zelf een vertrouwt.";
     CertPinHelp => "Compare with: openssl x509 -noout -fingerprint -sha256 -in <broker certificate>", "Vergelijk met: openssl x509 -noout -fingerprint -sha256 -in <brokercertificaat>";
     CertChangedWarning => "The broker presented a different certificate than the trusted one, so the app does not connect. If you replaced the broker certificate yourself, check the new fingerprint and trust it under Connection. Otherwise someone may be pretending to be your broker.", "De broker liet een ander certificaat zien dan het vertrouwde, dus de app verbindt niet. Heb je het brokercertificaat zelf vervangen, controleer dan de nieuwe vingerafdruk en vertrouw hem bij Verbinding. Zo niet, dan doet iemand zich misschien voor als jouw broker.";
+    CertPinDamagedWarning => "The saved fingerprint of the trusted certificate is damaged, so the app cannot check the broker's certificate and does not connect. Compare the fingerprint below with that of your broker certificate and trust it under Connection only if they are the same. If they differ, someone may be pretending to be your broker.", "De bewaarde vingerafdruk van het vertrouwde certificaat is beschadigd, dus de app kan het certificaat van de broker niet controleren en verbindt niet. Vergelijk de vingerafdruk hieronder met die van je brokercertificaat en vertrouw hem bij Verbinding alleen als ze gelijk zijn. Verschillen ze, dan doet iemand zich misschien voor als jouw broker.";
     CertNewFingerprint => "New certificate (SHA-256):", "Nieuw certificaat (SHA-256):";
+    CertBrokerFingerprint => "Certificate of the broker (SHA-256):", "Certificaat van de broker (SHA-256):";
+    CertPinForget => "Damaged fingerprint", "Beschadigde vingerafdruk";
+    CertPinForgetHelp => "The app is connected because the broker's certificate passes the normal check. You can clear the damaged fingerprint. After that the next certificate the broker presents is trusted without a question, also a self-signed one.", "De app is verbonden omdat het certificaat van de broker de gewone controle doorstaat. Je kunt de beschadigde vingerafdruk wissen. Daarna wordt het eerstvolgende certificaat dat de broker laat zien zonder vraag vertrouwd, ook een zelfondertekend certificaat.";
+    CertPinForgetButton => "Clear fingerprint", "Vingerafdruk wissen";
     CertTrustNew => "Trust the new certificate", "Nieuw certificaat vertrouwen";
     CertTrustNeedsSelfSigned => "You can only trust it here with TLS and Allow self-signed certificate on (under Advanced).", "Vertrouwen kan hier alleen met TLS en Zelfondertekend certificaat toestaan aan (bij Geavanceerd).";
     DuplicateDeviceIdWarning => "Another PC uses the same device id. The two overwrite each other's state in Home Assistant and can mark each other offline. Give one of them a different device id under Connection, Advanced.", "Een andere pc gebruikt hetzelfde apparaat-id. De twee overschrijven elkaars status in Home Assistant en kunnen elkaar offline melden. Geef een van beide een ander apparaat-id bij Verbinding, Geavanceerd.";
@@ -228,6 +236,8 @@ strings! {
     HaUrlSection => "Home Assistant pages", "Pagina's van Home Assistant";
     HaUrlLabel => "Home Assistant address", "Adres van Home Assistant";
     HaUrlHelp => "For camera popups: a click can open a page of this address in your browser. Leave empty to open nothing. The address stays on this PC; Home Assistant cannot see or change it.", "Voor camerapopups: een klik kan een pagina op dit adres openen in je browser. Laat leeg om niets te openen. Het adres blijft op deze pc; Home Assistant kan het niet zien of wijzigen.";
+    HaOpenInApp => "Open pages in the Home Assistant app", "Open pagina's in de Home Assistant-app";
+    HaOpenInAppHelp => "Needs Home Assistant installed as an app in Microsoft Edge. Every click opens a new window. If the app is not found, the page opens in your browser.", "Hiervoor moet Home Assistant als app zijn geïnstalleerd in Microsoft Edge. Elke klik opent een nieuw venster. Wordt de app niet gevonden, dan opent de pagina in je browser.";
     PageNotOpened => "Page not opened", "Pagina niet geopend";
     PageNotOpenedHelp => "Enter the address of your Home Assistant in Teams HA Link, on the Connection page.", "Vul in Teams HA Link bij Verbinding het adres van je Home Assistant in.";
     ClickAgain => "Click again:", "Klik nogmaals:";
@@ -246,6 +256,7 @@ strings! {
     LangSystem => "Like Windows", "Zoals Windows";
     Saved => "Saved.", "Opgeslagen.";
     Save => "Save", "Opslaan";
+    TryAgain => "Try again", "Opnieuw proberen";
     YesLower => "yes", "ja";
     NoLower => "no", "nee";
     PasswordSavedHint => "saved, type to replace", "opgeslagen, typ om te vervangen";
@@ -263,6 +274,10 @@ strings! {
     AudioDeviceName => "Send the name of the sound device to Home Assistant", "Naam van het geluidsapparaat naar Home Assistant sturen";
     IdleMinutesSetting => "Send the idle minutes to Home Assistant", "Inactieve minuten naar Home Assistant sturen";
     ScreenSharingSetting => "Detect screen sharing in Teams", "Scherm delen in Teams herkennen";
+    PopupBusy => "Busy…", "Bezig…";
+    PopupDone => "Done", "Gelukt";
+    PopupFailed => "Failed", "Mislukt";
+    PopupNoAnswer => "No answer from Home Assistant", "Geen antwoord van Home Assistant";
     PopupInMeeting => "Show camera popups", "Camerapopups tonen";
     PopupInMeetingHelp => "A large picture in the bottom-right corner, for example from the doorbell. Never on a locked PC, during Focus or with a full-screen app.", "Een grote foto rechtsonder, bijvoorbeeld van de deurbel. Nooit bij een vergrendelde pc, een focussessie of een app op volledig scherm.";
     SharingToasts => "Notifications", "Meldingen";
@@ -282,6 +297,7 @@ strings! {
     ChangedDiscoveryOff => "MQTT discovery is now off.", "MQTT-discovery staat nu uit.";
     ChangedDiscoveryOn => "MQTT discovery is now on.", "MQTT-discovery staat nu aan.";
     PendingApply => "Not applied yet: press Enter, leave the field or click Save.", "Nog niet toegepast: druk op Enter, verlaat het veld of klik op Opslaan.";
+    SaveFailed => "Could not save: {}", "Opslaan mislukt: {}";
     NotSaved => "Not saved: fix the fields marked in red.", "Niet opgeslagen: verbeter de rood gemarkeerde velden.";
     NotSavedConnection => "Not saved: a field under Connection needs fixing.", "Niet opgeslagen: een veld bij Verbinding moet verbeterd worden.";
     DataSection => "Data", "Gegevens";
@@ -357,6 +373,7 @@ strings! {
     TrayInstallUpdate => "Install update {} now", "Update {} nu installeren";
     UpdateInstall => "Install", "Installeren";
     UpdateLater => "Later", "Later";
+    StoppedGraphics => "Teams HA Link has stopped because of a graphics problem. Start the app again.", "Teams HA Link is gestopt door een grafisch probleem. Start de app opnieuw.";
     UpdateInstalled => "Teams HA Link was updated to version {}.", "Teams HA Link is bijgewerkt naar versie {}.";
     ReplaceNewer => "The installed version ({}) is newer than this one ({}). Replace it with the older version?", "De geïnstalleerde versie ({}) is nieuwer dan deze ({}). Vervangen door de oudere versie?";
     ReplaceUnknown => "The version of the installed copy could not be read. Replace it with this version ({})?", "De versie van de geïnstalleerde kopie is niet te lezen. Vervangen door deze versie ({})?";
@@ -416,6 +433,35 @@ strings! {
 /// it stays readable when a long title does not fit.
 pub fn click_again(title: &str, lang: Lang) -> String {
     format!("{} {title}", T::ClickAgain.get(lang))
+}
+
+/// What a popup button that stayed open says after Home Assistant's feedback, or without any
+/// (`None`): on the button, and for a screen reader, which reads it without its place.
+pub fn button_status(
+    title: &str,
+    feedback: Option<(bool, Option<&str>)>,
+    lang: Lang,
+) -> ButtonStatus {
+    let (state, word, text) = match feedback {
+        Some((true, text)) => (ButtonState::Done, T::PopupDone, text),
+        Some((false, text)) => (ButtonState::Failed, T::PopupFailed, text),
+        None => (ButtonState::NoAnswer, T::PopupNoAnswer, None),
+    };
+    let word = word.get(lang);
+    let label = match state {
+        ButtonState::Done => format!("✓ {}", text.unwrap_or(word)),
+        ButtonState::Failed => format!("✕ {}", text.unwrap_or(word)),
+        ButtonState::NoAnswer => word.to_owned(),
+    };
+    let spoken = match text {
+        Some(text) => format!("{title}: {word}. {text}"),
+        None => format!("{title}: {word}"),
+    };
+    ButtonStatus {
+        state,
+        label,
+        spoken,
+    }
 }
 
 /// Text for a validation problem.

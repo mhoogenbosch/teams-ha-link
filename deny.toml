@@ -41,14 +41,9 @@ ignore = [
     # the latest releases. Upstream work: bytebeamio/rumqtt PRs #1011 and #1074 (rumqttc,
     # rustls-pemfile), AccessKit/accesskit issue #927 (zbus 6). Re-check by 2027-03-31.
     { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile@2.2.0 via rumqttc 0.25.1: unmaintained; unused, the app passes its own rustls ClientConfig. Remove when rumqttc upgrades" },
-    { id = "RUSTSEC-2026-0370", reason = "zvariant@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
+    { id = "RUSTSEC-2026-0370", reason = "zvariant@5.15.2 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names@4.3.5 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive@5.15.1 via eframe > accesskit_unix 0.24.2 > zbus 5: unmaintained; not compiled for any of our targets. Remove when accesskit_unix upgrades" },
-    # A vulnerability (denial of service), fixed only in zbus >=6.9. cargo-deny no longer
-    # sees it (Windows targets only, see [graph]); cargo audit reads all of Cargo.lock and
-    # its [target] filter only skips advisories that declare an OS, which this one does not,
-    # so the ignore is needed there (#117).
-    { id = "RUSTSEC-2026-0724", reason = "zbus@5.19.0 via eframe > egui-winit > accesskit_winit > accesskit_unix (AT-SPI): compiled in no build: eframe is a cfg(windows) dependency and accesskit_unix is Unix-only; remove when accesskit_unix moves to zbus >=6.9" },
 ]
 
 [licenses]

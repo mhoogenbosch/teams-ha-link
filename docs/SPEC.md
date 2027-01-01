@@ -236,7 +236,7 @@ Teams message content, and never needs Teams credentials.
 | `presence` | Teams presence: `available`, `busy`, `do_not_disturb`, `away`, `be_right_back`, `in_a_meeting`, `in_a_call`, `presenting`, `offline`, `unknown` | Teams' own local log files (new Teams: `%LOCALAPPDATA%\Packages\MSTeams_8wekyb3d8bbwe\LocalCache\Microsoft\MSTeams\Logs\`). Determine the relevant lines by inspecting real logs on the developer machine. On startup also scan older log files so the last known presence is found even if the newest file has no presence line yet. Tail the newest file; follow rotation to a new file. |
 | `in_meeting` | User is in a Teams meeting or call | Combination of: Teams has an active capture/render audio session (WASAPI session enumeration per process) and/or log evidence of a call; must be robust: becomes `off` when the call ends even if a log line is missed (re-evaluate on a timer). |
 | `teams_mic_muted` | Muted inside the Teams meeting | UI Automation: the label of the microphone button in the Teams meeting window (`core/micbutton.rs`), combined with the audio capture session state. Exact labels only, case-insensitive, optionally followed by a shortcut hint in parentheses: muted = `Unmute`, `Unmute mic`, `Dempen opheffen`, `Microfoon niet meer dempen`; live = `Mute`, `Mute mic`, `Dempen`, `Microfoon dempen`. `Mute mic` is the name Microsoft's screen reader guide gives the button in the Teams desktop app ("Quick Start Guide: Using Microsoft Teams with a screen reader"); `Unmute mic` is not documented and not measured, but assumed as its counterpart. Buttons such as `Mute all` or `Microfoon dempen voor iedereen` never count. When visible Teams windows were looked at three times in a row during a call without the button being recognised, one info line per call says so, with the number of windows and buttons only (never labels or window titles, which can hold names). `unknown` outside a meeting. |
-| `video_on` | Camera on in Teams | In a meeting `ON` when the camera button in the Teams meeting window says the camera is on (#125, `core/camerabutton.rs`, read in the same UI Automation look as the microphone button) or when a process in the Teams process tree uses a camera (see `camera_in_use`). `OFF` when that camera signal is off and the button does not say on; `unknown` when the signal is unknown and the button does not say on. So the button only adds an `ON`: its "off" never overrules the camera signal, because it can come from another window, such as a second meeting on hold. The button is for a virtual camera: then another program holds the physical camera and Windows may not report camera use by Teams. Exact labels only, case-insensitive, optionally followed by a shortcut hint in parentheses: on = `Turn camera off`, `Camera uitschakelen`; off = `Turn camera on`, `Camera inschakelen`. **Not measured in the Teams desktop app**: Microsoft's screen reader guide gives these labels for Teams on the web. Two windows that contradict each other count as not recognised. A window that cannot be read is skipped; `screen_sharing` is then `unknown` instead of `off`, because the **Stop sharing** button may be in that window; also when the window closed or hid during the look, as the presenter toolbar can. When the camera signal changes, the last answer of the button is dropped and a new look is asked for, so the 15 seconds between looks do not delay it. When the microphone button is recognised three times in a row and the camera button is not, one info line per call says so, without labels. Off outside a meeting. Not taken from the Teams logs |
+| `video_on` | Camera on in Teams | In a meeting `ON` when the camera button in the Teams meeting window says the camera is on (#125, `core/camerabutton.rs`, read in the same UI Automation look as the microphone button) or when a process in the Teams process tree uses a camera (see `camera_in_use`). `OFF` when that camera signal is off and the button does not say on; `unknown` when the signal is unknown and the button does not say on. So the button only adds an `ON`: its "off" never overrules the camera signal, because it can come from another window, such as a second meeting on hold. The button is for a virtual camera: then another program holds the physical camera and Windows may not report camera use by Teams. Exact labels only, case-insensitive, optionally followed by a shortcut hint in parentheses: on = `Turn camera off`, `Camera uitschakelen`; off = `Turn camera on`, `Camera inschakelen`. The Dutch labels were measured in the new Teams desktop app on 1 January 2027: in the meeting window with the camera on and off, and with the camera on in the minimised meeting window and its small floating window, which are there at the same time and say the same. **The English labels are not measured there**: Microsoft's screen reader guide gives them for Teams on the web. The problem itself, a virtual camera that Windows does not report, has not been reproduced yet. The button's automation id (`video-button` in that measurement) is not used: it does not say on or off, all buttons are gone over anyway, and asking for it would only lose the button in a Teams that names it differently. Two windows that contradict each other count as not recognised. A window that cannot be read is skipped; `screen_sharing` is then `unknown` instead of `off`, because the **Stop sharing** button may be in that window; also when the window closed or hid during the look, as the presenter toolbar can. When the camera signal changes, the last answer of the button is dropped and a new look is asked for, so the 15 seconds between looks do not delay it. When the microphone button is recognised three times in a row and the camera button is not, one info line per call says so, without labels. Off outside a meeting. Not taken from the Teams logs |
 | `mic_in_use` | Any app uses the microphone | Core Audio: any capture session in `AudioSessionStateActive` on any active capture endpoint (`IAudioSessionManager2`). Fallback: `HKCU\Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone` (packaged + `NonPackaged` subkeys; in use while `LastUsedTimeStop == 0` and `LastUsedTimeStart > 0`). When the subkeys exist but none has a usage time (build 26300, #75), the registry cannot tell: `unknown`, feature limited |
 | `camera_in_use` | Any app uses the webcam | Media Foundation sensor activity monitor (`MFCreateSensorActivityMonitor`): any process with `GetStreamingState` true on any camera. Fallback: the same registry rules under `...\ConsentStore\webcam`. `mfplat.dll`/`mfsensorgroup.dll` are loaded at run time from System32 (never imported statically), so Windows N without Media Feature Pack falls back to the registry. `unknown` until the first report, at most 3 s after start. The private `CapabilityAccessManager.db` is never read |
 | `system_mic_muted` | Windows-level mute of the default **communications** capture device | Core Audio `IAudioEndpointVolume`, with change notifications. **Controllable from HA** (switch). |
@@ -481,6 +481,50 @@ Rules for all signals:
     leaves the last good one. No answer. It changes the picture only: not the timeout, the
     size (another shape is fitted in the same area, `popup::fit`), the privacy gate or a
     waiting second click; only the picture's area is redrawn. Memory only, like the first one.
+  - `popup_keep_open` (`core/popup.rs`): a button that leaves the popup open and shows what Home
+    Assistant says about it, for a door: you want to see who comes in, and whether it opened.
+    Two optional fields in `popup/show`, sent only when the capability is in `features`:
+    `keep_open` in a button (a bool, default false) and `keep_open_time` next to `buttons`
+    (10–60 s, default 20). Without `keep_open` nothing changes.
+    **Click** (with `confirm`: the second one): the answer goes out at once as `{"id",
+    "button", "open": true, "reason": "clicked"}`, and the popup stays. Every such button counts
+    once per popup: the window switches it off and says "Busy…", and the engine refuses a second
+    one as well. The other buttons, the picture and `popup/update` keep working. The popup now
+    closes `keep_open_time` after this click, whatever was left of its `timeout` (more or
+    less). The gate of `popup_image` stays in force: sharing or a lock still closes it at once.
+    **Last message**: every popup that sent `"open": true` sends exactly one more
+    `popup/result` without `open` when it closes, with the reasons above (`button` only when
+    another button closed it), so the companion knows when to stop sending pictures.
+    **Feedback**: inbound `popup/feedback` `{"id", "button", "ok", "text"?}`
+    (`deny_unknown_fields`; `ok` a bool; `text` cleaned, one line, at most 40 characters, only
+    drawn), at most 1 KiB, retained ignored, pre-limit 6 then one per second. Only for the popup
+    on the screen with this `id`, only for a button that was clicked and stayed open, and only
+    the first one: anything else is dropped without an answer. It never causes a click, a page
+    or a `popup/result`. The button then says `text` or "Done" / "Failed", with a ✓ or ✕ and
+    its own colour, and stays off; the popup stays at least 5 s more to read it.
+    **No feedback** within 15 s (`popup::feedback_wait`; 5 s before the popup closes when
+    `keep_open_time` is shorter than 20): "No answer from Home Assistant"; feedback that still
+    comes while the popup is open replaces it. The app itself never says that something
+    succeeded. The texts also go to screen readers (a UI Automation notification and the
+    window's name), because the window never has the focus.
+  - **A click that arrives late** (every popup, no capability): each `popup/result` with the
+    reason `clicked` also has `elapsed_ms`, whole milliseconds between the moment the app got
+    the `popup/show` and the moment of the click in the window, on the clock of this PC
+    (`Instant`, on Windows `QueryPerformanceCounter`, which also counts sleep). Other reasons
+    do not have it, and a receiver ignores fields it does not know. The companion knows how
+    long ago it sent the request; what is left after subtracting `elapsed_ms` is the time the
+    request and the click spent on their way, without clocks that agree. Above 10 s (less for
+    a `keep_open_time` below 20: two thirds of `popup::feedback_wait`, so always before the
+    popup says that there was no answer) it does not count the click: no `clicked`, no button,
+    but the reason `too_late`. A negative, larger or unreadable `elapsed_ms` is refused as
+    well; a click without it (app 0.6.1 and older) counts as before. When a refused click left
+    the popup open, the companion sends `popup/feedback` with `"ok": false`.
+    *Why:* the app publishes with QoS 1. An unacknowledged publish is not sent again after a
+    reconnect (every session is clean, tested), and nothing is published while the connection
+    is known to be down. But while the network is silently away the click sits in the TCP
+    connection, which the app gives up only after its keep-alive (30–60 s); when the
+    network returns before that, TCP still delivers it. Measured with a local broker and all
+    packets dropped for 5–45 s: the click arrived up to 52 s after it was made.
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
@@ -560,12 +604,21 @@ Rules for all signals:
   - **Connection** (validated, with clear inline errors; connection fields apply on Enter,
     focus loss, Save or leaving the page; a save bar shows only while there is something to
     tell, under the page so Tab reaches the fields first; an invalid field also shows it on
-    the other pages, with "Go to Connection"): host, transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
-    the Home Assistant address for pages from a camera popup (empty: open nothing), home
+    the other pages; its only button is one that does something: Save while edits wait, "Go to
+    Connection" for an invalid field seen from another page, "Try again" after a failed save
+    ("Could not save:" and what Windows said), none for "Saved" or on Connection for an
+    invalid field, where fixing the field saves; the bar keeps its height between states, an
+    error over two lines is cut off and shows in full on hover or keyboard focus): host,
+    transport (TCP/TLS/WS/WSS), port, WS path, username, password (masked),
+    the Home Assistant address for pages from a camera popup (empty: open nothing) and whether
+    those open in the Home Assistant app in Edge (off by default, §7.4), home
     gateway MACs; under **Advanced**: "Allow self-signed certificate" (explicit warning
-    text: encrypted but not verified) with the trusted fingerprint, optional CA file, MQTT
+    text: encrypted but not verified) with the trusted fingerprint, optional CA file (checked
+    only with TLS/WSS, like the WS path only with WS/WSS: a hidden field keeps its value but
+    never blocks saving; with TLS and a wrong CA file the app does not connect), MQTT
     version, device id, discovery prefix, MQTT discovery and remote settings. A changed
-    certificate shows at the top with "Trust the new certificate" (only with TLS and
+    certificate, or any self-signed one while the stored fingerprint is damaged, shows at the
+    top with "Trust the new certificate" (only with TLS and
     self-signed on, as before; otherwise the block explains that).
   - **General** (auto-saves): start with Windows, updates (Install automatically/Ask before
     installing/Do not check, §2a), theme (Like Windows/Light/Dark, following Windows live),
@@ -582,6 +635,71 @@ Rules for all signals:
     font otherwise. A page keeps a lane free on its right for the scroll bar, so the bar
     never covers content and content does not move when it appears; a button whose text
     does not fit wraps its text and grows in height.
+- Lost graphics device (#131): when Windows restarts the graphics driver, wgpu reports the
+  device as lost and egui-wgpu 0.38 panics at the next frame, also while the window is
+  hidden (eframe paints it then too). Only the window is built again, in the same process
+  (`win/window.rs`, `core/graphics.rs`); the engine, MQTT, the tray icon, the open page and
+  edits that are not saved yet stay.
+  - Only this panic: on the window thread, while wgpu has reported the device lost (a driver
+    restart, or no graphics memory left), and from the source of egui-wgpu, wgpu or
+    gpu-allocator. The log keeps the panic with its location and message. Every other panic
+    ends the app (§7.8). The crate folder in the panic's location decides, so CI and the
+    release workflow check that the exe still holds that path
+    (`scripts/ci/Test-GraphicsLossExe.ps1`).
+  - A call can fail on a removed device before wgpu has noticed the loss, such as giving the
+    window another size; wgpu then returns an ordinary error and by default panics on it
+    (#139). The app handles these errors itself, on every new device: it asks Windows
+    (`ID3D12Device::GetDeviceRemovedReason`). Device removed: noted as a loss, and the next
+    frame takes the normal path. Device fine: a bug, so the app ends with code 2. The log has
+    the reason Windows gives.
+  - To ask that, the app holds a reference to Windows' device of its own. wgpu unloads
+    `d3d12.dll` with its last handle, and releasing a device after that crashes: v0.7.0 did
+    so on a real graphics card (`D3D12Core.dll`, 0xC0000005), while cleaning up the lost
+    window. So the reference lives together with a handle on wgpu's instance, which keeps the
+    DLL loaded, and is released first (`WatchedDevice`).
+  - The loss shows at the next frame, so a hidden window is built again when something
+    changes or when the user opens it. A minimised window is not drawn and notices the loss
+    only when it is restored. After 2 s a new window is built: hidden if it was hidden, else
+    at the same place and size, or in the middle of the primary screen when its title bar
+    would be off every screen. It takes the focus only when the user asked for the window
+    (tray icon, starting the app again) less than 10 s ago and the device was lost before it
+    could be drawn (#139). A window that was maximised is maximised again when the user goes to it, because
+    maximising activates it. Scroll and
+    cursor positions are lost. What the user picks in the tray menu meanwhile waits for the
+    new window. If building fails: again after 2, 5, 10, 10 and 10 s.
+  - Errors of eframe, egui-wgpu, wgpu-core and wgpu-hal go to the log, so it has the Windows
+    error code of the loss: each text once a minute, at most 10 texts, 300 characters each.
+    A new window that is drawn in software while the one before used a graphics adapter is
+    logged as a warning; the app does not look for the adapter again until it is restarted.
+  - Limit: 5 losses in 10 minutes. At the next one, or when no attempt is left, the app
+    saves, shows a Windows notification that it stopped (waits at most 2 s for it),
+    publishes `offline`, logs why and ends with exit code 2. The app never starts
+    itself again, so no count has to survive a restart, and no second copy can appear.
+    This does not undo an update: the start is confirmed to the update watch after 5 s
+    (§2), and giving up takes at least 10 s, also when every window is lost at once.
+  - What still ends the app: a crash inside the graphics driver itself, which runs in this
+    process and cannot be caught (no exit code 2, nothing in the log); a panic of the
+    graphics crates before anything has noticed the loss; and a loss while the very first
+    window after a start is being made, because there is no device to watch yet. In the first
+    5 s after an update these end in a rollback, like every failed start.
+  - Test builds only: the Cargo feature `graphics-loss-test` (never enabled by the release
+    workflow) removes the DX12 device of the first `THL_TEST_GRAPHICS_LOSS` windows. CI runs
+    the app with it on Windows (`scripts/ci/Test-GraphicsLoss.ps1`): lost between two frames,
+    just before the window gets another size, and in the frame in which the user opens the
+    window; and that a camera popup meanwhile stays as it is, with a used button off and
+    `elapsed_ms` still counted from the request. Not covered: a loss in the middle of drawing a frame (the software renderer of a
+    CI runner crashes on that) and a real driver.
+    On a CI runner `d3d12.dll` stays loaded whatever wgpu does, so releasing the device too
+    late does not crash there; a unit test checks the order instead
+    (`a_removed_device_ends_only_the_window`). Only the test by hand below shows
+    the whole recovery on a real driver; look in the Windows event log too, because a crash
+    there leaves nothing in the app's log.
+  - By hand, with a real driver and a release build: `pnputil /restart-device "<instance id>"`
+    as administrator, with the id of the display adapter from
+    `pnputil /enum-devices /class Display`. The screen goes black for a moment. The window
+    must come back after a few seconds in the same place, and the log must say "the graphics
+    device is lost" with the reason. Win+Ctrl+Shift+B is not a reliable test: on an Intel Arc
+    it did not lose the device.
 - UI language: English and Dutch, chosen from the Windows UI language by default.
 - Accessible: keyboard navigable with a visible focus, names for screen readers on the
   menu items and switches, meaning never by colour alone, readable at 100–200% scaling.
@@ -597,7 +715,16 @@ The app runs on managed company laptops. Treat every input as hostile.
    optional user CA file). Never silently fall back to plaintext or to unverified TLS.
    "Allow self-signed" is an explicit opt-in shown with a warning in the UI and the log.
    With it, the broker certificate is pinned by SHA-256 on first use; a changed certificate
-   is refused until the user trusts it (#15).
+   is refused until the user trusts it (#15). A stored fingerprint that cannot be read is
+   kept, matches nothing and is never taken for "none yet": the app says so and trusts a
+   self-signed certificate only after the user does. While connected with a certificate that
+   passes the normal check (so nothing to trust) and every field is valid (so the save goes
+   through), the user can clear the damaged fingerprint under Advanced; the text there says
+   that this is first use again. A fingerprint learned on first use is stored at once, also
+   when the app ends right after; settings from the window that do not have it yet never undo
+   it for the same broker (host, port, transport, self-signed on). When writing it fails, the
+   next save (also a refused one) and the end of the app write it again, and a refused save
+   does not hide the error.
    Connecting without TLS to a non-private address shows a warning.
 3. **Inbound MQTT is untrusted**: strict payload size limits, exact matching on command
    payloads, no shell/process execution of any kind triggered by MQTT, no file paths or
@@ -616,7 +743,40 @@ The app runs on managed company laptops. Treat every input as hostile.
 4. **No arbitrary execution**: the app never launches other programs except Explorer to open
    its own log folder, the default browser for the fixed repository/manual URLs and, after a
    click in a camera popup, for a checked page of the user's own Home Assistant (3), and its own
-   installed exe after an install or a verified update (§2a).
+   installed exe after an install or a verified update (§2a). With the local setting
+   `ha_open_in_app` (Connection page, **off** by default, not a managed setting and never over
+   MQTT) that page goes to Microsoft Edge instead, in Home Assistant installed there as an app
+   (`core/edgeapp.rs`, `win/edgeapp.rs`):
+   - **Which app**: at every click, on the thread that opens the page, `AppExtensionCatalog`
+     lists the app extensions `com.ms.webapp.internals.4` of this user (the wait for the answer is at most 3 s). Edge puts
+     one in the package of each web app; its description holds
+     `parameters?--app-id=<id> --ip-edge-aumid=<Edge>;profile-directory?<profile>;start-url?<address>`.
+     The catalog answers with just those texts, without a list of all packages and without
+     reading manifests; nothing is cached. Accepted only when every part is there exactly once,
+     the start address has the scheme, host and port of `ha_url`, the app id is 32 letters
+     `a`-`p`, the profile is `Default` or `Profile <number>`, and the text names stable Edge.
+     The sender is not proven: any installed package (MSIX, Store), also a sandboxed one, can
+     declare this extension with its own description. If it knows the origin of `ha_url` it can
+     choose the Edge profile and the app id, or force the browser as a second candidate; never
+     another program, extra arguments or another address. What Edge does with an unknown or
+     foreign app id was not measured. There is no signature check, because the real package
+     has `SignatureKind` `None` (measured) and would be refused.
+   - **Start**: `msedge.exe` from `Microsoft\Edge\Application` in the Program Files folders that
+     Windows names (never PATH, an environment variable or the current folder), directly without
+     a shell, with exactly three arguments: `--profile-directory=`, `--app-id=` and
+     `--app-launch-url-for-shortcuts-menu-item=<page>`. The checked page has no spaces or quotes,
+     so it cannot become another argument. Nothing from MQTT chooses the program, the profile or
+     the app id. Each start opens a new window.
+   - **Otherwise the browser**, as with the setting off, with one warning in the log that gives
+     only the reason: no app, more than one that fits, no Edge, no answer from Windows, or a
+     failed start. What Edge does after it started is not seen; the log then says only that
+     Edge was started.
+   - **Two profiles**: with the app installed in two Edge profiles, Windows listed one package
+     (measured with Edge 159), that of one of the profiles, so that one opens. Only when Windows
+     lists more than one that fits does the browser open. There is no choice of profile.
+   - Neither the description nor this command line is documented by Microsoft as far as we know:
+     measured with Edge 159 on Windows 11 (2026-12-30). An ordinary `https` link opens a tab,
+     also when the app is set to open supported links.
 5. **Files**: all paths are fixed under `%LOCALAPPDATA%\TeamsHaLink`; settings and stats are
    written atomically (temp file + rename). Corrupt files are backed up and replaced by
    defaults rather than crashing. Log files rotate (5 × 1 MB) and never contain secrets,
@@ -635,8 +795,9 @@ The app runs on managed company laptops. Treat every input as hostile.
    `#![deny(unsafe_op_in_unsafe_fn)]`, clippy pedantic-clean where reasonable, no
    `unwrap()`/`expect()` on runtime data (panics only for programmer errors).
    A panic hook writes a crash note to the log and ends the app with exit code 2 (LWT
-   marks it offline; the update watch reads 2 as a crash). The one exception is checking a
-   received picture (rich toast, camera popup): there `core/panicguard.rs` marks the thread,
+   marks it offline; the update watch reads 2 as a crash). There are two exceptions. The
+   window's panic over a lost graphics device unwinds to the window's event handler (§6).
+   And checking a received picture (rich toast, camera popup): `core/panicguard.rs` marks the thread,
    the hook lets that one panic unwind to the check, which refuses the picture (`invalid`)
    and logs a warning with only the code location. A second panic while it unwinds, or any
    panic after the check on the same thread, still ends the app with code 2.

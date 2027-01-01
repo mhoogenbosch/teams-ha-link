@@ -4,6 +4,58 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.7.1 — 2027-01-01
+
+**In het kort:** Een knop in een camerapopup kan de popup nu open laten en tonen of het gelukt is, en een klik in een camerapopup die te laat aankomt, telt niet meer. Gebruik je de integratie Teams HA Link, [werk die dan eerst bij naar versie 0.7.0](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.0): beide vragen die versie. Je instellingen en alles wat al werkte blijven zoals ze zijn. Versie 0.7.0 van de app is overgeslagen en nooit uitgebracht.
+
+### ✨ Nieuw
+
+- Een knop in een camerapopup kan de popup open laten en tonen of het gelukt is, bijvoorbeeld Geopend of Mislukt nadat je de deur opent. Antwoordt Home Assistant niet op tijd, dan zegt de knop dat. Dit vraagt integratie 0.7.0 of nieuwer en de optie keep_open op de knop; in de [handleiding](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.1/docs/handleiding.nl.md#een-knop-die-de-popup-open-laat) staat een voorbeeld. (#142)
+
+### 🐛 Opgelost
+
+- De app blijft nu ook draaien als het grafische stuurprogramma herstart net terwijl het venster van grootte verandert. Voorheen kon de app dan zonder melding stoppen. Een venster dat je zelf opent tijdens zo'n herstart komt nu ook naar voren. (#141, #147)
+
+### 🔒 Beveiliging
+
+- Een klik in een camerapopup die meer dan 10 seconden te laat bij Home Assistant aankomt, bijvoorbeeld na een netwerkstoring, telt niet meer, dus hij opent geen deur meer. Opent de knop ook een pagina, dan gaat die nog wel open, omdat de app dat zelf doet bij de klik. Dit vraagt integratie 0.7.0 of nieuwer; een popup die open blijft, zegt dan Mislukt. (#144)
+
+## v0.6.1 — 2026-12-31
+
+**In het kort:** Deze versie lost een paar problemen op en heeft geen nieuwe functies: als Windows het grafische stuurprogramma herstart, bouwt de app nu normaal gesproken zijn venster opnieuw op in plaats van te stoppen, en de balk onderaan toont alleen nog een knop als die iets doet. Gebruik je Zelfondertekend certificaat toestaan, dan is de app strenger in twee zeldzame gevallen waarin hij zonder vraag een nieuw certificaat kon vertrouwen. Je instellingen blijven zoals ze zijn, en de integratie Teams HA Link hoeft niet te worden bijgewerkt.
+
+### 👍 Verbeterd
+
+- De balk onderaan het venster toont alleen nog een knop als die iets doet, dus Opslaan staat er niet meer als alles al is opgeslagen. Mislukt het opslaan, dan zegt de balk dat nu en heet de knop Opnieuw proberen. Moet een veld bij Verbinding verbeterd worden, dan staat op de andere onderdelen alleen Naar Verbinding in de balk. (#136)
+
+### 🐛 Opgelost
+
+- De app blijft nu normaal gesproken draaien als Windows het grafische stuurprogramma herstart, bijvoorbeeld tijdens een update daarvan. Voorheen stopte de app en zag Home Assistant de pc offline tot je hem weer startte. Nu wordt alleen het venster opnieuw opgebouwd, op dezelfde plek, en lopen Teams en de verbinding met Home Assistant door; in zeldzame gevallen, of als het stuurprogramma blijft uitvallen, kan de app nog steeds stoppen. (#135)
+- Een verkeerd pad bij CA-certificaat houdt het opslaan niet meer tegen als de verbinding geen TLS gebruikt en het veld verborgen is. Het pad blijft bewaard. Terug op TLS of WSS staat het veld er weer met de fout, en de overstap naar TLS wordt pas opgeslagen als het klopt of leeg is. (#136)
+
+### 🔒 Beveiliging
+
+- Met Zelfondertekend certificaat toestaan aan zorgt een beschadigde bewaarde vingerafdruk er niet meer voor dat de app na het wijzigen van een instelling het eerste certificaat vertrouwt dat hij ziet. De app blijft weigeren, zegt dat de bewaarde vingerafdruk beschadigd is en toont die van de broker, zodat je hem kunt vergelijken en zelf vertrouwen; doorstaat het certificaat van de broker de gewone controle, dan verbindt de app en wis je de beschadigde vingerafdruk met een knop bij Geavanceerd. Dit kon alleen als het instellingenbestand beschadigd was of met de hand was aangepast. (#137)
+- Met Zelfondertekend certificaat toestaan aan zorgt een instelling wijzigen of afsluiten op het moment dat de app het certificaat van de broker voor het eerst vertrouwt, er niet meer voor dat hij nog een keer het eerste certificaat vertrouwt. De app houdt de net geleerde vingerafdruk nu vast. Een andere broker, of de optie uit- en weer aanzetten, vergeet hem nog steeds. (#138)
+
+## v0.6.0 — 2026-12-31
+
+**In het kort:** Een pagina uit een camerapopup kan nu openen in Home Assistant als geïnstalleerde app in Microsoft Edge, als je dat aanzet bij Verbinding. Voor zover wij weten beschrijft Microsoft deze manier om een app te openen nergens, dus een latere versie van Edge kan dit veranderen; openen pagina's niet goed meer, zet de instelling dan uit. Laat je de instelling uit, dan verandert er niets, en de integratie Teams HA Link hoeft niet te worden bijgewerkt.
+
+### ✨ Nieuw
+
+- Pagina's uit een camerapopup kunnen openen in Home Assistant als geïnstalleerde app in Microsoft Edge, in plaats van in een browsertabblad. Zet bij Verbinding Open pagina's in de Home Assistant-app aan; standaard staat dit uit. Elke klik opent een nieuw venster, en wordt de app niet gevonden, dan opent de pagina in je browser. (#133)
+
+## v0.5.0 — 2026-12-29
+
+**In het kort:** Een camerapopup kan nu knoppen hebben, een pagina van je Home Assistant openen en zijn foto verversen, en er zijn nieuwe sensoren voor je beeldschermen en netstroom. Gebruik je de integratie Teams HA Link, werk die dan eerst bij naar versie 0.6.0: die versie is nodig voor de nieuwe popupfuncties en de nieuwe sensoren. Om pagina's te openen vul je bij Verbinding het adres van je Home Assistant in; standaard is het leeg en dan opent er niets. Je instellingen en alles wat al werkte blijven zoals ze zijn.
+
+### ✨ Nieuw
+
+- Een camerapopup kan tot drie knoppen hebben, en een klik kan een pagina van je Home Assistant openen in de browser. Een knop kan om een tweede klik vragen, en Home Assistant krijgt de knop die je koos. Pagina's openen alleen op het adres van Home Assistant dat je op deze pc invult (onderdeel Verbinding), dat standaard leeg is en nooit naar de broker gaat. (#126)
+- Nieuwe sensoren: hoeveel beeldschermen actief zijn, of er een extern beeldscherm is aangesloten, en netstroom of accu. Wat Windows niet zegt is onbekend; via Extern bureaublad kan dat gebeuren. Alleen een getal en aan of uit gaan naar je broker, nooit de naam van een beeldscherm. (#127)
+- De foto van een camerapopup kan ongeveer elke seconde verversen zolang de popup open is. Staat standaard uit; je zet het aan in de actie in Home Assistant. Het is een trage diavoorstelling, geen video, en verandert verder niets aan de popup. (#128)
+
 ## v0.4.0 — 2026-12-28
 
 **In het kort:** Het venster heeft een nieuwe indeling met een menu; je instellingen blijven zoals ze zijn en in Home Assistant verandert er niets.

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use eframe::egui;
@@ -16,7 +16,6 @@ use teams_ha_link::core::files::{
 use teams_ha_link::core::settings::Settings;
 use teams_ha_link::core::stats::Stats;
 use teams_ha_link::core::{APP_VERSION, arch_name, logging};
-use teams_ha_link::ui::theme;
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
@@ -25,9 +24,10 @@ use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::HSTRING;
 
-use super::gui::{GuiApp, GuiInit, GuiMsg};
+use super::gui::{GuiInit, GuiMsg};
 use super::platform::WinPlatform;
 use super::single::{Acquire, acquire};
+use super::window::{self, GuiWake};
 use super::{AUMID, autostart, msgwin, network, paths, shortcut};
 
 fn windows_ui_is_dutch() -> bool {
@@ -365,21 +365,18 @@ pub fn main() -> ExitCode {
     let (cmd_tx, cmd_rx) = unbounded_channel::<EngineCmd>();
 
     let (gui_tx, gui_rx) = std::sync::mpsc::channel::<GuiMsg>();
-    // Set once the window exists; lets the log-off handler wake the GUI thread.
-    let gui_ctx: Arc<OnceLock<egui::Context>> = Arc::new(OnceLock::new());
+    // Works once the window exists; lets other threads wake the GUI thread.
+    let wake = GuiWake::default();
 
     // Log-off/shutdown: save pending settings edits, publish offline and save statistics
     // before the process ends.
     let end_cmd = cmd_tx.clone();
-    let (end_gui, end_ctx) = (gui_tx.clone(), gui_ctx.clone());
+    let (end_gui, end_wake) = (gui_tx.clone(), wake.clone());
     let ready = msgwin::start(plat_tx.clone(), move || {
-        if let Some(ctx) = end_ctx.get() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            if end_gui.send(GuiMsg::Flush(tx)).is_ok() {
-                ctx.request_repaint();
-                // Bounded: a busy or stuck GUI thread must not hold up the log-off.
-                let _ = rx.recv_timeout(Duration::from_secs(1));
-            }
+        let (tx, rx) = std::sync::mpsc::channel();
+        if end_gui.send(GuiMsg::Flush(tx)).is_ok() && end_wake.wake() {
+            // Bounded: a busy or stuck GUI thread must not hold up the log-off.
+            let _ = rx.recv_timeout(Duration::from_secs(1));
         }
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = end_cmd.send(EngineCmd::Shutdown {
@@ -424,7 +421,7 @@ pub fn main() -> ExitCode {
     } else if let Some(token) = launch.confirm.clone() {
         super::update::expect_start_confirmation(token, None);
     }
-    let (quit_gui, quit_ctx, changed_ctx) = (gui_tx.clone(), gui_ctx.clone(), gui_ctx.clone());
+    let (quit_gui, quit_wake, changed_wake) = (gui_tx.clone(), wake.clone(), wake.clone());
     let answer_cmd = cmd_tx.clone();
     let updates = super::update::spawn(super::update::UpdaterInit {
         data_dir: data_dir.clone(),
@@ -437,14 +434,10 @@ pub fn main() -> ExitCode {
             // version itself, or the user) does not bring this window up.
             super::single::stop_showing();
             let _ = quit_gui.send(GuiMsg::QuitForUpdate);
-            if let Some(c) = quit_ctx.get() {
-                c.request_repaint();
-            }
+            quit_wake.wake();
         }),
         changed: Box::new(move || {
-            if let Some(c) = changed_ctx.get() {
-                c.request_repaint();
-            }
+            changed_wake.wake();
         }),
         answer: Box::new(move |a| {
             let _ = answer_cmd.send(EngineCmd::UpdateAnswer(a));
@@ -469,80 +462,57 @@ pub fn main() -> ExitCode {
         update_requests: updates.requester(),
     });
 
-    let icon = eframe::icon_data::from_png_bytes(super::icons::APP_PNG_256).ok();
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Teams HA Link")
-        // Logical points (scaled by Windows DPI): room for the label column plus inputs,
-        // shrunk to fit small screens such as 1280x800 (#34).
-        .with_inner_size(theme::initial_window_size(work_area_points()))
-        .with_min_inner_size(theme::WINDOW_MIN_SIZE)
-        .with_visible(!start_hidden);
-    if let Some(i) = icon {
-        viewport = viewport.with_icon(Arc::new(i));
+    // Test builds only: a camera popup that is open while the window loses its device (#139).
+    #[cfg(feature = "graphics-loss-test")]
+    if let Ok(payload) = std::env::var("THL_TEST_GRAPHICS_LOSS_POPUP") {
+        let _ = cmd_tx.send(EngineCmd::TestPopup(payload));
     }
-    let options = eframe::NativeOptions {
-        viewport,
-        centered: true,
-        persist_window: false,
-        ..Default::default()
+
+    let init = GuiInit {
+        shared: shared.clone(),
+        cmd: cmd_tx,
+        rx: gui_rx,
+        exe,
+        data_dir,
+        machine_name,
+        settings,
+        windows_dutch: windows_ui_is_dutch(),
+        start_hidden,
+        installed_from: launch.installed_from,
+        updates,
+        wake: wake.clone(),
     };
-    let windows_dutch = windows_ui_is_dutch();
-    let result = eframe::run_native(
-        "Teams HA Link",
-        options,
-        Box::new(move |cc| {
-            let ctx = cc.egui_ctx.clone();
-            let _ = gui_ctx.set(ctx.clone());
-            // The event loop runs: enough for an update's start report, which must not wait
-            // for a painted frame (a locked session may paint none).
-            super::update::note_gui_running();
-            // Repaint (and run `logic`) whenever the engine changed something, also while
-            // the window is hidden, so the tray stays current.
-            let c1 = ctx.clone();
-            shared.add_notifier(Box::new(move || c1.request_repaint()));
-            let (c2, t2) = (ctx.clone(), gui_tx.clone());
-            TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = e
-                {
-                    let _ = t2.send(GuiMsg::TrayLeftClick);
-                    c2.request_repaint();
-                }
-            }));
-            let (c3, t3) = (ctx.clone(), gui_tx.clone());
-            MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
-                let _ = t3.send(GuiMsg::Menu(e.id));
-                c3.request_repaint();
-            })));
-            let (c4, t4) = (ctx.clone(), gui_tx.clone());
-            instance.listen(move || {
-                let _ = t4.send(GuiMsg::Show);
-                c4.request_repaint();
-            });
-            Ok(Box::new(GuiApp::new(
-                cc,
-                GuiInit {
-                    shared,
-                    cmd: cmd_tx,
-                    rx: gui_rx,
-                    exe,
-                    data_dir,
-                    machine_name,
-                    settings,
-                    windows_dutch,
-                    start_hidden,
-                    installed_from: launch.installed_from,
-                    updates,
-                },
-            )))
-        }),
-    );
-    if let Err(e) = result {
-        tracing::error!(error = %e, "window could not be created");
-        return ExitCode::FAILURE;
-    }
-    ExitCode::SUCCESS
+    window::run(init, &wake, work_area_points(), || {
+        // The event loop runs: enough for an update's start report, which must not wait
+        // for a painted frame (a locked session may paint none).
+        super::update::note_gui_running();
+        // Repaint (and run `logic`) whenever the engine changed something, also while
+        // the window is hidden, so the tray stays current.
+        let w1 = wake.clone();
+        shared.add_notifier(Box::new(move || {
+            w1.wake();
+        }));
+        let (w2, t2) = (wake.clone(), gui_tx.clone());
+        TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = e
+            {
+                let _ = t2.send(GuiMsg::TrayLeftClick);
+                w2.wake();
+            }
+        }));
+        let (w3, t3) = (wake.clone(), gui_tx.clone());
+        MenuEvent::set_event_handler(Some(Arc::new(move |e: MenuEvent| {
+            let _ = t3.send(GuiMsg::Menu(e.id));
+            w3.wake();
+        })));
+        let (w4, t4) = (wake.clone(), gui_tx.clone());
+        instance.listen(move || {
+            let _ = t4.send(GuiMsg::Show);
+            w4.wake();
+        });
+    })
 }

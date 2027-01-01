@@ -27,7 +27,7 @@ not to be.
 - The MQTT password is stored with Windows DPAPI (current user) and never logged.
 - TLS certificates are verified unless the user explicitly allows self-signed
   certificates. Then the first certificate is pinned and a different one is refused until
-  the user trusts it. It never falls back to plain text by itself.
+  the user trusts it; a saved pin that cannot be read trusts nothing. It never falls back to plain text by itself.
 - Everything that arrives over MQTT is treated as untrusted: strict size limits, exact
   command matching, and nothing received over MQTT is ever executed. Nothing received over
   MQTT opens anything by itself either, and an address in a message is never opened. There is
@@ -49,6 +49,22 @@ not to be.
   default browser (`ShellExecuteW`, `http` or `https` only). So somebody who can write to the
   broker can choose which of the other pages of the user's own Home Assistant a click opens, and
   what the popup says.
+- With the setting **Open pages in the Home Assistant app** on this PC (off by default, cannot be
+  read or changed over MQTT) such a page goes to Microsoft Edge, in Home Assistant installed there
+  as an app. The app starts `msedge.exe` itself, without a shell, only from the Program Files
+  folders, with three fixed switches. The app id and the Edge profile come from the web apps that
+  Windows lists for this user, never from a message: only an app installed from the same scheme,
+  host and port as the setting counts, the id must be 32 letters `a` to `p`, and the profile
+  `Default` or `Profile <number>`. The page is the checked address above; it holds no spaces or
+  quotes, so it cannot add an argument. In every other case the default browser opens it.
+  Windows does not prove that such an entry comes from Edge: every installed package (MSIX,
+  Microsoft Store), also one in a sandbox, can declare the same extension with a text of its own,
+  and the name of Edge in that text proves nothing about the sender. A package that knows the
+  address of your Home Assistant can so choose the Edge profile and the app id, or, as a second
+  candidate, make the browser open instead. It cannot choose another program, extra arguments or
+  another address. What Edge does with an app id that is unknown or belongs to another app was
+  not measured. The signature is not checked: the package that Edge made on the PC we measured
+  has none that Windows reports (`SignatureKind` `None`), so a check would refuse the real app.
 - It never stores or sends Teams log lines, message content or meeting titles.
 - It never records or sends sound. For the `audio_output` sensor it reads only the kind of
   the default communications playback device and its name; the name (cleaned, at most 64
@@ -112,6 +128,20 @@ not to be.
   broker ACL, with the second click (`confirm`) on, and only right after the request; see
   "Broker security" of the companion integration. The PC's own MQTT password may write
   `popup/result`, so with a button for a door that password is in effect a key to that door.
+- A click that is stuck on the network can reach Home Assistant up to about a minute later, when
+  nobody expects a door to open any more. Every click therefore says how long after the request
+  it was made (`elapsed_ms`, a duration on the PC's own clock, no time of day), and the companion
+  integration refuses one that was on its way for more than 10 seconds. This is against delay,
+  not against an attacker: who may write `popup/result` can write any number there. An
+  automation of your own on that topic must do this check itself.
+- A button with `keep_open` (capability `popup_keep_open`) leaves the popup open after its
+  click. It still counts once per popup, in the window and in the engine. What Home Assistant
+  says on `popup/feedback` only changes the text and the colour of that button: never a click, a
+  page or an answer. It is taken once, live only, for the id of the popup on the screen and a
+  button that was clicked in it; the text is cleaned, plain and at most 40 characters. The app
+  never claims a result itself. Whoever can write that topic and read the id can make the popup
+  say "Opened" while the door is not, so it needs the same broker ACL. The label is also the name
+  of the window and goes to screen readers; other programs of the user can read it there.
 - The window reads Segoe UI (`segoeui.ttf`, and `seguisb.ttf` or `segoeuib.ttf` for titles)
   read-only from the Windows Fonts folder that Windows reports (not from an environment
   variable), at most 32 MiB per file, and checks each file before egui gets it; on any

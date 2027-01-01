@@ -113,7 +113,8 @@ pub struct Settings {
     pub password_protected: String,
     pub allow_self_signed: bool,
     /// SHA-256 of the trusted broker certificate when self-signed certificates are allowed
-    /// (64 lowercase hex digits). Empty = trust the first certificate seen (#15).
+    /// (64 lowercase hex digits). Empty = trust the first certificate seen (#15). One that
+    /// cannot be read stays as it is and matches nothing, see [`Self::cert_pin_damaged`].
     pub cert_pin: String,
     pub ca_file: String,
     pub discovery_prefix: String,
@@ -172,6 +173,10 @@ pub struct Settings {
     /// ([`super::hapage`]). Typed on this PC only: Home Assistant cannot read or change it,
     /// and it never goes to the broker. Empty (the default): nothing is opened.
     pub ha_url: String,
+    /// Open those pages in Home Assistant installed as an app in Edge instead of the browser
+    /// ([`super::edgeapp`]). Set on this PC only, like the address. Off by default; without
+    /// such an app the browser opens.
+    pub ha_open_in_app: bool,
 }
 
 impl Default for Settings {
@@ -206,6 +211,7 @@ impl Default for Settings {
             sharing_toasts: SharingToasts::Queue,
             popup_in_meeting: true,
             ha_url: String::new(),
+            ha_open_in_app: false,
         }
     }
 }
@@ -451,7 +457,9 @@ impl Settings {
         !self.broker_host.is_empty()
     }
 
-    /// Validates every field. An empty host is allowed (not configured yet) but reported.
+    /// Validates every field that is in use; the window shows the same ones. The WebSocket
+    /// path and the CA file keep their value while the transport does not use them, and count
+    /// again as soon as it does. An empty host is allowed (not configured yet) but reported.
     pub fn validate(&self) -> Vec<FieldError> {
         let mut e = Vec::new();
         let mut push = |field, problem| e.push(FieldError { field, problem });
@@ -469,7 +477,7 @@ impl Settings {
         if !valid_text(&self.username, MAX_USER) {
             push(Field::Username, Problem::UsernameInvalid);
         }
-        if !valid_ca_path(&self.ca_file) {
+        if self.transport.uses_tls() && !valid_ca_path(&self.ca_file) {
             push(Field::CaFile, Problem::CaFileInvalid);
         }
         if !valid_prefix(&self.discovery_prefix) {
@@ -503,6 +511,13 @@ impl Settings {
             .collect()
     }
 
+    /// Whether a save accepts these settings: no blocking errors once normalised.
+    pub fn can_be_saved(&self) -> bool {
+        let mut s = self.clone();
+        s.normalize();
+        s.blocking_errors().is_empty()
+    }
+
     /// Validation errors that keep the app from connecting. A wrong Home Assistant address
     /// (possible in a file edited by hand) only means that no page opens
     /// ([`hapage::page`]); it does not stop MQTT.
@@ -513,7 +528,30 @@ impl Settings {
             .collect()
     }
 
-    /// Normalises MAC addresses (lowercase, colon separated) and removes duplicates.
+    /// A certificate is pinned but its fingerprint cannot be read (a damaged or hand-edited
+    /// file). It matches no certificate until the user trusts one; it is never taken for
+    /// "no certificate pinned yet".
+    pub fn cert_pin_damaged(&self) -> bool {
+        !self.cert_pin.is_empty() && super::tls::parse_fingerprint(&self.cert_pin).is_none()
+    }
+
+    /// Whether an empty pin in `new` is only out of date: these settings hold a readable one
+    /// for the same broker, and self-signed certificates are allowed in both. Every way to
+    /// forget a certificate on purpose changes one of those, or clears a damaged pin.
+    pub fn keeps_pin_over(&self, new: &Settings) -> bool {
+        new.cert_pin.is_empty()
+            && !self.cert_pin.is_empty()
+            && !self.cert_pin_damaged()
+            && self.allow_self_signed
+            && new.allow_self_signed
+            && self.transport.uses_tls()
+            && self.transport == new.transport
+            && self.broker_host == new.broker_host
+            && self.broker_port == new.broker_port
+    }
+
+    /// Normalises the settings: spaces around texts, the form of the certificate
+    /// fingerprint, and MAC addresses (lowercase, colon separated, no duplicates).
     pub fn normalize(&mut self) {
         let mut macs: Vec<String> = self
             .home_gateway_macs
@@ -530,13 +568,13 @@ impl Settings {
         self.device_id = self.device_id.trim().to_owned();
         self.ca_file = self.ca_file.trim().to_owned();
         self.ha_url = self.ha_url.trim().to_owned();
-        self.cert_pin = if self.allow_self_signed && self.transport.uses_tls() {
-            super::tls::parse_fingerprint(self.cert_pin.trim())
-                .map(|fp| super::tls::fingerprint_hex(&fp))
-                .unwrap_or_default()
-        } else {
-            String::new()
-        };
+        if !(self.allow_self_signed && self.transport.uses_tls()) {
+            self.cert_pin.clear();
+        } else if let Some(fp) = super::tls::parse_fingerprint(&self.cert_pin) {
+            self.cert_pin = super::tls::fingerprint_hex(&fp);
+        }
+        // Otherwise empty (first use) or damaged: a damaged one is kept, because an empty
+        // one would trust the first certificate seen.
     }
 
     /// Forgets the pinned certificate when it belonged to another broker address (#15).
@@ -718,7 +756,7 @@ mod tests {
         let mut s = Settings {
             broker_host: "bad host".into(),
             broker_port: 0,
-            transport: Transport::Ws,
+            transport: Transport::Wss,
             ws_path: "no-slash".into(),
             discovery_prefix: "a/#".into(),
             device_id: "UPPER".into(),
@@ -743,6 +781,37 @@ mod tests {
         assert_eq!(s.blocking_errors(), vec![]);
     }
 
+    /// A wrong value in a field that the transport does not use, and that the window hides,
+    /// never blocks saving. It is kept, also in the file, and counts again with a transport
+    /// that uses it.
+    #[test]
+    fn a_hidden_field_does_not_block_saving() {
+        for transport in Transport::ALL {
+            let mut s = Settings {
+                broker_host: "ha.local".into(),
+                transport,
+                ws_path: "no-slash".into(),
+                ca_file: r"C:\certs\ca.exe".into(),
+                ..Settings::default()
+            };
+            s.normalize();
+            let s = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+            assert_eq!(s.ca_file, r"C:\certs\ca.exe");
+            assert_eq!(s.ws_path, "no-slash");
+            let mut want = Vec::new();
+            if transport.is_websocket() {
+                want.push(Field::WsPath);
+            }
+            if transport.uses_tls() {
+                want.push(Field::CaFile);
+            }
+            for errors in [s.blocking_errors(), s.connection_errors()] {
+                let fields: Vec<Field> = errors.iter().map(|e| e.field).collect();
+                assert_eq!(fields, want, "{transport:?}");
+            }
+        }
+    }
+
     #[test]
     fn home_assistant_address() {
         assert_eq!(Settings::from_toml("").unwrap().ha_url, "");
@@ -764,6 +833,19 @@ mod tests {
             // Shown in the window, but the app still connects (review N2).
             assert_eq!(s.connection_errors(), []);
         }
+    }
+
+    #[test]
+    fn open_in_app_is_off_until_chosen() {
+        // A settings file from before this setting.
+        let old = Settings::from_toml("ha_url = \"https://ha.example.com\"\n").unwrap();
+        assert!(!old.ha_open_in_app);
+        let on = Settings {
+            ha_open_in_app: true,
+            ..old
+        };
+        let back = Settings::from_toml(&on.to_toml().unwrap()).unwrap();
+        assert!(back.ha_open_in_app);
     }
 
     #[test]
@@ -826,10 +908,12 @@ mod tests {
         };
         s.normalize();
         assert_eq!(s.cert_pin, "ab".repeat(32));
-        let mut junk = s.clone();
-        junk.cert_pin = "not a fingerprint".into();
-        junk.normalize();
-        assert_eq!(junk.cert_pin, "");
+        // An empty pin is the first use and stays empty.
+        let mut first = s.clone();
+        first.cert_pin.clear();
+        first.normalize();
+        assert_eq!(first.cert_pin, "");
+        assert!(!first.cert_pin_damaged() && !s.cert_pin_damaged());
         let mut off = s.clone();
         off.allow_self_signed = false;
         off.normalize();
@@ -842,6 +926,33 @@ mod tests {
         moved.broker_port = 8884;
         moved.drop_pin_if_broker_changed(&s);
         assert_eq!(moved.cert_pin, "");
+    }
+
+    /// A fingerprint that cannot be read is never made empty: empty means "trust the first
+    /// certificate seen".
+    #[test]
+    fn a_damaged_pin_is_kept() {
+        let good = "ab".repeat(32);
+        for bad in [
+            "not a fingerprint",
+            " ",
+            &good[..62],
+            &format!("{good}ab"),
+            &"+a".repeat(32),
+            "\u{0}\u{202e}é",
+        ] {
+            let mut s = Settings {
+                broker_host: "mqtt.local".into(),
+                transport: Transport::Tls,
+                allow_self_signed: true,
+                cert_pin: bad.into(),
+                ..Settings::default()
+            };
+            s.normalize();
+            let s = Settings::from_toml(&s.to_toml().unwrap()).unwrap();
+            assert_eq!(s.cert_pin, bad);
+            assert!(s.cert_pin_damaged());
+        }
     }
 
     #[test]

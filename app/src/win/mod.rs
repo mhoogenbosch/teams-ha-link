@@ -8,6 +8,7 @@ pub mod autostart;
 pub mod camera;
 pub mod consent;
 pub mod dpapi;
+pub mod edgeapp;
 pub mod gui;
 pub mod hardware;
 pub mod icons;
@@ -27,6 +28,7 @@ pub mod tray;
 pub mod uia;
 pub mod update;
 pub mod util;
+pub mod window;
 
 /// AppUserModelID, also used by the Start-menu shortcut (needed for toasts).
 pub const AUMID: &str = "TeamsHaLink.App";

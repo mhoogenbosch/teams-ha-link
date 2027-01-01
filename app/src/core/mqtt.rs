@@ -1298,4 +1298,84 @@ mod tests {
             broker.abort();
         });
     }
+
+    /// Accepts one connection and answers its CONNECT: a new session, as for every clean one.
+    async fn accept_session(listener: &TcpListener) -> tokio::net::TcpStream {
+        let (mut s, _) = listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 1024];
+        let n = s.read(&mut buf).await.unwrap();
+        assert!(n > 8 && buf[0] >> 4 == 1, "first packet must be CONNECT");
+        let connack: &[u8] = if buf[8] == 5 {
+            &[0x20, 0x03, 0x00, 0x00, 0x00]
+        } else {
+            &[0x20, 0x02, 0x00, 0x00]
+        };
+        s.write_all(connack).await.unwrap();
+        s
+    }
+
+    /// Reads for at most `time` or until `what` came by; whether it did.
+    async fn receives(s: &mut tokio::net::TcpStream, what: &[u8], time: Duration) -> bool {
+        let mut got = Vec::new();
+        let end = tokio::time::Instant::now() + time;
+        let mut buf = [0u8; 1024];
+        while let Ok(Ok(n)) = tokio::time::timeout_at(end, s.read(&mut buf)).await {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+            if got.windows(what.len()).any(|w| w == what) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// What rumqttc does with a `QoS` 1 publish (the click on a popup button) when the
+    /// connection drops. Every session is a new one, so a publish the broker never
+    /// acknowledged is not sent again after the reconnect. But one that is queued when
+    /// rumqttc already saw the drop is sent then, however long that took. The engine does not
+    /// publish while it knows the connection is down, which leaves the moment before it
+    /// knows. See also `popup::click_payload` for a click that arrives late.
+    fn publishes_around_a_reconnect(protocol: Protocol) {
+        crate::core::runtime::engine_runtime()
+            .unwrap()
+            .block_on(async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut p = params(Transport::Tcp, "127.0.0.1");
+                p.port = listener.local_addr().unwrap().port();
+                p.protocol = protocol;
+                let (tx, mut rx) = channel();
+                let (client, task) = spawn(&p, 1, tx).unwrap();
+                let long = Duration::from_secs(10);
+                let mut first = accept_session(&listener).await;
+                client.publish("t/one", b"unacknowledged", false).unwrap();
+                assert!(receives(&mut first, b"unacknowledged", long).await);
+                drop(first);
+                loop {
+                    match rx.recv().await.unwrap().1 {
+                        MqttEvent::Disconnected(_) => break,
+                        MqttEvent::Connected => {}
+                        other => panic!("unexpected {other:?}"),
+                    }
+                }
+                client.publish("t/two", b"after the drop", false).unwrap();
+                let mut second = accept_session(&listener).await;
+                assert!(receives(&mut second, b"after the drop", long).await);
+                let again =
+                    receives(&mut second, b"unacknowledged", Duration::from_millis(300)).await;
+                assert!(!again, "sent again in a new session");
+                task.abort();
+            });
+    }
+
+    #[test]
+    fn publishes_around_a_reconnect_v311() {
+        publishes_around_a_reconnect(Protocol::V311);
+    }
+
+    #[test]
+    fn publishes_around_a_reconnect_v5() {
+        publishes_around_a_reconnect(Protocol::V5);
+    }
 }

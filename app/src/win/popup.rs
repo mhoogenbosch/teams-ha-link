@@ -10,6 +10,10 @@
 //! windows, so they cannot take the focus either. Which clicks count is decided in
 //! [`popup::Clicks`]; this window only reports the outcome and never opens anything itself.
 //!
+//! A button can leave the popup open (`popup_keep_open`): it is off after its click and shows
+//! what the engine says came of it. The window has no focus, so a screen reader hears that
+//! through a UI Automation notification ([`announce`]).
+//!
 //! One thread owns the window and its message loop; the engine sends commands to it and
 //! gets a click back as [`PlatformEvent::Popup`]. The picture lives only in that thread's
 //! memory while the popup is open, and is dropped when it closes.
@@ -20,21 +24,27 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use teams_ha_link::core::engine::{PlatformError, PlatformEvent};
-use teams_ha_link::core::popup::{self, Click, Clicks, Layout, Outcome, PopupView, Rect};
+use teams_ha_link::core::popup::{
+    self, ButtonState, ButtonStatus, Click, Clicks, Layout, Outcome, PopupView, Rect,
+};
 use tokio::sync::mpsc::UnboundedSender;
 use windows::UI::Shell::FocusSessionManager;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
     CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint,
-    FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, HALFTONE, HDC, HFONT, HGDIOBJ,
-    InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx, SetStretchBltMode, SetTextColor,
-    StretchDIBits, TRANSPARENT,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC, DeleteObject,
+    DrawTextW, EndPaint, FW_SEMIBOLD, FillRect, FrameRect, GetMonitorInfoW, HALFTONE, HDC, HFONT,
+    HGDIOBJ, InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetBrushOrgEx,
+    SetStretchBltMode, SetTextColor, StretchDIBits, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{
+    NotificationKind_ActionCompleted, NotificationProcessing_ImportantMostRecent,
+    UiaClientsAreListening, UiaHostProviderFromHwnd, UiaRaiseNotificationEvent,
+};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::{
@@ -45,18 +55,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     HWND_MESSAGE, HWND_TOPMOST, IDC_HAND, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, PostMessageW,
     RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer, SetWindowDisplayAffinity,
-    SetWindowPos, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WINDOW_EX_STYLE, WM_APP,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE,
-    WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    SetWindowPos, SetWindowTextW, TranslateMessage, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR,
+    WINDOW_EX_STYLE, WM_APP, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::{BSTR, HSTRING, PCWSTR, w};
 
 /// A command for the popup thread.
 enum Cmd {
     Show(u64, Box<PopupView>),
     /// A newer picture for this popup.
     Update(u64, popup::PopupImage),
+    /// What came of a clicked button of this popup.
+    Button(u64, u8, ButtonStatus),
     Hide(u64),
 }
 
@@ -83,6 +95,14 @@ const BUTTON_HOVER: COLORREF = COLORREF(0x0050_5050);
 /// A button that asks for its second click: dark orange, readable with white text.
 const BUTTON_ASKING: COLORREF = COLORREF(0x0000_3B9D);
 
+/// Clicked, and waiting for Home Assistant.
+const BUTTON_BUSY: COLORREF = COLORREF(0x002A_2A2A);
+/// Home Assistant's feedback: dark green and dark red, readable with white text. The label
+/// says the same in words.
+const BUTTON_DONE: COLORREF = COLORREF(0x003C_6E10);
+const BUTTON_FAILED: COLORREF = COLORREF(0x002C_26A4);
+const BUTTON_NO_ANSWER: COLORREF = COLORREF(0x0064_5A5A);
+
 /// The popup on the screen, owned by the popup thread.
 struct Open {
     serial: u64,
@@ -91,7 +111,11 @@ struct Open {
     view: Box<PopupView>,
     layout: Layout,
     font: HFONT,
+    /// For what does not fit on a button with `font`.
+    small: HFONT,
     clicks: Clicks,
+    /// Per button: what came of its click.
+    status: Vec<Option<ButtonStatus>>,
     /// The button under the mouse.
     hover: Option<usize>,
 }
@@ -154,6 +178,11 @@ impl PopupHost {
     /// Puts a newer picture in popup `serial` if it is still open.
     pub fn update(&self, serial: u64, image: popup::PopupImage) {
         let _ = self.send(Cmd::Update(serial, image));
+    }
+
+    /// Shows what came of a clicked button of popup `serial` if it is still open.
+    pub fn set_button(&self, serial: u64, button: u8, status: ButtonStatus) {
+        let _ = self.send(Cmd::Button(serial, button, status));
     }
 
     /// Closes popup `serial` if it is still open.
@@ -230,6 +259,7 @@ unsafe extern "system" fn ctrl_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     open(serial, view);
                 }
                 Some(Cmd::Update(serial, image)) => update(serial, image),
+                Some(Cmd::Button(serial, button, status)) => set_button(serial, button, status),
                 Some(Cmd::Hide(serial)) => close_open(Some(serial)),
                 None => break,
             }
@@ -253,10 +283,11 @@ fn close_open(serial: Option<u64>) {
     }) else {
         return;
     };
-    // SAFETY: the window and the font are ours; both are destroyed once, here.
+    // SAFETY: the window and the fonts are ours; they are destroyed once, here.
     unsafe {
         let _ = DestroyWindow(open.hwnd);
         let _ = DeleteObject(HGDIOBJ(open.font.0));
+        let _ = DeleteObject(HGDIOBJ(open.small.0));
     }
     // The picture goes with `open`.
     drop(open);
@@ -282,12 +313,71 @@ fn update(serial: u64, image: popup::PopupImage) {
     }
 }
 
+/// Shows and speaks what came of a clicked button of popup `serial`, when it is the open one.
+/// Never changes which clicks count: the button went off at its click.
+fn set_button(serial: u64, button: u8, status: ButtonStatus) {
+    let spoken = status.spoken.clone();
+    let Some((hwnd, keep)) = STATE.with(|s| {
+        let mut st = s.try_borrow_mut().ok()?;
+        let o = st.as_mut()?.open.as_mut()?;
+        if o.serial != serial || !o.clicks.used(usize::from(button)) {
+            return None;
+        }
+        *o.status.get_mut(usize::from(button))? = Some(status);
+        Some((o.hwnd, o.view.keep_open_time))
+    }) else {
+        return;
+    };
+    // The engine can keep it a little longer now, to be read.
+    set_safety_timer(hwnd, keep);
+    redraw_buttons(hwnd);
+    announce(hwnd, &spoken);
+}
+
+/// Closes the window by itself [`SAFETY_EXTRA`] after `stay`; replaces an earlier time.
+fn set_safety_timer(hwnd: HWND, stay: Duration) {
+    let ms = u32::try_from((stay + SAFETY_EXTRA).as_millis()).unwrap_or(u32::MAX);
+    // SAFETY: a timer on our own window, without a callback.
+    unsafe {
+        let _ = SetTimer(Some(hwnd), SAFETY_TIMER, ms, None);
+    }
+}
+
+/// Tells screen readers `text`: a notification, as the window never has the focus, and the
+/// window's name for who looks it up later. Call it without the state borrowed.
+fn announce(hwnd: HWND, text: &str) {
+    // SAFETY: our own window; the strings outlive the calls.
+    unsafe {
+        let _ = SetWindowTextW(hwnd, &HSTRING::from(text));
+        if !UiaClientsAreListening().as_bool() {
+            return;
+        }
+        let raised = UiaHostProviderFromHwnd(hwnd).and_then(|provider| {
+            UiaRaiseNotificationEvent(
+                &provider,
+                NotificationKind_ActionCompleted,
+                NotificationProcessing_ImportantMostRecent,
+                &BSTR::from(text),
+                &BSTR::from("TeamsHaLinkPopup"),
+            )
+        });
+        if let Err(e) = raised {
+            tracing::debug!(error = %e, "screen readers were not told about the popup button");
+        }
+    }
+}
+
 fn report(serial: u64, outcome: Outcome) {
     STATE.with(|s| {
         if let Ok(st) = s.try_borrow()
             && let Some(st) = st.as_ref()
         {
-            let _ = st.tx.send(PlatformEvent::Popup { serial, outcome });
+            let at = Instant::now();
+            let _ = st.tx.send(PlatformEvent::Popup {
+                serial,
+                outcome,
+                at,
+            });
         }
     });
 }
@@ -327,29 +417,12 @@ fn primary_work_area() -> (Rect, u32) {
     }
 }
 
-fn open(serial: u64, view: Box<PopupView>) {
-    let (work, dpi) = primary_work_area();
-    let layout = popup::layout(
-        view.image.width,
-        view.image.height,
-        view.width,
-        dpi,
-        work,
-        view.title.is_some(),
-        view.buttons.len(),
-    );
-    let title = view
-        .title
-        .as_deref()
-        .map(|t| t.encode_utf16().collect::<Vec<u16>>());
-    let safety_ms = u32::try_from((view.timeout + SAFETY_EXTRA).as_millis()).unwrap_or(u32::MAX);
-    let w = layout.window;
-    // SAFETY: creates, configures and shows our own window on this thread. No call
-    // activates it: WS_EX_NOACTIVATE, SWP_NOACTIVATE, and no SetForegroundWindow.
-    let made = unsafe {
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
-        let font = CreateFontW(
-            -layout.font_px,
+/// The popup's font at this size.
+fn make_font(px: i32) -> HFONT {
+    // SAFETY: plain values and a static name; the caller deletes the font.
+    unsafe {
+        CreateFontW(
+            -px,
             0,
             0,
             0,
@@ -363,7 +436,44 @@ fn open(serial: u64, view: Box<PopupView>) {
             CLEARTYPE_QUALITY,
             0,
             w!("Segoe UI"),
-        );
+        )
+    }
+}
+
+impl Open {
+    fn new(serial: u64, hwnd: HWND, view: Box<PopupView>, layout: Layout) -> Self {
+        Self {
+            serial,
+            hwnd,
+            title: view.title.as_deref().map(|t| t.encode_utf16().collect()),
+            font: make_font(layout.font_px),
+            small: make_font((layout.font_px * 4 / 5).max(1)),
+            clicks: Clicks::new(&view, Instant::now()),
+            status: vec![None; view.buttons.len()],
+            hover: None,
+            view,
+            layout,
+        }
+    }
+}
+
+fn open(serial: u64, view: Box<PopupView>) {
+    let (work, dpi) = primary_work_area();
+    let layout = popup::layout(
+        view.image.width,
+        view.image.height,
+        view.width,
+        dpi,
+        work,
+        view.title.is_some(),
+        view.buttons.len(),
+    );
+    let timeout = view.timeout;
+    let w = layout.window;
+    // SAFETY: creates, configures and shows our own window on this thread. No call
+    // activates it: WS_EX_NOACTIVATE, SWP_NOACTIVATE, and no SetForegroundWindow.
+    let made = unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
         CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("TeamsHaLinkPopup"),
@@ -378,12 +488,8 @@ fn open(serial: u64, view: Box<PopupView>) {
             Some(hinst.into()),
             None,
         )
-        .map(|hwnd| (hwnd, font))
-        .inspect_err(|_| {
-            let _ = DeleteObject(HGDIOBJ(font.0));
-        })
     };
-    let (hwnd, font) = match made {
+    let hwnd = match made {
         Ok(x) => x,
         Err(e) => {
             tracing::warn!(error = %e, "could not create the popup window");
@@ -391,23 +497,15 @@ fn open(serial: u64, view: Box<PopupView>) {
             return;
         }
     };
-    let clicks = Clicks::new(&view, Instant::now());
+    let made = Open::new(serial, hwnd, view, layout);
     STATE.with(|s| {
         if let Ok(mut st) = s.try_borrow_mut()
             && let Some(st) = st.as_mut()
         {
-            st.open = Some(Open {
-                serial,
-                hwnd,
-                title,
-                view,
-                layout,
-                font,
-                clicks,
-                hover: None,
-            });
+            st.open = Some(made);
         }
     });
+    set_safety_timer(hwnd, timeout);
     // SAFETY: our own window. Without the capture exclusion (Windows before 10 2004)
     // WDA_MONITOR still makes captures show a black area instead of the picture (review
     // N2); if that fails too the popup stays as it is, and the share detection of #3
@@ -422,7 +520,6 @@ fn open(serial: u64, view: Box<PopupView>) {
                 tracing::info!("the popup could not be protected from screen captures");
             }
         }
-        let _ = SetTimer(Some(hwnd), SAFETY_TIMER, safety_ms, None);
         if let Err(e) = SetWindowPos(
             hwnd,
             Some(HWND_TOPMOST),
@@ -506,6 +603,20 @@ fn on_release(hwnd: HWND, lp: LPARAM) {
                 let _ = SetTimer(Some(hwnd), CONFIRM_TIMER, ms, None);
             }
             redraw_buttons(hwnd);
+        }
+        Click::Kept(button) => {
+            // First the answer: Home Assistant can start.
+            report(serial, Outcome::Button(button));
+            let busy = with_open(hwnd, |o| {
+                let b = o.view.buttons.get(usize::from(button))?;
+                let busy = b.busy.as_deref()?;
+                Some((format!("{}: {busy}", b.title), o.view.keep_open_time))
+            });
+            redraw_buttons(hwnd);
+            if let Some(Some((spoken, keep))) = busy {
+                set_safety_timer(hwnd, keep);
+                announce(hwnd, &spoken);
+            }
         }
         Click::Done(outcome) => {
             close_open(Some(serial));
@@ -684,9 +795,52 @@ fn text(hdc: HDC, font: HFONT, text: &[u16], r: Rect, align: DRAW_TEXT_FORMAT) {
     }
 }
 
+/// The text on a button: on one line, or smaller and on two when it does not fit.
+fn button_text(hdc: HDC, o: &Open, label: &str, r: Rect) {
+    let label: Vec<u16> = label.encode_utf16().collect();
+    let size = |font: HFONT, format: DRAW_TEXT_FORMAT| {
+        let mut label = label.clone();
+        let mut rect = native(r);
+        // SAFETY: as in `text`; it only measures.
+        unsafe {
+            let old = SelectObject(hdc, HGDIOBJ(font.0));
+            DrawTextW(
+                hdc,
+                &mut label,
+                &mut rect,
+                format | DT_CALCRECT | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old);
+        }
+        (rect.right - rect.left, rect.bottom - rect.top)
+    };
+    if size(o.font, DT_SINGLELINE).0 <= r.width() {
+        return text(hdc, o.font, &label, r, DT_CENTER);
+    }
+    let (w, h) = size(o.small, DT_WORDBREAK);
+    if w > r.width() || h > r.height() {
+        return text(hdc, o.small, &label, r, DT_CENTER);
+    }
+    let mut label = label;
+    let mut rect = native(r);
+    rect.top += (r.height() - h) / 2;
+    // SAFETY: as in `text`.
+    unsafe {
+        let old = SelectObject(hdc, HGDIOBJ(o.small.0));
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, TEXT);
+        DrawTextW(
+            hdc,
+            &mut label,
+            &mut rect,
+            DT_WORDBREAK | DT_CENTER | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old);
+    }
+}
+
 /// Draws the popup on `hdc`; the picture only when `area` touches it.
 fn draw(hdc: HDC, hwnd: HWND, client: &RECT, area: &RECT) {
-    fill(hdc, client, BACKGROUND);
     STATE.with(|s| {
         let Ok(st) = s.try_borrow() else {
             return;
@@ -694,37 +848,49 @@ fn draw(hdc: HDC, hwnd: HWND, client: &RECT, area: &RECT) {
         let Some(o) = st.as_ref().and_then(|st| st.open.as_ref()) else {
             return;
         };
-        if o.hwnd != hwnd {
-            return;
-        }
-        if let (Some(title), Some(r)) = (o.title.as_ref(), o.layout.title) {
-            text(hdc, o.font, title, r, DT_LEFT);
-        }
-        for (i, (b, r)) in o.view.buttons.iter().zip(&o.layout.buttons).enumerate() {
-            let asking = o.clicks.asking() == Some(i);
-            let (color, title) = match &b.confirm {
-                Some(question) if asking => (BUTTON_ASKING, question),
-                _ if o.hover == Some(i) => (BUTTON_HOVER, &b.title),
-                _ => (BUTTON, &b.title),
-            };
-            let edge = native(*r);
-            fill(hdc, &edge, color);
-            frame(hdc, &edge, BORDER);
-            // Some room between the text and the edge.
-            let gap = r.height() / 5;
-            let inner = Rect {
-                left: r.left + gap,
-                right: r.right - gap,
-                ..*r
-            };
-            let title: Vec<u16> = title.encode_utf16().collect();
-            text(hdc, o.font, &title, inner, DT_CENTER);
-        }
-        if area.top < o.layout.image.bottom {
-            let img = &o.view.image;
-            draw_picture(hdc, img, popup::fit(img.width, img.height, o.layout.image));
+        if o.hwnd == hwnd {
+            draw_open(hdc, o, client, area);
         }
     });
+}
+
+fn draw_open(hdc: HDC, o: &Open, client: &RECT, area: &RECT) {
+    fill(hdc, client, BACKGROUND);
+    if let (Some(title), Some(r)) = (o.title.as_ref(), o.layout.title) {
+        text(hdc, o.font, title, r, DT_LEFT);
+    }
+    for (i, (b, r)) in o.view.buttons.iter().zip(&o.layout.buttons).enumerate() {
+        let status = o.status.get(i).and_then(Option::as_ref);
+        let (color, label) = match (status, &b.busy, &b.confirm) {
+            (Some(s), _, _) => {
+                let color = match s.state {
+                    ButtonState::Done => BUTTON_DONE,
+                    ButtonState::Failed => BUTTON_FAILED,
+                    ButtonState::NoAnswer => BUTTON_NO_ANSWER,
+                };
+                (color, &s.label)
+            }
+            (None, Some(busy), _) if o.clicks.used(i) => (BUTTON_BUSY, busy),
+            (None, _, Some(question)) if o.clicks.asking() == Some(i) => (BUTTON_ASKING, question),
+            _ if o.hover == Some(i) => (BUTTON_HOVER, &b.title),
+            _ => (BUTTON, &b.title),
+        };
+        let edge = native(*r);
+        fill(hdc, &edge, color);
+        frame(hdc, &edge, BORDER);
+        // Some room between the text and the edge.
+        let gap = r.height() / 5;
+        let inner = Rect {
+            left: r.left + gap,
+            right: r.right - gap,
+            ..*r
+        };
+        button_text(hdc, o, label, inner);
+    }
+    if area.top < o.layout.image.bottom {
+        let img = &o.view.image;
+        draw_picture(hdc, img, popup::fit(img.width, img.height, o.layout.image));
+    }
     frame(hdc, client, BORDER);
 }
 
@@ -878,11 +1044,12 @@ fn focus_active() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teams_ha_link::core::i18n::{self, Lang};
     use teams_ha_link::core::popup::ButtonView;
     use tokio::sync::mpsc::UnboundedReceiver;
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Graphics::Gdi::{ClientToScreen, CreateDIBSection, GdiFlush};
     use windows::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetForegroundWindow, IsWindow, SetCursorPos,
+        FindWindowW, GetForegroundWindow, GetWindowTextW, IsWindow, SetCursorPos,
     };
 
     fn view() -> PopupView {
@@ -901,12 +1068,15 @@ mod tests {
                 ButtonView {
                     title: "Talk".into(),
                     confirm: None,
+                    busy: None,
                 },
                 ButtonView {
                     title: "Open".into(),
                     confirm: Some("Click again: Open".into()),
+                    busy: None,
                 },
             ],
+            keep_open_time: Duration::from_secs(20),
         }
     }
 
@@ -949,7 +1119,9 @@ mod tests {
 
     fn outcome(rx: &mut UnboundedReceiver<PlatformEvent>) -> Option<(u64, Outcome)> {
         match rx.try_recv() {
-            Ok(PlatformEvent::Popup { serial, outcome }) => Some((serial, outcome)),
+            Ok(PlatformEvent::Popup {
+                serial, outcome, ..
+            }) => Some((serial, outcome)),
             Ok(other) => panic!("unexpected {other:?}"),
             Err(_) => None,
         }
@@ -999,5 +1171,187 @@ mod tests {
         click(second, l.image);
         assert_eq!(outcome(&mut rx), Some((2, Outcome::Clicked)));
         host.hide(2);
+        // A button that leaves the popup open: it counts once, and shows what came of it.
+        let mut v = view();
+        v.buttons[1].busy = Some("Busy…".into());
+        host.show(3, v).unwrap();
+        let third = window(Some(second));
+        std::thread::sleep(popup::CLICK_GUARD);
+        click(third, l.buttons[1]);
+        assert_eq!(outcome(&mut rx), None);
+        std::thread::sleep(popup::CONFIRM_GUARD);
+        click(third, l.buttons[1]);
+        assert_eq!(outcome(&mut rx), Some((3, Outcome::Button(1))));
+        assert_eq!(name(third), "Open: Busy…");
+        for _ in 0..3 {
+            click(third, l.buttons[1]);
+        }
+        let done = i18n::button_status("Open", Some((true, Some("Opened"))), Lang::En);
+        // Not for a button that was not clicked, nor for another popup.
+        host.set_button(3, 0, done.clone());
+        host.set_button(2, 1, done.clone());
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(name(third), "Open: Busy…");
+        host.set_button(3, 1, done);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(name(third), "Open: Done. Opened");
+        click(third, l.buttons[1]);
+        assert_eq!(outcome(&mut rx), None);
+        // SAFETY: a plain query.
+        assert!(unsafe { IsWindow(Some(third)) }.as_bool());
+        // SAFETY: a plain query.
+        assert_ne!(unsafe { GetForegroundWindow() }, third);
+        click(third, l.buttons[0]);
+        assert_eq!(outcome(&mut rx), Some((3, Outcome::Button(0))));
+        // SAFETY: a plain query.
+        assert!(!unsafe { IsWindow(Some(third)) }.as_bool());
+    }
+
+    fn name(hwnd: HWND) -> String {
+        let mut buf = [0u16; 128];
+        // SAFETY: our own window and a buffer of the given length.
+        let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        String::from_utf16_lossy(&buf[..usize::try_from(n).unwrap()])
+    }
+
+    /// Draws `o` in memory; the pixels are `0x00RRGGBB`.
+    fn pixels(o: &Open) -> Vec<u32> {
+        let (w, h) = (o.layout.window.width(), o.layout.window.height());
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: u32::try_from(size_of::<BITMAPINFOHEADER>()).unwrap(),
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let all = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        let len = usize::try_from(w * h).unwrap();
+        let mut bits = std::ptr::null_mut();
+        // SAFETY: a memory DC with a bitmap of our own; its `len` pixels are copied before
+        // both are deleted.
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bmp = CreateDIBSection(Some(dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(dc, HGDIOBJ(bmp.0));
+            draw_open(dc, o, &all, &all);
+            let _ = GdiFlush();
+            let out = std::slice::from_raw_parts(bits.cast::<u32>(), len)
+                .iter()
+                .map(|p| p & 0x00FF_FFFF)
+                .collect();
+            SelectObject(dc, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(dc);
+            out
+        }
+    }
+
+    /// Draws every state of a button that leaves the popup open, in both languages, and checks
+    /// its colour. With `THL_POPUP_SHOTS` set the pictures are written there, to look at.
+    #[test]
+    fn every_button_state_is_drawn() {
+        let dir = std::env::var_os("THL_POPUP_SHOTS").map(std::path::PathBuf::from);
+        let work = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        for (lang, code) in [(Lang::En, "en"), (Lang::Nl, "nl")] {
+            let (title, titles, opened) = match lang {
+                Lang::En => ("Front door", ["Open door", "Talk", "Ignore"], "Opened"),
+                Lang::Nl => ("Voordeur", ["Deur openen", "Praten", "Negeren"], "Geopend"),
+            };
+            let states = [
+                ("start", None, BUTTON),
+                ("asking", None, BUTTON_ASKING),
+                ("busy", None, BUTTON_BUSY),
+                ("done", Some(Some((true, Some(opened)))), BUTTON_DONE),
+                ("failed", Some(Some((false, None))), BUTTON_FAILED),
+                ("no-answer", Some(None), BUTTON_NO_ANSWER),
+                (
+                    "longest",
+                    Some(Some((
+                        false,
+                        Some("The lock did not answer in time, sorry!!"),
+                    ))),
+                    BUTTON_FAILED,
+                ),
+            ];
+            for (dpi, n) in [(96, 3), (144, 2)] {
+                for (state, feedback, color) in &states {
+                    let mut shown = view();
+                    shown.title = Some(title.into());
+                    shown.image.bgrx = (0..180usize)
+                        .flat_map(|y| (0..320usize).map(move |x| (x, y)))
+                        .flat_map(|(x, y)| [(x / 2) as u8, 90, y as u8, 0])
+                        .collect();
+                    shown.buttons = titles[..n]
+                        .iter()
+                        .map(|t| ButtonView {
+                            title: (*t).into(),
+                            confirm: Some(i18n::click_again(t, lang)),
+                            busy: Some(i18n::T::PopupBusy.get(lang).into()),
+                        })
+                        .collect();
+                    let layout = popup::layout(320, 180, shown.width, dpi, work, true, n);
+                    let button = layout.buttons[0];
+                    let mut o = Open::new(1, HWND::default(), Box::new(shown), layout);
+                    let first = Instant::now() + popup::CLICK_GUARD;
+                    let clicks = match *state {
+                        "start" => 0,
+                        "asking" => 1,
+                        _ => 2,
+                    };
+                    for c in 0..clicks {
+                        let at = first + popup::CONFIRM_GUARD * c;
+                        o.clicks.press(popup::Target::Button(0), at);
+                        o.clicks.release(popup::Target::Button(0), at);
+                    }
+                    o.status[0] = feedback.map(|f| i18n::button_status(titles[0], f, lang));
+                    let px = pixels(&o);
+                    let width = usize::try_from(o.layout.window.width()).unwrap();
+                    let at = usize::try_from(button.top + 2).unwrap() * width
+                        + usize::try_from(button.left + 2).unwrap();
+                    // COLORREF is 0x00BBGGRR.
+                    assert_eq!(px[at].swap_bytes() >> 8, color.0, "{code} {state}");
+                    if let Some(dir) = &dir {
+                        std::fs::create_dir_all(dir).unwrap();
+                        let file = std::fs::File::create(
+                            dir.join(format!("{code}-{n}-buttons-{state}.png")),
+                        )
+                        .unwrap();
+                        let height = px.len() / width;
+                        let mut enc = png::Encoder::new(
+                            file,
+                            u32::try_from(width).unwrap(),
+                            u32::try_from(height).unwrap(),
+                        );
+                        enc.set_color(png::ColorType::Rgb);
+                        enc.set_depth(png::BitDepth::Eight);
+                        let rgb: Vec<u8> = px
+                            .iter()
+                            .flat_map(|p| [(p >> 16) as u8, (p >> 8) as u8, *p as u8])
+                            .collect();
+                        enc.write_header().unwrap().write_image_data(&rgb).unwrap();
+                    }
+                    // SAFETY: the fonts are ours and not used any more.
+                    unsafe {
+                        let _ = DeleteObject(HGDIOBJ(o.font.0));
+                        let _ = DeleteObject(HGDIOBJ(o.small.0));
+                    }
+                }
+            }
+        }
     }
 }
