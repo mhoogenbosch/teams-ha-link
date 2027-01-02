@@ -293,6 +293,8 @@ pub enum PlatformEvent {
     RichToast {
         serial: u64,
         outcome: Outcome,
+        /// When Windows reported it, for the same reason as in [`Self::Popup`].
+        at: Instant,
     },
     /// What happened to a camera popup (#101).
     Popup {
@@ -2658,6 +2660,7 @@ impl<P: Platform> Engine<P> {
                     Pending {
                         id: t.id,
                         buttons: t.buttons.into_iter().map(|b| b.id).collect(),
+                        received: t.received,
                         deadline: now + t.timeout,
                         image,
                     },
@@ -2682,7 +2685,7 @@ impl<P: Platform> Engine<P> {
     /// K2). Any other goes through [`Self::answer_without_toast`].
     fn refuse_rich(&mut self, id: &str, reason: richtoast::Reason, released: bool, now: Instant) {
         if released {
-            self.publish_toast_result(&richtoast::result_payload(id, None, reason));
+            self.publish_toast_result(&richtoast::result_payload(id, reason));
         } else {
             self.answer_without_toast(id, reason, now);
         }
@@ -2692,7 +2695,7 @@ impl<P: Platform> Engine<P> {
     /// make the app flood `toast/result` (#71 review); beyond the limit it is only logged.
     fn answer_without_toast(&mut self, id: &str, reason: richtoast::Reason, now: Instant) {
         if self.answer_limit.try_take(now) {
-            self.publish_toast_result(&richtoast::result_payload(id, None, reason));
+            self.publish_toast_result(&richtoast::result_payload(id, reason));
         } else {
             self.log_ignored(now, "rich toast answer: too many");
         }
@@ -2723,21 +2726,20 @@ impl<P: Platform> Engine<P> {
             remove_file_quietly(p.image.as_deref());
             self.publish_toast_result(&richtoast::result_payload(
                 &p.id,
-                None,
                 richtoast::Reason::Suppressed,
             ));
         }
     }
 
     /// Windows reported what happened to a rich toast (#59).
-    fn on_rich_toast(&mut self, serial: u64, outcome: Outcome) {
+    fn on_rich_toast_at(&mut self, serial: u64, outcome: Outcome, at: Instant) {
         if let Some(c) = self.confirm.filter(|c| c.serial == serial) {
             // The confirmation of a settings change: only the first button allows it.
             self.confirm = None;
             self.on_confirmation(c, ConfirmAnswer::of(outcome), Instant::now());
             return;
         }
-        if let Some((p, payload)) = self.rich.finish(serial, outcome) {
+        if let Some((p, payload)) = self.rich.finish(serial, outcome, at) {
             tracing::info!(outcome = ?outcome, "rich toast ended");
             remove_file_quietly(p.image.as_deref());
             // Also out of the notification centre, so it cannot be clicked again, and the
@@ -2790,7 +2792,6 @@ impl<P: Platform> Engine<P> {
         for p in stuck.into_values() {
             self.publish_toast_result(&richtoast::result_payload(
                 &p.toast.id,
-                None,
                 richtoast::Reason::Suppressed,
             ));
         }
@@ -2805,7 +2806,6 @@ impl<P: Platform> Engine<P> {
             remove_file_quietly(p.image.as_deref());
             self.publish_toast_result(&richtoast::result_payload(
                 &p.id,
-                None,
                 richtoast::Reason::Suppressed,
             ));
         }
@@ -2815,7 +2815,6 @@ impl<P: Platform> Engine<P> {
         for t in std::mem::take(&mut self.preparing).into_values() {
             self.publish_toast_result(&richtoast::result_payload(
                 &t.toast.id,
-                None,
                 richtoast::Reason::Suppressed,
             ));
         }
@@ -2874,14 +2873,12 @@ impl<P: Platform> Engine<P> {
             HeldToast::Plain(_) => {}
             HeldToast::Rich(r) => self.publish_toast_result(&richtoast::result_payload(
                 &r.id,
-                None,
                 richtoast::Reason::Suppressed,
             )),
             HeldToast::Prepared { toast, image, .. } => {
                 remove_file_quietly(image.as_deref());
                 self.publish_toast_result(&richtoast::result_payload(
                     &toast.id,
-                    None,
                     richtoast::Reason::Suppressed,
                 ));
             }
@@ -3025,7 +3022,6 @@ impl<P: Platform> Engine<P> {
             remove_file_quietly(p.image.as_deref());
             self.publish_toast_result(&richtoast::result_payload(
                 &p.id,
-                None,
                 richtoast::Reason::Suppressed,
             ));
         }
@@ -4136,7 +4132,11 @@ impl<P: Platform> Engine<P> {
                 self.on_resume();
             }
             PlatformEvent::NetworkChanged => self.check_network(),
-            PlatformEvent::RichToast { serial, outcome } => self.on_rich_toast(serial, outcome),
+            PlatformEvent::RichToast {
+                serial,
+                outcome,
+                at,
+            } => self.on_rich_toast_at(serial, outcome, at),
             PlatformEvent::Popup {
                 serial,
                 outcome,
@@ -5371,6 +5371,83 @@ mod tests {
         );
     }
 
+    /// Every `elapsed_ms` published on `toast/result` so far.
+    fn toast_elapsed(e: &Engine<Fake>) -> Vec<u64> {
+        let topic = e.topics().toast_result();
+        let sent = e.sent.lock().unwrap();
+        let answers = sent.iter().filter(|(t, _)| *t == topic);
+        answers
+            .filter_map(|(_, p)| {
+                serde_json::from_str::<serde_json::Value>(p).unwrap()["elapsed_ms"].as_u64()
+            })
+            .collect()
+    }
+
+    /// #145: a click says how long after the request it was made, as Windows reported it:
+    /// also when the engine gets to it much later. A wait in the notification centre, or a
+    /// sleep of the PC (the clock runs on), is part of that time.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_toast_click_says_how_old_its_request_is() {
+        let mut e = engine();
+        e.toast_limit = TokenBucket::new(100, Duration::from_millis(1));
+        let click = |e: &mut Engine<Fake>, button, ms| {
+            rich(e, "door", 300);
+            let serial = e.platform.rich.last().unwrap().0;
+            let at = e.rich.received("door").unwrap() + Duration::from_millis(ms);
+            e.on_rich_toast_at(serial, Outcome::Activated(button), at);
+        };
+        click(&mut e, None, 4200);
+        // From the notification centre, just before the toast is taken away.
+        click(&mut e, None, 299_001);
+        // An index that no button has: a click on the toast itself.
+        click(&mut e, Some(2), 7);
+        assert_eq!(toast_elapsed(&e), [4200, 299_001, 7]);
+        // The clock never gives a negative time.
+        rich(&mut e, "door", 300);
+        let serial = e.platform.rich.last().unwrap().0;
+        let before = Instant::now().checked_sub(Duration::from_secs(5)).unwrap();
+        e.on_rich_toast_at(serial, Outcome::Activated(None), before);
+        assert_eq!(toast_elapsed(&e).last(), Some(&0));
+        // The moment Windows reported it counts, not when the engine gets to it.
+        rich(&mut e, "door", 300);
+        let event = PlatformEvent::RichToast {
+            serial: e.platform.rich.last().unwrap().0,
+            outcome: Outcome::Activated(None),
+            at: e.rich.received("door").unwrap() + Duration::from_secs(50),
+        };
+        let (_tx, mut rx) = mqtt::channel();
+        e.on_platform(event, &mut rx).await;
+        assert_eq!(toast_elapsed(&e).last(), Some(&50_000));
+        // No click, no time; and a toast of before a restart of the app is not known here.
+        rich(&mut e, "door", 300);
+        let serial = e.platform.rich.last().unwrap().0;
+        e.on_rich_toast_at(serial, Outcome::Dismissed, Instant::now());
+        e.on_rich_toast_at(serial + 9, Outcome::Activated(None), Instant::now());
+        assert_eq!(toast_elapsed(&e).len(), 5);
+        assert_eq!(e.toast_answers().len(), 6);
+    }
+
+    /// #145 with #3: the time a toast was held back while the screen was shared counts as
+    /// waiting, so the click is not taken for a late one.
+    #[test]
+    fn a_held_toast_counts_from_its_request() {
+        let mut e = sharing_engine();
+        let t0 = Instant::now();
+        let s = Duration::from_secs;
+        window_says(&mut e, Some(true), t0);
+        rich(&mut e, "door", 300);
+        let received = Instant::now();
+        window_says(&mut e, Some(false), t0 + s(120));
+        window_says(&mut e, Some(false), t0 + s(125));
+        e.release_held(t0 + s(125));
+        let serial = e.platform.rich[0].0;
+        e.on_rich_toast_at(serial, Outcome::Activated(None), received + s(130));
+        let [ms] = toast_elapsed(&e)[..] else {
+            panic!("one click")
+        };
+        assert!((130_000..131_000).contains(&ms), "{ms}");
+    }
+
     /// #3, drop: nothing is shown; a rich toast is answered `suppressed` at once.
     #[test]
     fn drop_mode_drops_and_answers() {
@@ -5741,6 +5818,11 @@ mod tests {
     }
 
     impl Engine<Fake> {
+        /// An outcome that Windows reports now.
+        fn on_rich_toast(&mut self, serial: u64, outcome: Outcome) {
+            self.on_rich_toast_at(serial, outcome, Instant::now());
+        }
+
         /// An outcome that the window reports now.
         fn on_popup_outcome(&mut self, serial: u64, outcome: popup::Outcome) {
             self.on_popup_outcome_at(serial, outcome, Instant::now());
@@ -5765,6 +5847,9 @@ mod tests {
                 .filter(|(t, _)| *t == topic)
                 .map(|(_, p)| {
                     let v: serde_json::Value = serde_json::from_str(p).unwrap();
+                    let clicked = v["reason"] == "clicked";
+                    assert_eq!(v["elapsed_ms"].is_u64(), clicked, "{p}");
+                    assert_eq!(v.as_object().unwrap().len(), 3 + usize::from(clicked));
                     format!(
                         "{}:{}",
                         v["id"].as_str().unwrap(),
@@ -6834,6 +6919,7 @@ mod tests {
             image: None,
             buttons: Vec::new(),
             timeout: Duration::from_secs(10),
+            received: Instant::now(),
         };
         let deadline = Instant::now();
         let serial = e.rich.next_serial();

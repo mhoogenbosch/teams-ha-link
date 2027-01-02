@@ -891,6 +891,16 @@ sharing ended; see [screen sharing](#5-first-connection)), `duplicate` (a notifi
 `id` is still waiting and will answer itself; ignore this answer) or `invalid` (the request was
 refused, for example a picture that is not a PNG or JPEG).
 
+An answer `clicked` also has `elapsed_ms`: how many milliseconds after the request you clicked.
+**A click that comes too late no longer counts**: with companion integration v0.7.1 or later and
+app 0.7.3 or later, a click that was on its way for more than 10 seconds, for example because the
+network dropped out, gives the answer `too_late` without a button. The notification is gone by
+then and says nothing; let your automation tell you. How long you waited before you clicked does
+not matter, also in the notification centre. Without the integration, compare `elapsed_ms` with
+the time since you sent the request, and ignore the click if they differ by more than 10 seconds.
+For a door a [camera popup](#buttons-and-pages-in-a-camera-popup) is the better choice: its
+buttons can ask for a second click.
+
 - `id`: 1 to 64 letters, digits, `_` or `-`. Only used to match the answer.
 - `message` is required; `title` is optional. Both are shown as plain text.
 - `image` (optional): a PNG or JPEG as base64, at most 384 KiB (the whole message at most

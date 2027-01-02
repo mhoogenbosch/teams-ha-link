@@ -13,7 +13,7 @@
 //! Outbound on `teamshalink/<device_id>/toast/result` (not retained):
 //!
 //! ```json
-//! {"id": "3f2b…", "button": "open", "reason": "clicked"}
+//! {"id": "3f2b…", "button": "open", "reason": "clicked", "elapsed_ms": 4210}
 //! ```
 //!
 //! * `id`: 1–64 of `A-Z a-z 0-9 _ -`; only used to match the answer, never shown.
@@ -27,6 +27,8 @@
 //!   toasts, or Windows refused it), `duplicate` (a toast with this `id` is still waiting; that
 //!   one answers later, so the companion ignores this answer) or `invalid` (the request had a
 //!   valid `id` but was refused, for example an image that is not a PNG or JPEG).
+//! * `elapsed_ms`: only with `clicked`. How long after the request came in the user clicked,
+//!   so the companion can refuse a click that was stuck on the network ([`click_payload`]).
 //! * Answers without a toast (`suppressed`, `duplicate`, `invalid`) are rate limited, so a
 //!   flood of bad requests cannot make the app flood `toast/result`.
 
@@ -67,6 +69,9 @@ pub struct RichToast {
     pub image: Option<Vec<u8>>,
     pub buttons: Vec<Button>,
     pub timeout: Duration,
+    /// When the request came in. It stays the same while the toast is held back during
+    /// screen sharing or its image is checked: all of that is no delay of the click.
+    pub received: Instant,
 }
 
 /// Why a rich toast ended.
@@ -207,12 +212,32 @@ pub fn parse(
         image,
         buttons,
         timeout,
+        received: Instant::now(),
     })
 }
 
-/// The `toast/result` payload.
-pub fn result_payload(id: &str, button: Option<&str>, reason: Reason) -> String {
-    json!({ "id": id, "button": button, "reason": reason.as_str() }).to_string()
+/// A time as the whole milliseconds of `elapsed_ms`, for a toast and a camera popup.
+pub(super) fn whole_ms(elapsed: Duration) -> u64 {
+    u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// The `toast/result` payload of a click, `elapsed` after the request came in: on a button,
+/// or on the toast itself. `elapsed_ms` has the same meaning as in
+/// [`popup::click_payload`](super::popup::click_payload): what the companion measures between
+/// sending the request and getting the click, minus this, is how long both were on their way.
+pub fn click_payload(id: &str, button: Option<&str>, elapsed: Duration) -> String {
+    json!({
+        "id": id,
+        "button": button,
+        "reason": Reason::Clicked.as_str(),
+        "elapsed_ms": whole_ms(elapsed),
+    })
+    .to_string()
+}
+
+/// The `toast/result` payload of a toast that ended without a click.
+pub fn result_payload(id: &str, reason: Reason) -> String {
+    json!({ "id": id, "button": null, "reason": reason.as_str() }).to_string()
 }
 
 /// The `arguments` of the toast itself and of button `i`. Fixed strings: the button ids
@@ -237,6 +262,8 @@ pub fn parse_activation(args: &str) -> Option<Option<u8>> {
 pub struct Pending {
     pub id: String,
     pub buttons: Vec<String>,
+    /// [`RichToast::received`].
+    pub received: Instant,
     pub deadline: Instant,
     /// The PNG written for it, removed when it ends.
     pub image: Option<std::path::PathBuf>,
@@ -260,6 +287,12 @@ impl Tracker {
         self.pending.len() >= MAX_PENDING
     }
 
+    /// When the request with this id came in.
+    #[cfg(test)]
+    pub fn received(&self, id: &str) -> Option<Instant> {
+        Some(self.pending.values().find(|p| p.id == id)?.received)
+    }
+
     /// Whether a toast with this request id is still waiting.
     pub fn has_id(&self, id: &str) -> bool {
         self.pending.values().any(|p| p.id == id)
@@ -277,21 +310,25 @@ impl Tracker {
         self.pending.is_empty()
     }
 
-    /// Ends toast `serial` with what Windows reported. Returns it with the answer for Home
-    /// Assistant, or `None` when it already ended (a late or repeated event).
-    pub fn finish(&mut self, serial: u64, outcome: Outcome) -> Option<(Pending, String)> {
+    /// Ends toast `serial` with what Windows reported `at` that moment. Returns it with the
+    /// answer for Home Assistant, or `None` when it already ended (a late or repeated event).
+    pub fn finish(
+        &mut self,
+        serial: u64,
+        outcome: Outcome,
+        at: Instant,
+    ) -> Option<(Pending, String)> {
         let p = self.pending.remove(&serial)?;
-        let (button, reason) = match outcome {
-            Outcome::Activated(None) => (None, Reason::Clicked),
-            Outcome::Activated(Some(i)) => match p.buttons.get(usize::from(i)) {
-                Some(b) => (Some(b.as_str()), Reason::Clicked),
-                // An index we never gave out: count it as a click on the toast itself.
-                None => (None, Reason::Clicked),
-            },
-            Outcome::Dismissed => (None, Reason::Dismissed),
-            Outcome::Failed => (None, Reason::Suppressed),
+        let payload = match outcome {
+            Outcome::Activated(i) => {
+                // An index we never gave out counts as a click on the toast itself.
+                let button = i.and_then(|i| p.buttons.get(usize::from(i)));
+                let elapsed = at.saturating_duration_since(p.received);
+                click_payload(&p.id, button.map(String::as_str), elapsed)
+            }
+            Outcome::Dismissed => result_payload(&p.id, Reason::Dismissed),
+            Outcome::Failed => result_payload(&p.id, Reason::Suppressed),
         };
-        let payload = result_payload(&p.id, button, reason);
         Some((p, payload))
     }
 
@@ -306,7 +343,7 @@ impl Tracker {
         due.into_iter()
             .filter_map(|s| {
                 let p = self.pending.remove(&s)?;
-                let payload = result_payload(&p.id, None, Reason::Timeout);
+                let payload = result_payload(&p.id, Reason::Timeout);
                 Some((s, p, payload))
             })
             .collect()
@@ -489,28 +526,35 @@ mod tests {
             Pending {
                 id: "a".into(),
                 buttons: vec!["open".into(), "ignore".into()],
+                received: now,
                 deadline: now + DEFAULT_TIMEOUT,
                 image: None,
             },
         );
         assert!(tr.has_id("a") && !tr.has_id("b"));
-        let (_, payload) = tr.finish(s1, Outcome::Activated(Some(1))).unwrap();
+        let (_, payload) = tr
+            .finish(
+                s1,
+                Outcome::Activated(Some(1)),
+                now + Duration::from_millis(4210),
+            )
+            .unwrap();
         let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(
             v,
-            json!({"id": "a", "button": "ignore", "reason": "clicked"})
+            json!({"id": "a", "button": "ignore", "reason": "clicked", "elapsed_ms": 4210})
         );
         // A second event for the same toast is ignored.
-        assert!(tr.finish(s1, Outcome::Dismissed).is_none());
+        assert!(tr.finish(s1, Outcome::Dismissed, now).is_none());
         // Other outcomes.
         for (outcome, want) in [
             (
                 Outcome::Activated(None),
-                json!({"id": "b", "button": null, "reason": "clicked"}),
+                json!({"id": "b", "button": null, "reason": "clicked", "elapsed_ms": 0}),
             ),
             (
                 Outcome::Activated(Some(2)),
-                json!({"id": "b", "button": null, "reason": "clicked"}),
+                json!({"id": "b", "button": null, "reason": "clicked", "elapsed_ms": 0}),
             ),
             (
                 Outcome::Dismissed,
@@ -527,11 +571,12 @@ mod tests {
                 Pending {
                     id: "b".into(),
                     buttons: vec!["x".into()],
+                    received: now,
                     deadline: now,
                     image: None,
                 },
             );
-            let (_, payload) = tr.finish(s, outcome).unwrap();
+            let (_, payload) = tr.finish(s, outcome, now).unwrap();
             assert_eq!(
                 serde_json::from_str::<serde_json::Value>(&payload).unwrap(),
                 want
@@ -550,6 +595,7 @@ mod tests {
                 Pending {
                     id: format!("t{i}"),
                     buttons: vec![],
+                    received: now,
                     deadline: now + Duration::from_secs(i as u64),
                     image: None,
                 },
@@ -590,7 +636,7 @@ mod tests {
             ]
         );
         let v: serde_json::Value =
-            serde_json::from_str(&result_payload("i", None, Reason::Invalid)).unwrap();
+            serde_json::from_str(&result_payload("i", Reason::Invalid)).unwrap();
         assert_eq!(v, json!({"id": "i", "button": null, "reason": "invalid"}));
     }
 }

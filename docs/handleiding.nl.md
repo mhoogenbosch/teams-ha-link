@@ -914,6 +914,16 @@ toen het delen stopte; zie [scherm delen](#5-de-eerste-verbinding)), `duplicate`
 antwoordt zelf; negeer dit antwoord) of `invalid` (het verzoek is geweigerd, bijvoorbeeld een
 afbeelding die geen PNG of JPEG is).
 
+Een antwoord `clicked` heeft ook `elapsed_ms`: hoeveel milliseconden na het verzoek je klikte.
+**Een klik die te laat aankomt, telt niet meer**: met companion-integratie v0.7.1 of later en app
+0.7.3 of later geeft een klik die langer dan 10 seconden onderweg was, bijvoorbeeld omdat het
+netwerk wegviel, het antwoord `too_late` zonder knop. De melding is dan al weg en zegt zelf niets;
+laat je automatisering het melden. Hoe lang je wachtte voordat je klikte maakt niet uit, ook niet
+in het meldingencentrum. Zonder de integratie vergelijk je `elapsed_ms` zelf met de tijd sinds je
+het verzoek stuurde; is het verschil meer dan 10 seconden, negeer de klik dan. Voor een deur is
+een [camerapopup](#knoppen-en-paginas-in-een-camerapopup) de betere keus: de knoppen daarvan
+kunnen om een tweede klik vragen.
+
 - `id`: 1 tot 64 letters, cijfers, `_` of `-`. Alleen om het antwoord te koppelen.
 - `message` is verplicht, `title` mag. Beide verschijnen als platte tekst.
 - `image` (optioneel): een PNG of JPEG als base64, hooguit 384 KiB (het hele bericht hooguit
