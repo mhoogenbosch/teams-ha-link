@@ -944,10 +944,7 @@ zijn eigen time-out. Dat geldt ook voor gewone meldingen op `toast/send`, elk to
 geteld.
 Het antwoord blijft niet op de broker staan: is de app op dat moment niet verbonden, dan gaat
 het verloren en ziet de afzender alleen zijn eigen time-out. Stopt de app, dan verdwijnen
-wachtende meldingen en krijgen ze het antwoord `suppressed`. Anders dan bij een camerapopup
-wordt een klik op een knop van een melding niet op ouderdom getoetst: na een netwerkstoring kan
-hij laat aankomen en dan nog steeds tellen, dus gebruik voor een deur liever de
-[camerapopup](#knoppen-en-paginas-in-een-camerapopup).
+wachtende meldingen en krijgen ze het antwoord `suppressed`.
 
 Elke uitgebreide melding blijft de lange Windows-tijd (zo'n 25 seconden) als banner staan,
 ook een melding met knoppen. De app gebruikt bewust niet de Windows-stijl "herinnering": die
