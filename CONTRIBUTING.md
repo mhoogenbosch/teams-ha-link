@@ -38,6 +38,11 @@ declare an OS. So an advisory for a crate the Windows exe never compiles still n
 in `.cargo/audit.toml`, with its reason in `deny.toml` (`cargo xtask advisories --check` keeps
 both lists in step).
 
+A pull request that changes only text (Markdown, `LICENSE`, changelog fragments) into `main`
+skips the Windows builds, the update verification and the security scans in CI; any other file
+runs everything. See
+`.github/workflows/text-only.yml`.
+
 ## Changelog fragment
 
 Every pull request with a user-visible change adds a file `changelog.d/<pr-or-slug>.toml`:

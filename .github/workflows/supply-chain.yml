@@ -12,9 +12,16 @@ on:
 permissions:
   contents: read
 
+# Skipped for a pull request that changes only text (see text-only.yml).
 jobs:
+  changes:
+    name: Changes
+    uses: ./.github/workflows/text-only.yml
+
   deny:
     name: cargo deny
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.text_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -26,6 +33,8 @@ jobs:
 
   audit:
     name: cargo audit
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.text_only != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -41,6 +50,8 @@ jobs:
 
   advisory-scope:
     name: Advisory ignores stay scoped
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.text_only != 'true' }}
     runs-on: ubuntu-latest
     env:
       CARGO_DENY_VERSION: "0.22.3"

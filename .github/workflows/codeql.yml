@@ -10,9 +10,16 @@ on:
 permissions:
   contents: read
 
+# Skipped for a pull request that changes only text (see text-only.yml).
 jobs:
+  changes:
+    name: Changes
+    uses: ./.github/workflows/text-only.yml
+
   analyze:
     name: Analyze (Rust)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.text_only != 'true' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

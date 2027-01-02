@@ -15,7 +15,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# A pull request that changes only text (see text-only.yml) skips the Windows builds. The Linux
+# tests, the changelog check and the signing scripts always run: they read the documentation.
 jobs:
+  changes:
+    name: Changes
+    uses: ./.github/workflows/text-only.yml
+
   linux:
     name: Linux (fmt, clippy, tests)
     runs-on: ubuntu-latest
@@ -75,6 +81,8 @@ jobs:
 
   windows:
     name: Windows ${{ matrix.target }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.text_only != 'true' }}
     runs-on: windows-latest
     strategy:
       fail-fast: false
@@ -183,8 +191,24 @@ jobs:
           if ($flags -ne 0x800) { throw ('DependentLoadFlags read as 0x{0:X}, expected 0x800' -f $flags) }
           Write-Output 'DependentLoadFlags: 0x800'
 
+  # Main requires both `Windows <target>` checks. A matrix job that is skipped does not report
+  # them, so this job does that for a pull request with only text. Keep it a matrix with the same
+  # name: a skipped job without a matrix counts as passed, also when the build above fails.
+  windows-text-only:
+    name: Windows ${{ matrix.target }}
+    needs: changes
+    if: needs.changes.outputs.text_only == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-pc-windows-msvc, aarch64-pc-windows-msvc]
+    steps:
+      - run: echo "Only text changed; no Windows build needed."
+
   update-verify:
     name: Update verification (Windows, test certificates)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.text_only != 'true' }}
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
