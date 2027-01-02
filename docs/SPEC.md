@@ -675,8 +675,9 @@ Rules for all signals:
     they have been back for 1 s, for at most 60 s; a minimised or maximised one is left
     alone. A scale the user chose meanwhile stays: same size in points. When the user drags
     the window or its border (`GUI_INMOVESIZE`) while the displays are as they were, the new
-    place counts at once; a drag on the fallback displays does not, and neither does a move
-    with the keyboard (Win+arrow) within those 10 s. The order in which Windows lists the
+    place counts at once. A drag on the fallback displays does not count, and within those 10 s
+    neither does a move with the keyboard (Win+arrow), or a drag for which Windows shows only
+    an outline (Windows' setting "Show window contents while dragging" off). The order in which Windows lists the
     displays is ignored.
     CI checks this with a real change of the scale, 150% to 100% and back, and with a drag
     (`scripts/ci/Test-WindowPlace.ps1`); without a scale of 150% the check fails.

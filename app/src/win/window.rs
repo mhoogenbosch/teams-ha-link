@@ -111,7 +111,8 @@ fn displays() -> Vec<Display> {
     place::in_order(list)
 }
 
-/// Whether the user is dragging the window or its border now.
+/// Whether the user is dragging the window or its border now. Not seen when Windows shows only
+/// an outline during a drag: the window then moves once, after it.
 fn is_dragging() -> bool {
     let mut info = GUITHREADINFO {
         cbSize: u32::try_from(size_of::<GUITHREADINFO>()).unwrap_or(0),

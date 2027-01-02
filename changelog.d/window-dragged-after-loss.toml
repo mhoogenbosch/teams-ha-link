@@ -1,5 +1,5 @@
 type = "fixed"
-pr = 151
+pr = 152
 
 [en]
 summary = "A window you drag just after Windows restarted the graphics driver stays where you put it."

@@ -168,6 +168,7 @@ $built = 'built again after the lost graphics device'
 # the two belong together (core/place.rs). That leaves seconds on both sides on a slow machine.
 $lossAfter = 17
 $dropAfter = 12
+# As on a PC; on a CI machine it is off.
 $contents = [Screen]::DragsContents()
 [Screen]::SetDragsContents($true)
 Write-Output "a dragged window shows its contents: $contents, now $([Screen]::DragsContents())"

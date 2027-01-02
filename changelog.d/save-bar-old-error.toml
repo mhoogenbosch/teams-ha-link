@@ -1,5 +1,5 @@
 type = "fixed"
-pr = 151
+pr = 152
 
 [en]
 summary = "An old \"could not be saved\" message no longer stays in the window after the settings were saved after all."
