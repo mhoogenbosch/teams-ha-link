@@ -921,9 +921,7 @@ time-out. The same goes for ordinary notifications on `toast/send`, each topic c
 own. The answer is
 not kept on the broker: when the app is not connected at that moment, it is lost and the
 sender only sees its own time-out. When the app quits, waiting notifications are removed and
-answered with `suppressed`. Unlike a click in a camera popup, a click on a notification button
-is not checked for its age: after a network dropout it can arrive late and still count, so for
-a door use the [camera popup](#buttons-and-pages-in-a-camera-popup) instead.
+answered with `suppressed`.
 
 Every rich notification stays the long Windows time (about 25 seconds) as a banner, also one
 with buttons. The app deliberately does not use the Windows "reminder" style: that one breaks
