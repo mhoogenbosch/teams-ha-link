@@ -1,0 +1,41 @@
+# Tells the other workflows whether a pull request changes only text, so that they can skip the
+# slow builds and scans. Text is: Markdown, LICENSE and changelog fragments; none of these end up
+# in the app. Any other file, a push to main, a schedule or a manual run: everything runs.
+# If this job fails, `text_only` is empty and everything runs as well.
+name: Text only
+
+on:
+  workflow_call:
+    outputs:
+      text_only:
+        description: "'true' if the pull request changes only text"
+        value: ${{ jobs.detect.outputs.text_only }}
+
+permissions:
+  contents: read
+
+jobs:
+  detect:
+    name: Only text changed?
+    runs-on: ubuntu-latest
+    outputs:
+      text_only: ${{ steps.diff.outputs.text_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # HEAD is the merge commit of the pull request, HEAD^1 the branch it goes into.
+          text_only=false
+          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify HEAD^2 >/dev/null; then
+            files=$(git diff --no-renames --name-only HEAD^1 HEAD)
+            echo "$files"
+            if [ -n "$files" ] && ! grep -qvE '^(.*\.md|LICENSE|changelog\.d/[^/]+\.toml)$' <<<"$files"; then
+              text_only=true
+            fi
+          fi
+          echo "text_only=$text_only" | tee -a "$GITHUB_OUTPUT"
