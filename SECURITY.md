@@ -128,12 +128,12 @@ not to be.
   broker ACL, with the second click (`confirm`) on, and only right after the request; see
   "Broker security" of the companion integration. The PC's own MQTT password may write
   `popup/result`, so with a button for a door that password is in effect a key to that door.
-- A click that is stuck on the network can reach Home Assistant up to about a minute later, when
+- A click in a camera popup or on a toast that is stuck on the network can reach Home Assistant up to about a minute later, when
   nobody expects a door to open any more. Every click therefore says how long after the request
   it was made (`elapsed_ms`, a duration on the PC's own clock, no time of day), and the companion
   integration refuses one that was on its way for more than 10 seconds. This is against delay,
-  not against an attacker: who may write `popup/result` can write any number there. An
-  automation of your own on that topic must do this check itself.
+  not against an attacker: who may write `popup/result` or `toast/result` can write any number there. An
+  automation of your own on these topics must do this check itself.
 - A button with `keep_open` (capability `popup_keep_open`) leaves the popup open after its
   click. It still counts once per popup, in the window and in the engine. What Home Assistant
   says on `popup/feedback` only changes the text and the colour of that button: never a click, a

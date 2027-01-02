@@ -362,7 +362,14 @@ Rules for all signals:
     (removed when the toast ends, leftovers at start-up). Buttons carry only fixed
     `thl;button;<n>` arguments. Outbound `toast/result` (not retained) `{"id", "button",
     "reason"}` with `clicked`, `dismissed`, `timeout`, `suppressed`, `duplicate` (the `id`
-    is still waiting) or `invalid` (`core/richtoast.rs`, `core/toastimage.rs`). Answers
+    is still waiting) or `invalid` (`core/richtoast.rs`, `core/toastimage.rs`). `clicked`
+    also has `elapsed_ms` (#145), with the meaning and the limit of a camera popup's (see
+    "A click that arrives late" below): the time from `toast/rich` to the moment Windows
+    reported the click. It starts when the request comes in and never again, so it includes
+    the picture check, the time held back during screen sharing, the wait in the notification
+    centre and a sleep of the PC; the companion waited just as long, so none of these is a
+    delay. After a restart of the app its earlier toasts are not known any more: a click on
+    one gets no answer. Answers
     without a shown toast are rate limited (5, then one per 2 s); a repeated waiting `id` is
     `duplicate` before the rate limit is checked. Images are checked one at a time, in order,
     on one image thread (a panic in the check is `invalid` and the thread lives on; a panic
@@ -507,7 +514,8 @@ Rules for all signals:
     comes while the popup is open replaces it. The app itself never says that something
     succeeded. The texts also go to screen readers (a UI Automation notification and the
     window's name), because the window never has the focus.
-  - **A click that arrives late** (every popup, no capability): each `popup/result` with the
+  - **A click that arrives late** (every popup and, since #145, every rich toast; no
+    capability): each `popup/result` with the
     reason `clicked` also has `elapsed_ms`, whole milliseconds between the moment the app got
     the `popup/show` and the moment of the click in the window, on the clock of this PC
     (`Instant`, on Windows `QueryPerformanceCounter`, which also counts sleep). Other reasons
@@ -524,7 +532,8 @@ Rules for all signals:
     is known to be down. But while the network is silently away the click sits in the TCP
     connection, which the app gives up only after its keep-alive (30–60 s); when the
     network returns before that, TCP still delivers it. Measured with a local broker and all
-    packets dropped for 5–45 s: the click arrived up to 52 s after it was made.
+    packets dropped for 5–45 s: the click arrived up to 52 s after it was made, for a popup
+    and for a toast (the whole engine).
   - `managed_settings` + `ha_discovery_setting` (#70): retained `settings/state`
     `{"revision", "remote_allowed", "ha_discovery"}`, inbound `settings/set`
     `{"revision", "changes": {"ha_discovery": bool}}` (at most 4 KiB, at most 8 keys, no
