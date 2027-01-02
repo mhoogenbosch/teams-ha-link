@@ -294,7 +294,7 @@ impl Platform for WinPlatform {
                         }
                         // With the microphone button understood, the window is in a language
                         // we know, so only the camera button is new or renamed (#125).
-                        if self.camera_miss.look(r.muted.is_some(), r.camera.is_some()) {
+                        if self.camera_miss.look(r.muted.is_some(), r.camera_seen) {
                             tracing::info!(
                                 "the Teams camera button was not recognised in this call; Video \
                                  on follows the camera use that Windows reports"

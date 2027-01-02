@@ -113,6 +113,23 @@ impl<E> Default for WindowReads<E> {
 }
 
 impl<E> WindowReads<E> {
+    /// Reads every window. One that cannot be read is skipped: the others still tell what
+    /// they show. `still_there` is asked after a failure, see [`Self::miss`].
+    pub fn of<W: Copy>(
+        windows: impl IntoIterator<Item = W>,
+        mut read: impl FnMut(W) -> Result<(), E>,
+        still_there: impl Fn(W) -> bool,
+    ) -> Self {
+        let mut reads = Self::default();
+        for window in windows {
+            match read(window) {
+                Ok(()) => reads.read += 1,
+                Err(e) => reads.miss(still_there(window), e),
+            }
+        }
+        reads
+    }
+
     /// A window that could not be read. `still_there`: it is still visible after that. One
     /// that closed or hid meanwhile is no reason to call the look failed, but it can have been
     /// the presenter toolbar with the stop-sharing button, so it counts for
@@ -404,6 +421,38 @@ mod tests {
         // A window that could not be read may hold the button: never a certain "not sharing".
         assert_eq!(ui_sharing(false, true, false), None);
         assert_eq!(ui_sharing(true, true, false), Some(true));
+    }
+
+    #[test]
+    fn a_window_that_cannot_be_read_is_skipped() {
+        // Wherever it is in the list, the windows after it are read too.
+        for bad in 0..3 {
+            let mut read = Vec::new();
+            let reads = WindowReads::of(
+                0..3,
+                |w| {
+                    if w == bad {
+                        return Err("busy");
+                    }
+                    read.push(w);
+                    Ok(())
+                },
+                |_| true,
+            );
+            assert_eq!(read, (0..3).filter(|w| *w != bad).collect::<Vec<_>>());
+            assert_eq!(reads.read, 2);
+            assert!(!reads.all_read());
+            assert_eq!(reads.failure(), None);
+        }
+        // None could be read: a failed look, unless they are all gone.
+        for (gone, failure) in [(false, Some("busy")), (true, None)] {
+            let reads = WindowReads::of([1, 2], |_| Err("busy"), |_| !gone);
+            assert!(!reads.all_read());
+            assert_eq!(reads.failure(), failure);
+        }
+        let none = WindowReads::of([0u8; 0], |_| Err("busy"), |_| true);
+        assert!(none.all_read());
+        assert_eq!(none.failure(), None);
     }
 
     #[test]

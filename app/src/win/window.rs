@@ -16,19 +16,21 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITOR_DEFAULTTONULL,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MonitorFromRect,
 };
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GWL_STYLE, GetWindowLongW, GetWindowPlacement, GetWindowRect, SW_SHOWMAXIMIZED,
-    SW_SHOWMINIMIZED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED,
+    GUI_INMOVESIZE, GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, GetGUIThreadInfo, GetWindowLongW,
+    GetWindowPlacement, GetWindowRect, SW_SHOWMAXIMIZED, SW_SHOWMINIMIZED, SWP_NOACTIVATE,
+    SWP_NOZORDER, SetWindowPos, WINDOW_EX_STYLE, WINDOW_STYLE, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED,
 };
 
 use eframe::{EframeWinitApplication, UserEvent, egui, wgpu};
 use teams_ha_link::core::graphics::{self, ErrorLog, Next, Recovery};
 use teams_ha_link::core::panicguard;
-use teams_ha_link::core::place::{Display, Place, PlaceMemory};
+use teams_ha_link::core::place::{self, Display, Place, PlaceMemory};
 use teams_ha_link::core::popup::Rect;
 use teams_ha_link::ui::theme;
 use windows::core::BOOL;
@@ -106,7 +108,18 @@ fn displays() -> Vec<Display> {
     let mut list: Vec<Display> = Vec::new();
     // SAFETY: `add` runs only during this call, on this thread.
     let _ = unsafe { EnumDisplayMonitors(None, None, Some(add), LPARAM(&raw mut list as isize)) };
-    list
+    place::in_order(list)
+}
+
+/// Whether the user is dragging the window or its border now.
+fn is_dragging() -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: u32::try_from(size_of::<GUITHREADINFO>()).unwrap_or(0),
+        ..Default::default()
+    };
+    // SAFETY: asks about this thread, and writes one structure of the size given in it.
+    unsafe { GetGUIThreadInfo(GetCurrentThreadId(), &raw mut info) }.is_ok()
+        && info.flags.contains(GUI_INMOVESIZE)
 }
 
 /// The scale of the window's screen, and the size of its title bar and borders at that scale.
@@ -390,7 +403,9 @@ struct Shell<'a> {
 
 fn note_place(hwnd: Option<HWND>, places: &RefCell<PlaceMemory>) {
     if let Some((place, _)) = hwnd.and_then(read_place) {
-        places.borrow_mut().moved(Instant::now(), place, displays());
+        places
+            .borrow_mut()
+            .moved(Instant::now(), place, displays(), is_dragging());
     }
 }
 

@@ -66,6 +66,13 @@ pub struct Display {
     pub dpi: u32,
 }
 
+/// The displays in a fixed order: Windows lists them in any order, which can be another one
+/// after a restart of the driver, and that is no change.
+pub fn in_order(mut displays: Vec<Display>) -> Vec<Display> {
+    displays.sort_by_key(|d| (d.area.left, d.area.top, d.area.right, d.area.bottom, d.dpi));
+    displays
+}
+
 /// So long after a change of the displays a loss belongs to it, and the place from before the
 /// change counts.
 pub const DISPLAY_CHANGE: Duration = Duration::from_secs(10);
@@ -100,11 +107,28 @@ pub struct PlaceMemory {
 
 impl PlaceMemory {
     /// The window is at `place`; also for every step of a change by Windows itself.
-    pub fn moved(&mut self, now: Instant, place: Place, displays: Vec<Display>) {
+    /// `by_hand`: the user is dragging the window or its border.
+    pub fn moved(&mut self, now: Instant, place: Place, displays: Vec<Display>, by_hand: bool) {
         let seen = Seen { place, displays };
-        let Some(last) = self.last.replace(seen.clone()) else {
-            return;
-        };
+        if let Some(last) = self.last.replace(seen.clone()) {
+            self.note_change(now, last, &seen);
+        }
+        // On the displays a remembered place belongs to, the user knows better. On the ones
+        // that are there only while the driver restarts, that place still has to come back.
+        if by_hand {
+            self.before = self
+                .before
+                .take()
+                .filter(|(before, _)| before.displays != seen.displays);
+            self.waiting = self
+                .waiting
+                .take()
+                .filter(|w| w.seen.displays != seen.displays);
+        }
+    }
+
+    /// Keeps the place from before a change of the displays.
+    fn note_change(&mut self, now: Instant, last: Seen, seen: &Seen) {
         let recent = self
             .before
             .as_ref()
@@ -116,7 +140,7 @@ impl PlaceMemory {
                 before => *before = Some((last, now)),
             }
         } else if !recent {
-            // Long after the change, so by the user.
+            // Long after the change, so not by it.
             self.before = None;
         }
     }
@@ -232,7 +256,7 @@ mod tests {
         }
 
         fn tell(&self, memory: &mut PlaceMemory, now: Instant) {
-            memory.moved(now, self.place(), self.displays.clone());
+            memory.moved(now, self.place(), self.displays.clone(), false);
         }
     }
 
@@ -373,17 +397,81 @@ mod tests {
             width: 900.0,
             ..place
         };
-        memory.moved(later, moved, other.clone());
+        memory.moved(later, moved, other.clone(), false);
         assert_eq!(memory.lost(later), Some(moved));
         // After a display change that is long over, too.
-        memory.moved(later, moved, normal);
-        memory.moved(later, moved, other.clone());
+        memory.moved(later, moved, normal, false);
+        memory.moved(later, moved, other.clone(), false);
         let larger = Place {
             width: 1000.0,
             ..moved
         };
-        memory.moved(later + DISPLAY_CHANGE, larger, other);
+        memory.moved(later + DISPLAY_CHANGE, larger, other, false);
         assert_eq!(memory.lost(later + DISPLAY_CHANGE), Some(larger));
+    }
+
+    /// Dragged right after the displays came back: also within the 10 s in which a change of
+    /// the place otherwise counts as one by Windows, and hours later.
+    #[test]
+    fn a_window_dragged_after_the_displays_came_back_stays_there() {
+        let (normal, fallback) = (display(2880, 1800, 144), display(1024, 768, 96));
+        for by_hand in [true, false] {
+            for wait in [SECOND, SECOND * 3600] {
+                let mut memory = PlaceMemory::default();
+                let now = Instant::now();
+                let mut w = window(normal.clone());
+                let start = w.place();
+                w.tell(&mut memory, now);
+                w.change(fallback.clone());
+                w.tell(&mut memory, now);
+                w.change(normal.clone());
+                w.tell(&mut memory, now + SECOND);
+                let dragged = Place { left: 40, ..start };
+                memory.moved(now + SECOND * 2, dragged, normal.clone(), by_hand);
+                let expected = if by_hand { dragged } else { start };
+                assert_eq!(memory.lost(now + SECOND * 2 + wait), Some(expected));
+            }
+        }
+    }
+
+    #[test]
+    fn a_drag_while_the_window_waits_counts_only_on_its_own_displays() {
+        let (normal, fallback) = (display(2880, 1800, 144), display(1024, 768, 96));
+        let now = Instant::now();
+        for on_fallback in [true, false] {
+            let mut memory = PlaceMemory::default();
+            let w = window(normal.clone());
+            let start = w.place();
+            w.tell(&mut memory, now);
+            assert_eq!(memory.lost(now), Some(start));
+            memory.rebuilt(now, &fallback);
+            let dragged = Place { left: 40, ..start };
+            memory.moved(now, dragged, fallback.clone(), on_fallback);
+            memory.moved(now + SECOND, dragged, normal.clone(), !on_fallback);
+            assert_eq!(memory.is_waiting(now + SECOND), on_fallback);
+            assert_eq!(memory.due(now + SECOND, &normal), None);
+            let due = memory.due(now + SECOND * 2, &normal);
+            assert_eq!(due, on_fallback.then_some(start));
+            let expected = if on_fallback { start } else { dragged };
+            assert_eq!(memory.lost(now + SECOND * 2), Some(expected));
+        }
+    }
+
+    #[test]
+    fn the_order_in_which_windows_lists_the_displays_does_not_matter() {
+        let left = display(1920, 1080, 96)[0];
+        let right = Display {
+            area: Rect {
+                left: 1920,
+                top: 0,
+                right: 4800,
+                bottom: 1800,
+            },
+            dpi: 144,
+        };
+        assert_eq!(in_order(vec![right, left]), in_order(vec![left, right]));
+        let other = Display { dpi: 96, ..right };
+        assert_ne!(in_order(vec![other, left]), in_order(vec![left, right]));
     }
 
     #[test]
