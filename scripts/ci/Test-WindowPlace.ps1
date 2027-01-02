@@ -61,6 +61,7 @@ public static class Screen {
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
     [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
     [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, IntPtr extra);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
@@ -108,6 +109,10 @@ public static class Screen {
         return found;
     }
     public static void Move(IntPtr hwnd, int x, int y) { Aware(); SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, 0x15); }
+    // Whether a dragged window moves along with the mouse, as on a PC, or only its outline.
+    public static bool DragsContents() { int on = 0; SystemParametersInfo(0x26, 0, ref on, 0); return on != 0; }
+    // For this session only.
+    public static void SetDragsContents(bool on) { int unused = 0; SystemParametersInfo(0x25, on ? 1u : 0u, ref unused, 0); }
     // Drags the window by its title bar with the mouse.
     public static void Drag(IntPtr hwnd, int dx, int dy) {
         Aware();
@@ -163,6 +168,9 @@ $built = 'built again after the lost graphics device'
 # the two belong together (core/place.rs). That leaves seconds on both sides on a slow machine.
 $lossAfter = 17
 $dropAfter = 12
+$contents = [Screen]::DragsContents()
+[Screen]::SetDragsContents($true)
+Write-Output "a dragged window shows its contents: $contents, now $([Screen]::DragsContents())"
 function Wait-Place([string]$Expected) {
     # Lets Windows finish first, then waits for the place, and checks that it stays.
     Start-Sleep -Milliseconds 1500
@@ -226,6 +234,7 @@ try {
 }
 finally {
     $null = [Screen]::SetStep($scales[2])
+    [Screen]::SetDragsContents($contents)
     Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER -ErrorAction SilentlyContinue
 }
 if ($failed) { throw 'the window did not keep its size and place' }

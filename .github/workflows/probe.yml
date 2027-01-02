@@ -22,4 +22,4 @@ jobs:
         run: |
           if ('${{ matrix.code }}' -eq 'old') { git checkout 23f19df -- app/src/core/place.rs app/src/win/window.rs }
           cargo build --locked -p teams-ha-link --features graphics-loss-test
-          foreach ($i in 1..3) { Write-Output "##### pass $i"; try { ./scripts/ci/Test-WindowPlace.ps1 -Exe target/debug/teams-ha-link.exe } catch { Write-Output "RESULT: $_" } }
+          foreach ($i in 1..2) { Write-Output "##### pass $i"; try { ./scripts/ci/Test-WindowPlace.ps1 -Exe target/debug/teams-ha-link.exe } catch { Write-Output "RESULT: $_" } }

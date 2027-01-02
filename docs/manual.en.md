@@ -1340,8 +1340,8 @@ working.
 
 **"Video on" stays off with a virtual camera.**
 With a virtual camera (for example NVIDIA Broadcast or OBS) that program uses the real camera,
-and Windows may not see that Teams uses one. Since app 0.7.2 the app therefore also looks for the camera button
-in the Teams meeting window, with these labels: **Turn camera on** / **Turn camera off** and
+and Windows may not see that Teams uses one. Since app 0.7.2 the app therefore also looks for
+the camera button in the Teams meeting window, with these labels: **Turn camera on** / **Turn camera off** and
 **Camera inschakelen** / **Camera uitschakelen**. The Dutch labels were measured in the Teams
 desktop app (January 2027). The English ones come from Microsoft's guide for Teams in the
 browser and have not been measured in the desktop app yet, so the app may not recognise the

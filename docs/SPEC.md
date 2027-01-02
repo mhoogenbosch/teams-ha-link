@@ -907,8 +907,8 @@ exists.
     surface and less ASR hassle.
 
 14. **Companion Home Assistant integration** (phase 2; separate repo
-    `teams-ha-link-ha`, Python, installed from the HA Marketplace as a custom repository). It rides on MQTT
-    via HA's own MQTT client: the app still opens no ports and never holds an HA token.
+    `teams-ha-link-ha`, Python, installed from the HA Marketplace as a custom repository). It
+    rides on MQTT via HA's own MQTT client: the app still opens no ports and never holds an HA token.
     Without it, plain MQTT Discovery keeps working. Features:
     - **Statistics backfill**: imports meeting minutes/counts per hour via
       `async_import_statistics`, so days the laptop was away appear at the right time in HA's
