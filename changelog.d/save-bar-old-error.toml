@@ -1,0 +1,10 @@
+type = "fixed"
+pr = 152
+
+[en]
+summary = "An old \"could not be saved\" message no longer stays in the window after the settings were saved after all."
+detail = "This happened when the later save came from the app itself, for example for a change by Home Assistant."
+
+[nl]
+summary = "Een oude melding dat opslaan mislukte blijft niet meer staan nadat de instellingen alsnog zijn opgeslagen."
+detail = "Dat gebeurde als de app later zelf opsloeg, bijvoorbeeld bij een wijziging door Home Assistant."

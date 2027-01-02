@@ -47,9 +47,33 @@ pub struct SettingsFile {
 }
 
 impl SettingsFile {
-    /// Notes the outcome of a write.
-    pub fn wrote(&mut self, result: Result<(), String>) {
-        self.failed = result.err();
+    /// Notes the outcome of a write, and returns what the save bar shows now instead of
+    /// `shown`, if it must change. A write that worked ends the error of an earlier one, also
+    /// when it was not a save by the user (a learned fingerprint, a change by Home Assistant);
+    /// what the bar says then depends on the edits: `pending` ones on Connection that are not
+    /// applied, and whether the draft `can_be_saved`.
+    pub fn wrote(
+        &mut self,
+        result: Result<(), String>,
+        shown: &SaveState,
+        pending: bool,
+        can_be_saved: impl FnOnce() -> bool,
+    ) -> Option<SaveState> {
+        let earlier = std::mem::replace(&mut self.failed, result.err());
+        if let Some(e) = &self.failed {
+            return Some(SaveState::Error(e.clone()));
+        }
+        // Another error, such as a password that could not be encrypted, is still true.
+        let shows_it = matches!((shown, &earlier), (SaveState::Error(s), Some(e)) if s == e);
+        shows_it.then(|| {
+            if pending {
+                SaveState::Pending
+            } else if can_be_saved() {
+                SaveState::Idle
+            } else {
+                SaveState::Invalid
+            }
+        })
     }
 
     /// The last write failed: the file lacks something, such as a fingerprint just learned.
@@ -1433,7 +1457,10 @@ mod tests {
         assert!(!file.behind());
         assert_eq!(file.after_refusal(), SaveState::Invalid);
         for _ in 0..2 {
-            file.wrote(Err("disk full".into()));
+            assert_eq!(
+                file.wrote(Err("disk full".into()), &SaveState::Idle, false, || true),
+                Some(SaveState::Error("disk full".into()))
+            );
             assert!(file.behind());
             assert_eq!(file.after_refusal(), SaveState::Error("disk full".into()));
         }
@@ -1443,9 +1470,40 @@ mod tests {
                 Some((BarAction::Save, T::TryAgain))
             );
         }
-        file.wrote(Ok(()));
+        file.wrote(Ok(()), &SaveState::Idle, false, || true);
         assert!(!file.behind());
         assert_eq!(file.after_refusal(), SaveState::Invalid);
+    }
+
+    /// Later a write works that is no save by the user: nothing else would take the error
+    /// away.
+    #[test]
+    fn a_write_that_works_ends_the_error_of_an_earlier_one() {
+        let error = SaveState::Error("disk full".into());
+        let after = |shown: &SaveState, pending, valid| {
+            let mut file = SettingsFile::default();
+            file.wrote(Err("disk full".into()), &SaveState::Idle, false, || true);
+            file.wrote(Ok(()), shown, pending, || valid)
+        };
+        assert_eq!(after(&error, false, true), Some(SaveState::Idle));
+        assert_eq!(after(&error, false, false), Some(SaveState::Invalid));
+        for valid in [true, false] {
+            assert_eq!(after(&error, true, valid), Some(SaveState::Pending));
+        }
+        // What the bar says about something else stays.
+        let other = SaveState::Error("no key".into());
+        for shown in [
+            SaveState::Idle,
+            SaveState::Pending,
+            SaveState::Saved,
+            SaveState::Invalid,
+            other.clone(),
+        ] {
+            assert_eq!(after(&shown, false, true), None, "{shown:?}");
+        }
+        // And without an earlier failed write there is nothing to end.
+        let mut file = SettingsFile::default();
+        assert_eq!(file.wrote(Ok(()), &other, false, || true), None);
     }
 
     #[test]

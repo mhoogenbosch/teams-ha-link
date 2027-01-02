@@ -406,9 +406,17 @@ impl GuiApp {
             .and_then(|t| atomic_write(&path, t.as_bytes()).map_err(|e| e.to_string()));
         if let Err(e) = &result {
             tracing::warn!(error = %e, "settings could not be saved");
-            self.save_state = SaveState::Error(e.clone());
         }
-        self.settings_file.wrote(result);
+        let state = self
+            .settings_file
+            .wrote(result, &self.save_state, self.conn_pending, || {
+                let mut draft = self.draft.clone();
+                draft.normalize();
+                draft.can_be_saved()
+            });
+        if let Some(state) = state {
+            self.save_state = state;
+        }
     }
 
     /// Writes the settings again after a failed write, such as that of a learned

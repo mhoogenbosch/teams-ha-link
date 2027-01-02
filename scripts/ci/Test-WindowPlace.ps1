@@ -6,8 +6,11 @@
 .DESCRIPTION
   The exe must be built with the Cargo feature graphics-loss-test. The test sets the real
   scale of the display to 150%, lets the app lose its device just after the scale drops to
-  100%, and puts the scale back before or after the window is built again. Skips itself
-  with a warning when this display has no 150%.
+  100%, and puts the scale back before or after the window is built again. Last, it drags
+  the window between the scale coming back and the loss: then the new place counts.
+
+  A display without 150% is an error in CI, so the test cannot drop out unseen; on a test
+  PC it is a warning.
 
   Changes the display settings and clears the logs in the app's real data folder, so it
   refuses to run outside CI. -Force overrides that, for a test PC.
@@ -58,6 +61,9 @@ public static class Screen {
     [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern bool GetClientRect(IntPtr hwnd, out Rect rect);
     [DllImport("user32.dll")] private static extern uint GetDpiForWindow(IntPtr hwnd);
+    [DllImport("user32.dll")] private static extern bool SystemParametersInfo(uint action, uint param, ref int value, uint flags);
+    [DllImport("user32.dll")] private static extern bool SetCursorPos(int x, int y);
+    [DllImport("user32.dll")] private static extern void mouse_event(uint flags, int x, int y, uint data, IntPtr extra);
     [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int w, int h, uint flags);
 
     private static void Aware() { SetThreadDpiAwarenessContext((IntPtr)(-4)); }
@@ -103,6 +109,26 @@ public static class Screen {
         return found;
     }
     public static void Move(IntPtr hwnd, int x, int y) { Aware(); SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, 0x15); }
+    // Whether a dragged window moves along with the mouse, as on a PC, or only its outline.
+    public static bool DragsContents() { int on = 0; SystemParametersInfo(0x26, 0, ref on, 0); return on != 0; }
+    // For this session only.
+    public static void SetDragsContents(bool on) { int unused = 0; SystemParametersInfo(0x25, on ? 1u : 0u, ref unused, 0); }
+    // Drags the window by its title bar with the mouse.
+    public static void Drag(IntPtr hwnd, int dx, int dy) {
+        Aware();
+        Rect o;
+        if (!GetWindowRect(hwnd, out o)) return;
+        int x = o.Left + 300, y = o.Top + 20;
+        SetCursorPos(x, y);
+        System.Threading.Thread.Sleep(100);
+        mouse_event(2, 0, 0, 0, IntPtr.Zero);
+        for (int i = 1; i <= 10; i++) {
+            System.Threading.Thread.Sleep(30);
+            SetCursorPos(x + dx * i / 10, y + dy * i / 10);
+        }
+        System.Threading.Thread.Sleep(100);
+        mouse_event(4, 0, 0, 0, IntPtr.Zero);
+    }
     // Scale, corner and inner size, in physical pixels.
     public static int[] Window(IntPtr hwnd) {
         Aware();
@@ -130,23 +156,44 @@ $scales = [Screen]::Scales()
 Write-Output "scales (result, lowest, current, highest): $scales"
 $normal = $scales[1] + 2
 if ($scales[0] -ne 0 -or $normal -gt $scales[3]) {
-    Write-Output '::warning::this display has no scale of 150%; the test of the window place is skipped'
+    $message = 'this display has no scale of 150%, which the test of the window place needs'
+    if ($env:CI) { throw $message }
+    Write-Output "::warning::$message; skipped"
     return
 }
 $lost = 'the graphics device is lost'
 $built = 'built again after the lost graphics device'
+# The loss comes so long after the window was built. The scale drops at $dropAfter: more than
+# 10 s after the last change, so the app sees a new one, and well within 10 s of the loss, so
+# the two belong together (core/place.rs). That leaves seconds on both sides on a slow machine.
+$lossAfter = 17
+$dropAfter = 12
+# As on a PC; on a CI machine it is off.
+$contents = [Screen]::DragsContents()
+[Screen]::SetDragsContents($true)
+Write-Output "a dragged window shows its contents: $contents, now $([Screen]::DragsContents())"
+function Wait-Place([string]$Expected) {
+    # Lets Windows finish first, then waits for the place, and checks that it stays.
+    Start-Sleep -Milliseconds 1500
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Place) -ne $Expected -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+    Start-Sleep -Milliseconds 1000
+    Get-Place
+}
 try {
-    foreach ($backFirst in $true, $false) {
-        $name = if ($backFirst) { 'the scale is back before the window' } else { 'the window is back before the scale' }
+    foreach ($name in 'the scale is back before the window', 'the window is back before the scale', 'the user drags the window before the loss') {
+        $backFirst = $name -like 'the scale *'
+        $drag = $name -like 'the user *'
         Write-Output "=== $name"
         if ([Screen]::SetStep($normal) -ne 0) { throw 'the scale could not be set' }
         Start-Sleep -Seconds 2
         if (Test-Path $logs) { Remove-Item (Join-Path $logs '*') -Force }
         $env:THL_TEST_GRAPHICS_LOSS = '2'
-        $env:THL_TEST_GRAPHICS_LOSS_AFTER = '12'
+        $env:THL_TEST_GRAPHICS_LOSS_AFTER = "$lossAfter"
         $app = Start-Process $exePath -PassThru
         try {
             Wait-Until { [Screen]::Find($app.Id) -ne [IntPtr]::Zero -and (Measure-Log 'graphics device ready') -eq 1 } 'the window did not open'
+            $builtAt = Get-Date
             Start-Sleep -Seconds 1
             [Screen]::Move([Screen]::Find($app.Id), 300, 40)
             Start-Sleep -Seconds 1
@@ -154,18 +201,28 @@ try {
             Write-Output "start (dpi, left, top, inner width, inner height): $start"
             if ($start -notlike '144 *') { throw 'the window is not at 150%' }
             foreach ($round in 1, 2) {
-                # The loss comes 12 s after the window was built.
-                Start-Sleep -Seconds 7
+                $wait = ($builtAt.AddSeconds($dropAfter) - (Get-Date)).TotalMilliseconds
+                if ($wait -gt 0) { Start-Sleep -Milliseconds $wait }
                 if ([Screen]::SetStep($scales[1]) -ne 0) { throw 'the scale could not be set' }
                 Start-Sleep -Milliseconds 800
                 Write-Output "round ${round}, at 100%: $(Get-Place)"
+                if ($drag) {
+                    $null = [Screen]::SetStep($normal)
+                    Start-Sleep -Milliseconds 1000
+                    [Screen]::Drag([Screen]::Find($app.Id), 120, 60)
+                    Start-Sleep -Milliseconds 300
+                    $before = $start
+                    $start = Get-Place
+                    Write-Output "round ${round}, dragged: $start"
+                    if ($start -eq $before -or $start -notlike '144 *') { throw 'the window could not be dragged' }
+                }
                 if ((Measure-Log $lost) -ge $round) { throw 'the device was lost too early' }
                 Wait-Until { (Measure-Log $lost) -ge $round } 'the device was not lost'
                 if ($backFirst) { $null = [Screen]::SetStep($normal) }
                 Wait-Until { (Measure-Log $built) -ge $round } 'the window was not built again'
-                if (-not $backFirst) { Start-Sleep -Milliseconds 500; Write-Output "built again at 100%: $(Get-Place)"; $null = [Screen]::SetStep($normal) }
-                Start-Sleep -Seconds 3
-                $now = Get-Place
+                $builtAt = Get-Date
+                if (-not $backFirst -and -not $drag) { Start-Sleep -Milliseconds 500; Write-Output "built again at 100%: $(Get-Place)"; $null = [Screen]::SetStep($normal) }
+                $now = Wait-Place $start
                 Write-Output "round ${round}, after: $now"
                 if ($now -ne $start) { Write-Output "FAILED: expected $start"; $failed = $true }
             }
@@ -178,6 +235,7 @@ try {
 }
 finally {
     $null = [Screen]::SetStep($scales[2])
+    [Screen]::SetDragsContents($contents)
     Remove-Item Env:THL_TEST_GRAPHICS_LOSS, Env:THL_TEST_GRAPHICS_LOSS_AFTER -ErrorAction SilentlyContinue
 }
 if ($failed) { throw 'the window did not keep its size and place' }

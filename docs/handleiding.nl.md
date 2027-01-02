@@ -1385,8 +1385,8 @@ andere signalen werken gewoon door.
 
 **"Video on" blijft uit met een virtuele camera.**
 Met een virtuele camera (bijvoorbeeld NVIDIA Broadcast of OBS) gebruikt dat programma de echte
-camera, en ziet Windows misschien niet dat Teams er een gebruikt. De app zoekt daarom ook de
-cameraknop in het vergadervenster van Teams, met deze opschriften: **Camera inschakelen** /
+camera, en ziet Windows misschien niet dat Teams er een gebruikt. Sinds app 0.7.2 zoekt de app
+daarom ook de cameraknop in het vergadervenster van Teams, met deze opschriften: **Camera inschakelen** /
 **Camera uitschakelen** en **Turn camera on** / **Turn camera off**. De Nederlandse opschriften
 zijn gemeten in de desktop-app van Teams (januari 2027). De Engelse komen uit Microsofts uitleg
 over Teams in de browser en zijn in de desktop-app nog niet gemeten, dus in een Engelstalige

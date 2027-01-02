@@ -95,13 +95,13 @@ fn teams_windows(pids: &HashSet<u32>) -> Vec<HWND> {
     ctx.out
 }
 
-/// Notes that a window could not be read. Only the error goes to the log, never the window's
-/// title.
-fn note_failure(reads: &mut WindowReads<PlatformError>, hwnd: HWND, e: &windows::core::Error) {
-    tracing::debug!(error = %e, "a Teams window could not be read; skipped");
-    // SAFETY: a plain query; a handle that is no longer valid gives false.
-    let still_there = unsafe { IsWindowVisible(hwnd) }.as_bool();
-    reads.miss(still_there, map_err(e));
+/// What the windows of one look showed so far.
+#[derive(Default)]
+struct Found {
+    muted: Option<bool>,
+    camera: CameraSeen,
+    stop_button: bool,
+    buttons: u32,
 }
 
 impl Uia {
@@ -196,56 +196,55 @@ impl Uia {
         Ok((stop_seen, seen))
     }
 
+    /// Adds what one window shows.
+    fn read_window(&self, hwnd: HWND, share: bool, found: &mut Found) -> windows::core::Result<()> {
+        // SAFETY: the handle comes from EnumWindows; UIA validates it.
+        let root = unsafe { self.automation.ElementFromHandle(hwnd) }?;
+        if found.muted.is_none() {
+            found.muted = self.muted_by_id(&root)?;
+        }
+        // All windows, so two camera buttons that contradict each other are noticed (#125).
+        // It is one call into Teams per window.
+        let (stop, seen) = self.scan_buttons(
+            &root,
+            &mut found.muted,
+            &mut found.camera,
+            share && !found.stop_button,
+        )?;
+        found.stop_button |= stop;
+        found.buttons = found.buttons.saturating_add(seen);
+        Ok(())
+    }
+
     /// What the Teams windows show: the mute state, the camera button, and with `share`
     /// whether you share your screen (#3, [`screenshare::ui_sharing`]).
     pub fn look(&self, pids: &HashSet<u32>, share: bool) -> Result<UiaReading, PlatformError> {
-        let mut muted = None;
-        let mut camera = CameraSeen::default();
-        let mut stop_seen = false;
-        let mut n_buttons = 0u32;
-        // A window that cannot be read is skipped: the others still tell the mute state.
-        let mut reads = WindowReads::default();
-        for hwnd in teams_windows(pids) {
-            // SAFETY: the handle comes from EnumWindows; UIA validates it.
-            let root = match unsafe { self.automation.ElementFromHandle(hwnd) } {
-                Ok(r) => r,
-                Err(e) => {
-                    note_failure(&mut reads, hwnd, &e);
-                    continue;
-                }
-            };
-            if muted.is_none() {
-                match self.muted_by_id(&root) {
-                    Ok(m) => muted = m,
-                    Err(e) => {
-                        note_failure(&mut reads, hwnd, &e);
-                        continue;
-                    }
-                }
-            }
-            // All windows, so two camera buttons that contradict each other are noticed
-            // (#125). It is one call into Teams per window.
-            match self.scan_buttons(&root, &mut muted, &mut camera, share && !stop_seen) {
-                Ok((stop, seen)) => {
-                    reads.read += 1;
-                    stop_seen |= stop;
-                    n_buttons = n_buttons.saturating_add(seen);
-                }
-                Err(e) => note_failure(&mut reads, hwnd, &e),
-            }
-        }
+        let mut found = Found::default();
+        let reads = WindowReads::of(
+            teams_windows(pids),
+            |hwnd| {
+                self.read_window(hwnd, share, &mut found).map_err(|e| {
+                    // Only the error, never the window's title.
+                    tracing::debug!(error = %e, "a Teams window could not be read; skipped");
+                    map_err(&e)
+                })
+            },
+            // SAFETY: a plain query; a handle that is no longer valid gives false.
+            |hwnd| unsafe { IsWindowVisible(hwnd) }.as_bool(),
+        );
         // Nothing could be read at all: that is a failed look, as before.
         let (n_windows, all_read) = (reads.read, reads.all_read());
         if let Some(e) = reads.failure() {
             return Err(e);
         }
         Ok(UiaReading {
-            muted,
-            camera: camera.state(),
+            muted: found.muted,
+            camera: found.camera.state(),
+            camera_seen: found.camera.any(),
             windows: n_windows,
-            buttons: n_buttons,
+            buttons: found.buttons,
             sharing: if share {
-                screenshare::ui_sharing(stop_seen, muted.is_some(), all_read)
+                screenshare::ui_sharing(found.stop_button, found.muted.is_some(), all_read)
             } else {
                 None
             },
@@ -258,8 +257,11 @@ impl Uia {
 pub struct UiaReading {
     /// `Some(true)` = muted; `None` = no microphone button understood.
     pub muted: Option<bool>,
-    /// `Some(true)` = the camera is on; `None` = no camera button understood (#125).
+    /// `Some(true)` = the camera is on; `None` = no camera button understood, or two that
+    /// contradict each other (#125).
     pub camera: Option<bool>,
+    /// A camera button was understood, also when two contradict each other.
+    pub camera_seen: bool,
     /// Visible Teams windows looked at, and buttons gone over in them: counts only, for
     /// the log line when the microphone button is not recognised (never labels or titles).
     pub windows: u32,

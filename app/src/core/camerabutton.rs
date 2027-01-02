@@ -59,6 +59,11 @@ impl CameraSeen {
         }
     }
 
+    /// A camera button was recognised, whatever it said.
+    pub fn any(self) -> bool {
+        self.on || self.off
+    }
+
     /// `None` without a camera button, and when two windows contradict each other (a second
     /// meeting on hold or one you are about to join, for example): never a guess, the camera
     /// signal then says it alone.
@@ -191,6 +196,19 @@ mod tests {
         );
         // A second meeting on hold, or one that you are about to join.
         assert_eq!(seen(&["Turn camera on", "Turn camera off"]), None);
+    }
+
+    /// Only the first is a label to report in the log.
+    #[test]
+    fn no_button_is_not_the_same_as_two_that_contradict() {
+        let mut s = CameraSeen::default();
+        s.add("Mute");
+        assert!(!s.any());
+        s.add("Turn camera on");
+        assert!(s.any());
+        s.add("Turn camera off");
+        assert!(s.any());
+        assert_eq!(s.state(), None);
     }
 
     #[test]
