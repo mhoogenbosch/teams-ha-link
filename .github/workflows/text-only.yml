@@ -28,10 +28,13 @@ jobs:
       - id: diff
         env:
           EVENT: ${{ github.event_name }}
+          BASE: ${{ github.base_ref }}
         run: |
           # HEAD is the merge commit of the pull request, HEAD^1 the branch it goes into.
+          # Only into main: changing the base of a pull request later does not start a new run, so
+          # the code of another branch could otherwise reach main with skipped checks.
           text_only=false
-          if [ "$EVENT" = pull_request ] && git rev-parse -q --verify HEAD^2 >/dev/null; then
+          if [ "$EVENT" = pull_request ] && [ "$BASE" = main ] && git rev-parse -q --verify HEAD^2 >/dev/null; then
             files=$(git diff --no-renames --name-only HEAD^1 HEAD)
             echo "$files"
             if [ -n "$files" ] && ! grep -qvE '^(.*\.md|LICENSE|changelog\.d/[^/]+\.toml)$' <<<"$files"; then
