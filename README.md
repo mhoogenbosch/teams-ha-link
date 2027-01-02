@@ -152,3 +152,4 @@ Teams HA Link is not affiliated with, endorsed by or sponsored by Microsoft.
 
 The icon and logo are original artwork made for this project and are released under the
 same MIT licence as the code.
+
