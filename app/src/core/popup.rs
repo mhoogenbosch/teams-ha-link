@@ -109,7 +109,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::hapage;
-use super::richtoast::{MAX_BUTTON_TITLE_CHARS, MAX_BUTTONS, valid_button_id, valid_id};
+use super::richtoast::{MAX_BUTTON_TITLE_CHARS, MAX_BUTTONS, valid_button_id, valid_id, whole_ms};
 use super::screenshare::Gate;
 use super::signals::Tri;
 use super::toastimage::{self, ImageError, Limits, Rgba};
@@ -484,8 +484,11 @@ pub fn result_payload(id: &str, reason: Reason) -> String {
 /// click can arrive late: TCP keeps trying while the network is away, so one made then
 /// arrives once it is back, up to about a minute later.
 pub fn click_payload(id: &str, button: Option<&str>, open: bool, elapsed: Duration) -> String {
-    let ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
-    let mut v = json!({ "id": id, "elapsed_ms": ms, "reason": Reason::Clicked.as_str() });
+    let mut v = json!({
+        "id": id,
+        "elapsed_ms": whole_ms(elapsed),
+        "reason": Reason::Clicked.as_str(),
+    });
     if let Some(b) = button {
         v["button"] = b.into();
     }

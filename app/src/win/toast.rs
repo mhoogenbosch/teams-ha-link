@@ -3,7 +3,7 @@
 //! [`build_rich_toast_xml`](teams_ha_link::core::toast::build_rich_toast_xml), which escape
 //! all text.
 
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use teams_ha_link::core::engine::{PlatformError, PlatformEvent};
 use teams_ha_link::core::richtoast::{Outcome, parse_activation};
@@ -120,6 +120,7 @@ pub fn show_rich(
                 let _ = activated.send(PlatformEvent::RichToast {
                     serial,
                     outcome: Outcome::Activated(button),
+                    at: Instant::now(),
                 });
                 Ok(())
             },
@@ -141,6 +142,7 @@ pub fn show_rich(
                 let _ = dismissed.send(PlatformEvent::RichToast {
                     serial,
                     outcome: Outcome::Dismissed,
+                    at: Instant::now(),
                 });
             }
             Ok(())
@@ -153,6 +155,7 @@ pub fn show_rich(
                 let _ = failed.send(PlatformEvent::RichToast {
                     serial,
                     outcome: Outcome::Failed,
+                    at: Instant::now(),
                 });
                 Ok(())
             }),

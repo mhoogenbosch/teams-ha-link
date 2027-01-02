@@ -1,0 +1,10 @@
+type = "security"
+pr = 151
+
+[en]
+summary = "A click on a notification button that reaches Home Assistant more than 10 seconds late, for example after a network dropout, no longer opens a door or does anything else."
+detail = "How long you wait before you click does not matter, also in the notification centre. This needs companion integration 0.7.1 or newer."
+
+[nl]
+summary = "Een klik op een knop in een melding die meer dan 10 seconden te laat bij Home Assistant aankomt, bijvoorbeeld na een netwerkstoring, opent geen deur meer en doet ook verder niets."
+detail = "Hoe lang je wacht voordat je klikt maakt niet uit, ook niet in het meldingencentrum. Dit vraagt companion-integratie 0.7.1 of nieuwer."
