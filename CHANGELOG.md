@@ -4,6 +4,19 @@ All notable changes to Teams HA Link. Dutch version: [CHANGELOG.nl.md](CHANGELOG
 
 <!-- next-release -->
 
+## v0.7.3 — 2027-01-02
+
+**In short:** A click on a notification that arrives too late no longer counts, if your automation works through the Teams HA Link integration; [update that to version 0.7.1](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.1) for this. Two small problems with the window are also fixed. Your settings and everything that already worked stay as they are.
+
+### 🐛 Fixed
+
+- An old "could not be saved" message no longer stays in the window after the settings were saved after all. This happened when the later save came from the app itself, for example for a change by Home Assistant. (#152)
+- A window you drag just after Windows restarted the graphics driver stays where you put it. It could go back to its old place for up to a minute after the restart. (#152)
+
+### 🔒 Security
+
+- A click on a notification that reaches Home Assistant more than 10 seconds late, for example after a network dropout, no longer counts, but only with integration 0.7.1 or newer and an automation that works through that integration. The automation then gets the answer too_late without a button, so if it checks the button it does not open the door; how long you wait before you click does not matter, also in the notification centre. An automation that reads the MQTT answer itself is not protected and has to compare the times itself, as the [manual](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.3/docs/manual.en.md#a-notification-with-a-picture-and-buttons) explains. (#151)
+
 ## v0.7.2 — 2027-01-01
 
 **In short:** The window keeps its size when Windows restarts the graphics driver, and Video on now also reads the camera button in Teams. That may help if you use a virtual camera, but it has not been tried with a real one yet. Your settings stay as they are, and this version works with the same Teams HA Link integration as app 0.7.1.

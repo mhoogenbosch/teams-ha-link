@@ -4,6 +4,19 @@ Alle belangrijke wijzigingen in Teams HA Link. Engelse versie: [CHANGELOG.md](CH
 
 <!-- next-release -->
 
+## v0.7.3 — 2027-01-02
+
+**In het kort:** Een klik op een melding die te laat aankomt, telt niet meer, als je automatisering via de integratie Teams HA Link werkt; [werk die daarvoor bij naar versie 0.7.1](https://github.com/mhoogenbosch/teams-ha-link-ha/releases/tag/v0.7.1). Ook zijn twee kleine problemen met het venster opgelost. Je instellingen en alles wat al werkte, blijven zoals ze zijn.
+
+### 🐛 Opgelost
+
+- Een oude melding dat opslaan mislukte blijft niet meer staan nadat de instellingen alsnog zijn opgeslagen. Dat gebeurde als de app later zelf opsloeg, bijvoorbeeld bij een wijziging door Home Assistant. (#152)
+- Een venster dat je versleept vlak nadat Windows het grafische stuurprogramma herstartte, blijft waar je het neerzet. Het kon tot een minuut na de herstart terugspringen naar de oude plek. (#152)
+
+### 🔒 Beveiliging
+
+- Een klik op een melding die meer dan 10 seconden te laat bij Home Assistant aankomt, bijvoorbeeld na een netwerkstoring, telt niet meer, maar alleen met integratie 0.7.1 of nieuwer en een automatisering die via die integratie werkt. De automatisering krijgt dan het antwoord too_late zonder knop, dus als die op de knop controleert, gaat de deur niet open; hoe lang je wacht voordat je klikt maakt niet uit, ook niet in het meldingencentrum. Een automatisering die het MQTT-antwoord zelf leest, is niet beschermd en moet de tijden zelf vergelijken, zoals de [handleiding](https://github.com/mhoogenbosch/teams-ha-link/blob/v0.7.3/docs/handleiding.nl.md#een-melding-met-een-afbeelding-en-knoppen) uitlegt. (#151)
+
 ## v0.7.2 — 2027-01-01
 
 **In het kort:** Het venster houdt zijn grootte als Windows het grafische stuurprogramma herstart, en Video on leest nu ook de cameraknop in Teams. Dat kan helpen als je een virtuele camera gebruikt, maar met een echte is het nog niet geprobeerd. Je instellingen blijven zoals ze zijn, en deze versie werkt met dezelfde integratie Teams HA Link als app 0.7.1.
